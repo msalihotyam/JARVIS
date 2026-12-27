@@ -895,6 +895,63 @@ class DeliveryTests(FinishCase):
                     found = Delivered(self.commit, "the place")
                     self.assertIs(RunState.DONE, self.finish(delivered=lambda *_: found).state)
 
+    def lose_the_delivery(self, **given):
+        """The delivery raises, so its claim stays open and nobody knows what stands at the place."""
+        self.outcome = OSError("gone")
+        self.assert_refused("delivery_unknown", self.finish(**given), RunState.INTEGRATING)
+        self.outcome = None
+
+    def test_absent_delivery_gives_the_claim_back_and_the_next_call_delivers(self):
+        for restarted in (False, True):
+            with self.subTest(restarted=restarted):
+                self.setUp()
+                self.ready()
+                self.lose_the_delivery(home="here")
+                if restarted:
+                    self.interrupt()
+                given = {"home": "here", "delivered": lambda *_: "absent"}
+                self.assert_refused("not_delivered", self.finish(**given), RunState.INTEGRATING)
+                self.assertEqual(1, len(self.deliveries))
+                self.assertIs(RunState.DONE, self.finish(**given).state)
+                self.assertEqual(2, len(self.deliveries))
+
+    def test_absent_delivery_asks_the_approval_before_the_next_one(self):
+        self.ready()
+        self.lose_the_delivery(home="here")
+        self.expire()
+        given = {"home": "here", "delivered": lambda *_: "absent"}
+        self.assert_refused("not_delivered", self.finish(**given), RunState.INTEGRATING)
+        self.assertIs(RunState.FAILED, self.finish(**given).state)
+        self.assertEqual(1, len(self.deliveries))
+        self.assertEqual({}, self.sent)
+
+    def test_every_other_answer_of_the_lookup_keeps_the_claim(self):
+        class Word(str):
+            pass
+
+        for stored, home, found in (
+                ("here", "there", "absent"), ("here", "", "absent"), ("", "here", "absent"), ("", "", "absent"),
+                ("here", "here", None), ("here", "here", ""), ("here", "here", "ABSENT"), ("here", "here", False),
+                ("here", "here", ("absent",)), ("here", "here", Word("absent")),
+                ("here", "here", Refusal("absent", "absent"))):
+            with self.subTest(stored=stored, home=home, found=found):
+                self.setUp()
+                self.ready()
+                self.lose_the_delivery(home=stored)
+                for _ in range(2):
+                    got = self.finish(home=home, delivered=lambda *_, found=found: found)
+                    self.assert_refused("delivery_unknown", got, RunState.INTEGRATING)
+                self.assertEqual(1, len(self.deliveries))
+
+    def test_folder_of_the_newest_claim_counts(self):
+        self.ready()
+        absent = {"delivered": lambda *_: "absent"}
+        self.lose_the_delivery(home="here")
+        self.assert_refused("not_delivered", self.finish(home="here", **absent), RunState.INTEGRATING)
+        self.lose_the_delivery(home="there")
+        self.assert_refused("delivery_unknown", self.finish(home="here", **absent), RunState.INTEGRATING)
+        self.assert_refused("not_delivered", self.finish(home="there", **absent), RunState.INTEGRATING)
+
     def test_open_claim_is_settled_before_a_missing_contract_ends_the_run(self):
         self.ready(ProjectBrief(goal="track expenses"), to=RunState.INTEGRATING)
         self.mark("claimed")

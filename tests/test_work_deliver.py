@@ -570,6 +570,69 @@ class WorkDeliverTests(unittest.TestCase):
             with self.subTest(number=number):
                 self.refused("bad_how_to_run", how_to_run=lines)
 
+    def prepare(self, dest: Path | None = None):
+        return work_deliver.prepare(self.repo, self.first, dest or self.dest, brief=BRIEF,
+                                    checks=((ASKED, GREEN),), how_to_run=RUN)
+
+    def test_neg_place_that_exists_is_not_prepared(self):
+        first = self.deliver()
+        self.assertIsInstance(first, Delivered)
+        before = snapshot(self.home)
+        got = self.prepare()  # deliver() would call this one done
+        self.assertEqual("destination_exists", got.code)
+        self.assertEqual(before, snapshot(self.home))
+
+    def test_neg_place_that_appears_after_the_preparation_is_not_replaced(self):
+        for name in ("folder", "file"):
+            with self.subTest(name=name):
+                dest = self.dest.with_name(name)
+                ready = self.prepare(dest)
+                dest.mkdir() if name == "folder" else dest.write_bytes(b"other")
+                with mock.patch.object(work_deliver.os, "rename") as rename:
+                    got = work_deliver.publish(ready)
+                rename.assert_not_called()
+                self.assertEqual("destination_exists", got.code)
+                work_deliver.discard(ready)
+                self.assertFalse(ready.work.exists())
+                self.assertEqual(None if name == "folder" else b"other", snapshot(dest.parent)[name])
+
+    def test_neg_failed_rename_leaves_the_prepared_folder_to_its_owner(self):
+        ready = self.prepare()
+        before = snapshot(ready.work)
+        with mock.patch.object(work_deliver.os, "rename", side_effect=PermissionError("held")):
+            got = work_deliver.publish(ready)
+        self.assertEqual("delivery_failed", got.code)
+        self.assertFalse(self.dest.exists())
+        self.assertEqual(before, snapshot(ready.work))
+        self.assertEqual(ready.done, work_deliver.publish(ready))
+
+    def test_neg_stopped_preparation_leaves_nothing(self):
+        before = snapshot(self.home)
+        with mock.patch.object(work_deliver, "export_commit", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.prepare(self.out / "new" / "deep" / "place")
+        self.assertEqual(before, snapshot(self.home))
+
+    def test_prepared_delivery_stands_only_beside_the_place(self):
+        ready = self.prepare()
+        self.assertIsInstance(ready, work_deliver.Prepared)
+        self.assertFalse(os.path.lexists(self.dest))
+        self.assertEqual(self.dest.parent, ready.work.parent)
+        self.assertRegex(ready.work.name, r"\A\.teslim-[0-9a-f]{8}\Z")
+        inside = snapshot(ready.work)
+        self.assertEqual(ready.done, work_deliver.publish(ready))
+        work_deliver.discard(ready)  # the owner always does; what is delivered stays
+        self.assertEqual(inside, snapshot(self.dest))
+        self.assertFalse(ready.work.exists())
+        self.assertEqual(ready.done, self.deliver())  # the same delivery that deliver() makes
+
+    def test_discarded_delivery_takes_its_own_parents_away(self):
+        before = snapshot(self.home)
+        ready = self.prepare(self.out / "new" / "deep" / "place")
+        self.assertTrue(ready.work.is_dir())
+        work_deliver.discard(ready)
+        self.assertEqual(before, snapshot(self.home))
+
 
 if __name__ == "__main__":
     unittest.main()

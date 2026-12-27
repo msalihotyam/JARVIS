@@ -16,7 +16,8 @@ An attempt to deliver is claimed in the ledger first, once per run and attempt n
 The next attempt starts only after the delivery says that this one did not happen.
 While a claim is open the result may be delivered already, so the claim is settled
 first and the approval is not asked: a receipt ends the run in DONE, and without one
-the run stays in INTEGRATING.
+the run stays in INTEGRATING. Only the answer ``ABSENT``, given for the very folder that
+the claim names, gives the claim back; the next call asks the approval and delivers again.
 
 Not wired yet. The approval check, the delivery and the notices are injected.
 """
@@ -48,6 +49,8 @@ _HERE = (RunState.ACCEPTING, RunState.INTEGRATING)
 _HELD = (RunState.PAUSED.value, RunState.BLOCKED_BUDGET.value, RunState.INTERRUPTED.value)
 _CHANGED = Refusal("wrong_state", "the run changed since it was read")
 _HALTED = Refusal("stopped", "the caller stopped the finish step")
+#: The one closed answer of ``delivered``: the folder was read and nothing stands at the place.
+ABSENT = "absent"
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,10 +93,11 @@ def finish_run(
     clock: Callable[[], datetime],
     approval: Callable[[str, datetime], str | None],
     deliver: Callable[[str, str, str], Delivered | Refusal | DeliverRefused],
-    delivered: Callable[[str, str, str], Delivered | None],
+    delivered: Callable[[str, str, str], Delivered | str | None],
     notify: Callable[[str, str, str | None, int | None], object],
     answer: Answer | None = None,
     halt: Callable[[float], object] | None = None,
+    home: str = "",
 ) -> Finished | Refusal:
     """Take one run as far towards its end as it may go; never raises.
 
@@ -111,7 +115,10 @@ def finish_run(
     asked while an earlier delivery is open; that call only looks the delivery up.
     ``deliver`` returns a Refusal, or the DeliverRefused of work_deliver as it is, only
     when nothing was delivered; ``delivered`` looks up an earlier delivery and starts
-    none. Both get the run id, the commit and the resolved folder. ``notify`` gets the point, the key, the step and the number the
+    none. Both get the run id, the commit and the resolved folder. ``home`` names the
+    folder of the deliveries and is kept with the claim; ``delivered`` may answer
+    ``ABSENT``, which counts only for a claim of the same ``home``. ``notify`` gets the
+    point, the key, the step and the number the
     notice must take in the ledger (None: the next free one); it raises when that number
     is taken, drops a repeated key and returns True only when it stored the notice.
     ``halt`` is asked before and after every check, before the waiting notice, before the
@@ -121,8 +128,11 @@ def finish_run(
     acceptance already recorded stays.
     When a notice was lost before a Refusal, it is a LostRefusal with the count.
     """
-    call = _Call(core, run_id, brief, repo, scratch, boot_id, clock, approval,
-                 deliver, delivered, notify, answer, halt)
+    return _ended(_Call(core, run_id, brief, repo, scratch, boot_id, clock, approval,
+                        deliver, delivered, notify, answer, halt, home))
+
+
+def _ended(call: _Call) -> Finished | Refusal:
     try:
         got = call.finish()
     except Exception as exc:  # an injected part or the store failed: nothing is known to be done
@@ -141,10 +151,11 @@ class _Call:
     clock: Callable[[], datetime]
     approval: Callable[[str, datetime], str | None]
     deliver: Callable[[str, str, str], Delivered | Refusal | DeliverRefused]
-    delivered: Callable[[str, str, str], Delivered | None]
+    delivered: Callable[[str, str, str], Delivered | str | None]
     notify: Callable[[str, str, str | None, int | None], object]
     answer: Answer | None
     halt: Callable[[float], object] | None = None
+    home: str = ""  # names the folder of the deliveries; a claim keeps it
     root: str = ""  # the resolved repo; everything after the identity check uses only this
     version: int = 0  # the seq of the last event of the run that this call has read or written
     lost: int = 0  # the notices that failed
@@ -289,12 +300,18 @@ class _Call:
         # The claim below takes the next number after this version, so a later move makes it fail.
         if _version(events) != self.version:
             return _CHANGED
-        claimed, attempt = _claims([json.loads(event.payload_json) for event in events])
+        payloads = [json.loads(event.payload_json) for event in events]
+        claimed, attempt = _claims(payloads)
         if claimed > attempt:
             receipt = self.delivered(self.run_id, commit, self.root)
+            claim = next(each for each in reversed(payloads) if each.get("delivery") == "claimed")
+            if type(receipt) is str and receipt == ABSENT and self.home and claim.get("home") == self.home:
+                self._give_back(run, commit, attempt)
+                return Refusal("not_delivered", "the earlier attempt delivered nothing; call again")
         else:
-            if self._halted():  # the last question: the claim is the commit point
-                return _HALTED
+            refused = self._ready(run)  # the last question: the claim is the commit point
+            if refused is not None:
+                return refused
             if not self._mark(run, self.version + 1, "claimed", commit, attempt):
                 return Refusal("busy", "another caller is delivering this result")
             self.version += 1
@@ -313,6 +330,10 @@ class _Call:
         self._tell("done", "done")
         return Finished(run.state, commit=commit, lost=self.lost)
 
+    def _ready(self, run: WorkRun) -> Refusal | None:
+        """What stands against a first claim; the live finish asks more here."""
+        return _HALTED if self._halted() else None
+
     def _halted(self, seconds: float = 0.0) -> bool:
         return self.halt is not None and self.halt(seconds) is not None
 
@@ -329,8 +350,11 @@ class _Call:
 
     def _mark(self, run: WorkRun, seq: int, mark: str, commit: str, attempt: int) -> bool:
         """Write one delivery mark; the ledger holds each key once, over all callers."""
+        payload = {"delivery": mark, "commit": commit, "attempt": attempt}
+        if mark == "claimed" and self.home:
+            payload["home"] = self.home
         event = WorkEvent(self.run_id, seq, EventKind.PROGRESS, self._now(run), None,
-                          event_payload_json({"delivery": mark, "commit": commit, "attempt": attempt}))
+                          event_payload_json(payload))
         return self.core.memory.append_work_event(
             event, idempotency_key=f"finish:{self.run_id}:{attempt}:{mark}") is True
 

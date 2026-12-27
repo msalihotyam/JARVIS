@@ -4,6 +4,10 @@
 asked, each acceptance example with its check result, and how to run the result, as text.
 Nothing is started, the repository is only read, and the destination has no default.
 
+``prepare`` and ``publish`` are the two halves of it for a caller that must ask something right
+before the result appears: all that is slow or can fail comes first and leaves no trace at the
+destination, the second half is one rename. Whoever prepared calls ``discard`` in the end.
+
 ``CheckResult`` names no commit, so this module cannot prove that a check ran on the
 delivered commit: the caller must pass results of checks it ran on exactly that commit.
 """
@@ -23,7 +27,7 @@ from jarvis.stage_git import _OID, _RESERVED, StageGitError, _linked, export_com
 from jarvis.work_checks import CHECK_TEMPLATES, CheckRefused, CheckResult, _ran_tool, _template
 from jarvis.work_regress import parse_output
 
-__all__ = ["Delivered", "DeliverRefused", "PAGE", "RESULT", "deliver"]
+__all__ = ["Delivered", "DeliverRefused", "PAGE", "RESULT", "Prepared", "deliver", "discard", "prepare", "publish"]
 
 PAGE = "OZET.txt"
 RESULT = "sonuc"
@@ -46,6 +50,16 @@ class Delivered:
     commit: str
 
 
+@dataclass(frozen=True, slots=True)
+class Prepared:
+    """A complete delivery that is not at its place yet."""
+
+    work: Path
+    done: Delivered
+    #: The parents of the place that ``prepare`` had to make, the deepest one last.
+    made: tuple[Path, ...]
+
+
 def deliver(repo: str | Path, commit: str, dest: str | Path, *, brief: ProjectBrief,
             checks: tuple[tuple[tuple[str, ...] | None, CheckResult | None], ...],
             how_to_run: tuple[str, ...]) -> Delivered | DeliverRefused:
@@ -56,21 +70,59 @@ def deliver(repo: str | Path, commit: str, dest: str | Path, *, brief: ProjectBr
     returns the first delivery untouched; any other existing ``dest`` is refused.
     """
     try:
-        if type(commit) is not str or not _OID.fullmatch(commit):
-            raise DeliverRefused("bad_commit", "a full lowercase commit id is needed")
-        text = _page(commit, brief, checks, how_to_run)
-        source, folder = _plain(repo), _plain(dest)
-        done = Delivered(folder, folder / PAGE, commit)
-        if _exists_unlinked(folder):
+        source, done, text = _asked(repo, commit, dest, brief, checks, how_to_run)
+        if _exists_unlinked(done.folder):
             if _is_delivery(done):
                 return done
             raise DeliverRefused("destination_exists", "the folder is not a delivery of this commit")
-        if Path(os.path.realpath(folder)).is_relative_to(os.path.realpath(source)):
-            raise DeliverRefused("inside_repo", "the destination lies in the repository")
-        _write(source, done, text)
-        return done
+        prepared = _build(source, done, text)
+        try:
+            return _rename(prepared)
+        finally:
+            discard(prepared)
     except DeliverRefused as refusal:
         return refusal
+
+
+def prepare(repo: str | Path, commit: str, dest: str | Path, *, brief: ProjectBrief,
+            checks: tuple[tuple[tuple[str, ...] | None, CheckResult | None], ...],
+            how_to_run: tuple[str, ...]) -> Prepared | DeliverRefused:
+    """Build the delivery in a new folder beside ``dest``; ``dest`` itself stays absent.
+
+    Takes and refuses what ``deliver`` does, but any existing ``dest`` is refused. The caller
+    owns the answer: ``publish`` it or not, and ``discard`` it afterwards in both cases.
+    """
+    try:
+        source, done, text = _asked(repo, commit, dest, brief, checks, how_to_run)
+        if _exists_unlinked(done.folder):
+            raise DeliverRefused("destination_exists", "the folder is there already")
+        return _build(source, done, text)
+    except DeliverRefused as refusal:
+        return refusal
+
+
+def publish(prepared: Prepared) -> Delivered | DeliverRefused:
+    """Give the prepared folder its name, with one rename; a refusal means nothing was delivered."""
+    if os.path.lexists(prepared.done.folder):
+        return DeliverRefused("destination_exists", "the folder is there already")
+    try:
+        return _rename(prepared)
+    except DeliverRefused as refusal:
+        return refusal
+
+
+def discard(prepared: Prepared) -> None:
+    """Take away what ``prepare`` made and ``publish`` did not use; a published result stays."""
+    _clear(prepared.work, prepared.made)
+
+
+def _asked(repo: object, commit: object, dest: object, brief: ProjectBrief, checks: tuple,
+           how_to_run: tuple[str, ...]) -> tuple[Path, Delivered, str]:
+    if type(commit) is not str or not _OID.fullmatch(commit):
+        raise DeliverRefused("bad_commit", "a full lowercase commit id is needed")
+    text = _page(commit, brief, checks, how_to_run)
+    source, folder = _plain(repo), _plain(dest)
+    return source, Delivered(folder, folder / PAGE, commit), text
 
 
 def _make(work: Path, made: list[Path]) -> None:
@@ -91,12 +143,14 @@ def _make(work: Path, made: list[Path]) -> None:
                 raise
 
 
-def _write(repo: Path, done: Delivered, text: str) -> None:
-    """Build beside the destination and rename last: ``done.folder`` is complete or absent."""
+def _build(repo: Path, done: Delivered, text: str) -> Prepared:
+    """Build beside the destination, so that ``done.folder`` is ever complete or absent."""
     # shortcut: a killed process leaves this sibling behind, sweep it if orphans ever pile up.
     work = done.folder.parent / f".teslim-{secrets.token_hex(4)}"
     made: list[Path] = []
     try:
+        if Path(os.path.realpath(done.folder)).is_relative_to(os.path.realpath(repo)):
+            raise DeliverRefused("inside_repo", "the destination lies in the repository")
         tree_of(repo, done.commit)  # a bad commit is refused before anything is made
         _outside(repo, done.folder)
         try:
@@ -104,14 +158,27 @@ def _write(repo: Path, done: Delivered, text: str) -> None:
             export_commit(repo, done.commit, work / RESULT)
             with open(work / PAGE, "x", encoding="utf-8", newline="\n") as page:
                 page.write(text)
-            os.rename(work, done.folder)  # on Windows this never replaces an existing target
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
-            for parent in reversed(made):  # deepest first; rmdir only ever takes an empty folder
-                with suppress(OSError):
-                    os.rmdir(parent)
+        except BaseException:
+            _clear(work, tuple(made))
+            raise
     except (StageGitError, ValueError, OSError, RecursionError) as exc:  # _make recurses per parent
         raise DeliverRefused("delivery_failed", f"{type(exc).__name__}: {exc}") from exc
+    return Prepared(work, done, tuple(made))
+
+
+def _rename(prepared: Prepared) -> Delivered:
+    try:
+        os.rename(prepared.work, prepared.done.folder)  # on Windows this never replaces a target
+    except OSError as exc:
+        raise DeliverRefused("delivery_failed", f"{type(exc).__name__}: {exc}") from exc
+    return prepared.done
+
+
+def _clear(work: Path, made: tuple[Path, ...]) -> None:
+    shutil.rmtree(work, ignore_errors=True)
+    for parent in reversed(made):  # deepest first; rmdir only ever takes an empty folder
+        with suppress(OSError):
+            os.rmdir(parent)
 
 
 def _plain(value: object) -> Path:
@@ -127,7 +194,7 @@ def _plain(value: object) -> Path:
 
 def _kept(part: str) -> bool:
     """Whether Windows opens exactly this name; ``abspath`` only judges the end of the path."""
-    # An 8.3 short name (PROGRA~1) passes here: the realpath check in deliver() covers it.
+    # An 8.3 short name (PROGRA~1) passes here: the realpath check in _build() covers it.
     return not (part.endswith((" ", ".")) or part.startswith(" ") or not part.isprintable()
                 or any(c in part for c in '<>:"|?*')
                 or part.split(".")[0].rstrip(" ").upper() in _RESERVED)
