@@ -40,6 +40,7 @@ class Trial(e3.HostCase):
         self.now, self.here, self.usage = at(0, 9), AWAY, (20, at(0, 18))
         self.run_, self.root, self.ended, self.steps, self.problems = None, None, [], [], []
         self.sent = []  # (body, when) of each message that left for Telegram
+        self.shown = []  # (channel, alert id without its time) of each call that puts an alert on the screen
         settings = partial(parity_mod.service_config.ServiceConfig, telegram_enabled=True)
         make_root = parity_mod.make_root
 
@@ -49,10 +50,21 @@ class Trial(e3.HostCase):
 
         for target, name, value in ((parity_mod, "make_root", one_root),
                                     (parity_mod, "service_config", NS(ServiceConfig=settings)),
-                                    (attn_service.AttnService, "start", lambda _self: True)):
+                                    (attn_service.AttnService, "start", lambda _self: True),
+                                    (service_host._Attention, "_ring", self.recorded("ring")),
+                                    (service_host._Attention, "_toast", self.recorded("toast"))):
             patch = mock.patch.object(target, name, value)
             patch.start()
             self.addCleanup(patch.stop)
+
+    def recorded(self, channel):
+        """The real output, with each call noted: the view itself forgets an alert at the next changed()."""
+        real = getattr(service_host._Attention, "_" + channel)
+
+        def output(attention, notice):
+            self.shown.append((channel, notice.alert_id.rsplit(":", 1)[0]))
+            return real(attention, notice)
+        return output
 
     def board(self):
         """What the conveyor writes: the plan's use and its finished slices, the newest first."""
@@ -158,6 +170,7 @@ class SilentTrialTests(Trial):
                           ("job_failed:conv:BAD2", "ring", 1, 10.0), ("job_failed:conv:BAD2", "summary", 1, 10.0)], self.told())
         self.assertEqual([("Kota sınırına gelindi.", True, at(0, 13, 30))],
                          [(body["text"], body["disable_notification"], when) for body, when in self.sent])
+        self.assertEqual([("ring", "job_failed:conv:BAD1"), ("ring", "job_failed:conv:BAD2")], self.shown)
         ring, alert = self.on_screen()
         self.assertEqual(("needs_you", "Bir iş başarısız oldu."), (ring, alert["text"]))
         self.assertEqual([], self.problems)
@@ -171,6 +184,7 @@ class SilentTrialTests(Trial):
             (at(1, 16), self.quota(97, at(1, 20))), (at(1, 19, 55), self.quota(5, at(4, 0))),
             (at(2, 15), lambda: self.finish("B"))] + [
             (at(day, hour, 5), lambda: seen.append(self.on_screen())) for day in range(3) for hour in (11, 12, 16)])
+        self.assertEqual([], self.shown)
         self.assertEqual([("idle", None)] * 9, seen)
         self.assertEqual([], self.sent)
         self.assertNotIn("Görmediğin uyarılar", "\n".join(self.summaries()))
