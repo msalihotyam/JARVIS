@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import socket
 import sqlite3
 import sys
@@ -475,6 +476,99 @@ class M6KpiTests(unittest.TestCase):
                 self.refused(name, "--kpi: .*UNC")
                 self.refused(self.db, "--out: .*UNC", "--out", name)
 
+    def out_refused(self, name, reason):
+        """``--out`` alone: exit 2 with this reason, no scenario run, not one byte changed."""
+        before = _tree_sha(self.tmp)
+        with mock.patch.object(m6, "run_all", side_effect=AssertionError("ran")):
+            code, out = _main("--out", str(name))
+        self.assertEqual(code, 2, out)
+        self.assertRegex(out, f"^REFUSED: .*{reason}")
+        self.assertEqual(_tree_sha(self.tmp), before)
+
+    def acceptance(self):
+        folder = self.tmp / "acceptance"
+        (folder / "m6").mkdir(parents=True)
+        (folder / "held.txt").write_bytes(b"held")
+        self.patch(m6, "ACCEPTANCE", folder)
+        return folder
+
+    def test_neg_out_alone_network_and_device_names_are_refused_before_any_file_call(self):
+        seen = self.watch()
+        for name in (r"\\m6host\share\x.txt", "//m6host/share/x.txt", r"\/m6host\share\x.txt",
+                     r"\\?\UNC\m6host\share\x.txt", "//?/UNC/m6host/share/x.txt", r"\\?\C:\m6host\x.txt",
+                     r"\\.\C:\m6host\x.txt", r"\\?\GLOBALROOT\m6host\x.txt", r"\??\UNC\m6host\share\x.txt",
+                     r"C:\m6host\NUL", r"C:\m6host.txt:stream", "C:m6host.txt::$DATA"):
+            with self.subTest(name=name):
+                self.out_refused(name, "--out: .*UNC")
+                self.assertEqual(seen, [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows path names")
+    def test_neg_out_alone_other_names_of_the_acceptance_folder(self):
+        folder = str(self.acceptance())
+        share = f"localhost\\{folder[0]}${folder[2:]}"  # refused by its text: no call reaches the share
+        for start in (f"\\\\?\\{folder}", f"//?/{folder}".replace("\\", "/"), f"\\\\.\\{folder}",
+                      f"\\??\\{folder}", f"\\\\{share}", f"\\\\?\\UNC\\{share}", f"{folder}::$INDEX_ALLOCATION"):
+            for name in ("new.txt", "held.txt", "m6\\new.txt"):
+                with self.subTest(start=start, name=name):
+                    self.out_refused(f"{start}\\{name}", "--out: .*UNC")
+        for start in (f"{folder} ", f"{folder}.", f"{folder}...", f"{folder}\\m6\\..", f"{folder}\\no\\..",
+                      folder.upper()):
+            for name in ("new.txt", "held.txt", "m6 \\new.txt"):
+                with self.subTest(start=start, name=name):
+                    self.out_refused(f"{start}\\{name}", "never writes under")
+
+    def test_neg_a_local_name_that_leads_to_a_share(self):
+        real = Path.resolve
+        for target in (r"\\m6host\share\x.db", r"\\?\UNC\m6host\share\x.db", r"\\localhost\C$\m6host\x.db"):
+            def resolve(path, strict=False):  # what a mapped drive or a link to a share gives; no call reaches it
+                return Path(target) if "mapped" in str(path) or str(path) == target else real(path, strict)
+            with self.subTest(target=target), mock.patch.object(Path, "resolve", resolve):
+                self.out_refused(self.tmp / "mapped" / "x.db", "never writes under")
+                self.refused(self.tmp / "mapped" / "x.db", "never writes under")
+
+    @unittest.skipUnless(os.name == "nt", "Windows path names")
+    def test_neg_the_script_is_started_by_another_name(self):
+        folder = self.acceptance()
+        share = Path(f"\\\\localhost\\{str(folder)[0]}$\\{str(folder)[3:]}")
+        real = Path.resolve
+        for start in (Path(f"\\\\?\\{folder}"), Path(f"//?/{folder}"), share, Path(f"\\\\?\\UNC\\{str(share)[2:]}")):
+            def resolve(path, strict=False):  # no call reaches the share
+                return path if "localhost" in str(path) else real(path, strict)
+            self.patch(m6, "ACCEPTANCE", start)
+            for name in ("new.txt", "held.txt", "m6\\new.txt"):
+                with self.subTest(start=start, name=name), mock.patch.object(Path, "resolve", resolve):
+                    self.out_refused(folder / name, "never writes under")
+                    self.refused(folder / name, "never writes under")
+
+    @unittest.skipUnless(os.name == "nt", "Windows path names")
+    def test_neg_the_repo_folder_ends_in_a_dot(self):
+        import _winapi
+        odd = f"\\\\?\\{self.tmp}\\odd."
+        os.makedirs(odd + "\\acceptance")
+        self.addCleanup(shutil.rmtree, odd, ignore_errors=True)
+        self.patch(m6, "ACCEPTANCE", Path(odd) / "acceptance")
+        link = self.tmp / "link"
+        _winapi.CreateJunction(odd, str(link))
+        self.addCleanup(os.rmdir, link)
+        self.out_refused(link / "acceptance" / "new.txt", "never writes under")
+
+    def test_neg_out_is_a_hard_link(self):
+        held, other = self.acceptance() / "held.txt", self.packet / "score.txt"
+        os.link(held, other)
+        self.out_refused(other, "second name")
+        self.refused(self.db, "second name", "--out", str(other))
+        self.assertEqual(held.read_bytes(), b"held")
+
+    def test_out_alone_ordinary_names_are_taken(self):
+        self.passing()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.packet)
+        for name in ("score.txt", "score.txt", str(self.packet / "nul-score.txt"), "../packet/console.txt",
+                     str(self.tmp / "acceptance2.txt")):  # the second time the file is there
+            with self.subTest(name=name):
+                self.assertEqual(_main("--out", name), (0, "OVERALL PASS\n"))
+                self.assertEqual(Path(name).read_text(encoding="utf-8"), "OVERALL PASS\n")
+
     def test_names_that_only_look_like_devices_are_taken(self):
         self.passing()
         for name in ("console.db", "nul-copy.db", "com10.db", "x.con", "auxiliary.db", "com0.db", "lpt0.db"):
@@ -598,7 +692,7 @@ class M6KpiTests(unittest.TestCase):
         self.assertEqual(got, {"A": {"x": 1, "seconds": 1.5}, "B": None, "C": {"x": 3, "seconds": 4.0}})
 
     def test_without_the_option_nothing_changes(self):
-        for name in ("kpi_path", "kpi_rows", "write_kpi", "live_kpis", "_not_local"):
+        for name in ("kpi_path", "kpi_rows", "write_kpi", "live_kpis"):
             self.patch(m6, name, side_effect=AssertionError(name))
         out_file = self.packet / "score.txt"
         for ok, code in ((True, 0), (False, 1)):

@@ -7,6 +7,8 @@
     "tests.test_n6_act_push.RestartTests.test_neg_paths_that_cannot_be_read_take_nothing_over": 2.9,
     "tests.test_test_parallel.UnitLimitTests.test_ok_on_stderr_is_no_result": 1.1,
     "tests.test_n6_judge_pack.DenyWordInAnIdTest.test_m6_id_is_screened": 0.6,
-    "tests.test_n6_limited_run.StopSource.test_blank_lane_is_refused": 0.6
+    "tests.test_n6_limited_run.StopSource.test_blank_lane_is_refused": 0.6,
+    "tests.test_n6_m6.M6KpiTests.test_neg_out_alone_other_names_of_the_acceptance_folder": 0.6,
+    "tests.test_n6_m6.M6KpiTests.test_neg_out_alone_network_and_device_names_are_refused_before_any_file_call": 0.2
   }
 }

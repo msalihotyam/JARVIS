@@ -13,6 +13,10 @@ to PATH, a copy made for the judge packet, all three or none. A PATH it cannot t
 before a scenario runs; rows that cannot be written are exit 2 too, and PATH keeps its bytes. PATH has one
 writer: it is a private copy for one packet, so no lock guards it against another process.
 
+``--out PATH`` takes a plain local name only, with or without ``--kpi``: a UNC, device, extended or stream name,
+a link to a share and a hard link are refused (exit 2), since each can be a second name of a file under
+``dev/n6/acceptance/``.
+
 KPIs: ``accepted_per_quota`` = accepted slices / fake worker sessions (writer attempts plus
 review sessions); ``post_accept_failures`` = accepted slices whose hidden check fails. A reading
 that is absent prints ``missing`` and makes the overall result FAIL.
@@ -92,16 +96,25 @@ def load_scenarios(path: Path = SCENARIOS) -> list[dict]:
     return scenarios
 
 
+def _real(path: Path) -> str:
+    """``path`` with its links resolved, and with no ``\\\\?\\`` before a drive: ``resolve`` can leave one there."""
+    return os.path.normcase(re.sub(r"\A\\\\\?\\(?=[A-Za-z]:\\)", "", str(path.resolve())))
+
+
 def _in_acceptance(path: Path) -> bool:
-    """``path``, with its links resolved, is under dev/n6/acceptance/."""
-    forbidden = Path(os.path.normcase(str(ACCEPTANCE.resolve())))
-    return Path(os.path.normcase(str(path.resolve()))).is_relative_to(forbidden)
+    """``path``, with its links resolved, is under dev/n6/acceptance/, or no text can tell: a name on a share (a mapped
+    drive, a link, a repo opened from a share) can be a second name of that folder."""
+    real, forbidden = _real(path), _real(ACCEPTANCE)
+    return _not_local(real) or _not_local(forbidden) or Path(real).is_relative_to(forbidden)
 
 
 def out_path(raw: str) -> Path:
+    """The file for the score. The caller has refused the names that ``_not_local`` tells."""
     path = Path(raw).resolve()
     if _in_acceptance(path):
         raise Refused("the runner never writes under dev/n6/acceptance/")
+    if path.is_file() and path.stat().st_nlink != 1:  # a hard link: the same bytes can be a file of that folder
+        raise Refused("--out: the file has a second name (hard link)")
     return path
 
 
@@ -424,7 +437,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         for option, raw in (("--kpi", args.kpi), ("--out", args.out)):
-            if args.kpi is not None and raw and _not_local(raw):  # before any file call
+            if raw and _not_local(raw):  # before any file call
                 raise Refused(f"{option}: a UNC, device, extended or stream name")
         out = out_path(args.out) if args.out else None
         scenarios = load_scenarios(args.scenarios)
