@@ -39,6 +39,10 @@ Item {
         var n = face ? face.notices : null
         return n && typeof n === "object" && n["dict"] && typeof n["dict"] === "object" ? n["dict"] : null
     }
+    readonly property string linkWhy: {                             // NITROWORD1: why the answer is no use, else ""
+        var n = face ? face.notices : null
+        return n && typeof n === "object" && n["link"] && typeof n["link"].text === "string" ? n["link"].text : ""
+    }
     // Vazgeç is on screen; the window reads it too (FaceWindow.held).
     readonly property bool cancelShown: bar.listening || bar.transcribing || bar.reviewing || bar.dictNote !== null
     // The attach menu is open; it can lie over the alert strip (FaceWindow, alertSeen.covered).
@@ -153,7 +157,10 @@ Item {
             objectName: "linkNotice"
             visible: !!face && face.link === "unreachable"
             x: bar.t.space_14
-            text: "Predator'a ulaşılamıyor"
+            width: parent.width - 2 * bar.t.space_14
+            wrapMode: Text.Wrap
+            // NITROWORD1: the Predator answered but is another version, or refused this window: no network words then
+            text: bar.linkWhy !== "" ? bar.linkWhy : "Predator'a ulaşılamıyor"
             textFormat: Text.PlainText
             color: bar.t.color_text2
             font.pixelSize: bar.t.type_small_size

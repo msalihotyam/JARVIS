@@ -10,7 +10,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"  # forced: an inherited xcb on a headless runner would abort
 
@@ -18,7 +18,7 @@ import shiboken6  # noqa: E402
 from PySide6.QtCore import Property, QCoreApplication, QEvent, QObject, QPersistentModelIndex, Qt, QThreadPool, QUrl  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 
-from jarvis.face import pair_form, port, speak_player, status_word, tokens, view, wire  # noqa: E402
+from jarvis.face import net_client, pair_form, port, speak_player, status_word, tokens, view, wire  # noqa: E402
 from jarvis.face import local_service as local_service_module  # noqa: E402
 from jarvis.first_answer import FirstAnswer  # noqa: E402
 from tests import test_face_speak_bind as bind  # noqa: E402 - module alias: no TestCase rerun
@@ -2758,6 +2758,187 @@ class BrainChoiceViewTest(unittest.TestCase):
         face = brain_face(BrainScript(menu=offered))
         self.assertEqual({r["family"]: tuple(r["efforts"]) for r in face.brain["menu"]},
                          {name: tuple(efforts) or ("",) for name, efforts in offered.items()})
+
+
+class NitroWordTest(unittest.TestCase):  # NITROWORD1
+    def face(self, answer, mode="remote", address="10.0.0.2", sent=None):
+        service = StatusService(answer, sent=sent)
+        face = view.FaceView(service, Clock())
+        face.setConnection(mode, address)
+        return face, service
+
+    def hint(self, face):
+        return face.notices.get("link", {}).get("text", "")
+
+    def raising(self, *args):
+        def answer():
+            raise net_client.ServiceUnavailable(*args)
+        return answer
+
+    def test_a_newer_view_is_told_as_another_version(self):
+        for older, words in (("here", "Bu bilgisayardaki JARVIS daha eski"), ("there", "Predator'daki JARVIS daha eski"),
+                             ("", "iki bilgisayarı aynı sürüme getir")):
+            with self.subTest(older=older):
+                face, _ = self.face(self.raising("wire_version", older))
+                self.assertEqual((face.status["word"], face.link), ("Sürüm uyuşmuyor", "unreachable"))
+                self.assertIn(words, self.hint(face))
+
+    def test_neg_an_odd_direction_names_no_pc(self):
+        for args in (("wire_version",), ("wire_version", None), ("wire_version", "HERE"), ("wire_version", ["here"]),
+                     ("wire_version", "here", "x"), ("wire_version", "k" * 32)):
+            with self.subTest(args=args):
+                face, _ = self.face(self.raising(*args))
+                self.assertEqual(self.hint(face), view._VERSION_HINTS[""])
+
+    def test_neg_an_unreachable_predator_has_no_sentence(self):
+        for args in (("unreachable",), (), ("status",), (None,), (["unpaired"],), ("UNPAIRED",)):
+            with self.subTest(args=args):
+                face, _ = self.face(self.raising(*args))
+                self.assertEqual((face.status["word"], self.hint(face)), ("Predator'a ulaşılamıyor", ""))
+                self.assertNotIn("link", face.notices)  # no empty entry
+
+    def test_the_same_pc_is_never_told_of_two_pcs(self):
+        face, _ = self.face(self.raising("wire_version", "here"), address=view.LOCAL_ADDRESS)
+        self.assertEqual(self.hint(face), view._SAME_PC_HINT)
+        self.assertFalse(face._loopback_down())  # it answered: "Servis çalışmıyor" would be false
+        face, _ = self.face(self.raising("unreachable"), address=view.LOCAL_ADDRESS)
+        self.assertTrue(face._loopback_down())
+
+    def test_a_removed_window_is_told(self):
+        face, service = self.face(lambda: ringed("idle"))
+        told = []
+        face.statusChanged.connect(lambda: told.append((face.status["word"], self.hint(face))))
+        service.answer = lambda: port.Refusal("unpaired")
+        face._watch()
+        self.assertEqual(told, [("Eşleştirilmedi", view._UNPAIRED_HINT)])
+        face._watch()
+        self.assertEqual(face.status["word"], "Eşleştirilmedi")  # it stays
+        service.answer = lambda: ringed("idle")
+        face._watch()
+        self.assertEqual((face.status["word"], self.hint(face)), ("Hazır", ""))
+
+    def test_neg_sample_data_is_never_called_unpaired(self):
+        face, _ = self.face(lambda: port.Refusal("unpaired"), mode="sample", address="")
+        self.assertEqual((face.status["word"], self.hint(face)), ("Örnek veri", ""))
+
+    def test_an_unknown_command_is_told_and_a_good_view_ends_it(self):
+        error = net_client.ServiceUnavailable("wire_version", "")
+        face, service = self.face(lambda: ringed("idle"))
+        service.send = Mock(side_effect=error)
+        face.textEdited("selam")
+        face.send()
+        self.assertEqual((face.status["word"], self.hint(face)), ("Sürüm uyuşmuyor", view._VERSION_HINTS[""]))
+        self.assertEqual(face.composer["text"], "selam")
+        face.refresh()
+        self.assertEqual((face.status["word"], self.hint(face), face.link), ("Hazır", "", "ok"))
+
+    def test_a_command_401_is_told_at_once_with_one_signal(self):  # NITROWORD1FIX F12
+        for name, act in (("text", lambda face: (face.textEdited("selam"), face.send())),
+                          ("pair_code", lambda face: face.pairCodeRequest())):
+            with self.subTest(name=name):
+                face, _ = self.face(lambda: ringed("idle"), sent=port.Refusal("unpaired"))
+                if name == "pair_code":
+                    face.setConnection("remote", view.LOCAL_ADDRESS)
+                self.assertEqual((face.link, self.hint(face)), ("ok", ""))
+                told = []
+                face.noticesChanged.connect(lambda: told.append((face.status["word"], self.hint(face), face.link)))
+                act(face)
+                self.assertEqual(told, [("Eşleştirilmedi", view._UNPAIRED_HINT, "unreachable")])
+                self.assertEqual(face.lastRefusal, "unpaired")
+                face.refresh()
+                self.assertEqual((face.status["word"], self.hint(face), face.link), ("Hazır", "", "ok"))
+
+    def test_the_watch_brings_the_link_back_when_the_refusal_ended_with_the_same_view(self):  # NITROWORD1FIX F12
+        same = ringed("idle")
+        face, _ = self.face(lambda: same, sent=port.Refusal("unpaired"))
+        face._watch()  # settled: this view is the last one pulled
+        face.textEdited("selam")
+        face.send()
+        self.assertEqual((face.status["word"], face.link), ("Eşleştirilmedi", "unreachable"))
+        face._watch()
+        self.assertEqual((face.status["word"], self.hint(face), face.link), ("Hazır", "", "ok"))
+
+    def test_neg_no_other_refusal_takes_the_link_down(self):
+        for mode, reason in (("local", "unpaired"), ("sample", "unpaired"), ("remote", "busy"), ("remote", "UNPAIRED")):
+            with self.subTest(mode=mode, reason=reason):
+                face, _ = self.face(lambda: ringed("idle"), mode=mode, address="", sent=port.Refusal(reason))
+                word = face.status["word"]
+                face.textEdited("selam")
+                face.send()
+                self.assertEqual((face.link, self.hint(face), face.status["word"], face.lastRefusal),
+                                 ("ok", "", word, reason))
+
+    def test_a_late_answer_keeps_its_own_reason(self):  # NITROWORD1FIX F11
+        def late(clock, answer):
+            def send(_d):
+                clock.t += view.TIMEOUT_SECONDS + 1
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+            return send
+        for answer, word, want in (
+                (port.Refusal("unpaired"), "Eşleştirilmedi", view._UNPAIRED_HINT),
+                (net_client.ServiceUnavailable("wire_version", ""), "Sürüm uyuşmuyor", view._VERSION_HINTS[""]),
+                (net_client.ServiceUnavailable("unreachable"), "Predator'a ulaşılamıyor", ""),
+                (port.Refusal("busy"), "Predator'a ulaşılamıyor", ""),
+                (port.Command("send_text", "in:pc:1"), "Predator'a ulaşılamıyor", "")):
+            with self.subTest(answer=str(answer)[:60]):
+                service, clock = StatusService(lambda: ringed("idle")), Clock()
+                service.send = late(clock, answer)
+                face = view.FaceView(service, clock)
+                face.setConnection("remote", "10.0.0.2")
+                face.textEdited("selam")
+                face.send()
+                self.assertEqual((face.status["word"], self.hint(face), face.link), (word, want, "unreachable"))
+                self.assertEqual((face.lastRefusal, face.composer["text"]), ("service", "selam"))
+                self.assertGreater(clock.t, view.TIMEOUT_SECONDS)
+
+    def test_neg_a_row_named_like_a_notice_key_gets_no_notice(self):  # F13
+        rows = [row(eid, "JARVIS", "olmadı", failed=True) for eid in ("link", "dict", "in:pc:9")]
+        face = view.FaceView(Script(lambda: vm(*rows)), Clock())
+        self.assertEqual(sorted(face.notices), ["in:pc:9"])
+
+    def test_the_form_pairs_over_a_refused_key(self):
+        service = StatusService(lambda: port.Refusal("unpaired"))
+        calls = []
+        service.pair = lambda *args: calls.append(("pair", args))
+        service.pair_over = lambda *args: calls.append(("over", args)) or "dev-1"
+        face = view.FaceView(service, Clock())
+        self.addCleanup(drain)
+        face.setConnection("remote", "100.64.0.5")
+        for key, text in FIELDS:
+            face.pairEdit(key, text)
+        face.pairSubmit()
+        drain()
+        self.assertEqual(calls, [("over", ("100.64.0.5", 48117, "12345678", "Dizüstü"))])
+        self.assertEqual(face.pair["status"], "done")
+
+    def test_a_new_direction_alone_is_signalled(self):
+        face, service = self.face(self.raising("wire_version", "here"))
+        told = []
+        face.noticesChanged.connect(lambda: told.append(self.hint(face)))
+        service.answer = self.raising("wire_version", "there")
+        face._watch()
+        self.assertEqual(told, [view._VERSION_HINTS["there"]])
+
+    def test_the_composer_says_the_sentence_and_wraps_it(self):
+        from PySide6.QtQml import QQmlEngine, QQmlExpression
+        for args, want in ((("wire_version", "here"), view._VERSION_HINTS["here"]),
+                           (("unreachable",), "Predator'a ulaşılamıyor")):
+            with self.subTest(args=args):
+                face, _ = self.face(self.raising(*args))
+                warnings = []
+                shown = QmlSmokeTest.shown(self, "Composer.qml", face, warnings)
+                notice = shown.rootObject().findChild(QObject, "linkNotice")
+                self.assertEqual(notice.property("text"), want)
+                self.assertLessEqual(notice.property("width"), shown.rootObject().property("width"))
+                wraps = QQmlExpression(QQmlEngine.contextForObject(notice), notice, "wrapMode === Text.Wrap").evaluate()[0]
+                self.assertIs(wraps, True)  # F16: without it a long sentence runs out of the window
+                notice.setProperty("width", 60)
+                self.assertGreater(notice.property("lineCount"), 1)
+                self.assertEqual(warnings, [])
+                shown.close()
+                shown.deleteLater()
 
 
 if __name__ == "__main__":

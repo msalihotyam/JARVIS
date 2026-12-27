@@ -314,13 +314,27 @@ def _takes_device(service):
 
 
 def _wire_reason(failure):
-    """"wire_version" when a service failure (a Refusal or a raise) carried that reason, else ""."""
+    """"wire_version" or "unpaired" when a service failure (a Refusal or a raise) carried that reason, else ""."""
     try:
         why = (failure.reason if type(failure) is port.Refusal
                else failure.args[0] if isinstance(failure, Exception) and failure.args else None)
-        return "wire_version" if type(why) is str and why == "wire_version" else ""
+        return why if type(why) is str and why in ("wire_version", "unpaired") else ""
     except Exception:
         return ""
+
+
+# NITROWORD1: one sentence beside status_word's word; the key is what net_client says of the older build
+_VERSION_HINTS = {"here": "Bu bilgisayardaki JARVIS daha eski; Predator'daki sürüme güncelle.",
+                  "there": "Predator'daki JARVIS daha eski; onu bu bilgisayardaki sürüme güncelle.",
+                  "": "JARVIS sürümleri farklı; iki bilgisayarı aynı sürüme getir."}
+_SAME_PC_HINT = "Pencere ile servisin sürümü farklı; JARVIS'i kapatıp yeniden aç."
+_UNPAIRED_HINT = "Predator bu pencerenin eşleştirmesini kabul etmiyor; yeniden eşleştirmek gerekiyor."
+
+
+def _older(failure):
+    """Which PC has the older build, as net_client's second arg says it: "here", "there" or ""."""
+    args = failure.args if isinstance(failure, Exception) else ()
+    return args[1] if type(args) is tuple and len(args) == 2 and type(args[1]) is str and args[1] in _VERSION_HINTS else ""
 
 
 def _py_index(text, units):
@@ -462,7 +476,7 @@ class FaceView(QObject):
         self._vm, self._link, self._t0 = None, "unknown", None
         self._cache, self._texts = {}, {}
         self.last_refusal = None
-        self._mode = self._address = self._reason = ""  # setConnection and the last service failure
+        self._mode = self._address = self._reason = self._older = self._status_hint = ""  # setConnection and the last service failure
         self._status = {}
         self._pane, self._board, self._remaining, self._topics = {"tab": "kalanlar"}, {}, {}, {}
         self._jobs = {}  # FACEJOBS1: JOBVIEW1 output; {} draws no job section
@@ -602,7 +616,7 @@ class FaceView(QObject):
         flipped = False
         try:
             if late or type(vm) is not port.ViewModel or type(vm.rows) not in (tuple, list):
-                self._reason = _wire_reason(vm)
+                self._note(vm)
                 return self._set_link("unreachable")
             seen, records = set(), []
             for r in vm.rows:  # a repeated str id keeps its first record only
@@ -618,8 +632,8 @@ class FaceView(QObject):
             self._first_text(cache)
             # the cache holds exactly the shown rows: the folded "earlier" row and hidden records get no notice;
             # retry_available False: port.COMMANDS has no retry command (K8)
-            notices = {eid: n for eid, (r, _) in cache.items()  # "dict" is the dictation notice's key, never a row's
-                       if eid != "dict" and (n := notice_view.for_row({"entry_id": eid, "failed": r.failed}, False)) is not None}
+            notices = {eid: n for eid, (r, _) in cache.items()  # the dictation's and the link's keys, never a row's
+                       if eid not in ("dict", "link") and (n := notice_view.for_row({"entry_id": eid, "failed": r.failed}, False)) is not None}
             if notices != self._notices:
                 self._notices = notices
                 self.noticesChanged.emit()
@@ -656,6 +670,7 @@ class FaceView(QObject):
                 self.newerChanged.emit()
             if type(vm.mode) is str and vm.mode in composer.MODES and vm.mode != self._c.mode:
                 self._commit(composer.step(self._c, composer.event("mode_set", vm.mode))[0])
+            self._reason = self._older = ""  # a readable view: the last failure is over
             self._set_link(vm.link if type(vm.link) is str and vm.link in port.LINK_STATES else "unknown")
             self._speech(vm)
         except Exception:
@@ -1102,7 +1117,9 @@ class FaceView(QObject):
     def pairSubmit(self):
         """service.pair on a pool thread, one call in flight; a service without pair: counted only."""
         try:
-            pair = getattr(self._service, "pair", None)
+            pair = getattr(self._service, "pair_over", None)  # a remote service: over the key its server refused
+            if not callable(pair):
+                pair = getattr(self._service, "pair", None)
             if not callable(pair):
                 self.pair_unavailable += 1
                 return None
@@ -1168,11 +1185,11 @@ class FaceView(QObject):
             try:
                 answer = self._service.send({"name": "pair_code"})
             except Exception as exc:  # ServiceUnavailable or any raise: a link failure, like _send
-                self._reason = _wire_reason(exc)
+                self._note(exc)
                 self._set_link("unreachable")
                 return self._refuse("service")
             if type(answer) is port.Refusal:
-                return self._refuse(answer.reason if type(answer.reason) is str else "error")
+                return self._refused(answer)
             shown = pair_show.show(answer.get("code"), answer.get("expires_in"), self._clock()) \
                 if type(answer) is dict else None
             if shown is None:
@@ -1232,21 +1249,45 @@ class FaceView(QObject):
         finally:
             self._inflight.discard(key)
 
+    def _note(self, failure):
+        """NITROWORD1: keep why the service failed; face.status and face.notices["link"] read it."""
+        self._reason, self._older = _wire_reason(failure), _older(failure)
+
+    def _refused(self, refusal):
+        """A command's refusal; "unpaired" by the Predator takes the link down at once, as the same view answer does."""
+        self._note(refusal)
+        if self._reason == "unpaired" and self._mode == "remote":
+            self._set_link("unreachable")
+            self._seen = _UNSEEN  # the refusal may end before the next watch tick: it then pulls the same view again
+        else:
+            self._update_status()
+        return self._refuse(refusal.reason if type(refusal.reason) is str else "error")
+
+    def _hint(self, lost):
+        if self._reason == "wire_version":
+            return _SAME_PC_HINT if self._address == LOCAL_ADDRESS else _VERSION_HINTS[self._older]
+        return _UNPAIRED_HINT if lost else ""
+
     def _update_status(self):
-        """face.status from status_word's table; statusChanged only when word or tone changes."""
+        """face.status from status_word's table; statusChanged only when word or tone changes, noticesChanged with the sentence."""
         ring = self._vm.ring if type(self._vm) is port.ViewModel else ""
         dring = self._dict.ring() if self._dict is not None else None
         if type(dring) is tuple and dring:
             ring = dring[0]  # dictation owns the ring while it is not None
         waiting = 0 if type(dring) is tuple and dring else getattr(self._vm, "waiting", 0)  # TURNQUEUE1R: dictation's ring is not the queue
-        status = status_word.word(self._mode, self._link, ring, self._address, self._reason, waiting)
+        lost = self._reason == "unpaired" and type(self._mode) is str and self._mode == "remote"
+        status = status_word.word("unpaired" if lost else self._mode, self._link, ring, self._address, self._reason, waiting)
+        hint = self._hint(lost)
         mood = ring if type(ring) is str and ring else "idle"
         if mood != self._ring:
             self._ring = mood
             self.ringChanged.emit()
-        if status != self._status:
-            self._status = status
+        moved, told = status != self._status, hint != self._status_hint
+        self._status, self._status_hint = status, hint  # both are set before either signal
+        if moved:
             self.statusChanged.emit()
+        if told:
+            self.noticesChanged.emit()
 
     def setConnection(self, mode, address):
         """The shell's connect Choice (mode, address); status_word reads any non-str as ""."""
@@ -1271,7 +1312,7 @@ class FaceView(QObject):
     def _loopback_down(self):
         """LOCALOFF1: a remote link to this machine's own service that does not answer."""
         return (type(self._mode) is str and type(self._address) is str and self._mode == "remote"
-                and self._address == LOCAL_ADDRESS and self._link == "unreachable")
+                and self._address == LOCAL_ADDRESS and self._link == "unreachable" and not self._reason)
 
     def _service_off(self):
         if type(self._mode) is str and self._mode == "service_off":
@@ -1402,14 +1443,11 @@ class FaceView(QObject):
             elif not self._first_off:  # lost: its job may show at any later time and cannot be told from a turn's own
                 self._first_off = True
                 self._mark("lost")
-        if t0 is None or t1 is None or t1 - t0 > TIMEOUT_SECONDS:
-            answer = None  # late or unclocked, like refresh: the service did not answer in time
-        if type(answer) is port.Refusal and type(answer.reason) is str and answer.reason.strip():
-            self._reason = _wire_reason(answer)
-            self._update_status()
-            return self._refuse(answer.reason)
-        if type(answer) is not port.Command:  # a raise, a wrong type or a blank refusal: not answering
-            self._reason = _wire_reason(answer)
+        late = t0 is None or t1 is None or t1 - t0 > TIMEOUT_SECONDS  # or unclocked, like refresh: not answering
+        if not late and type(answer) is port.Refusal and type(answer.reason) is str and answer.reason.strip():
+            return self._refused(answer)
+        if late or type(answer) is not port.Command:  # a raise, a wrong type or a blank refusal: not answering
+            self._note(answer)
             self._set_link("unreachable")
             return self._refuse("service")
         if type(d) is dict and d.get("name") == "send_text":  # FACECILA4D K74: await this turn's reply row only
@@ -2200,6 +2238,9 @@ class FaceView(QObject):
                                 "tail": "", "actions": [], "actionLabel": "", "actionId": ""}
         except Exception:  # nosec B110 - the other notices still show
             pass
+        if self._status_hint:  # NITROWORD1: why the Predator's answer is no use, instead of the network words
+            out["link"] = {"id": "link", "kind": "info", "strong": "", "text": self._status_hint, "mono": "",
+                           "tail": "", "actions": [], "actionLabel": "", "actionId": ""}
         out.update({k: dict(v) for k, v in self._notices.items() if k not in out})
         return out
 

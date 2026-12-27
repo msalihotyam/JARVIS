@@ -1,5 +1,7 @@
 """FACECONNECT1: connect.choose / UnpairedService.pair with fake stores and factories; no network, no disk."""
 import ast
+import os
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -281,6 +283,290 @@ class PairTests(unittest.TestCase):
                     texts.append(answer.reason)
                 for text in texts:
                     self.assertNotIn(code, text)
+
+
+class PairOverTests(unittest.TestCase):  # NITROWORD1FIX: the stored key stays until a pairing over it is complete
+    NEW, HERE, THERE = "n" * 32, ("100.64.0.5", 47113), ("100.64.0.6", 47113)
+
+    class Kept(Store):
+        """What was saved is what loads, as on the disk; `fail` names the calls that refuse, in order."""
+
+        def __init__(self, key, address, fail=()):
+            super().__init__(key, address)
+            self.fail = list(fail)
+
+        def _answer(self, name):
+            self.calls.append(name)
+            if self.fail and self.fail[0] == name:
+                self.fail.pop(0)
+                return keystore.Refusal("disk")
+            return None
+
+        def save(self, key):
+            if (result := super().save(key)) is None:
+                self.key = keystore.DeviceKey(key)
+            return result
+
+        def save_address(self, ip, port_number):
+            if (result := super().save_address(ip, port_number)) is None:
+                self.address = (ip, port_number)
+            return result
+
+        def clear(self):
+            result = super().clear()
+            self.key = keystore.Refusal("no key")
+            return result
+
+        def _place(self, name, create):  # NITROWORD1FIX2: a tie is written, never read back here (Disk has real files)
+            return None
+
+        def _protect(self, plain):
+            return bytes(byte ^ 0x5A for byte in plain)
+
+        def _write(self, name, data):
+            return self._answer("tie")
+
+    class Disk(keystore.KeyStore):
+        """The real store in a temp folder; the process dies before write number `cut` (from 0)."""
+        __slots__ = ("cut", "before")
+
+        def __init__(self, root):
+            def turned(data):
+                return bytes(byte ^ 0x5A for byte in data)
+            super().__init__(root, turned, turned)
+            self.cut, self.before = None, None
+
+        def _write(self, name, data):
+            if self.before is not None:
+                self.before()
+            if self.cut is not None:
+                if self.cut == 0:
+                    raise SystemExit("the process dies here")
+                self.cut -= 1
+            return super()._write(name, data)
+
+    class Remote:
+        def __init__(self):
+            self.taken, self.pairing = [], None
+
+        def take_key(self, key):
+            self.taken.append(key)
+
+    def opened(self, fail=(), answer=None, on_paired=None):
+        store, remote = self.Kept(keystore.DeviceKey(KEY), self.HERE, fail), self.Remote()
+        said = ("pc-1", self.NEW) if answer is None else answer
+        choice = connect.choose(store, lambda *a: remote, boom, pair_factory=lambda *a: Pairer(said), on_paired=on_paired)
+        self.assertEqual("remote", choice.mode)
+        return store, remote
+
+    def test_a_pairing_over_the_stored_key_replaces_it_and_the_open_window_uses_it(self):
+        told = []
+        store, remote = self.opened(on_paired=lambda: told.append(1))
+        self.assertEqual("pc-1", remote.pairing(*self.HERE, "123456", "Nitro"))
+        self.assertEqual((self.NEW, self.HERE), (store.key.reveal(), store.address))
+        self.assertEqual(([self.NEW], [1]), (remote.taken, told))
+        self.assertNotIn("clear", store.calls)
+
+    def test_neg_a_key_of_another_address_never_reaches_the_open_window(self):
+        store, remote = self.opened()
+        self.assertEqual("pc-1", remote.pairing(*self.THERE, "123456", "Nitro"))
+        self.assertEqual((self.NEW, self.THERE), (store.key.reveal(), store.address))
+        self.assertEqual([], remote.taken)
+
+    def test_neg_a_pairing_that_fails_keeps_the_stored_key(self):
+        for answer in (port.Refusal("unpaired"), port.Refusal("unreachable"), ("pc-1", "short"), 7):
+            with self.subTest(answer=repr(answer)[:60]):
+                store, remote = self.opened(answer=answer)
+                self.assertIs(port.Refusal, type(remote.pairing(*self.HERE, "123456", "Nitro")))
+                self.assertEqual((KEY, self.HERE, []), (store.key.reveal(), store.address, remote.taken))
+                self.assertEqual({}, store.saved)
+
+    def test_neg_a_new_key_that_cannot_be_saved_keeps_the_stored_key(self):
+        for fail in (("tie",), ("save_address",), ("save",)):
+            with self.subTest(fail=fail):
+                store, remote = self.opened(fail)
+                self.assertEqual("save_failed", remote.pairing(*self.THERE, "123456", "Nitro").reason)
+                self.assertEqual((KEY, self.HERE, []), (store.key.reveal(), store.address, remote.taken))
+                self.assertNotIn("clear", store.calls)
+
+    def test_neg_a_stored_key_that_cannot_be_read_now_is_not_paired_over(self):
+        for name, load in (("refused", lambda: keystore.Refusal("no key")), ("raises", boom), ("junk", lambda: KEY)):
+            with self.subTest(load=name):
+                store, remote = self.opened()
+                pairer = Pairer(("pc-1", self.NEW))
+                store.load = load
+                over = connect._pairing_over(store, remote, self.HERE, pairer, None)
+                self.assertEqual("save_failed", over(*self.HERE, "123456", "Nitro").reason)
+                self.assertEqual([], pairer.built)  # the code is not spent
+                self.assertEqual((KEY, self.HERE, []), (store.key.reveal(), store.address, remote.taken))
+
+    def test_the_same_address_that_cannot_be_written_again_ends_the_pairing_well(self):
+        store, remote = self.opened(("save_address",))
+        self.assertEqual("pc-1", remote.pairing(*self.HERE, "123456", "Nitro"))
+        self.assertEqual((self.NEW, self.HERE, [self.NEW]), (store.key.reveal(), store.address, remote.taken))
+        self.assertNotIn("clear", store.calls)
+
+    def test_neg_the_old_address_is_put_back_on_a_later_try(self):
+        store, remote = self.opened(("save",))
+        turns = iter((None, "disk", "disk", None))  # THERE is written, HERE only on the third try
+        write = store.save_address
+        store.save_address = lambda *server: write(*server) if next(turns) is None else keystore.Refusal("disk")
+        self.assertEqual("save_failed", remote.pairing(*self.THERE, "123456", "Nitro").reason)
+        self.assertEqual((KEY, self.HERE, []), (store.key.reveal(), store.address, remote.taken))
+        self.assertNotIn("clear", store.calls)
+
+    def test_the_open_window_takes_the_new_key_without_reading_the_store_again(self):
+        store, remote = self.opened(on_paired=lambda: setattr(store, "load", boom))
+        self.assertEqual("pc-1", remote.pairing(*self.HERE, "123456", "Nitro"))
+        self.assertEqual([self.NEW], remote.taken)
+
+    def disk(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        store = self.Disk(os.path.realpath(folder.name))
+        self.assertIsNone(store.save(KEY))
+        self.assertIsNone(store.save_address(*self.HERE))
+        return store
+
+    def start(self, store, answer=None):
+        """(mode, what the next start would send and where, its service)"""
+        built, remote = [], self.Remote()
+
+        def factory(ip, port_number, key):
+            built.append((key, (ip, port_number)))
+            return remote
+        choice = connect.choose(store, factory, boom, pair_factory=lambda *a: Pairer(answer or ("pc-1", self.NEW)))
+        return choice.mode, built, choice.service
+
+    OLD_PAIR, NEW_PAIR = (KEY, HERE), (NEW, THERE)
+
+    def test_neg_a_cut_at_any_write_never_sends_a_key_to_the_other_address(self):  # CLREV-NITROWORD1FIX F1
+        ends = []
+        for cut in range(4):
+            with self.subTest(cut=cut):
+                store = self.disk()
+                _, _, remote = self.start(store)
+                store.cut = cut
+                try:
+                    done = remote.pairing(*self.THERE, "123456", "Nitro")
+                except SystemExit:
+                    done = None
+                store.cut = None
+                mode, built, again = self.start(store)
+                self.assertEqual("remote", mode)
+                self.assertIn(built, ([self.OLD_PAIR], [self.NEW_PAIR]))
+                ends.append((done, built[0][0]))
+                self.assertEqual("pc-1", again.pairing(*self.THERE, "123456", "Nitro"))  # and it is repaired
+                self.assertEqual([self.NEW_PAIR], self.start(store)[1])
+        self.assertEqual([(None, KEY)] * 3 + [("pc-1", self.NEW)], ends)
+
+    def test_race_a_start_during_a_pairing_never_reads_a_mixed_pair(self):  # two windows, one store
+        store, seen = self.disk(), []
+        _, _, remote = self.start(store)
+        store.before = lambda: seen.append(self.start(store)[1])
+        self.assertEqual("pc-1", remote.pairing(*self.THERE, "123456", "Nitro"))
+        self.assertEqual([[self.OLD_PAIR]] * 3, seen)
+        for reads, sent in enumerate((self.NEW_PAIR, self.OLD_PAIR, self.OLD_PAIR)):
+            with self.subTest(reads=reads):  # the other way round: the whole pairing inside a start, after `reads` reads
+                store = self.disk()
+                _, _, remote = self.start(store)
+                place, left = store._place, [reads]
+
+                class Slow:
+                    def __getattr__(_, name):
+                        return getattr(store, name)
+
+                    def step(_):
+                        left[0] -= 1
+                        if left[0] == -1:
+                            self.assertEqual("pc-1", remote.pairing(*self.THERE, "123456", "Nitro"))
+
+                    def load(slow):
+                        slow.step()
+                        return store.load()
+
+                    def load_address(slow):
+                        slow.step()
+                        return store.load_address()
+
+                    def _place(slow, *args):
+                        slow.step()
+                        return place(*args)
+                self.assertEqual([sent], self.start(Slow())[1])
+                self.assertEqual([self.NEW_PAIR], self.start(store)[1])
+
+    def test_neg_a_new_key_that_is_not_saved_never_stays_with_an_address_that_cannot_go_back(self):
+        store = self.disk()
+        _, _, remote = self.start(store)
+        tries, write = [], store.save_address
+
+        class Stuck:
+            def __getattr__(_, name):
+                return getattr(store, name)
+
+            def save(_, key):
+                return keystore.Refusal("disk")
+
+            def save_address(_, *server):
+                tries.append(server)
+                return write(*server) if len(tries) == 1 else keystore.Refusal("disk")
+        over = connect._pairing_over(Stuck(), remote, self.HERE, Pairer(("pc-1", self.NEW)), None)
+        self.assertEqual("save_failed", over(*self.THERE, "123456", "Nitro").reason)
+        self.assertEqual([self.THERE] + [self.HERE] * 3, tries)
+        self.assertEqual(self.THERE, store.load_address())
+        self.assertEqual([self.OLD_PAIR], self.start(store)[1])
+
+    def test_a_tie_of_a_replaced_key_does_not_move_a_later_pair(self):
+        store = self.disk()
+        self.assertEqual("pc-1", self.start(store)[2].pairing(*self.THERE, "123456", "Nitro"))
+        self.assertEqual([self.NEW_PAIR], self.start(store)[1])
+        third = "t" * 32
+        self.assertEqual("pc-1", self.start(store, ("pc-1", third))[2].pairing(*self.HERE, "123456", "Nitro"))
+        self.assertEqual([(third, self.HERE)], self.start(store)[1])
+
+    def test_neg_a_tie_that_cannot_be_read_sends_nothing_and_a_new_pairing_ends_that(self):
+        turned = self.Disk(None)._protect
+        for name, blob in (("noise", b"\xff" * 40), ("cut", turned(KEY.encode())), ("host", turned(f"{KEY} 8.8.8.8 47113".encode())),
+                           ("port", turned(f"{KEY} 100.64.0.5 x".encode())), ("key", turned(b"k 100.64.0.5 47113")),
+                           ("large", b"x" * (keystore.KEY_BLOB_CAP + 1))):
+            with self.subTest(tie=name):
+                store = self.disk()
+                self.assertIsNone(store._write("pair.old", blob))
+                mode, built, service = self.start(store)
+                self.assertEqual(("unpaired", [], "address unreadable"), (mode, built, service.reason))
+                self.assertEqual(KEY, store.load().reveal())  # refused, not deleted
+                self.assertEqual("pc-1", service.pair(*self.THERE, "123456", "Nitro"))
+                self.assertEqual([self.NEW_PAIR], self.start(store)[1])
+
+    def test_neg_a_tie_that_cannot_be_opened_or_emptied_sends_nothing(self):
+        store = self.disk()
+        os.mkdir(store._place("pair.old", False))  # neither open nor replace works on a folder
+        mode, built, service = self.start(store)
+        self.assertEqual(("unpaired", []), (mode, built))
+        self.assertEqual("save_failed", service.pair(*self.THERE, "123456", "Nitro").reason)
+        self.assertEqual((self.NEW, "unpaired", []), (store.load().reveal(), *self.start(store)[:2]))
+        os.rmdir(store._place("pair.old", False))  # it was held only for a while: the stored key meets its own address
+        self.assertEqual([self.NEW_PAIR], self.start(store)[1])
+
+    def test_neg_the_old_key_is_never_on_the_disk_as_plain_text(self):
+        store = self.disk()
+        _, _, remote = self.start(store)
+        store._protect = lambda plain: b"v1" + plain  # a protection that does not protect
+        self.assertEqual("save_failed", remote.pairing(*self.THERE, "123456", "Nitro").reason)
+        store._protect = store._unprotect
+        self.assertEqual("pc-1", remote.pairing(*self.THERE, "123456", "Nitro"))
+        folder = Path(store._place("pair.old", False)).parent
+        self.assertEqual({"device.key", "server.json", "pair.old"}, {file.name for file in folder.iterdir()})
+        self.assertFalse([file.name for file in folder.iterdir() if KEY.encode() in file.read_bytes()])
+
+    def test_neg_a_service_that_takes_no_pairing_still_opens(self):
+        class Slotted:
+            __slots__ = ()
+        self.assertEqual("remote", connect.choose(paired(), lambda *a: Slotted(), boom).mode)
+
+    def test_neg_no_store_call_clears_a_key_on_open(self):
+        store, _ = self.opened()
+        self.assertEqual(["load", "load_address"], store.calls)
 
 
 class SourceTests(unittest.TestCase):

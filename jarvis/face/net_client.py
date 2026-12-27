@@ -21,6 +21,13 @@ CONNECT_TIMEOUT = 3
 VIEW_TIMEOUT = 30  # long poll: the server holds GET /view for wire.VIEW_WAIT_SECONDS
 CALL_TIMEOUT = 10
 BACKOFF_MAX = 30
+# NITROWORD1FIX: the wait after a refused key. The server's lockout lasts net_server.LOCK_SECONDS (300 s) and five more
+# requests inside it prolong it, so the first wait is longer than a lockout and each further refusal doubles it.
+# NITROWORD1FIX2: that server counts each refusal of this address and forgets none before an accepted key, so a refused
+# key is sent REFUSED_ASKS times by itself and, on request, up to REFUSED_MOST times: below net_server.MAX_FAILURES (5).
+REFUSED_WAIT = 330
+REFUSED_ASKS = 3
+REFUSED_MOST = 4
 _CHUNK = 64 * 1024
 MAX_SPEECH_BYTES = 2 * 1024 * 1024  # FACEPLAYQT1's cap (speak_out_qt.MAX_BYTES), enforced by _read while reading
 MAX_OUTPUT_BYTES = 2 * 1024 * 1024  # CHATFILEGATE1: one file, outbox.ITEM_CAP; enforced by _read while reading
@@ -96,6 +103,39 @@ def _decoded(decode, *args, **kwargs):
         raise ServiceUnavailable("malformed") from None
 
 
+def _other_version(data):
+    """NITROWORD1: args of a ServiceUnavailable for a whole view answer that wire.decode_view refused.
+
+    ("wire_version", older) when the body is a view envelope (wire, boot, version, view); older is one of three fixed
+    words: "here" (this PC has the older build), "there" (the Predator has it) or "" (the answer does not tell).
+    ("malformed",) for anything else. No byte of the answer ever stands in the result."""
+    try:
+        told = wire._load(data, wire.MAX_VIEW_BYTES)
+    except Exception:  # cut, not JSON, not text: nothing that a JARVIS service wrote to the end
+        return ("malformed",)
+    if type(told) is not dict or type(told.get("wire")) is not int or told["wire"] < 1:
+        return ("malformed",)
+    view, version = told.get("view"), told.get("version")
+    if type(view) is not dict or type(version) is not int or version < 0 or not wire._id(told.get("boot")):
+        return ("malformed",)  # a wire number alone is not an answer of the service
+    if told["wire"] != wire.WIRE:
+        return ("wire_version", "here" if told["wire"] > wire.WIRE else "there")
+    slots = set(face_port.ViewModel.__slots__)
+    more, less = set(view) - slots, slots - wire._OPTIONAL - set(view)
+    if bool(more) == bool(less):  # both, or neither (a value this window does not know): no direction
+        return ("wire_version", "")
+    return ("wire_version", "here" if more else "there")
+
+
+def _unknown_command(data):
+    """True only for the service's own refusal of a command name it does not know (port.validate's words)."""
+    try:
+        refusal, _ = wire.decode_command_response(data)
+    except Exception:  # empty, cut or not the service's: a 400 without a told cause
+        return False
+    return type(refusal) is face_port.Refusal and refusal.reason == "unknown command"
+
+
 class RemoteService:
     """view() / submit(command) / pair(code, name) / upload(kind, name, data) against one paired server."""
 
@@ -110,7 +150,8 @@ class RemoteService:
         self._key = key
         self._opener = opener if opener is not None else build_opener()
         self._stop = threading.Event()
-        self._sleep = clock if clock is not None else self._stop.wait
+        self._wake = threading.Event()  # set by a new key and by close(): both end a wait of the poll
+        self._sleep = clock if clock is not None else self._wake.wait
         self._jitter = jitter if jitter is not None else (lambda delay: delay)
         self._lock = threading.Lock()
         self._thread = None
@@ -118,13 +159,35 @@ class RemoteService:
         self._boot = None
         self._version = 0
         self._failed = False
+        self._failure = ("unreachable",)  # NITROWORD1: what view() raises while _failed
+        self._refused_key = None  # the key the server answered 401 to, taken out of _key: only the poll still sends it
+        self._refusals = 0  # the 401s to that key since the server last took it; they outlive a poll thread
+        self._again = False  # ask_again(): one more ask, not taken by the poll yet
+        self.pairing = None  # connect.choose: (address, port, code, name) -> a pairing that replaces the stored key
 
     def __repr__(self):
         return f"RemoteService({self._base!r}, paired={self._key is not None})"
 
+    def _accepted(self, key, refusals):
+        """Under the lock: the server took this key, so a refusal of it (a lockout) is over.
+
+        refusals: _refusals when the request began. A 401 since then may be the newer answer, so it stays counted."""
+        if self._refused_key == key:
+            self._key, self._refused_key = key, None
+        if self._key == key and self._refusals == refusals:
+            self._refusals = 0
+
+    def _asks_with(self):
+        """Under the lock: the key the poll may send now, or None when the asks with a refused one are used up."""
+        if self._key is not None:
+            return self._key
+        most = REFUSED_MOST if self._again else REFUSED_ASKS
+        return self._refused_key if self._refusals < most else None
+
     # -- transport ---------------------------------------------------------------------------------
 
     def _call(self, method, route, body, headers, cap, timeout, key, query="", told=None):
+        """(status, body) of one whole answer: a body that is not its declared length raises before the status counts."""
         head = dict(headers)
         if key is not None:  # the key goes only to self._base; pair() passes none
             head[_AUTH_HEADER] = _AUTH_SCHEME + key
@@ -133,8 +196,11 @@ class RemoteService:
         try:
             with self._opener.open(req, timeout=timeout) as resp:
                 data = _read(resp, cap, time.monotonic() + timeout)
-                if told is not None:  # the Content-Length _read accepted, or None: the caller compares it
-                    told.append(resp.getheader("Content-Length"))
+                length = resp.getheader("Content-Length")
+                if length is not None and int(length) != len(data):
+                    raise ServiceUnavailable("unreachable")  # cut on the way, whatever its status line said
+                if told is not None:  # the Content-Length, or None: the caller may ask for a declared one
+                    told.append(length)
                 return resp.status, data
         except ServiceUnavailable:
             raise
@@ -142,10 +208,11 @@ class RemoteService:
             raise ServiceUnavailable("unreachable") from None
 
     def _unpair(self, refused):
+        """A 401 never costs the key: a lockout answers 401 to the right key too, and so does another machine here."""
         with self._lock:
-            if self._key == refused:  # a 401 for an older key must not drop a key a concurrent pair() just stored
-                self._key = None
-                self._failed = False
+            if refused in (self._key, self._refused_key):  # an older key's 401 says nothing about a newly paired one
+                self._key, self._refused_key, self._failed = None, refused, False
+                self._refusals += 1
         return face_port.Refusal("unpaired")
 
     def _post(self, route, body, content_type, key, extra=()):
@@ -153,6 +220,8 @@ class RemoteService:
                                   wire.MAX_COMMAND_BYTES, CALL_TIMEOUT, key)
         if status == wire.STATUS_UNAUTHORIZED:
             return None
+        if status == wire.STATUS_MALFORMED and route == "/command" and _unknown_command(data):
+            raise ServiceUnavailable("wire_version", "")
         if status != wire.STATUS_OK:
             raise ServiceUnavailable("status")
         return data
@@ -162,13 +231,15 @@ class RemoteService:
     def view(self):
         """Latest ViewModel (None before the first answer), Refusal("unpaired"), or ServiceUnavailable."""
         with self._lock:
-            if self._key is None:
+            if self._key is None and self._refused_key is None:
                 return face_port.Refusal("unpaired")
-            if self._thread is None and not self._stop.is_set():
+            if self._thread is None and not self._stop.is_set() and self._asks_with() is not None:
                 self._thread = threading.Thread(target=self._poll, name="face-net-view", daemon=True)
                 self._thread.start()
+            if self._key is None:
+                return face_port.Refusal("unpaired")
             if self._failed:
-                raise ServiceUnavailable("unreachable")
+                raise ServiceUnavailable(*self._failure)
             return self._view
 
     def submit(self, command):
@@ -274,7 +345,7 @@ class RemoteService:
             told = []
             status, data = self._call("GET", route, None, {}, MAX_OUTPUT_BYTES, CALL_TIMEOUT, key, told=told)
             if status == wire.STATUS_OK:
-                if told[0] is None or int(told[0]) != len(data):
+                if told[0] is None:  # _call compared a declared length
                     return face_port.Refusal("unreachable")  # what a chunked body cut early answers too
                 return data
             if status == wire.STATUS_UNAUTHORIZED:
@@ -297,27 +368,55 @@ class RemoteService:
         device_id, key = _decoded(wire.decode_pair_response, data)
         if not keystore._valid_key(key):
             raise ServiceUnavailable("malformed")
-        with self._lock:
-            self._key, self._failed = key, False
+        self.take_key(key)
         return device_id, key
+
+    def take_key(self, key):
+        """A new pairing's key in place of the old one; a waiting poll asks with it at once."""
+        if not keystore._valid_key(key):
+            return
+        with self._lock:
+            self._key, self._refused_key, self._failed = key, None, False
+            self._refusals, self._again = 0, False
+            self._wake.set()
+
+    def ask_again(self):
+        """For "Yeniden dene": one more ask with a refused key at once, as long as REFUSED_MOST allows one.
+
+        A poll that has stopped starts with the next view()."""
+        with self._lock:
+            if self._refused_key is not None and self._refusals < REFUSED_MOST:
+                self._again = True
+                self._wake.set()
+
+    def pair_over(self, address, port, code, name):
+        """The form's pairing over a refused key (connect.choose's pairing); a key in use is not replaced from here."""
+        with self._lock:
+            pairing = self.pairing if self._refused_key is not None else None
+        return pairing(address, port, code, name) if callable(pairing) else face_port.Refusal("unavailable")
 
     def close(self):
         """Stop the long poll; the thread ends after its current request."""
         self._stop.set()
+        self._wake.set()  # after _stop: the poll clears _wake before it reads _stop
 
     # -- long poll ---------------------------------------------------------------------------------
 
     def _fetch(self, key):
         with self._lock:
             query = "since=%d" % self._version + ("&boot=" + self._boot if self._boot is not None else "")
-        status, data = self._call("GET", "/view", None, {wire.VIEW_WAITS_HEADER: "1"}, wire.MAX_VIEW_BYTES, VIEW_TIMEOUT, key, query)
+        status, data = self._call("GET", "/view", None, {wire.VIEW_WAITS_HEADER: "1"}, wire.MAX_VIEW_BYTES, VIEW_TIMEOUT,
+                                  key, query)
         if status == wire.STATUS_NO_CHANGE:
             return False
         if status == wire.STATUS_UNAUTHORIZED:
             return None
         if status != wire.STATUS_OK:
             raise ServiceUnavailable("status")
-        boot, version, view = _decoded(wire.decode_view, data)
+        try:
+            boot, version, view = wire.decode_view(data)
+        except Exception:  # WireError, or anything else a hostile body provokes
+            raise ServiceUnavailable(*_other_version(data)) from None
         with self._lock:
             self._boot, self._version, self._view = boot, version, view
         return True
@@ -332,22 +431,33 @@ class RemoteService:
 
     def _poll_loop(self):
         failures = 0
-        while not self._stop.is_set():
+        while True:
             with self._lock:
-                key = self._key
-            if key is None:  # 401: no retry until pair() succeeds; view() starts a new poll then
+                self._wake.clear()
+                key, refusals, self._again = self._asks_with(), self._refusals, False
+            if self._stop.is_set() or key is None:
                 return
             try:
                 if self._fetch(key) is None:
                     self._unpair(key)
+                    with self._lock:
+                        asks, refusals = self._asks_with() is not None, self._refusals
+                    # the end of a lockout ends the refusal by itself, so the poll asks again; a new key ends the wait
+                    if asks:
+                        self._sleep(REFUSED_WAIT * 2 ** max(0, refusals - 1))
                     continue
-            except Exception:  # ServiceUnavailable, or anything unexpected: a failure with backoff, never a dead poll
-                # a 503 (the registry is held by a writer) lands here too: only a 401 costs the key
+            except Exception as exc:  # ServiceUnavailable, or anything unexpected: a failure with backoff, never a dead poll
+                # a 503 (the registry is held by a writer) lands here too: only a 401 is a refusal
                 with self._lock:
+                    if _why(exc) == "wire_version":  # a whole view of another version: the key was taken
+                        self._accepted(key, refusals)
                     self._failed = True
+                    self._failure = exc.args if _why(exc) == "wire_version" else ("unreachable",)
                 self._sleep(self._jitter(min(BACKOFF_MAX, 2 ** min(failures, 5))))
                 failures += 1
                 continue
             failures = 0
             with self._lock:
-                self._failed = False
+                self._accepted(key, refusals)
+                if self._key == key:  # an answer to an older key says nothing about the new one
+                    self._failed = False

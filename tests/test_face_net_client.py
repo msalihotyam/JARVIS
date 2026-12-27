@@ -6,17 +6,23 @@ talk/ directory, no database, no connector or model call.
 """
 
 import ast
+import contextlib
 import http.server
+import io
 import json
 import os
 import socket
 import threading
 import time
+import traceback
 import unittest
 from pathlib import Path
 from unittest import mock
 
+import jarvis.face.connect as connect
+import jarvis.face.keystore as keystore
 import jarvis.face.net_client as net_client
+import jarvis.face.net_server as net_server
 import jarvis.face.port as face_port
 import jarvis.face.wire as wire
 from tests import adversarial
@@ -244,12 +250,12 @@ class CallTests(_Base):
         self.assertRefusal(svc.submit(TEXT), "unpaired")
         self.assertRefusal(svc.submit(TEXT), "unpaired")
         self.assertRefusal(svc.view(), "unpaired")
-        self.assertEqual([r["path"] for r in fake.requests], ["/command"])
+        self.assertEqual([r["path"] for r in fake.requests if r["path"] != "/view"], ["/command"])  # the poll goes on
         svc.pair(CODE, "Nitro")
         fake.routes["/command"] = (200, {}, wire.encode_command_response(face_port.Command("send_text", text="x"),
                                                                          "remote", "send_text"))
         self.assertEqual(svc.submit(TEXT).name, "send_text")
-        self.assertEqual(auth(fake.requests[-1]), ["Bearer " + KEY2])
+        self.assertEqual(auth(fake.seen("/command")[-1]), ["Bearer " + KEY2])
 
     def test_refusals_are_typed_port_refusals(self):
         fake = _Fake(self)
@@ -347,18 +353,158 @@ class ViewPollTests(_Base):
         self.assertEqual(delays, [1, 2, 1])
         self.assertEqual(svc.view(), VIEW)
 
-    def test_view_401_unpairs_and_stops_the_poll_until_pair(self):
-        fake = _Fake(self)
-        svc = self.service(fake, clock=lambda d: self.fail("401 must not be retried"))
-        fake.routes = {"/view": (401, {}, b""), "/pair": (200, {}, wire.encode_pair_response("dev1", KEY2))}
+    def test_a_refused_poll_asks_slower_than_a_lockout_and_a_new_key_is_asked_with_at_once(self):
+        fake, waits, told = _Fake(self), [], []
+
+        def clock(delay):
+            waits.append(delay)
+            told.append(svc._refused_key is not None and svc._key is None)
+            if len(waits) == 2:
+                svc.pair(CODE, "Nitro")
+        svc = self.service(fake, clock=clock)
+        good = (200, {}, wire.encode_view("b", 1, VIEW))
+        fake.routes = {"/view": answers(*[(401, {}, b"")] * 2, good, (401, {}, b""), good, self.closer(svc)),
+                       "/pair": (200, {}, wire.encode_pair_response("dev1", KEY2))}
         svc._poll()
-        self.assertRefusal(svc.view(), "unpaired")
-        self.assertEqual(len(fake.seen("/view")), 1)
-        svc.pair(CODE, "Nitro")
-        fake.routes["/view"] = answers((200, {}, wire.encode_view("b", 1, VIEW)), self.closer(svc))
-        svc._poll()
+        self.assertEqual(waits, [330, 660, 330])  # an accepted answer starts it anew
+        self.assertGreater(min(waits), net_server.LOCK_SECONDS)  # a request inside a lockout could make it longer
+        self.assertEqual(told, [True] * 3)
         self.assertEqual(svc.view(), VIEW)
-        self.assertEqual(auth(fake.seen("/view")[-1]), ["Bearer " + KEY2])
+        self.assertEqual([auth(seen) for seen in fake.seen("/view")],
+                         [["Bearer " + KEY]] * 2 + [["Bearer " + KEY2]] * 4)
+
+    # NITROWORD1FIX2 F2: the asks with a refused key are counted, so they never lock this address out
+
+    def stopped(self, seen=3, key=KEY, **kwargs):
+        """(fake, service, waits) after the automatic asks with a refused key are used up."""
+        fake, waits = _Fake(self), []
+
+        def clock(delay):
+            waits.append(delay)
+            if len(waits) > 10:  # the old endless loop ends here instead of hanging the test
+                svc.close()
+        svc = self.service(fake, key=key, clock=clock, **kwargs)
+        fake.routes["/view"] = (401, {}, b"")
+        svc._poll()
+        self.assertEqual(len(fake.seen("/view")), seen)
+        return fake, svc, waits
+
+    def looked(self, svc, times=3):
+        """The window's timer: view() again and again, each poll it starts run to its end."""
+        for _ in range(times):
+            answer = svc.view()
+            poll = svc._thread
+            if poll is not None:
+                poll.join(30)
+                self.assertFalse(poll.is_alive())
+        return answer
+
+    def test_neg_a_refused_key_is_asked_with_three_times_and_then_no_more(self):
+        fake, svc, waits = self.stopped()
+        self.assertEqual(waits, [330, 660])
+        self.assertRefusal(self.looked(svc), "unpaired")
+        self.assertEqual((len(fake.seen("/view")), waits), (3, [330, 660]))
+        with mock.patch.object(net_client.threading, "Thread") as thread:  # a stopped poll is not started for nothing
+            self.assertRefusal(svc.view(), "unpaired")
+        thread.assert_not_called()
+        self.assertEqual((svc._key, svc._refused_key), (None, KEY))  # it can still be paired over
+
+    def test_ask_again_asks_once_more_and_the_total_stays_below_the_lockout(self):
+        fake, svc, waits = self.stopped()
+        svc.ask_again()
+        self.assertRefusal(self.looked(svc), "unpaired")
+        self.assertEqual(len(fake.seen("/view")), 4)
+        for _ in range(5):
+            svc.ask_again()
+            self.assertRefusal(self.looked(svc), "unpaired")
+        self.assertEqual((len(fake.seen("/view")), waits), (4, [330, 660]))
+        self.assertLess(4, net_server.MAX_FAILURES)
+
+    def test_ask_again_shows_the_view_when_the_key_is_good_again(self):
+        fake, svc, _ = self.stopped()
+        fake.routes["/view"] = answers((200, {}, wire.encode_view("b", 1, VIEW)), self.closer(svc))
+        svc.ask_again()
+        self.looked(svc, 1)
+        self.assertEqual((svc.view(), svc._key, svc._refused_key), (VIEW, KEY, None))
+
+    def test_ask_again_after_an_unreachable_server_can_be_pressed_again(self):
+        fake, svc, _ = self.stopped()
+        for status in (500, 503, 500):  # no refusal, so nothing is used up
+            fake.routes["/view"] = (status, {}, b"")
+            svc.ask_again()
+            self.assertRefusal(self.looked(svc), "unpaired")
+        self.assertEqual(len(fake.seen("/view")), 6)
+
+    def test_ask_again_ends_a_running_wait(self):
+        fake = _Fake(self)
+        svc = self.service(fake)  # the real wait: 330 s, so only an early end lets the test go on
+        fake.routes["/view"] = (401, {}, b"")
+        svc.view()
+        fake.wait("/view", 1)
+        self.until_refused(svc)
+        svc.ask_again()
+        fake.wait("/view", 2)
+
+    def until_refused(self, svc):
+        end = time.monotonic() + 30
+        while svc._refused_key is None:
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.01)
+
+    def test_neg_ask_again_without_a_refused_key_does_nothing(self):
+        for key in (KEY, None):
+            with self.subTest(paired=key is not None):
+                svc = self.service(_Fake(self), key=key)
+                svc.ask_again()
+                self.assertEqual((svc._again, svc._wake.is_set(), svc._key), (False, False, key))
+
+    def test_a_new_key_after_the_stop_is_asked_with_and_counted_from_the_start(self):
+        fake, svc, waits = self.stopped()
+        svc.take_key(KEY2)
+        self.assertRefusal(self.looked(svc), "unpaired")
+        self.assertEqual([auth(seen) for seen in fake.seen("/view")],
+                         [["Bearer " + KEY]] * 3 + [["Bearer " + KEY2]] * 3)
+        self.assertEqual(waits, [330, 660] * 2)
+
+    def test_a_window_opened_anew_asks_anew(self):
+        for _ in range(2):
+            self.stopped()
+
+    def test_neg_a_refused_command_counts_as_one_of_the_asks(self):
+        fake = _Fake(self)
+        svc = self.service(fake, clock=lambda delay: len(fake.requests) < 10 or svc.close())
+        fake.routes = {"/command": (401, {}, b""), "/view": (401, {}, b"")}
+        self.assertRefusal(svc.submit(TEXT), "unpaired")
+        svc._poll()
+        self.assertEqual(len(fake.requests), 3)
+
+    def test_neg_race_an_answer_older_than_a_refusal_does_not_start_the_count_again(self):
+        fake = _Fake(self)
+        svc = self.service(fake, clock=lambda delay: len(fake.requests) < 10 or svc.close())
+
+        def late(seen):  # the long poll was let in, then the window was removed and a command was refused
+            self.assertRefusal(svc.submit(TEXT), "unpaired")
+            return 204, {}, b""
+        fake.routes = {"/command": (401, {}, b""), "/view": answers(late, (401, {}, b""))}
+        svc._poll()
+        self.assertEqual((len(fake.seen("/command")), len(fake.seen("/view"))), (1, 3))  # three refusals, not four
+        self.assertRefusal(svc.view(), "unpaired")
+
+    def test_a_new_key_ends_a_running_wait_and_so_does_close(self):
+        fake, hold = _Fake(self), threading.Event()
+        self.addCleanup(hold.set)
+        svc = self.service(fake)  # the real wait: 330 s, so only an early end lets the test go on
+        fake.routes = {"/view": answers((401, {}, b""), (401, {}, b""), held(hold)),
+                       "/pair": (200, {}, wire.encode_pair_response("dev1", KEY2))}
+        svc.view()
+        fake.wait("/view", 1)
+        svc.pair(CODE, "Nitro")
+        fake.wait("/view", 2)
+        self.assertEqual(auth(fake.seen("/view")[1]), ["Bearer " + KEY2])
+        poll = svc._thread
+        svc.close()
+        poll.join(10)
+        self.assertFalse(poll.is_alive())
 
 
 class HostileAnswerTests(_Base):
@@ -729,6 +875,88 @@ class BusyRegistryTests(unittest.TestCase):
         self.assertEqual((service._key, server.counts["unauthorized"]), (key, 1))
         self.assertEqual([d.id for d in registry.list() if not d.revoked], [paired.device.id])
 
+    def test_neg_a_removed_window_never_locks_its_own_address_out(self):  # NITROWORD1FIX2 F2
+        import tempfile
+
+        from jarvis.face import devices
+        from tests.test_face_net_server import NOW, VIEW, DeviceFake
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        registry, later, waits = devices.Registry(temp.name), [0.0], []
+        paired = registry.pair(registry.issue_code(NOW), "Nitro", NOW)
+        server = net_server.serve(DeviceFake((VIEW,)), registry, net_server.LOOPBACK, 0, (), None, max_connections=4,
+                                  auth_delay=0, read_timeout=30, view_wait=0.5, clock=lambda: NOW,
+                                  monotonic=lambda: time.monotonic() + later[0], log=lambda line: None)
+        self.addCleanup(server.stop)
+        self.assertTrue(server.listening.wait(30))
+
+        def clock(seconds):
+            waits.append(seconds)
+            later[0] += seconds
+            if len(waits) == 5:  # where the old endless loop had locked this address
+                service.close()
+        service = net_client.RemoteService("127.0.0.1", server.port, paired.key, clock=clock)
+        self.addCleanup(service.close)
+        registry.revoke(paired.device.id)
+        service._poll()
+        for _ in range(4):  # "Yeniden dene", more often than it is allowed to ask
+            getattr(service, "ask_again", lambda: None)()
+            service._poll()
+        self.assertEqual(server.counts["unauthorized"], 4)
+        code = registry.issue_code(NOW)
+        result = service.pair(code, "Nitro")
+        self.assertIs(type(result), tuple, result)  # a right code is not told as a wrong one
+        self.assertEqual(service._fetch(result[1]), True)
+
+    def test_race_a_lockout_by_another_caller_ends_by_itself_and_costs_no_key(self):  # NITROWORD1FIX F2
+        import http.client
+        import tempfile
+
+        from jarvis.face import devices
+        from tests.test_face_net_server import NOW, VIEW, DeviceFake
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        registry, later = devices.Registry(temp.name), [0.0]
+        key = registry.pair(registry.issue_code(NOW), "Nitro", NOW).key
+        server = net_server.serve(DeviceFake((VIEW,)), registry, net_server.LOOPBACK, 0, (), None, max_connections=4,
+                                  auth_delay=0, read_timeout=30, view_wait=0.5, clock=lambda: NOW,
+                                  monotonic=lambda: time.monotonic() + later[0], log=lambda line: None)
+        self.addCleanup(server.stop)
+        self.assertTrue(server.listening.wait(30))
+        refused, go, waits = threading.Event(), threading.Event(), []
+        self.addCleanup(go.set)
+
+        def clock(seconds):  # the wait after a refusal passes on the server's clock, when the test says so
+            if seconds >= net_client.REFUSED_WAIT:
+                waits.append(seconds)
+                refused.set()
+                go.wait(60)
+                later[0] += seconds
+        service = net_client.RemoteService("127.0.0.1", server.port, key, clock=clock)
+        self.addCleanup(service.close)
+
+        def state():
+            try:
+                answer = service.view()
+            except Unavailable:
+                return "down"
+            return "view" if type(answer) is face_port.ViewModel else getattr(answer, "reason", "none yet")
+        self.until(lambda: state() == "view")
+        wrong = key[:-1] + ("A" if key[-1] != "A" else "Q")
+
+        def locked():  # another program at this window's address; a poll taken in between starts the count again
+            for _ in range(net_server.MAX_FAILURES):
+                conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=30)
+                conn.request("GET", "/view?since=0", headers={"Authorization": "Bearer " + wrong})
+                self.assertEqual(conn.getresponse().status, 401)
+                conn.close()
+            return refused.wait(1)
+        self.until(locked)  # the right key is answered 401 now
+        self.assertEqual((state(), service._refused_key), ("unpaired", key))
+        go.set()
+        self.until(lambda: state() == "view")
+        self.assertEqual((service._key, waits), (key, [net_client.REFUSED_WAIT]))  # one longer wait was enough
+
 
 class StaticTests(unittest.TestCase):
     def test_only_the_allowed_imports_and_no_subprocess(self):
@@ -776,6 +1004,370 @@ class FakeOpener:
         if isinstance(self.answer, BaseException):
             raise self.answer
         return self.answer
+
+
+class CutAnswer(FakeAnswer):
+    """An answer with this status whose declared length is not (or is) the length of its body."""
+
+    def __init__(self, status, body, length):
+        super().__init__(status, length=str(length))
+        self.left = body
+
+    def read1(self, n):
+        part, self.left = self.left[:n], self.left[n:]
+        return part
+
+
+class MemoryStore:
+    """A keystore in memory: what connect.choose loads and clears; nothing on disk."""
+
+    def __init__(self, port, key=KEY):
+        self.key, self.port, self.cleared = keystore.DeviceKey(key), port, 0
+
+    def load(self):
+        return self.key
+
+    def load_address(self):
+        return "127.0.0.1", self.port
+
+    def clear(self):
+        self.cleared += 1
+        self.key = keystore.Refusal("no key")
+
+
+def body_with(**changes):
+    """The bytes of a good view answer with envelope fields replaced (view= is a function on the view dict)."""
+    told = json.loads(wire.encode_view("b1", 3, VIEW))
+    change = changes.pop("view", None)
+    if change is not None:
+        told["view"] = change(told["view"])
+    told.update(changes)
+    return json.dumps(told).encode("utf-8")
+
+
+class OtherVersionTests(_Base):  # NITROWORD1 fault 1
+    def told(self, *route):
+        """The args view() raises after these /view answers."""
+        fake = _Fake(self)
+        svc = self.service(fake, clock=lambda delay: svc.close())
+        fake.routes["/view"] = answers(*route)
+        svc._poll()
+        with self.assertRaises(Unavailable) as caught:
+            svc.view()
+        self.assertTrue(caught.exception.__suppress_context__ or caught.exception.__context__ is None)
+        return caught.exception.args
+
+    def test_neg_a_cut_answer_is_still_unreachable(self):
+        good = wire.encode_view("b1", 3, VIEW)
+        newer = body_with(wire=wire.WIRE + 1)
+
+        def without(field):
+            told = json.loads(newer)
+            del told[field]
+            return json.dumps(told).encode()
+        for name, data in (("half", good[:len(good) // 2]), ("last byte", good[:-1]), ("empty", b""),
+                           ("newer half", newer[:-5]), ("not utf-8", b"\xff\xfe"), ("html", b"<html>x</html>"),
+                           ("a list", b"[1]"), ("null", b"null"), ("no wire", b"{}"), ("wire text", b'{"wire":"2"}'),
+                           ("wire true", b'{"wire":true}'), ("deep", b"[" * 100_000),
+                           ("only a wire", b'{"wire":2}'), ("only an old wire", b'{"wire":0}'),
+                           ("wire zero", body_with(wire=0)), ("wire below zero", body_with(wire=-1)),
+                           ("view is a list", body_with(wire=2, view=lambda v: [1])),
+                           ("view is null", body_with(view=lambda v: None)), ("view is a number", body_with(view=lambda v: 7)),
+                           ("no boot", without("boot")), ("boot null", body_with(wire=2, boot=None)),
+                           ("boot odd", body_with(wire=2, boot="a b")), ("boot number", body_with(wire=2, boot=1)),
+                           ("no version", without("version")), ("version text", body_with(wire=2, version="3")),
+                           ("version true", body_with(wire=2, version=True)),
+                           ("version below zero", body_with(wire=2, version=-1)), ("no view", without("view"))):
+            with self.subTest(name=name):
+                self.assertEqual(self.told((200, {}, stream(data))), ("unreachable",))
+                self.assertEqual(net_client._other_version(data), ("malformed",))  # answered, not raised
+
+    def test_neg_a_body_shorter_than_its_length_is_unreachable_even_when_it_reads_whole(self):
+        data = body_with(wire=wire.WIRE + 1)
+        for length, want in ((len(data) + 9, "unreachable"), (len(data), "wire_version")):
+            with self.subTest(length=length):
+                svc = net_client.RemoteService("127.0.0.1", 47123, KEY, opener=FakeOpener(CutAnswer(200, data, length)),
+                                               clock=lambda delay: svc.close())
+                svc._poll()
+                with self.assertRaises(Unavailable) as caught:
+                    svc.view()
+                self.assertEqual(caught.exception.args[0], want)
+
+    def test_neg_a_server_fault_or_a_refused_connection_is_unreachable(self):
+        for status in (400, 404, 500, 503):
+            with self.subTest(status=status):
+                self.assertEqual(self.told((status, {}, body_with(wire=wire.WIRE + 1))), ("unreachable",))
+
+    def test_a_newer_view_is_told_as_another_version(self):
+        gone = sorted(set(face_port.ViewModel.__slots__) - wire._OPTIONAL)[0]
+
+        def without(view):
+            return {k: v for k, v in view.items() if k != gone}
+        for name, data, older in (
+                ("new field", body_with(view=lambda v: {**v, "field_of_tomorrow": 1}), "here"),
+                ("higher wire", body_with(wire=wire.WIRE + 1), "here"),
+                ("missing field", body_with(view=without), "there"),
+                ("one more and one less", body_with(view=lambda v: {**without(v), "field_of_tomorrow": 1}), ""),
+                ("same fields and an unknown value", body_with(view=lambda v: {**v, "ring": 7}), "")):
+            with self.subTest(name=name):
+                self.assertEqual(self.told((200, {}, data)), ("wire_version", older))
+        older = body_with()
+        with mock.patch.object(wire, "WIRE", wire.WIRE + 1):  # this window after the next change of the wire
+            self.assertEqual(self.told((200, {}, older)), ("wire_version", "there"))
+
+    def test_a_later_failure_replaces_the_version_and_a_good_view_ends_it(self):
+        fake = _Fake(self)
+        svc = self.service(fake, clock=lambda delay: seen.append(self.why(svc)))
+        seen = []
+        fake.routes["/view"] = answers((200, {}, body_with(wire=wire.WIRE + 1)), (500, {}, b""),
+                                       (200, {}, wire.encode_view("b", 1, VIEW)), self.closer(svc))
+        svc._poll()
+        self.assertEqual(seen, [("wire_version", "here"), ("unreachable",)])
+        self.assertEqual(svc.view(), VIEW)
+
+    def why(self, svc):
+        with mock.patch.object(svc, "_thread", threading.current_thread()):
+            try:
+                return svc.view()
+            except Unavailable as exc:
+                return exc.args
+
+    UNKNOWN = wire.encode_command_response(face_port.Refusal("unknown command"), "remote", "send_text")
+
+    def test_an_unknown_command_is_told_as_another_version(self):
+        fake = _Fake(self)
+        svc = self.service(fake)
+        self.assertEqual(face_port.validate({"name": "x"}, None, "local"), face_port.Refusal("unknown command"))
+        fake.routes["/command"] = (400, {}, self.UNKNOWN)
+        with self.assertRaises(Unavailable) as caught:
+            svc.submit(TEXT)
+        self.assertEqual(caught.exception.args, ("wire_version", ""))
+
+    def test_neg_a_400_without_the_services_own_refusal_tells_no_version(self):
+        fake = _Fake(self)
+        svc = self.service(fake)
+        busy = wire.encode_command_response(face_port.Refusal("busy"), "remote", "send_text")
+        good = wire.encode_command_response(face_port.Command("send_text", text="x"), "remote", "send_text")
+        for name, body in (("empty, as today's service answers", b""), ("another refusal", busy), ("accepted", good),
+                           ("html", b"<html>unknown command</html>"), ("text", b"unknown command"),
+                           ("reason as a list", b'{"wire":1,"refused":["unknown command"]}'),
+                           ("no wire", b'{"refused":"unknown command"}'), ("half", self.UNKNOWN[:-2])):
+            fake.routes["/command"] = (400, {}, body)
+            with self.subTest(name=name), self.assertRaises(Unavailable) as caught:
+                svc.submit(TEXT)
+            self.assertEqual(caught.exception.args, ("status",))
+
+    def test_neg_only_a_command_and_only_a_400_say_another_version(self):
+        fake = _Fake(self)
+        svc = self.service(fake)
+        for status in (404, 500, 503):
+            fake.routes["/command"] = (status, {}, self.UNKNOWN)
+            with self.subTest(status=status), self.assertRaises(Unavailable) as caught:
+                svc.submit(TEXT)
+            self.assertEqual(caught.exception.args, ("status",))
+        with mock.patch.object(svc, "_call", return_value=(400, self.UNKNOWN)), \
+                self.assertRaises(Unavailable) as caught:
+            svc._post("/upload", b"x", "application/octet-stream", KEY)
+        self.assertEqual(caught.exception.args, ("status",))
+
+    def test_neg_a_cut_answer_is_no_refusal_and_no_version_on_any_route(self):
+        calls = (("submit", lambda svc: svc.submit(TEXT)), ("pair", lambda svc: svc.pair(CODE, "Nitro")),
+                 ("pair code", lambda svc: svc.submit({"name": "pair_code"})),
+                 ("upload", lambda svc: svc.upload("file", "a.txt", b"x")),
+                 ("speech", lambda svc: svc.fetch_speech("a" * 32, 0)), ("output", lambda svc: svc.fetch_output("a" * 32)),
+                 ("view", lambda svc: svc._fetch(KEY)))
+        for name, call in calls:
+            for status, body in ((401, b""), (401, b"x"), (400, self.UNKNOWN), (200, b"x"), (204, b"")):
+                with self.subTest(call=name, status=status, body=len(body)):
+                    svc = net_client.RemoteService("127.0.0.1", 47123, KEY,
+                                                   opener=FakeOpener(CutAnswer(status, body, len(body) + 1)))
+                    try:
+                        outcome = call(svc)
+                    except Unavailable as exc:
+                        outcome = face_port.Refusal(exc.args[0])
+                    self.assertRefusal(outcome, "unreachable")
+                    self.assertEqual((svc._key, svc._refused_key), (KEY, None))
+
+
+class RemovedWindowTests(_Base):  # NITROWORD1 fault 3; NITROWORD1FIX: a 401 never costs the stored key
+    GOOD = (200, {}, wire.encode_view("b", 1, VIEW))
+    NO = (401, {}, b"")
+
+    def chosen(self, fake, store):
+        """What the window opens with; its poll ends at the first wait, so a refusal stays as it is."""
+        choice = connect.choose(store, net_client.RemoteService, lambda: None)
+        self.assertEqual(choice.mode, "remote")
+        self.addCleanup(choice.service.close)
+        choice.service._sleep = lambda delay: choice.service.close()
+        return choice
+
+    def kept(self, store, key=KEY):
+        self.assertEqual((store.cleared, store.load().reveal() == key), (0, True))
+
+    def test_neg_no_401_ever_clears_the_stored_key(self):
+        calls = (("submit", "/command", lambda svc: svc.submit(TEXT)),
+                 ("pair code", "/command", lambda svc: svc.submit({"name": "pair_code"})),
+                 ("upload", "/blob", lambda svc: svc.upload("file", "a.txt", b"x")),
+                 ("speech", "/blob/out/speech/%s/0" % ("a" * 32), lambda svc: svc.fetch_speech("a" * 32, 0)),
+                 ("output", "/blob/out/output/%s/0" % ("a" * 32), lambda svc: svc.fetch_output("a" * 32)),
+                 ("view", "/view", lambda svc: svc._poll()))
+        for name, path, call in calls:
+            for before in ((), (self.GOOD,)):  # the first 401 of a session, and one after an accepted view
+                with self.subTest(call=name, accepted=len(before)):
+                    fake = _Fake(self)
+                    store = MemoryStore(fake.port)
+                    svc = self.chosen(fake, store).service
+                    if before:
+                        self.assertTrue(self.fetched(fake, svc))
+                    fake.routes[path] = self.NO
+                    call(svc)
+                    svc.close()
+                    self.assertRefusal(svc.view(), "unpaired")
+                    self.assertEqual(repr(svc)[-13:], "paired=False)")
+                    self.kept(store)
+                    self.assertEqual((svc._key, svc._refused_key), (None, KEY))
+
+    def fetched(self, fake, svc):
+        fake.routes["/view"] = self.GOOD
+        return svc._fetch(KEY)
+
+    def test_neg_another_key_is_never_cleared(self):
+        fake = _Fake(self)
+        store = MemoryStore(fake.port)
+        svc = self.chosen(fake, store).service
+        store.key = keystore.DeviceKey(KEY2)  # another window paired again in between
+        fake.routes["/view"] = answers(self.GOOD, self.NO)
+        svc._poll()
+        self.assertRefusal(svc.view(), "unpaired")
+        self.kept(store, KEY2)
+
+    def test_a_later_accepted_answer_ends_the_refusal_by_itself(self):
+        for name, last in (("a view", self.GOOD), ("no change", (204, {}, b""))):
+            with self.subTest(name=name):
+                fake, told = _Fake(self), []
+                store = MemoryStore(fake.port)
+                svc = self.chosen(fake, store).service
+                svc._sleep = lambda delay: told.append(OtherVersionTests.why(self, svc))
+                fake.routes["/view"] = answers(self.GOOD, self.NO, self.NO, last, self.closer(svc))
+                svc._poll()
+                self.assertEqual(told, [face_port.Refusal("unpaired")] * 2)
+                self.assertEqual(svc.view(), VIEW)
+                self.kept(store)
+
+    def test_neg_a_failure_between_two_refusals_does_not_end_them(self):
+        fake, told = _Fake(self), []
+        svc = self.chosen(fake, MemoryStore(fake.port)).service
+        svc._sleep = lambda delay: told.append(OtherVersionTests.why(self, svc)) or len(told) < 3 or svc.close()
+        fake.routes["/view"] = answers(self.NO, (500, {}, b""), (200, {}, b"x"))
+        svc._poll()
+        self.assertEqual(told, [face_port.Refusal("unpaired")] * 3)
+
+    def test_an_accepted_view_of_another_version_ends_the_refusal_too(self):
+        fake, told = _Fake(self), []
+        svc = self.chosen(fake, MemoryStore(fake.port)).service
+        svc._sleep = lambda delay: told.append(OtherVersionTests.why(self, svc)) or len(told) < 2 or svc.close()
+        fake.routes["/view"] = answers(self.NO, (200, {}, body_with(wire=9)))
+        svc._poll()
+        self.assertEqual(told[0], face_port.Refusal("unpaired"))
+        self.assertEqual(told[1][:1], ("wire_version",))  # the key is good: pairing again is not the answer
+        self.assertEqual((svc._key, svc._refused_key), (KEY, None))
+
+    def test_neg_only_the_poll_sends_a_refused_key(self):
+        fake = _Fake(self)
+        svc = self.chosen(fake, MemoryStore(fake.port)).service
+        fake.routes["/view"] = self.NO
+        svc._poll()
+        for outcome in (svc.submit(TEXT), svc.submit({"name": "pair_code"}), svc.upload("file", "a.txt", b"x"),
+                        svc.fetch_speech("a" * 32, 0), svc.fetch_output("a" * 32)):
+            self.assertRefusal(outcome, "unpaired")
+        self.assertEqual([seen["path"] for seen in fake.requests], ["/view"])
+
+    def test_neg_race_a_late_401_for_the_old_key_keeps_the_key_a_pairing_just_stored(self):
+        fake = _Fake(self)
+        store = MemoryStore(fake.port)
+        svc = self.chosen(fake, store).service
+        svc._sleep = lambda delay: None
+        fake.routes["/pair"] = (200, {}, wire.encode_pair_response("dev1", KEY2))
+
+        def late(seen):  # the old key's long poll is open while the pairing runs to its end
+            svc.pair(CODE, "Nitro")
+            store.key = keystore.DeviceKey(KEY2)
+            told.append(OtherVersionTests.why(self, svc))
+            return 401, {}, b""
+        told = []
+        fake.routes["/view"] = answers(self.GOOD, late, self.GOOD, self.closer(svc))
+        svc._poll()
+        self.assertEqual((told, svc.view()), ([VIEW], VIEW))
+        self.kept(store, KEY2)
+        self.assertEqual(auth(fake.seen("/view")[-1]), ["Bearer " + KEY2])
+
+    def test_neg_race_a_late_good_answer_to_the_old_key_does_not_end_the_refusal_of_the_new_one(self):
+        fake, told = _Fake(self), []
+        svc = self.chosen(fake, MemoryStore(fake.port)).service
+
+        def late(seen):  # answered to the old key while the new one is already refused
+            svc.take_key(KEY2)
+            svc._unpair(KEY2)
+            return self.GOOD
+
+        def then(seen):
+            told.append(OtherVersionTests.why(self, svc))
+            return self.closer(svc)(seen)
+        fake.routes["/view"] = answers(late, then)
+        svc._poll()
+        self.assertEqual(told, [face_port.Refusal("unpaired")])
+
+    def test_neg_the_key_is_in_no_text(self):
+        fake, err = _Fake(self), io.StringIO()
+        store = MemoryStore(fake.port)
+        told = []
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(err):
+            svc = self.chosen(fake, store).service
+            svc._sleep = lambda delay: told.append(OtherVersionTests.why(self, svc)) or len(told) < 4 or svc.close()
+            echo = body_with(wire=2, boot=KEY, view=lambda v: {**v, KEY: KEY})
+            fake.routes["/view"] = answers((200, {}, echo), (200, {}, KEY.encode()), self.GOOD, (401, {}, KEY.encode()))
+            fake.routes["/command"] = (400, {}, KEY.encode())
+            try:
+                svc.submit(TEXT)
+            except Unavailable:
+                told.append(traceback.format_exc())
+            svc._poll()
+            told += [svc.view(), svc, vars(svc)["_failure"], svc.pair_over("127.0.0.1", 1, KEY, KEY)]
+        self.assertRefusal(svc.view(), "unpaired")
+        self.kept(store)
+        self.assertNotIn(KEY, repr(told) + str(told) + err.getvalue())
+
+    def test_a_removed_window_is_told_and_offers_pairing_again(self):
+        fake = _Fake(self)
+        store = MemoryStore(fake.port)
+        fake.routes["/view"] = self.NO
+        for start in ("the day it was removed", "every later start"):
+            with self.subTest(start=start):
+                svc = self.chosen(fake, store).service
+                svc._poll()
+                self.assertRefusal(svc.view(), "unpaired")
+                self.assertRefusal(svc.submit(TEXT), "unpaired")
+                self.kept(store)
+        with mock.patch.object(svc, "pairing", return_value="paired") as over:
+            self.assertEqual(svc.pair_over("127.0.0.1", fake.port, CODE, "Nitro"), "paired")
+        over.assert_called_once_with("127.0.0.1", fake.port, CODE, "Nitro")
+
+    def test_neg_a_key_in_use_is_not_paired_over(self):
+        fake = _Fake(self)
+        svc = self.chosen(fake, MemoryStore(fake.port)).service
+        with mock.patch.object(svc, "pairing") as over:
+            self.assertRefusal(svc.pair_over("127.0.0.1", fake.port, CODE, "Nitro"), "unavailable")
+        over.assert_not_called()
+        svc._unpair(KEY)
+        svc.pairing = None  # a service that connect.choose did not make
+        self.assertRefusal(svc.pair_over("127.0.0.1", fake.port, CODE, "Nitro"), "unavailable")
+
+    def test_neg_an_odd_key_is_not_taken(self):
+        svc = self.service(_Fake(self))
+        svc._unpair(KEY)
+        for key in ("short", KEY + " ", None, 7, KEY.encode()):
+            svc.take_key(key)
+            self.assertEqual((svc._key, svc._refused_key), (None, KEY))
 
 
 class FetchOutputTests(unittest.TestCase):
@@ -896,8 +1488,10 @@ class FetchOutputTests(unittest.TestCase):
     def test_speech_and_refused_answers_need_no_length(self):  # only a 200 output body is compared
         svc, _opener = self.client(FakeAnswer(200, 5))
         self.assertEqual(svc.fetch_speech(self.JOB, 0), b"sssss")
-        svc, _opener = self.client(FakeAnswer(404, 5, "100"))
+        svc, _opener = self.client(FakeAnswer(404, 5))
         self.assertEqual(svc.fetch_output(self.JOB), face_port.Refusal("gone"))
+        svc, _opener = self.client(FakeAnswer(404, 5, "100"))  # NITROWORD1FIX F6: a cut 404 is no answer
+        self.assertEqual(svc.fetch_output(self.JOB), face_port.Refusal("unreachable"))
 
 
 if __name__ == "__main__":

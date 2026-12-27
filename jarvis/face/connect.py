@@ -11,6 +11,8 @@ import jarvis.face.keystore as keystore
 import jarvis.face.port as face_port  # alias: pair() keeps the spec's parameter name "port"
 
 MODES = ("remote", "local", "unpaired", "sample", "service_off")
+RESTORE_TRIES = 3  # NITROWORD1FIX2: the old address is or key is put back up to this often after a refused write
+TIE_FILE = "pair.old"  # NITROWORD1FIX2: the replaced key and the address it belongs to, protected like the key
 
 
 class Choice:
@@ -41,6 +43,48 @@ def _try(call, *args):
         return face_port.Refusal("failed")
 
 
+def _tie(store):
+    """NITROWORD1FIX2: (key, address) of the last pairing over a stored key, None without one, else a Refusal."""
+    path = _try(lambda: store._place(TIE_FILE, False))
+    if type(path) is keystore.Refusal:
+        return path
+    if type(path) is not str:
+        return None  # a store without files
+    try:
+        with open(path, "rb") as file:
+            blob = file.read(keystore.KEY_BLOB_CAP + 1)
+        if not blob:
+            return None
+        key, ip, port = store._unprotect(blob).decode("ascii").split(" ")
+        server = keystore._check_server(ip, int(port))
+    except FileNotFoundError:
+        return None
+    except Exception:  # there is one, but it cannot be read: never guess whose address is stored
+        return keystore.Refusal("address unreadable")
+    return (key, server) if keystore._valid_key(key) and server else keystore.Refusal("address unreadable")
+
+
+def _tie_down(store, key, server):
+    """None once the tie of key and server is on the disk; the key is never in the file as plain text."""
+    plain = key.encode("ascii")
+    blob = store._protect(b"%s %s %d" % (plain, server[0].encode("ascii"), server[1]))
+    if type(blob) is not bytes or not blob or len(blob) > keystore.KEY_BLOB_CAP or plain in blob:
+        return keystore.Refusal("protect failed")
+    return store._write(TIE_FILE, blob)
+
+
+def _address_of(store, key):
+    """The address key belongs to, else a Refusal. The tie is read last: it is written before the address changes."""
+    address = _try(lambda: store.load_address())
+    tie = _tie(store)
+    if _refused(tie):
+        return tie
+    if tie is not None and tie[0] == key:
+        return tie[1]  # a pairing with another address was cut before its key was saved
+    server = keystore._check_server(*address) if type(address) is tuple and len(address) == 2 else None
+    return keystore.Refusal(_reason(address, "address refused")) if server is None else server
+
+
 def _empty_view():
     return face_port.present([], {"ring": "idle"}, None, "yazili", "reader")
 
@@ -48,11 +92,12 @@ def _empty_view():
 class UnpairedService:
     """The window's service before pairing: an empty view; every command is refused with "unpaired"."""
 
-    def __init__(self, store=None, pair_factory=None, reason="unpaired", on_paired=None):
+    def __init__(self, store=None, pair_factory=None, reason="unpaired", on_paired=None, over=None):
         self.store = store
         self.reason = reason
         self._pair_factory = pair_factory  # (ip, port) -> object with pair(code, name); never the code
         self._on_paired = on_paired
+        self._over = over  # (key, server) once saved; set only where a stored key is being replaced
 
     def view(self):
         return _empty_view()
@@ -73,20 +118,55 @@ class UnpairedService:
         factory = self._pair_factory
         if factory is None:
             return face_port.Refusal("unavailable")  # nothing is sent
+        over = self._over is not None
+        old = _try(store.load) if over else None
+        secret = _try(old.reveal) if type(old) is keystore.DeviceKey else None
+        here = _address_of(store, secret) if keystore._valid_key(secret) else None
+        if over and type(here) is not tuple:
+            return face_port.Refusal("save_failed")  # nothing is sent: a pair that cannot be read cannot be kept
         answer = _try(lambda: factory(*server).pair(code, name))  # a raise or junk factory: "failed", as unreachable
         if _refused(answer):
             reason = _reason(answer, "unpaired")
             return face_port.Refusal("unpaired" if type(code) is str and code and code in reason else reason)
         if type(answer) is not tuple or len(answer) != 2 or not keystore._valid_key(answer[1]):
             return face_port.Refusal("malformed")
-        if _try(store.save, answer[1]) is not None:
-            return face_port.Refusal("save_failed")
-        if _try(store.save_address, *server) is not None:
-            _try(store.clear)  # never leave a key without its address
-            return face_port.Refusal("save_failed")
+        write = store.save
+        if over:
+            # NITROWORD1FIX2: tie, address, key. A cut before the key leaves the old key, which the tie keeps at its
+            # own address; the tie stays afterwards, so a start that read the old key just before still finds it
+            if _try(_tie_down, store, secret, here) is not None:
+                return face_port.Refusal("save_failed")
+            if _try(store.save_address, *server) is not None and _try(store.load_address) != server:
+                return face_port.Refusal("save_failed")
+            if _try(write, answer[1]) is not None:
+                any(_try(store.save_address, *here) is None for _ in range(RESTORE_TRIES))
+                return face_port.Refusal("save_failed")
+        else:
+            old = _try(store.load)
+            if _try(write, answer[1]) is not None:
+                return face_port.Refusal("save_failed")
+            if _try(store.save_address, *server) is not None:
+                # NITROWORD1FIX: a readable old key goes back
+                if type(old) is not keystore.DeviceKey or all(
+                        _try(lambda: write(old.reveal())) is not None for _ in range(RESTORE_TRIES)):
+                    _try(store.clear)  # never leave a key without its address
+                return face_port.Refusal("save_failed")
+            if _refused(_tie(store)) and _try(lambda: store._write(TIE_FILE, b"")) is not None:
+                return face_port.Refusal("save_failed")  # the new pair stays: the old key must not meet this address
         if self._on_paired is not None:
             _try(self._on_paired)
+        if over:
+            _try(self._over, answer[1], server)
         return answer[0]
+
+
+def _pairing_over(store, service, server, pair_factory, on_paired):
+    """NITROWORD1FIX: pair(address, port, code, name) of a remote window whose key the server refuses."""
+    def saved(key, now):
+        if now == server:  # the open window keeps asking its own server: another one's key counts from the next start
+            service.take_key(key)
+
+    return UnpairedService(store, pair_factory=pair_factory, on_paired=on_paired, over=saved).pair
 
 
 def choose(store, remote_factory, local_factory, sample=False, sample_source=None, on_paired=None,
@@ -110,13 +190,13 @@ def choose(store, remote_factory, local_factory, sample=False, sample_source=Non
         secret = _try(key.reveal)
         if not keystore._valid_key(secret):
             return unpaired("key unreadable")
-        address = _try(lambda: store.load_address())
-        server = keystore._check_server(*address) if type(address) is tuple and len(address) == 2 else None
-        if server is None:
-            return unpaired(_reason(address, "address refused"))
+        server = _address_of(store, secret)
+        if _refused(server):
+            return unpaired(server.reason)
         service = _try(remote_factory, server[0], server[1], secret)  # builds only; no network here
         if service is None or _refused(service):
             return unpaired(_reason(service, "unavailable"))
+        _try(setattr, service, "pairing", _pairing_over(store, service, server, pair_factory, on_paired))
         return Choice(service, "remote", server[0])
     if _reason(key, "key unreadable") != "no key":
         return unpaired(_reason(key, "key unreadable"))
