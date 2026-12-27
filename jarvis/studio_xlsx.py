@@ -116,6 +116,7 @@ import collections
 import contextlib
 import copy
 import datetime
+import decimal
 import gc
 import io
 import math
@@ -1547,18 +1548,25 @@ def _header_text(text):
     return [section for section in sections if section[1]]
 
 
-_WHOLE = re.compile(r"([+-]?[0-9]+)(?:\.0*)?")
+_WHOLE = re.compile(r"[+-]?[0-9]+(?:\.0*)?")
 
 
 def _number(text):
-    """The number a cell's text says: a float, or an int for a whole number in digits that no float holds. ValueError
-    for a number too large or too small for a float: it would read as inf or as 0, like others, and for one in
-    the digits of another script."""
+    """The number a cell's text says: a float, or an int for a whole number that no float holds. With an exponent
+    the shortest digits and the 17 that Excel writes say the float itself (1e+23). ValueError for a number too large
+    or too small for a float: it would read as inf or as 0, like others, and for one in the digits of another
+    script."""
     number = float(text)
     if not text.isascii() or not math.isfinite(number) or not number and re.search("[1-9]", text.lower().partition("e")[0]):
         raise ValueError
-    whole = _WHOLE.fullmatch(text.strip()) if MAX_INT <= abs(number) < math.inf else None
-    return int(whole[1]) if whole and int(whole[1]) != number else number
+    if abs(number) < MAX_INT:
+        return number
+    exact = decimal.Decimal(text.strip())
+    whole = int(exact)
+    if whole != exact or whole == number or not _WHOLE.fullmatch(text.strip()) and exact in (
+            decimal.Decimal(repr(number)), decimal.Decimal("%.17g" % number)):
+        return number
+    return whole
 
 
 def _written(number):
@@ -1892,7 +1900,7 @@ def _sheet_facts(body, strings, rels=None, dxfs=None, room=None):
         elif len(path) == 4 and path[1] == data:
             if name not in (_F, _V, (_MAIN_NS, "is")) or name[1] in cell:
                 raise ValueError  # it would be left out, or a second value would hide the first one
-            cell[name[1]] = ""
+            cell[name[1]] = [] if name[1] == "is" else ""
             if name == _F:
                 cell["f"] = attrs
         elif len(path) > 4 and path[1] == data:
@@ -1900,8 +1908,8 @@ def _sheet_facts(body, strings, rels=None, dxfs=None, room=None):
                 raise ValueError  # the runs of a rich text: what they say would be left out
         elif name[1] == "col":
             first, last = int(attrs["min"]), min(int(attrs["max"]), _GRID_COLUMNS)
-            if first <= at[2]:
-                raise ValueError  # in order and apart, so the work is one step for each column
+            if first <= at[2] or int(attrs["max"]) < first:
+                raise ValueError  # in order, apart and forwards, so the work is one step for each column
             at[2] = last
             if said := _line(attrs):
                 lines.update(dict.fromkeys((("col", column) for column in range(first, last + 1)), said))
@@ -1946,7 +1954,9 @@ def _sheet_facts(body, strings, rels=None, dxfs=None, room=None):
             elif name == _V:
                 cell["v"] = _shown(text, own[0])
             elif len(path) == 5:
-                cell["is"] += _shown(text, own[0])
+                cell["is"].append(_shown(text, own[0]))
+            else:
+                cell["is"] = "".join(cell["is"])
         elif len(path) == 3 and path[1] == data:
             fact = _fact(cell, strings)
             if fact is not None and fact[0] == "text" and cell["t"] != "s":  # a shared one is counted in _facts
@@ -1966,7 +1976,8 @@ def _sheet_facts(body, strings, rels=None, dxfs=None, room=None):
 
 def _fact(cell, strings):
     """(kind, value) of one cell, or None; the stored result of a formula is not compared. A cell with an inline
-    text beside a value or a formula raises ValueError: only one of the two could be named."""
+    text beside a value or a formula raises ValueError: only one of the two could be named. So does a type with no
+    name here (t="d") and a bool that is none."""
     if cell.get("is") and (cell["t"] != "inlineStr" or "f" in cell) \
             or cell.get("v") and cell["t"] == "inlineStr" and "f" not in cell:
         raise ValueError
@@ -1983,6 +1994,8 @@ def _fact(cell, strings):
         return None
     if kind in ("s", "str", "inlineStr"):
         return "text", strings[int(text)] if kind == "s" else _decoded(text)
+    if kind not in ("n", "b", "e") or kind == "b" and text not in ("0", "1", "true", "false"):
+        raise ValueError
     return kind, repr(_number(text)) if kind == "n" else text  # repr: the same double, and -0 is not 0
 
 

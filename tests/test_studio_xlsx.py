@@ -2198,6 +2198,9 @@ class DeriveTests(unittest.TestCase):  # XLSXDERIVE1: on the real openpyxl; with
         for case in ({"rows": '<row r="1"><c r="A2"/></row>'}, {"rows": '<row r="1"><c r="A1"/><c r="A1"/></row>'},
                      {"cols": '<col min="1" max="2" style="1"/><col min="2" max="3" style="2"/>'},
                      {"cols": '<col min="3" max="3" style="1"/><col min="1" max="1" style="2"/>'},
+                     {"cols": '<col min="-3" max="2" style="1"/>'}, {"cols": '<col min="-3" max="-1" style="1"/>'},
+                     {"cols": '<col min="0" max="2" style="1"/>'}, {"cols": '<col min="1" max="-2" style="1"/>'},
+                     {"cols": '<col min="1" max="0"/>'}, {"cols": '<col min="3" max="2" style="1"/>'},
                      {"after": merged % "A1:"}, {"after": merged % "A:B"}):
             with self.subTest(**case), self.assertRaises(ValueError):
                 read(**case)
@@ -3396,9 +3399,49 @@ class ExactTests(unittest.TestCase):  # PK4XLSX1: numbers and dates as the file 
                 with mock.patch.object(studio_xlsx, "_written", lambda number: "%.16g" % number):  # as it was
                     self.assertIsInstance(studio_xlsx.derive_xlsx(raw, [self.TAIL]), Refused)
 
+    def test_neg_an_exponent_does_not_hide_a_whole_number(self):  # PK4XLSX1FIX2 F2
+        """2**53 + 1 with an exponent or a shifted point is the same number, not the float beside it."""
+        whole = 9007199254740993
+        for text in ("9007199254740993e0", "9007199254740993E+0", "9007199254740993.0e0", "900719925474099.3e1",
+                     "90071992547409930e-1", "9.007199254740993E+15", "0.9007199254740993e16"):
+            for sign, number in (("", whole), ("-", -whole)):
+                with self.subTest(text=sign + text):
+                    found = studio_xlsx._number(sign + text)
+                    self.assertEqual((type(found), found), (int, number))
+        if self.absent():
+            return
+        raw = self.cell_file('<c r="A1"><v>9007199254740993e0</v></c>')
+        beside = self.cell_file('<c r="A1"><v>9007199254740992</v></c>')
+        self.assertEqual(studio_xlsx.read_cells(raw), {"S1": {(1, 1): ("number", whole)}})
+        self.assertNotEqual(studio_xlsx.read_cells(raw), studio_xlsx.read_cells(beside))
+        self.assertEqual(self.text_of(studio_xlsx.derive_xlsx(raw, [self.TAIL])), str(whole))
+
+    def test_neg_a_cell_of_an_unknown_type_is_not_read(self):  # PK4XLSX1FIX2 F5
+        """It is no formula: nothing names what it holds. The same for a bool that is neither true nor false."""
+        if self.absent():
+            return
+        for cell in ('<c r="A1" t="d"><v>2024-01-02</v></c>', '<c r="A1" t="zz"><v>7</v></c>',
+                     '<c r="A1" t="b"><v>7</v></c>', '<c r="A1" t="b"><v>TRUE</v></c>'):
+            with self.subTest(cell=cell):
+                self.assertEqual(studio_xlsx.read_cells(self.cell_file(cell)), Refused("cells_unread"))
+        for text, value in (("0", False), ("1", True), ("false", False), ("true", True)):
+            with self.subTest(text=text):
+                raw = self.cell_file('<c r="A1" t="b"><v>%s</v></c>' % text)
+                self.assertEqual(studio_xlsx.read_cells(raw), {"S1": {(1, 1): ("bool", value)}})
+
+    def test_the_parts_of_an_inline_text_are_read_in_order(self):  # PK4XLSX1FIX2 F4
+        if self.absent():
+            return
+        parts = ["%d " % number for number in range(300)]
+        cell = '<c r="%s1" t="inlineStr"><is>%s</is></c>'
+        raw = self.cell_file(cell % ("A", "".join('<t xml:space="preserve">%s</t>' % part for part in parts))
+                             + cell % ("B", "<t>b</t>") + cell % ("C", "") + cell % ("D", "<t></t>"))
+        self.assertEqual(studio_xlsx.read_cells(raw), {"S1": {(1, 1): ("text", "".join(parts)), (1, 2): ("text", "b")}})
+
     def test_a_number_a_float_holds_stays_a_float(self):
         for text, number in (("9007199254740992", 2.0 ** 53), ("9007199254740994", 2.0 ** 53 + 2), ("1e300", 1e300),
-                             ("9.007199254740993E+15", 2.0 ** 53), ("65536.01", 65536.01), (" 7 ", 7.0)):
+                             ("9.0071992547409920E+15", 2.0 ** 53), ("65536.01", 65536.01), (" 7 ", 7.0),
+                             ("1e23", 1e23), ("1E+23", 1e23), ("9.9999999999999992E+22", 1e23)):
             with self.subTest(text=text):
                 found = studio_xlsx._number(text)
                 self.assertEqual((type(found), found), (float, number))

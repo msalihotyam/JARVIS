@@ -247,9 +247,8 @@ def _guarded(text):
     one of a repeated key) alone, as the producer gets it, the text of "runs" joined, as studio_docx does, and the
     whole text raw and decoded. Every number is read alone too, without its sign: as written and by its value (an
     exponent written out, in full and rounded as studio_xlsx does). So an amount with the digits of a phone, card or
-    identity number is stopped. A number beyond a float is left to the producer, which refuses it. A date with the
-    fraction of a second is read as the date, as the fraction and in full; only in full a pattern that hits any phone
-    or identity number does not count, because the digits of a time stamp are as many.
+    identity number is stopped. A number beyond a float is left to the producer, which refuses it. A date is a string
+    like any other: one with the fraction of a second is stopped when its digits read as such a number.
     The gate joins digits over any gap without a letter, so a row of amounts would read as a phone number: on a
     whole text a pattern counts only when it hits with every digit masked too, which no number shape does. So a
     pattern that needs a digit and matches only across two values or the JSON syntax between them is not seen. The
@@ -258,7 +257,6 @@ def _guarded(text):
         from jarvis import dora_screen  # lazy, as in _produce
         deny = dora_screen.load_deny()  # once for all strings
         whole, found = [text], {""}  # "": a deny list with nothing in it stops every text
-        stamps = set()  # 2026-01-20 10:30:15.123456
 
         def number(literal):
             exact = repr(float(literal))
@@ -282,23 +280,12 @@ def _guarded(text):
                     pairs = [pair for run in value[1] if type(run) is list for pair in run if type(pair) is tuple]
                     found.add("".join(piece for key, piece in pairs if key == "text" and type(piece) is str))
             elif type(value) is str:
-                if len(value) > 19 and _DATE.fullmatch(value):
-                    stamps.add(value)
-                    found.update((value[:19], value[19:]))
-                else:
-                    found.add(value)
+                found.add(value)
         for form in whole:
             masked = re.sub(r"\d", "q", form)
             shapes = dora_screen.shape_hits(masked, deny[1]) and [
                 shape for shape in deny[1] if dora_screen.shape_hits(masked, [shape])]
             if dora_screen.screen(form, (deny[0], shapes or [_NEVER], deny[2]))[0] is not True:
-                return True
-        if stamps:
-            strict = [shape for shape in deny[1] if not all(  # one that hits 10 or 11 of any digit reads any number
-                dora_screen.shape_hits(digit * 10, [shape]) or dora_screen.shape_hits(digit * 11, [shape])
-                for digit in "25")]
-            if any(dora_screen.screen(value, (deny[0], strict or [_NEVER], deny[2]))[0] is not True
-                   for value in stamps):
                 return True
         return any(dora_screen.screen(value, deny)[0] is not True for value in found)
     except Exception:  # fail closed
@@ -323,12 +310,16 @@ def _check(text, data):
         return UNVERIFIED
 
 
+def _steps(text):
+    """The steps of an edit, for the change and for its check alike."""
+    return json.loads(text, parse_constant=_no_constant, object_pairs_hook=_no_duplicates, parse_float=_exact_float)
+
+
 def _derive(source, text):
     """(bytes, landings) of a changed copy of the source for a strict-JSON list of steps, else (Refusal, None).
     A number that a float cannot hold as written (9007199254740993.0) is refused. No file system access."""
     try:
-        steps = json.loads(text, parse_constant=_no_constant, object_pairs_hook=_no_duplicates,
-                           parse_float=_exact_float)
+        steps = _steps(text)
     except _Inexact:
         return Refusal("bad_input"), None
     except (ValueError, RecursionError):
@@ -368,7 +359,7 @@ def _check_edit(source, text, data, landed):
         return UNVERIFIED + ":check_failed"
     (before, base), (after, base_after) = books
     try:
-        want = _expected(before, json.loads(text), landed, after, studio_xlsx.text_landed)
+        want = _expected(before, _steps(text), landed, after, studio_xlsx.text_landed)
         same = list(want) == list(after) and want == after
     except Exception:  # landings that do not fit the steps
         same = False

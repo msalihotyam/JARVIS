@@ -418,18 +418,27 @@ class PptxTests(Case):
     def cells(self, *literals):
         return ['{"sheets":[{"name":"S","rows":[["x",%s]]}]}' % literal for literal in literals]
 
-    def test_timestamp_fraction_is_accepted(self):  # PK4XLSX1
-        """The digits of a second are no digits of a number; anything longer, or beside more text, still is."""
-        head = "2026-01-20 10:30:15"
-        for value in (head + ".1234567", head + ".4111111111111111", "x " + head + ".123456", head + ".123456 5"):
+    def both(self, value):
+        """What the gate says of a value in a new workbook and in a step of an edit."""
+        return (bo._guarded(self.cells(json.dumps(value))[0]),
+                bo._guarded(json.dumps([{"op": "set_cell", "sheet": "S", "cell": "A1", "value": value}])))
+
+    def test_neg_a_time_with_the_digits_of_a_number_is_stopped(self):  # PK4XLSX1FIX2 F1
+        """A time stamp is screened whole and with every pattern, as any text: time and fraction can be a phone."""
+        for value in ("2026-01-20 05:32:12.345678", "2026-01-20 05:32:12.34567", "2026-01-20 05:32:12.345",
+                      "2026-01-20 10:30:15.123456", "2026-01-20 10:30:15.000000", "2026-01-20 10:30:15.123",
+                      "2026-01-20T05:32:12.345678", "2026-01-20T05:32:12.34567", "2026-01-20T10:30:15.123456",
+                      "2026-01-20 10:30:15.1234567", "2026-01-20 10:30:15.4111111111111111",
+                      "x 2026-01-20 10:30:15.123456", "2026-01-20 10:30:15.123456 5"):
             with self.subTest(stopped=value):
-                self.assertTrue(bo._guarded(self.cells(json.dumps(value))[0]))
-        for value in (head, head + ".1", head + ".123", head + ".123456", head.replace(" ", "T") + ".123456"):
+                self.assertEqual(self.both(value), (True, True))
+        for value in ("2026-01-20", "2026-01-20 10:30:15", "2026-01-20T10:30:15", "2026-01-20T10:30:15.123",
+                      "2026-01-20 10:30:15.1234"):
             with self.subTest(value=value):
-                self.assertFalse(bo._guarded(self.cells(json.dumps(value))[0]))
+                self.assertEqual(self.both(value), (False, False))
 
     def test_neg_the_fraction_of_a_second_is_screened(self):  # PK4XLSX1FIX F1
-        """A pattern of the list counts in the whole time stamp; only one that hits any 10 or 11 digits does not."""
+        """A pattern of the list counts in the whole time stamp, one that hits any 10 digits too."""
         head = "2026-01-20 10:30:15"
         for pattern, value in (("123456", head + ".123456"), ("123456", head.replace(" ", "T") + ".123456"),
                                (r"15\.123", head + ".123456"), (r"\.1234", head + ".123456"),
@@ -442,6 +451,8 @@ class PptxTests(Case):
         general = (1, [re.compile(r"(?:\d[ .:-]?){9}\d")], [])
         with mock.patch.object(dora_screen, "load_deny", return_value=general):
             self.assertTrue(bo._guarded(self.cells('"5321234567"')[0]))
+            for value in (head + ".123456", head.replace(" ", "T") + ".123456", head + ".1"):
+                self.assertEqual(self.both(value), (True, True), value)
         with mock.patch.object(dora_screen, "load_deny", return_value=(1, [re.compile("654321")], [])):
             self.assertFalse(bo._guarded(self.cells(json.dumps(head + ".123456"))[0]))
 
