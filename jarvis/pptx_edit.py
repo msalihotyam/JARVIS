@@ -345,8 +345,15 @@ def _fits(layout):
 
 
 def _linked(shape):
-    """Whether the shape itself, not its text, is a link; one in the data of an extension opens nothing."""
-    return any(node.tag in _LINKS for node in shape.findall(f"{_P}nvSpPr/{_P}cNvPr/*"))
+    """Whether the shape itself, not its text, is a link, however wrapped; one in an extension list opens nothing."""
+    todo = shape.findall(_P + "nvSpPr")
+    while todo:
+        node = todo.pop()
+        if node.tag in _LINKS:
+            return True
+        if node.tag not in (_P + "extLst", _A + "extLst"):
+            todo.extend(node)
+    return False
 
 
 def _one_paragraph(body):

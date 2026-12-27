@@ -705,6 +705,48 @@ class PlainTests(Case):
                 self.edited(Deck(title() + points + body(para("two"))), set_title(1, "x"), set_bullet(1, "two", "y"))
                 self.edited(Deck(head + body(para("two"))), set_bullet(1, "two", "y"))
 
+    def refused_with(self, old, new):
+        """Both placeholders are refused when ``new`` stands for ``old``, and edited without it."""
+        for kind in (ET.Element, PptxElement):
+            for shape, step in ((title(), set_title(1, "x")), (body(para("one")), set_bullet(1, "one", "x"))):
+                with self.subTest(new, kind=kind, step=step["op"]):
+                    self.assertIn(old, shape)
+                    self.edited(Deck(shape, kind=kind), step)
+                    self.refused("target_not_plain", Deck(shape.replace(old, new), kind=kind), step)
+
+    def test_neg_wrapped_link_of_the_shape_refused(self):
+        mc = "xmlns:mc='http://schemas.openxmlformats.org/markup-compatibility/2006'"
+        link = "<a:hlinkClick r:id='rId1'/>"
+        choice = f"<mc:Choice Requires='a'>{link}</mc:Choice>"
+        for inner in (f"<mc:AlternateContent {mc}>{choice}</mc:AlternateContent>",
+                      f"<q:w xmlns:q='urn:q'>{link}</q:w>",
+                      f"<mc:AlternateContent {mc}><mc:Choice Requires='a'/><mc:Fallback>{link}</mc:Fallback></mc:AlternateContent>",
+                      f"<q:w xmlns:q='urn:q'><!--c--><mc:AlternateContent {mc}>{choice}</mc:AlternateContent></q:w>",
+                      "<q:w xmlns:q='urn:q'><a:hlinkHover r:id='rId1'/></q:w>",
+                      "<q:w xmlns:q='urn:q'><a:hlinkMouseOver r:id='rId1'/></q:w>",
+                      f"<q:extLst xmlns:q='urn:q'>{link}</q:extLst>",
+                      f"<extLst>{link}</extLst>",
+                      f"<a:extLst><a:ext uri='x'/></a:extLst><q:w xmlns:q='urn:q'>{link}</q:w>",
+                      f"<q:w xmlns:q='urn:q'>{link}</q:w><a:extLst><a:ext uri='x'/></a:extLst>"):
+            self.refused_with("<p:cNvPr id='2' name='x'/>", f"<p:cNvPr id='2' name='x'>{inner}</p:cNvPr>")
+
+    def test_neg_link_beside_the_name_of_the_shape_refused(self):
+        link = "<a:hlinkClick r:id='rId1'/>"
+        self.refused_with("</p:nvPr>", link + "</p:nvPr>")
+        self.refused_with("</p:nvSpPr>", link + "</p:nvSpPr>")
+        self.refused_with("</p:nvSpPr>", f"<q:w xmlns:q='urn:q'>{link}</q:w></p:nvSpPr>")
+
+    def test_link_in_an_extension_list_of_the_name_does_not_refuse(self):
+        named = "<p:cNvPr id='2' name='x'/>"
+        for tag in ("a", "p"):
+            for inner in ("<a:hlinkClick r:id='rId1'/>", "<q:w xmlns:q='urn:q'><a:hlinkHover r:id='rId1'/></q:w>"):
+                data = f"<{tag}:extLst><{tag}:ext uri='x'>{inner}</{tag}:ext></{tag}:extLst>"
+                shapes = (title() + body(para("one"))).replace(named, f"<p:cNvPr id='2' name='x'>{data}</p:cNvPr>")
+                self.assertEqual(shapes.count("hlink"), 2)
+                for kind in (ET.Element, PptxElement):
+                    with self.subTest(data, kind=kind):
+                        self.edited(Deck(shapes, kind=kind), set_title(1, "x"), set_bullet(1, "one", "y"))
+
     def test_extension_link_does_not_refuse(self):
         named, plain = "<p:cNvPr id='2' name='x'/>", "</p:nvPr>"
         data = "<p:extLst><p:ext uri='x'><a:hlinkClick r:id='rId1'/></p:ext></p:extLst></p:nvPr>"
