@@ -220,6 +220,60 @@ class FileRefusalTests(_Base):
         with mock.patch.object(os, "open", broken):
             self.assert_closed("unreadable")
 
+    def test_neg_a_dangling_link_put_at_the_lock_name_makes_no_file_at_its_target(self):
+        out, real = self.root / "outside", accept_store._stat
+        for number, call in enumerate((lambda: record(self.folder, YES), self.get,
+                                       lambda: forget(self.folder, RUN))):
+            planted = []
+
+            def late(path):  # the link comes right after the first look
+                seen = real(path)
+                if path.suffix == ".lock" and not planted:
+                    os.symlink(out, path)
+                    planted.append(path)
+                return seen
+
+            with self.subTest(number), mock.patch.object(accept_store, "_stat", late):
+                got = call()
+                self.assertFalse(out.exists())
+                self.assert_refused(got, "unreadable")
+                self.assertEqual(list(self.folder.iterdir()), planted)
+            planted[0].unlink()
+
+    def test_neg_a_lock_that_another_process_is_making_loses_no_answer(self):
+        real, waits = os.open, (0, 0)
+        for refusals, want in ((1, True), (len(waits), True), (len(waits) + 1, "unreadable")):
+            left = [refusals]
+
+            def busy(target, flags, *args, **kwargs):
+                if Path(target).suffix == ".lock" and not flags & os.O_CREAT and left[0]:
+                    left[0] -= 1
+                    raise PermissionError(13, "in use")
+                return real(target, flags, *args, **kwargs)
+
+            with self.subTest(refusals), mock.patch.object(accept_store, "REPLACE_WAITS", waits), \
+                    mock.patch.object(os, "open", busy):
+                got = record(self.folder, replace(YES, run_id=f"run-{refusals}"))
+                if want is True:
+                    self.assertIs(got, True)
+                else:
+                    self.assert_refused(got, want)
+                self.assertEqual(left, [0])
+
+    def test_no_open_of_the_lock_name_can_make_a_file_elsewhere(self):
+        real, opened = os.open, []
+
+        def seen(target, flags, *args, **kwargs):
+            opened.append((Path(target).suffix, bool(flags & os.O_CREAT), bool(flags & os.O_EXCL)))
+            return real(target, flags, *args, **kwargs)
+
+        with mock.patch.object(os, "open", seen):
+            self.assertIsNone(self.get())
+        self.assertIn((".lock", False, False), opened)
+        for suffix, creates, new_only in opened:
+            self.assertTrue(not creates or new_only and (suffix != ".lock" or os.name != "nt"))
+        self.assertEqual([p.suffix for p in self.folder.iterdir()], [".lock"])
+
 
 class FolderTests(_Base):
     def calls(self, folder):
@@ -263,6 +317,28 @@ class FolderTests(_Base):
                 for out in self.calls(folder):
                     self.assert_refused(out, "folder")
         self.assertEqual(self.files() + self.files(inner), [])
+
+    def test_a_folder_part_that_ends_in_a_space_or_a_period_is_refused_by_its_shape(self):
+        for end in (" ", ".", "  ", "..", " .", ". ", "..."):
+            for folder in (f"{self.folder}{end}", f"{self.folder}{end}{os.sep}inner",
+                           f"{self.root}{end}{os.sep}answers"):
+                with self.subTest(folder[-12:]), self.shape_only():
+                    for out in self.calls(folder):
+                        self.assert_refused(out, "folder")
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "nt", "only Windows reads two names as one")
+    def test_neg_nothing_is_written_behind_a_junction_whose_name_ends_in_a_space(self):
+        import _winapi
+        behind = self.root / "behind"
+        (behind / "sub").mkdir(parents=True)
+        (self.root / "a" / "sub").mkdir(parents=True)
+        link = f"\\\\?\\{self.root}\\a "
+        _winapi.CreateJunction(str(behind), link)
+        self.addCleanup(os.rmdir, link)
+        for out in self.calls(f"{self.root}\\a \\sub"):
+            self.assert_refused(out, "folder")
+        self.assertEqual(list((behind / "sub").iterdir()), [])
 
     def test_no_public_function_raises(self):
         def check(value):
@@ -350,8 +426,29 @@ class AnswerTests(_Base):
             self.assertIs(record(self.folder, answer), True)
         self.assert_refused(record(self.folder, YES), "rejected")
         self.assertEqual(self.get((*KEY[:3], "d" * 40)), other)  # the refused one changed nothing
-        self.assertIs(record(self.folder, replace(YES, accepted=(3,))), True)
-        self.assertEqual(self.get(), replace(NO, accepted=(3,)))
+        for new in (replace(YES, accepted=(3,)), replace(NO, rejected=(3,))):
+            self.assert_refused(record(self.folder, new), "other_result")  # nor does it come back
+        self.assertEqual(self.get((*KEY[:3], "d" * 40)), other)
+
+    def test_neg_an_answer_for_an_older_result_leaves_the_current_one(self):
+        key = (*KEY[:3], "d" * 40)
+        for run, first in (("run-yes", replace(YES, accepted=(2, 4))),
+                           ("run-no", replace(NO, rejected=(2, 4)))):
+            first, now = replace(first, run_id=run), Answer(run, *key[1:], accepted=(3,))
+            self.assertIs(record(self.folder, first), True)
+            self.assertIs(record(self.folder, now), True)
+            before = {path: path.read_bytes() for path in self.files()}
+            with mock.patch.object(accept_store, "_write", side_effect=AssertionError("written")):
+                part = replace(first, accepted=first.accepted[:1], rejected=first.rejected[:1])
+                for again in (first, part):  # the same tap, and a part of what was said
+                    self.assertIs(record(self.folder, again), True)
+                for new in (replace(first, accepted=(5,), rejected=()),
+                            replace(first, accepted=(), rejected=(5,)),
+                            replace(first, accepted=(), rejected=(2, 5))):
+                    self.assert_refused(record(self.folder, new), "other_result")
+            self.assertEqual({path: path.read_bytes() for path in self.files()}, before)
+            self.assertEqual(self.get((run, *key[1:])), now)
+            self.assert_refused(self.get((run, *KEY[1:])), "other_result")
 
     def test_neg_a_rejected_number_is_never_accepted_later(self):
         self.assertIs(record(self.folder, replace(YES, accepted=(2, 3))), True)
@@ -524,9 +621,58 @@ class ForgetTests(_Base):
         self.assertIs(forget(self.folder, "run-8"), True)
         self.assertEqual(len(self.files(self.folder / "ended")), 2)
 
-    def test_a_run_without_a_file_has_nothing_to_move(self):
-        self.assertIs(forget(self.folder, RUN), True)
-        self.assertFalse((self.folder / "ended").exists())
+    def test_neg_a_run_without_a_file_takes_no_answer_after_its_end(self):
+        for _ in range(2):
+            self.assertIs(forget(self.folder, RUN), True)
+            self.assert_over()
+            mark, = self.files(self.folder / "ended")
+            self.assertEqual((mark.read_bytes(), self.files()), (b"", []))
+        other = replace(YES, run_id="run-8")  # only this run has ended
+        self.assertIs(record(self.folder, other), True)
+        self.assertEqual(self.get(("run-8", *KEY[1:])), other)
+
+    def test_a_mark_that_cannot_be_made_is_no_end(self):
+        self.assertIsNone(self.get())  # the lock is there
+        for name in ("mkdir", "rename" if os.name == "nt" else "open"):
+            with mock.patch.object(os, name, side_effect=PermissionError("held")), \
+                    mock.patch.object(accept_store, "REPLACE_WAITS", (0,)):
+                self.assertIs(type(forget(self.folder, RUN)), Refusal)
+        self.assertIsNone(self.get())
+        self.assertEqual(list((self.folder / "ended").iterdir()), [])
+
+    def test_neg_a_link_that_comes_to_the_ended_folder_after_the_look_is_not_followed(self):
+        out, link = self.root / "outside", self.folder / "ended"
+        out.mkdir()
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(out), str(link))
+        else:
+            link.symlink_to(out)
+        with mock.patch.object(accept_store, "_ended", return_value=False):
+            for number in range(2):  # without a file and with one
+                self.assert_refused(forget(self.folder, RUN), "folder")
+                self.assertEqual(list(out.iterdir()), [])
+                self.assertIs(record(self.folder, YES), True)
+
+    @unittest.skipUnless(os.name == "nt", "a rename refuses a taken name only on Windows")
+    def test_neg_what_comes_to_the_ended_name_after_the_look_is_not_written_over(self):
+        name, out = self.file().name, self.root / "outside"
+        home = self.folder / "ended"
+        home.mkdir()
+        for has_file in (True, False):
+            for link in (False, True):
+                with self.subTest(has_file=has_file, link=link):
+                    (os.symlink if link else Path.write_bytes)(*(out, home / name) if link else (home / name, b"x"))
+                    with mock.patch.object(accept_store, "_ended", return_value=False):
+                        self.assert_refused(forget(self.folder, RUN), "unavailable")
+                    self.assertEqual(len(self.files()), has_file)
+                    self.assertEqual((home / name).is_symlink(), link)
+                    self.assertFalse(out.exists())
+                    self.assertEqual([p.name for p in home.iterdir()], [name])
+                    if not link:
+                        self.assertEqual((home / name).read_bytes(), b"x")
+                (home / name).unlink()
+            (self.folder / name).unlink(missing_ok=True)
 
     def test_a_bad_file_is_moved_unread(self):
         path = self.file()
@@ -545,7 +691,7 @@ class ForgetTests(_Base):
 
     def test_a_move_that_fails_keeps_the_file(self):
         self.file()
-        for name in ("mkdir", "replace"):
+        for name in ("mkdir", "rename"):
             with mock.patch.object(os, name, side_effect=PermissionError("held")), \
                     mock.patch.object(accept_store, "REPLACE_WAITS", (0,)):
                 self.assert_refused(forget(self.folder, RUN), "unavailable")
@@ -593,7 +739,8 @@ class CardTests(test_accept_card._Base):
         return self.run_.now
 
     def assert_shown_in_full(self, whole, cards):
-        """Every group is a card of the real flow, and one more example would be too much."""
+        """Every number has a group, every group is a card of the real flow, one more is too much."""
+        self.assertEqual(sum(cards, ()), whole.numbers)
         for index, group in enumerate(cards):
             self.ask(replace(whole, numbers=group))
             for after in cards[index + 1:index + 2]:

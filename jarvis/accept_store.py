@@ -7,12 +7,13 @@ This file is what both read:
 - record adds the Answer of one card;
 - collected gives one Answer with all numbers of one exact result;
 - missing gives the numbers that still need a card, in groups that a card can show;
-- forget moves the file of an ended run into the "ended" subfolder.
+- forget moves the file of an ended run into the "ended" subfolder, or leaves an empty
+  mark there when the run has no file.
 
 A run has one file. It lists the results of the run (plan, brief, commit) that got an
-answer, and it is bound to the last one: only that one is given out. Numbers of two
-results never mix. An earlier result stays in the list, so a late answer for it cannot
-wipe what was said, a rejection least of all.
+answer. The last one is the current one, and only that one is given out. Numbers of two
+results never mix. Only the first answer for a new result changes which one is current:
+an earlier result stays in the list as it is and takes no new answer.
 
 A file that is not exactly what this module writes is refused and never repaired or
 written over. Every step holds an OS lock on "<file>.lock"; that file is never deleted.
@@ -23,7 +24,7 @@ the caller and must exist. Not wired yet.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 import contextlib
 from dataclasses import dataclass, replace
 import hashlib
@@ -34,6 +35,7 @@ import re
 import stat
 import tempfile
 import time
+from typing import Any
 import unicodedata
 
 from jarvis import accept_card
@@ -74,7 +76,9 @@ class _Stop(Exception):
 def record(folder: str | os.PathLike[str], answer: Answer) -> bool | Refusal:
     """Add the answer of one card; True only when it is on disk; never raises.
 
-    An accept for a number that was rejected before is refused as a whole.
+    An accept for a number that was rejected before is refused as a whole, and so is a new
+    answer for a result that is no longer the current one. What is known already is not
+    written again.
     """
     try:
         answer = _checked(answer)
@@ -90,9 +94,11 @@ def record(folder: str | os.PathLike[str], answer: Answer) -> bool | Refusal:
                 rejected = set(old.rejected) | set(answer.rejected)
                 new = replace(answer, rejected=tuple(sorted(rejected)), accepted=tuple(sorted(
                     (set(old.accepted) | set(answer.accepted)) - rejected)))
-            after = (*(r for r in results if r is not old), new)
-            if after != results:
-                _write(target, _dump(answer.run_id, after))
+                if new == old:
+                    return True
+                if old is not results[-1]:
+                    raise _Stop("other_result", "the run has a newer result")
+            _write(target, _dump(answer.run_id, (*(r for r in results if r is not old), new)))
         return True
     except _Stop as stop:
         return stop.refusal
@@ -157,7 +163,7 @@ def missing(pending: Pending, collected: Answer | None) -> Missing | Refusal:
 
 
 def forget(folder: str | os.PathLike[str], run_id: str) -> bool | Refusal:
-    """Move the file of an ended run into "ended"; True when none is left; never raises.
+    """End the run: its file, or an empty mark, stands in "ended"; never raises.
 
     The file is moved unread, so a bad one goes too. After that the run takes no answer.
     """
@@ -165,14 +171,19 @@ def forget(folder: str | os.PathLike[str], run_id: str) -> bool | Refusal:
         _check_run(run_id)
         with _locked(folder, run_id) as target:
             ended = _ended(target)
-            if _stat(target) is None:
-                return True
-            if ended:
+            there = _stat(target) is not None
+            if ended and there:
                 raise _Stop("ended", "the run has a file in the ended folder already")
+            if ended:
+                return True
             home = target.parent / ENDED
             with contextlib.suppress(FileExistsError):
                 os.mkdir(home)
-            _replace(target, home / target.name)
+            _folder(home)
+            if there:
+                _retry(os.rename, target, home / target.name)  # on Windows never over a file
+            else:
+                _make(home / target.name)
         return True
     except _Stop as stop:
         return stop.refusal
@@ -314,7 +325,7 @@ def _write(target: Path, raw: bytes) -> None:
                 handle.write(raw)
                 handle.flush()
                 os.fsync(handle.fileno())
-            _replace(Path(temp), target)
+            _retry(os.replace, Path(temp), target)
         finally:
             with contextlib.suppress(OSError):
                 os.unlink(temp)
@@ -322,20 +333,38 @@ def _write(target: Path, raw: bytes) -> None:
         raise _Stop("write_failed", f"the file was not written: {type(exc).__name__}") from None
 
 
-def _replace(source: Path, target: Path) -> None:
+def _retry(step: Callable[..., Any], *args: Any) -> Any:
     for wait in REPLACE_WAITS:
         try:
-            return os.replace(source, target)
+            return step(*args)
         except PermissionError:
             time.sleep(wait)
-    return os.replace(source, target)
+    return step(*args)
+
+
+def _make(path: Path) -> None:
+    """An empty file at a free name; FileExistsError when anything stands there, a link too."""
+    create = os.O_CREAT | os.O_EXCL | os.O_WRONLY | _FLAGS
+    if os.name != "nt":
+        os.close(os.open(path, create, 0o600))
+        return
+    # On Windows O_EXCL follows a dangling symbolic link and creates its target; a rename does not.
+    temp = path.with_name(f".{os.urandom(16).hex()}.tmp")
+    os.close(os.open(temp, create, 0o600))
+    try:
+        _retry(os.rename, temp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(temp)
 
 
 def _home(folder: str | os.PathLike[str]) -> Path:
     """The folder of the caller: a full local path to a real one, no link on the way."""
     path = Path(folder)
     # By shape, before any call that could reach a share.
-    if not path.is_absolute() or path.drive.startswith("\\\\") or ".." in path.parts:
+    # Windows looks up "a " and "a." as "a" in one place of a path and not in another; also "..".
+    if (not path.is_absolute() or path.drive.startswith("\\\\")
+            or any(part.endswith((" ", ".")) for part in path.parts)):
         raise _Stop("folder", "expected a full local path")
     try:
         for part in (*reversed(path.parents), path):
@@ -368,8 +397,12 @@ def _locked(folder: str | os.PathLike[str], run_id: str) -> Iterator[Path]:
 
 def _open_lock(lock: Path) -> int:
     try:
-        _stat(lock)  # before any open: a create follows a dangling link
-        fd = os.open(lock, os.O_RDWR | os.O_CREAT | _FLAGS, 0o600)
+        if _stat(lock) is None:
+            with contextlib.suppress(FileExistsError):
+                _make(lock)
+        # Creates nothing, so nothing behind a link. Tried again: for a moment Windows refuses a
+        # lock that another process is just making.
+        fd = _retry(os.open, lock, os.O_RDWR | _FLAGS)
     except OSError as exc:
         raise _Stop("unreadable", f"the lock cannot be opened: {type(exc).__name__}") from None
     try:
