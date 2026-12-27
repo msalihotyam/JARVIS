@@ -1,0 +1,366 @@
+"""FUDAY1: one whole day of ordinary use through the service that service_host.build makes, journey by journey.
+
+Every module behind it is the real one: the topics, the job record, the file store, the plan cards, the phone step and
+the Telegram client. Fakes stand only at the outer edge: the model, the HTTPS transport, the clock and the child
+processes. The window and Nitro talk to the service over the real wire format, in process, so nothing binds a port."""
+import dataclasses
+import itertools
+import json
+import unittest
+from unittest import mock
+
+from jarvis import attn_ledger, brain_port, job_sources, talk_tg_wire
+from jarvis.face import md_blocks, port, service_host, wire
+from jarvis.face.port import Command
+from tests import test_face_host_parity as parity
+from tests.test_e3_service import HERE, ladder_live
+from tests.test_face_host_feed import make_root
+from tests.test_face_local_service import until
+from tests.test_face_net_server import TAIL, req
+from tests.test_face_service_host import (START_NOW, IntakeLaunch, WorkLaunch, known_usage, put_brief,
+                                          start_parts)
+from tests.test_first_use_tgmed import CHAT, Reply
+from tests.test_ac8_acceptance import REAL_CLIENT, Wire
+from tests.test_job_sources import deny_list
+from tests.test_studio_xlsx import editable_bytes
+from tests.test_talk_tg_in import text as phone_text
+from tests.test_talk_tg_wire import Reader, no_socket
+
+REAL_BUILD = service_host.build
+EVENING, MORNING = START_NOW + 37_800, START_NOW + 86_400  # 21:30 the same day; 11:00 the next day
+BOOK = "butce.xlsx"
+BOOK_BYTES = editable_bytes()
+COPY = "butce-duzenli.xlsx"
+CHART = json.dumps({"type": "bar", "title": "Gider", "labels": ["Ocak", "Şubat"],
+                    "series": [{"name": "TL", "values": [120, 90]}]}, ensure_ascii=False)
+TABLE = "Aylık gider:\n\n| Ay | TL |\n|---|---|\n| Ocak | 120 |\n| Şubat | 90 |\n\n```chart\n" + CHART + "\n```\n\nŞubat daha az."
+WORK = "Tarif defterini kur"
+REMAINING = {"v": 1, "title": "Kalanlar", "updated": START_NOW,
+             "rows": [{"part": "Ev", "work": WORK, "status": "bekliyor", "tone": "normal"}]}
+ALERT = "data_loss_risk:disk1"
+
+
+class DayWire(Wire):
+    """The fake api.telegram.org; it also takes the files that are sent to the phone."""
+
+    def __init__(self):
+        super().__init__()
+        self.documents = []
+
+    def __call__(self, request, timeout):
+        if request.full_url.endswith(("/sendDocument", "/sendPhoto")):
+            self.documents.append(bytes(request.data))
+            return Reply(json.dumps({"ok": True, "result": {"message_id": 1}}).encode())
+        return super().__call__(request, timeout)
+
+
+class DayBrain:
+    """The model: it says what it was asked, draws a table when asked for one, and edits a copy of an Excel file."""
+
+    def __init__(self, out):
+        self.out, self.asked = out, []
+
+    def ask(self, *args, **_more):
+        words = str(args[0])
+        self.asked.append(words)
+        outputs, answer = (), "cevap " + words[-60:]
+        if "gider" in words:
+            answer = TABLE
+        elif "düzenle" in words:
+            (self.out / COPY).write_bytes(BOOK_BYTES)
+            outputs, answer = (COPY,), "Kopyayı düzenledim."
+        return brain_port.Reply(answer, False, brain_port.Counters(0, 0.0, 0, 0), outputs=outputs)
+
+
+class DayCase(unittest.TestCase):
+    boot = parity.LocalWindowPinTests.boot
+
+    def setUp(self):
+        no_socket(self)
+        known_usage(self)
+        self.root = make_root(self, remaining=REMAINING)
+        deny_list(self, self.root)
+        put_brief(self.root)
+        self.out = self.root / "out"
+        self.out.mkdir()
+        self.saved, self.wall, self.uids = {}, [START_NOW], itertools.count(1)
+        self.phone, self.brain = DayWire(), DayBrain(self.out)
+        self.ticks, self.intake, self.work = itertools.count(1000, 1), IntakeLaunch(), WorkLaunch()
+        for patch in (
+                mock.patch.object(job_sources.make, "__defaults__",
+                                  (lambda: self.wall[0], *job_sources.make.__defaults__[1:])),
+                mock.patch.object(talk_tg_wire.telegram_client, "TelegramClient", lambda *a, **more: REAL_CLIENT(
+                    *a, **{**more, "transport": self.phone})),
+                mock.patch.object(parity.service_host, "build", lambda root, config, parts: REAL_BUILD(
+                    root, dataclasses.replace(config, telegram_live=True, telegram_chat=CHAT), parts))):
+            self.enterContext(patch)
+
+    # -- the day's hands
+
+    def start_service(self, **more):
+        self.run = self.boot(self.root, self.saved, self.ticks, brain=lambda: self.brain,
+                             secret_reader=Reader(), wall=lambda: self.wall[0], tz=lambda _now: 180,
+                             phone_interval=0.01, day_interval=0.01, out_root=lambda *_a: str(self.out),
+                             **{**start_parts(self.intake, self.work), **more})
+
+    def stop_service(self):
+        self.assertEqual("stopped", self.run.host.stop(5.0))
+
+    def here(self, name, **fields):
+        """A command from this PC's own window."""
+        return self.run.host._service.send({"name": name, **fields}, port.LOCAL_DEVICE)
+
+    def view(self):
+        return self.run.host._service.view(port.LOCAL_DEVICE)
+
+    def far(self, key, name, **fields):
+        """A command from a remote window: (status, body)."""
+        return self.run.ask(req("POST", "/command", wire.encode_command(Command(name, **fields)), key), TAIL)
+
+    def far_view(self, key):
+        status, body = self.run.ask(req("GET", "/view?since=0", key=key), TAIL)
+        self.assertEqual(200, status)
+        return wire.decode_view(body)[2]
+
+    def pair(self, name="nitro"):
+        registry = self.run.host._registry
+        return registry.pair(registry.issue_code(START_NOW), name, START_NOW).key
+
+    def texts(self, view=None):
+        return [r.text for r in (view or self.view()).rows]
+
+    def wait(self, check, what=""):
+        self.assertTrue(until(check), what or str(self.texts())[-300:])
+
+    def say(self, words, answer):
+        """He writes; the answer is awaited as a new row."""
+        before = self.texts().count(answer)
+        got = self.here("send_text", text=words)
+        self.assertIs(type(got), Command, got)
+        self.wait(lambda: self.texts().count(answer) > before)
+
+    def topic(self, title):
+        return next(t for t in self.view().topics["topics"] if t["title"] == title)
+
+    # -- the journeys; each test starts its own service, the last test walks them all in one
+
+    def morning(self):
+        self.wait(lambda: self.view().topics["topics"])
+        self.assertEqual([("Genel", True)], [(t["title"], t["current"]) for t in self.view().topics["topics"]])
+        self.say("günaydın", "cevap günaydın")
+        self.assertEqual(1, sum("günaydın" in asked for asked in self.brain.asked))
+
+    def table_and_chart(self):
+        self.say("aylık gider nasıl", TABLE)
+        shown = [r for r in self.view().rows if r.text == TABLE][-1]
+        kinds = [block.kind for block in md_blocks.parse(shown.text).blocks]
+        self.assertEqual(["paragraph", "table", "chart", "paragraph"], kinds)
+        self.wait(lambda: any("[grafik: PC'de]" in line for line in self.phone.lines), "the table is not on the phone")
+        on_phone = next(line for line in self.phone.lines if "[grafik: PC'de]" in line)
+        self.assertIn("Şubat", on_phone)
+        self.assertNotIn("```", on_phone)
+
+    def edited_copy(self):
+        blob = self.run.host._service.put_file(BOOK, BOOK_BYTES)[0]
+        self.assertIs(type(self.here("attach_blob", blob_id=blob)), Command)
+        self.wait(lambda: self.view().draft_chips)
+        self.assertEqual([], self.phone.documents)
+        self.say("bunu düzenle, kopyasını ver", "Kopyayı düzenledim.")
+        rows = {r.text: [c.name for c in r.chips] for r in self.view().rows}
+        self.assertEqual(([BOOK], [COPY]), (rows["bunu düzenle, kopyasını ver"], rows["Kopyayı düzenledim."]))
+        self.wait(lambda: any(BOOK_BYTES in sent for sent in self.phone.documents), "the copy is not on the phone")
+
+    def new_topic(self, title):
+        self.here("send_text", text="yeni konu")
+        self.wait(lambda: "Yeni konunun adı ne olsun?" in self.texts())
+        self.here("send_text", text=title)
+        self.wait(lambda: self.topic_now() == title)
+
+    def topic_now(self):
+        return next((t["title"] for t in self.view().topics["topics"] if t["current"]), None)
+
+    def card_waits(self):
+        """He presses the start on the work row; the plan card stands and no job runs."""
+        self.wait(lambda: self.view().remaining_ids)
+        item = self.view().remaining_ids[0]
+        put_brief(self.root, item)
+        self.here("remaining_start", item_id=item)
+        self.wait(lambda: self.view().open_cards)
+        self.assertEqual([], self.work.calls)
+        return next(iter(self.view().open_cards))
+
+    def running(self):
+        return [job["title"] for job in self.view().jobs["running"] if job["kind"] == "work_run"]
+
+    def job_and_other_topic(self):
+        card = self.card_waits()
+        self.new_topic("Tatil")
+        self.say("nereye gidelim", "cevap nereye gidelim")
+        self.assertEqual((frozenset({card}), []), (frozenset(self.view().open_cards), self.running()))
+        self.here("card_tap", card_id=card, choice="approve")
+        self.wait(lambda: self.running() == [WORK])
+        self.assertEqual("Tatil", self.topic_now())
+        self.here("send_text", text="düzelt: kapak mavi olsun")
+        self.wait(lambda: "Düzeltme işin kutusuna yazıldı; iş bir sonraki görevinde okur." in self.texts())
+        self.assertFalse(any("kapak mavi" in asked for asked in self.brain.asked))
+
+    def nitro_may_not(self, key, card, started):
+        """Every local-only hand of a remote window is refused, and nothing starts."""
+        item = self.view().remaining_ids[0]
+        for name, fields in (("card_tap", {"card_id": card, "choice": "approve"}), ("remaining_start", {"item_id": item}),
+                             ("pair_code", {}), ("alert_seen", {"alert_id": ALERT})):
+            with self.subTest(name):
+                _status, body = self.far(key, name, **fields)
+                self.assertEqual("local_only", json.loads(body).get("refused"))
+        self.assertEqual(started, len(self.work.calls))
+        self.assertIn(card, self.view().open_cards)
+
+    def nitro_talks(self, key):
+        seen = self.far_view(key)
+        self.assertEqual(self.texts(), self.texts(seen))
+        self.assertEqual(self.view().topics, seen.topics)
+        self.assertEqual(200, self.far(key, "send_text", text="Nitro'dan selam")[0])
+        self.wait(lambda: "cevap Nitro'dan selam" in self.texts())
+        self.assertIn("cevap Nitro'dan selam", self.texts(self.far_view(key)))
+
+    def shown_alert(self):
+        alert = self.view().alert
+        return alert["id"] if alert else None
+
+    def alert_closed(self):
+        ledger = self.root / "talk" / "state" / "attention.jsonl"
+        attn_ledger.raise_alert(ledger, ALERT, "A", self.wall[0])
+        self.run.host._attention.changed()
+        self.wait(lambda: self.shown_alert() == ALERT, "the alert is not shown")
+        self.assertEqual("Dora'da acil bir durum var.", self.view().alert["text"])
+        self.here("alert_seen", alert_id=ALERT)
+        self.wait(lambda: self.shown_alert() != ALERT, "the alert stays after it was closed")
+        self.run.host._attention.changed()
+        self.say("okumayı bitirdim", "cevap okumayı bitirdim")  # the service has gone on; the closed one is still away
+        self.assertNotEqual(ALERT, self.shown_alert())
+
+    def summaries(self):
+        return [r.text for r in self.view().rows if str(r.entry_id).startswith("in:pc:daysum")]
+
+    def evening(self, *done):
+        """At 21:30 the summary comes by itself, in the window and on the phone, with what he did."""
+        self.assertEqual([], self.summaries())
+        self.wall[0] = EVENING
+        self.wait(self.summaries, "no summary at its hour")
+        self.assertEqual(1, len(self.summaries()))
+        for title in done:
+            self.assertIn("• " + title + " — ", self.summaries()[0])
+        self.wait(lambda: any(done[0] + " — bitti" in line for line in self.phone.lines), "no summary on the phone")
+
+    def next_morning(self, titles, current):
+        self.stop_service()
+        self.wall[0] = MORNING
+        self.start_service()
+        self.wait(lambda: self.view().topics["topics"])
+        self.assertEqual((set(titles), current), ({t["title"] for t in self.view().topics["topics"]}, self.topic_now()))
+        self.wait(lambda: self.view().remaining_ids)
+
+
+class DayTests(DayCase):
+    """What Salih meets, one journey at a time; the refusals first."""
+
+    def test_the_nitro_window_cannot_approve_start_pair_or_close_an_alert(self):
+        self.start_service()
+        card = self.card_waits()
+        self.nitro_may_not(self.pair(), card, 0)
+
+    def test_a_window_with_a_wrong_key_sees_nothing(self):
+        self.start_service()
+        self.say("günaydın", "cevap günaydın")
+        status, body = self.run.ask(req("GET", "/view?since=0", key="A" * 43), TAIL)
+        self.assertEqual(401, status)
+        self.assertNotIn("günaydın", str(body))
+
+    def test_no_job_starts_while_the_plan_card_waits(self):
+        self.start_service()
+        card = self.card_waits()
+        self.say("bu arada başka bir şey", "cevap bu arada başka bir şey")
+        self.assertEqual(([], []), (self.work.calls, self.running()))
+        self.here("card_tap", card_id=card, choice="reject")
+        self.wait(lambda: not self.view().open_cards)
+        self.assertEqual(([], []), (self.work.calls, self.running()))
+
+    def test_in_the_morning_the_topic_is_there_and_the_first_message_is_answered(self):
+        self.start_service()
+        self.morning()
+
+    def test_a_table_and_a_chart_stand_in_the_answer_and_the_table_is_on_the_phone(self):
+        self.start_service()
+        self.table_and_chart()
+
+    def test_the_phone_gets_the_same_table_when_it_asks(self):
+        self.start_service()
+        self.phone.updates.append(phone_text(next(self.uids), "aylık gider nasıl", chat=CHAT))
+        self.wait(lambda: any("[grafik: PC'de]" in line and "Şubat" in line for line in self.phone.lines),
+                  "the phone's question got no table")
+        self.wait(lambda: TABLE in self.texts(), "the phone's answer is not in the window")
+
+    def test_the_edited_excel_copy_is_a_chip_on_the_answer_and_a_file_on_the_phone(self):
+        self.start_service()
+        self.edited_copy()
+
+    def test_he_talks_in_another_topic_while_the_card_waits_then_corrects_the_running_job(self):
+        self.start_service()
+        self.job_and_other_topic()
+
+    def test_the_nitro_window_sees_the_day_and_its_message_is_answered(self):
+        self.start_service()
+        self.morning()
+        self.nitro_talks(self.pair())
+
+    def test_a_closed_alert_does_not_come_back_also_after_a_restart(self):
+        ladder_live(self)
+        live = {"attention_mode": "live", "attention_focus": HERE}
+        self.start_service(**live)
+        self.alert_closed()
+        self.stop_service()
+        self.start_service(**live)
+        self.say("yine buradayım", "cevap yine buradayım")
+        self.run.host._attention.changed()
+        self.assertNotEqual(ALERT, self.shown_alert())
+
+    def test_the_evening_summary_comes_by_itself_and_names_his_questions(self):
+        self.start_service()
+        self.say("günaydın", "cevap günaydın")
+        self.say("ne pişirsem", "cevap ne pişirsem")
+        self.evening("günaydın", "ne pişirsem")
+
+    def test_the_asked_summary_names_his_questions(self):
+        """The words as the ear writes them into the draft; a spoken question is sent as this same message."""
+        self.start_service()
+        self.say("günaydın", "cevap günaydın")
+        self.here("send_text", text="Bugün ne yaptın?")
+        self.wait(lambda: any(t.startswith("Bugün ") and "• günaydın — bitti" in t for t in self.texts()))
+        self.assertFalse(any("ne yaptın" in asked for asked in self.brain.asked))
+
+    def test_the_next_morning_the_topics_the_talk_and_his_own_file_are_there(self):
+        self.start_service()
+        self.edited_copy()
+        self.new_topic("Tatil")
+        self.next_morning({"Genel", "Tatil"}, "Tatil")
+        self.wait(lambda: "Kopyayı düzenledim." in self.texts(), "yesterday's talk is gone")
+        self.assertIn([BOOK], [[c.name for c in r.chips] for r in self.view().rows])
+
+    def test_the_whole_day_in_one_service(self):
+        ladder_live(self)
+        self.start_service(attention_mode="live", attention_focus=HERE)
+        self.morning()
+        self.table_and_chart()
+        self.edited_copy()
+        self.job_and_other_topic()
+        key = self.pair()
+        self.nitro_talks(key)
+        self.assertEqual("local_only", json.loads(self.far(key, "alert_seen", alert_id=ALERT)[1]).get("refused"))
+        self.alert_closed()
+        self.evening("günaydın", "aylık gider nasıl", "nereye gidelim")
+        self.next_morning({"Genel", "Tatil"}, "Tatil")
+        self.wait(lambda: "cevap nereye gidelim" in self.texts(), "yesterday's talk is gone")
+
+
+if __name__ == "__main__":
+    unittest.main()
