@@ -13,7 +13,7 @@ from unittest import mock
 
 from jarvis import studio_xlsx
 from jarvis.studio_deps import Refused
-from jarvis.studio_xlsx import Derived, derive_report, derive_xlsx, load_xlsx
+from jarvis.studio_xlsx import derive_report, derive_xlsx, load_xlsx
 from tests.test_first_use_xlsx import OFFICE, READ, STRINGS, STYLES, TYPES, put, sheet, workbook
 from tests.test_studio_xlsx import (MISSING, REL_NS, STEP, editable_bytes, openpyxl_importable,
                                     rels_part, xlsx_bytes)
@@ -89,7 +89,7 @@ class RealFilesCase(unittest.TestCase):
         kept = bytes(data)
         self.assertEqual(load_xlsx(data)["sheets"][0]["rows"], READ)
         done = derive_report(data, [put("C3", 250)])
-        self.assertIsInstance(done, Derived, str(done)[:80])
+        self.assertIsInstance(done, studio_xlsx.Derived, str(done)[:80])
         self.assertEqual((done.dropped, done.added), (dropped, added))
         self.assertEqual(derive_xlsx(data, [put("C3", 250)]).__class__, bytes)
         self.assertEqual(data, kept)
@@ -162,6 +162,25 @@ class RealFilesTests(RealFilesCase):
             with self.subTest(phonetic=phonetic):
                 self.gone(self.edited(file_of(page(marks, phonetic)), (("Bütçe", "phonetic"), ("Bütçe", "ignored_errors"))),
                           "phoneticPr", "ignoredError")
+
+    def test_white_space_the_schema_collapses_is_taken(self):  # CDX-XLSXREAL2FIX F9
+        if self.absent():
+            return
+        for sqref in ("A2  A3", " A2:A3 ", "A2\tA3", "A2&#10;&#13;&#9; C:C   2:3&#10;"):
+            with self.subTest(sqref=sqref):
+                self.edited(file_of(page(IGNORED.replace("A2:A3", sqref).replace('Text="1"', 'Text=" 1&#10;"'),
+                                         PHONETIC.replace('"1"', '" 1&#9;"'))),
+                            (("Bütçe", "phonetic"), ("Bütçe", "ignored_errors")))
+
+    def test_white_space_between_the_kept_elements_is_taken(self):
+        if self.absent():
+            return
+        rule = ('<conditionalFormatting sqref="C2">\n<cfRule type="expression" priority="1">\r\n<formula>C2&gt;1</formula>\t'
+                '</cfRule>\n</conditionalFormatting>')
+        body = page(SETUP.replace("/>", ">\n\t</pageSetup>\n"), rule).replace("<row", "\n<row").replace("</c>", "\n</c>\r\n")
+        parts = self.edited(file_of(body, links=[(PRINTER,)], more={BIN: DEVMODE}, types=BIN_TYPE),
+                            (("Bütçe", "printer_settings"),))
+        self.assertIn(b"<formula>C2&gt;1</formula>", parts["xl/worksheets/sheet1.xml"])
 
     def test_a_workbook_without_calcpr_gets_one(self):
         if self.absent():
@@ -345,6 +364,30 @@ class HostileFormsTests(RealFilesCase):
                      USE.replace("/>", ">metin</drawing>"), USE.replace("/>", ">\u00a0</drawing>")):
             with self.subTest(tail=tail):
                 self.refused(CONTENT, drawn(tail=tail))
+
+    def test_neg_text_the_library_would_drop_from_a_kept_element_is_refused(self):  # CDX-XLSXREAL2FIX F2
+        rule = ('<conditionalFormatting sqref="C2">%s<cfRule type="expression" priority="1">%s<formula>%s</formula>'
+                '</cfRule></conditionalFormatting>')
+        valid = ('<dataValidations count="1"><dataValidation type="whole" sqref="C2"><formula1>1</formula1>%s'
+                 '</dataValidation></dataValidations>')
+        for text in ("metin", "<![CDATA[metin]]>", "\u00a0", "&#48;"):
+            with self.subTest(text=text):
+                self.refused(CONTENT, printed(SETUP.replace("/>", ">%s</pageSetup>" % text)))
+        plain = page()
+        for body in (page(SETUP.replace(' r:id="rId1"/>', ">metin</pageSetup>")), page("metin"),
+                     page('<headerFooter>metin<oddHeader>a</oddHeader></headerFooter>'),
+                     page('<headerFooter><oddHeader>a</oddHeader>metin</headerFooter>'),
+                     page("<pageSetup><c><v>metin</v></c></pageSetup>"),
+                     page(after=rule % ("metin", "", "C2")), page(after=rule % ("", "metin", "C2")),
+                     page(after=rule % ("", "", "<formula/>C2")), page(after=valid % "metin"),
+                     plain.replace("<sheetData>", "<sheetData>metin"), plain.replace("</row>", "metin</row>", 1),
+                     plain.replace("</c>", "metin</c>", 1), plain.replace("</sheetData>", "</sheetData>metin")):
+            with self.subTest(body=body[-200:]):
+                self.assertNotEqual(body, plain)
+                self.refused(CONTENT, file_of(body))
+        for good in (rule % ("", "", "C2"), valid % ""):  # the same forms without the text
+            if self.real:
+                self.edited(file_of(page(after=good)))
 
     def test_neg_a_picture_relation_beside_an_empty_drawing_is_refused(self):
         self.refused(RELATION, drawn(links=[PICTURES, ("image", "../media/image1.png")],

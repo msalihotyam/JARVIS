@@ -348,9 +348,13 @@ class MissingLibraryTests(unittest.TestCase):
 
     def test_module_imports_without_the_library(self):
         with mock.patch.dict(sys.modules, {"openpyxl": None, "openpyxl.styles": None}):
-            module = importlib.reload(studio_xlsx)
+            spec = importlib.util.find_spec("jarvis.studio_xlsx")
+            module = importlib.util.module_from_spec(spec)  # a copy: a reload would give every other test new classes
+            spec.loader.exec_module(module)
             self.assertEqual(module.render_xlsx(book(rows=[[float("inf")]])), Refused("bad_input:cell"))
         self.assertNotIn("openpyxl", vars(module))
+        self.assertIs(sys.modules["jarvis.studio_xlsx"], studio_xlsx)
+        self.assertIs(studio_xlsx.render_xlsx, render_xlsx)  # the shared module is as every test module imported it
 
     def test_import_error_after_a_present_probe_is_render_failed(self):
         with library({"openpyxl"}), mock.patch.dict(sys.modules, {"openpyxl": None}):

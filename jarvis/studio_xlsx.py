@@ -223,14 +223,15 @@ _KEPT_SHEET = frozenset((_MAIN_NS, name) for name in (
 _SPARE = {(_MAIN_NS, "phoneticPr"): "phonetic", (_MAIN_NS, "ignoredErrors"): "ignored_errors"}
 _DRAWING = (_MAIN_NS, "drawing")
 _SPACE = " \t\r\n"  # what XML calls white space; str.strip() alone takes U+00A0 and U+3000 too
-_FLAG = re.compile("0|1|true|false")
-# every attribute the schema gives a dropped element, with its form; the first of each (not of drawing) must be there
+_FLAG = re.compile("[ \t\r\n]*(?:0|1|true|false)[ \t\r\n]*")
+# every attribute the schema gives a dropped element, with its form; the first of each (not of drawing) must be there.
+# The schema collapses white space in a list, a number and a flag, and keeps it in the two enumerations
 _SPARE_ATTRS = {
-    "phoneticPr": {"fontId": re.compile("[0-9]{1,10}"),
+    "phoneticPr": {"fontId": re.compile("[ \t\r\n]*[0-9]{1,10}[ \t\r\n]*"),
                    "type": re.compile("halfwidthKatakana|fullwidthKatakana|Hiragana|noConversion"),
                    "alignment": re.compile("noControl|left|center|distributed")},
     "ignoredErrors": {},
-    "ignoredError": {"sqref": re.compile("{0}(?: {0})*".format(
+    "ignoredError": {"sqref": re.compile("[ \t\r\n]*{0}(?:[ \t\r\n]+{0})*[ \t\r\n]*".format(
         "(?:[A-Z]{1,3}[0-9]{1,7}(?::[A-Z]{1,3}[0-9]{1,7})?|[A-Z]{1,3}:[A-Z]{1,3}|[0-9]{1,7}:[0-9]{1,7})")),
                      **dict.fromkeys(("evalError", "twoDigitTextYear", "numberStoredAsText", "formula", "formulaRange",
                                       "unlockedFormula", "emptyCellReference", "listDataValidation",
@@ -246,6 +247,11 @@ _PRINTER_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.pri
 _DRAWING_ROOT = ("http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing", "wsDr")
 _HEADER = (_MAIN_NS, "headerFooter")
 _HEADERS = frozenset((_MAIN_NS, when + where) for when in ("odd", "even", "first") for where in ("Header", "Footer"))
+# the only elements of a worksheet with text of their own, as the names on the way down to each
+_SHEET_TEXTS = frozenset({
+    ("sheetData", "row", "c", "f"), ("sheetData", "row", "c", "v"), ("sheetData", "row", "c", "is", "t"),
+    ("conditionalFormatting", "cfRule", "formula"), ("dataValidations", "dataValidation", "formula1"),
+    ("dataValidations", "dataValidation", "formula2"), *(("headerFooter", name) for _, name in _HEADERS)})
 _ESCAPED = re.compile("_x([0-9A-Fa-f]{4})_")  # one character in the text of a file
 _NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 # a header text: group 1 is a font, size or color, group 2 the start of a section, else shown as it is
@@ -1425,19 +1431,14 @@ def _sheet_counts(body, cover, uses):
     counts = {"cells": 0, "errors": 0, "rules": 0, "validations": 0, "tables": 0}
     cell, cells, headers, once, ignored = {}, [], {}, set(), []
 
-    def spare(path, name, text):  # in an element that is dropped only white space may stand between the tags
-        inside = [*path, name][1:2]
-        if inside and (inside[0] in _SPARE or inside[0] == _DRAWING):
-            if "".join(text).strip(_SPACE):
-                raise _No("not_editable:content")
-            return _SPARE_ATTRS.get(name[1])
-        return None
-
     def visit(path, name, attrs):
         # the last entry of buf is the attributes of this element; the ones before are the text in front of it
-        forms = spare(path, name, buf[:-1] if len(path) > 1 else ())
+        if "".join(buf[:-1]).strip(_SPACE) or path and path[-1][1] in ("formula", "formula1", "formula2"):
+            raise _No("not_editable:content")  # openpyxl drops text beside an element
         del buf[:]
         _plain(name)
+        top = [*path, name][1:2]
+        forms = _SPARE_ATTRS.get(name[1]) if top and (top[0] in _SPARE or top[0] == _DRAWING) else None
         if forms is not None and (
                 any(key not in forms or not forms[key].fullmatch(value) for key, value in attrs.items())
                 or name != _DRAWING and not attrs.keys() >= set([*forms][:1])):
@@ -1475,7 +1476,8 @@ def _sheet_counts(body, cover, uses):
             counts[key] += name[1] == local
 
     def close(path, name):
-        spare(path, name, buf)
+        if "".join(buf).strip(_SPACE) and tuple(local for _, local in [*path[1:], name]) not in _SHEET_TEXTS:
+            raise _No("not_editable:content")
         if len(path) == 4 and path[1] == data:
             text = "".join(buf)
             if name == _F:
@@ -1500,6 +1502,7 @@ def _sheet_counts(body, cover, uses):
                     cell["t"], cell["inline" if cell["t"] == "inlineStr" else "v"]))
             counts["cells"] += cell["full"]
             counts["errors"] += cell["full"] and cell["t"] == "e" and not cell["formula"]
+        del buf[:]  # what follows is text of the element around this one
 
     _gate(body, visit, buf, close)
     if (_MAIN_NS, "ignoredErrors") in uses and not ignored:
