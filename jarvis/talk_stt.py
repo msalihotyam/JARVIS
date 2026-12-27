@@ -213,6 +213,7 @@ class Transcriber:
         self._condition = threading.Condition()
         self._queue: deque[_Job] = deque()
         self._last_source: str | None = None
+        self._running: _Job | None = None  # the last job taken from the queue
         self._pending: dict[str, bool] = {}
         self._results: dict[str, tuple[float, Result]] = {}
         self._leftovers: set[Path] = set()
@@ -288,6 +289,14 @@ class Transcriber:
             if self._pending.get(job_id):
                 return _PENDING
             return self._results.get(job_id, (0, _UNKNOWN))[1]
+
+    def engine_limit(self, job_id: str) -> float | None:
+        """None while job_id waits in the queue; else the seconds its engine run may take, 0.0 for any other id."""
+        with self._condition:
+            if type(job_id) is not str or not self._pending.get(job_id):
+                return 0.0
+            job = self._running
+            return _engine_timeout(job.seconds) if job is not None and job.path.stem == job_id else None
 
     def forget(self, job_id: str) -> Result:
         if type(job_id) is not str or not _ID.fullmatch(job_id):
@@ -382,7 +391,7 @@ class Transcriber:
                         self._wait()
                     if self._closed:
                         return
-                    job = self._next_job()
+                    job = self._running = self._next_job()
                 self._process(job)
         finally:
             with self._condition:

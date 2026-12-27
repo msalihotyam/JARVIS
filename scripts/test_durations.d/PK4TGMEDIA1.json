@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_talk_tg_media_work.OtherChatTest": 0.2, "tests.test_talk_tg_media_work.QueueWaitTest": 0.4, "tests.test_talk_tg_media_work.StalePictureTest": 0.3}}

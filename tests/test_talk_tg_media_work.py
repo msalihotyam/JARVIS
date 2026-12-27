@@ -14,11 +14,13 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from jarvis import brain_fs, talk_log, talk_tg_in, talk_tg_media_queue, talk_tg_media_work as work, talk_tg_wire
-from jarvis import telegram_client
+from jarvis import brain_fs, talk_attach_index, talk_log, talk_stt, talk_tg_in, talk_tg_media_queue, talk_tg_media_work as work, talk_tg_wire
+from jarvis import telegram_client, voice_decode
 from jarvis import telegram_wire as wire
 from jarvis.face import local_service
 from tests import adversarial
+from tests import test_talk_attach_index as tai
+from tests import test_talk_stt as tstt
 from tests import test_talk_tg_media_in as tmi
 from tests import test_talk_tg_wire as tw
 
@@ -550,6 +552,130 @@ class OrderTest(Base):
             self.assertFalse(t.is_alive())
         self.assertTrue(inside.is_set())
         self.assertEqual((got, src.taken(1)), ([False, True], True))
+
+
+class LimitStt(Stt):
+    """A transcriber that tells its engine's own limit: None while the job waits, the last answer repeats."""
+
+    def __init__(self, limits, results=(PENDING,)):
+        super().__init__(results)
+        self.limits, self.asked = list(limits), 0
+
+    def engine_limit(self, job):
+        self.asked += 1
+        return self.limits.pop(0) if len(self.limits) > 1 else self.limits[0]
+
+
+class QueueWaitTest(Base):
+    def run_voice(self, stt, duration=3, **kw):
+        w = self.worker(Client(AUDIO), stt, **kw)
+        self.q.put(1, voice(1, duration))
+        w.step()
+        return self.q.finished(-1, 9)[0]
+
+    def test_wait_in_queue_does_not_use_up_the_time_limit(self):
+        # every clock call is 50 s: 40 polls in the queue are far past the 150 s limit
+        stt = LimitStt([None] * 40 + [130], [PENDING] * 42 + [done("selam")])
+        entry = self.run_voice(stt)
+        self.assertEqual((entry.state, entry.item["text"]), ("done", "sesli not: selam"))
+        stt = LimitStt([None] * 40 + [130])  # once work starts, the limit holds
+        self.q.close()
+        self.q = talk_tg_media_queue.MediaQueue(self.root / "talk" / "state" / "second.jsonl")
+        entry = self.run_voice(stt)
+        self.assertEqual((entry.state, entry.reason), ("failed", "timeout"))
+        self.assertGreater(stt.asked, 40)
+
+    def test_false_duration_does_not_stretch_the_limit(self):
+        for stt in (Stt([PENDING]), LimitStt([130])):
+            with self.subTest(type(stt).__name__):
+                now = itertools.count(0, 50)
+                self.q.close()
+                self.q = talk_tg_media_queue.MediaQueue(
+                    self.root / "talk" / "state" / (type(stt).__name__ + ".jsonl"))
+                entry = self.run_voice(stt, work.VOICE_SECONDS, clock=lambda now=now: next(now))
+                self.assertEqual((entry.state, entry.reason), ("failed", "timeout"))
+                self.assertLess(next(now), 1000)  # 150 s plus the engine's own 130, not 3600 more
+
+    def test_a_stop_ends_a_voice_message_that_still_waits(self):
+        stt = LimitStt([None])
+        w = self.worker(Client(AUDIO), stt)
+        stt.result = lambda job: (w._event(1).set(), PENDING)[1]
+        self.q.put(1, voice(1))
+        w.step()
+        self.assertEqual(self.q.finished(-1, 9)[0].reason, "stopped")
+
+    def test_an_odd_engine_limit_is_nothing_and_a_huge_one_is_capped(self):
+        self.assertEqual(work._engine_seconds(130), 130)
+        for odd in (float("nan"), -1, "9", True, [], float("-inf")):
+            with self.subTest(odd=odd):
+                self.assertEqual(work._engine_seconds(odd), 0)
+        for huge in (10 ** 400, float("inf"), 1e9):
+            self.assertEqual(work._engine_seconds(huge), 2 * work.VOICE_SECONDS)
+
+    def test_the_real_transcriber_tells_a_waiting_job_from_a_running_one(self):
+        begun, go = threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+
+        def engine(path):
+            begun.set()
+            go.wait(30)
+            return "draft"
+        inner = talk_stt.Transcriber(engine, tstt.identity, lambda: 1, self.root / "talk" / "stt", talk_stt.Limits())
+        self.addCleanup(inner.close)
+        self.addCleanup(go.set)  # runs before close, which joins the worker
+        port = voice_decode.DecodingTranscriber(inner, None, self.root / "tmp")
+        first = port.submit(tstt.wav())
+        self.assertTrue(begun.wait(30))
+        second = port.submit(tstt.wav(), source="phone")
+        for job, want in ((first, 130), (second, None), ("f" * 32, 0.0), ("x", 0.0), (None, 0.0), ([], 0.0)):
+            with self.subTest(job=job):
+                self.assertEqual((port.engine_limit(job), inner.engine_limit(job)), (want, want))
+        self.assertEqual(voice_decode.DecodingTranscriber(object(), None, self.root).engine_limit(first), 0.0)
+
+
+class OtherChatTest(Base):
+    def test_same_id_of_another_chat_is_not_taken(self):
+        self.q.put(1, doc(1))
+        self.q.move(1, "fetching")
+        self.q.move(1, "done", text="x")
+        cursor = Cursor()
+        src = work.MediaSource(self.q, cursor)
+        src.take(5)
+        self.assertFalse(src.taken(1, 7))  # offered is not taken
+        self.assertTrue(src.ack("tg.1"))
+        self.assertEqual([src.taken(1, c) for c in (8, "7", 7, None)], [False, False, True, True])
+        self.assertTrue(src.taken(1))
+        again = work.MediaSource(self.q, cursor)  # the cursor file holds no chat: after a restart the id decides
+        self.assertTrue(again.taken(1, 8))
+
+
+class StalePictureTest(Base):
+    def index(self):
+        store = self.root / "data" / "talk_attachments"
+        store.mkdir(parents=True)
+        return talk_attach_index.AttachIndex(
+            store, self.root / "talk" / "state" / "attachments.jsonl", tai.Clock(), token=tai.Tokens())
+
+    def test_unremoved_picture_never_joins_the_next_turn(self):
+        from tests.test_tg_media_index import PNG  # it imports this module: only at call time
+        for refused in (True, False):
+            with self.subTest(refused=refused):
+                if not refused:
+                    self.q.close()
+                    self.root = self.root / "b"
+                    (self.root / "talk" / "state").mkdir(parents=True)
+                    self.q = talk_tg_media_queue.MediaQueue(self.root / "talk" / "state" / "m.jsonl")
+                ix = self.index()
+                old = ix.add(PNG, "old.png", work.TG_DEVICE, work.TG_DEVICE)
+                w = self.worker(Client(PNG), attach=ix)
+                self.q.put(1, photo(1, len(PNG)))
+                no = mock.patch.object(ix, "_remove", return_value=talk_attach_index.Refused("write_failed"))
+                with no if refused else contextlib.nullcontext():
+                    w.step()
+                self.assertEqual(self.q.finished(-1, 9)[0].state, "done")  # the photo itself still goes out
+                turn = [r.attachment_id for r in ix.for_entry(work.TG_ENTRY % 1)]
+                self.assertNotIn(old.attachment_id, turn)
+                self.assertEqual(len(turn), 0 if refused else 1)
 
 
 class SlotTest(Base):
