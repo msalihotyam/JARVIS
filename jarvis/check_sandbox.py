@@ -15,7 +15,8 @@ are gone after it. What the parts do:
   with the parent, and the clipboard can be neither read nor filled;
 * the first process starts suspended and is resumed only when token, job, desktop
   and folder rights were read back and are what was asked for. Otherwise the call
-  is refused with ``sandbox_missing`` and nothing has run.
+  is refused with ``sandbox_missing`` and nothing has run. When the program has run
+  and the end of its tree could not be verified, that is a ``FenceBroken``.
 
 The runtime copy carries a ``sitecustomize`` that makes ``os.mkdir`` with mode
 0o700 use the normal mode. That mode writes rights that name only the user, and
@@ -64,7 +65,7 @@ from typing import Any
 from jarvis import owned_process
 from jarvis.trusted_exec import NO_CONSOLE_WINDOW, _canonical, _inside
 
-__all__ = ["FenceRefused", "FenceResult", "Limits", "run"]
+__all__ = ["FenceBroken", "FenceRefused", "FenceResult", "Limits", "run"]
 
 _IS_WINDOWS = sys.platform == "win32"
 
@@ -84,6 +85,8 @@ _RUNTIME_SKIP = frozenset({
     "site-packages", "test", "idlelib", "tkinter", "turtledemo", "ensurepip",
     "__pycache__", "sitecustomize.py", "usercustomize.py",
 })
+#: A path on a drive letter, without the name of a stream.
+_DRIVE_PATH = re.compile(r"[A-Za-z]:\\[^:]*")
 _RUNTIME_TOP = re.compile(r"python(3|3\d+)?\.(exe|dll)|vcruntime\d+(_\d+)?\.dll", re.IGNORECASE)
 
 _HOOK = '''"""Put here by the check fence: see jarvis/check_sandbox.py."""
@@ -109,6 +112,16 @@ class FenceRefused(Exception):
         self.detail = detail
 
 
+class FenceBroken(Exception):
+    """The program ran, but it could not be verified that nothing of its tree lives any
+    more. ``result`` is what was seen of the run and is never a passed check."""
+
+    def __init__(self, detail: str, result: FenceResult) -> None:
+        super().__init__(detail)
+        self.detail = detail
+        self.result = result
+
+
 @dataclass(frozen=True, slots=True)
 class Limits:
     """``work_root`` is an existing folder in which the call makes its own one."""
@@ -123,7 +136,7 @@ class Limits:
 class FenceResult:
     """``exit_code`` is None when the fence ended the tree and the check did not end by
     itself: that is never a passed check. ``cleaned`` is False when the folder of the
-    call could not be removed; the next call in the same work root tries again."""
+    call or its mark could not be removed; the next call in the same work root tries again."""
 
     argv: tuple[str, ...]
     exit_code: int | None
@@ -191,11 +204,61 @@ def _is_link(info: os.stat_result) -> bool:
     return bool(info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
+def _linked_file(source: Path, rel: str) -> Any:
+    """The plain file of the tree ``source`` that the link ``rel`` in it points to, open for
+    reading. The link is read once; all else is asked of the open file itself, so nothing
+    can be exchanged between the check and the copy. A folder on the way may be a link; the
+    file it ends at must still lie in the tree."""
+    import msvcrt
+
+    try:
+        text = os.readlink(_long(source / rel))
+    except (OSError, ValueError) as exc:  # ValueError: a reparse point that is no link
+        raise FenceRefused("copy_link", rel) from exc
+    if _DRIVE_PATH.fullmatch(plain := text.removeprefix("\\\\?\\")):
+        text = plain
+    path = os.path.normpath(os.path.join(source / rel, "..", text))
+    if _DRIVE_PATH.fullmatch(path) is None:  # before the open: no network, no device
+        raise FenceRefused("copy_link", rel)
+    # Without backup semantics no folder opens; a second link opens as itself.
+    handle = _k32.CreateFileW(_long(path), 0x80000000, 7, None, 3, 0x200000, None)
+    if handle in (None, _INVALID):
+        raise FenceRefused("copy_link", rel)
+    reader = open(msvcrt.open_osfhandle(handle, os.O_RDONLY), "rb")
+    try:
+        info = os.fstat(reader.fileno())
+        if (not stat.S_ISREG(info.st_mode) or _is_link(info)
+                or not _inside(_final_path(handle), source)):
+            raise FenceRefused("copy_link", rel)
+    except BaseException:
+        reader.close()
+        raise
+    return reader
+
+
+def _copy_bytes(reader: Any, copy: str, size: int) -> None:
+    """At most ``size`` bytes, the number the cap has counted, in pieces."""
+    with open(copy, "xb") as writer:
+        while size > 0 and (chunk := reader.read(min(_CHUNK, size))):
+            writer.write(chunk)
+            size -= len(chunk)
+
+
 def _copy_tree(source: Path, target: Path, cap: int, keep: Callable[[str, str], bool],
                *, hard_links: bool) -> None:
     """Copy plain files and folders into the existing ``target``. A link is refused,
-    never followed: it could bring a file into the fence that is not the program's."""
+    never followed: it could bring a file into the fence that is not the program's.
+    Only the runtime (``hard_links``) may hold hard links, and links to a plain file of
+    its own tree, as an installation can; such a link becomes that file's bytes."""
     used = 0
+
+    def count(size: int, rel: str) -> int:
+        nonlocal used
+        used += _ENTRY_COST + size
+        if used > cap:
+            raise FenceRefused("copy_too_big", rel)
+        return size
+
     todo = [""]
     while todo:
         folder = todo.pop()
@@ -205,26 +268,25 @@ def _copy_tree(source: Path, target: Path, cap: int, keep: Callable[[str, str], 
             rel = os.path.join(folder, name)
             origin, copy = _long(source / rel), _long(target / rel)
             info = os.lstat(origin)
+            if (_is_link(info) or info.st_nlink > 1) and not hard_links:
+                raise FenceRefused("copy_link", rel)
             if _is_link(info):
-                raise FenceRefused("copy_link", rel)
-            is_dir = stat.S_ISDIR(info.st_mode)
-            if info.st_nlink > 1 and not hard_links:
-                raise FenceRefused("copy_link", rel)
-            used += _ENTRY_COST + info.st_size
-            if used > cap:
-                raise FenceRefused("copy_too_big", rel)
-            if is_dir:
+                with _linked_file(source, rel) as reader:
+                    _copy_bytes(reader, copy, count(os.fstat(reader.fileno()).st_size, rel))
+                continue
+            size = count(info.st_size, rel)
+            if stat.S_ISDIR(info.st_mode):
                 os.mkdir(copy)
                 todo.append(rel)
                 continue
-            with open(origin, "rb") as reader, open(copy, "xb") as writer:
-                writer.write(reader.read(info.st_size))
+            with open(origin, "rb") as reader:
+                _copy_bytes(reader, copy, size)
 
 
 def _keep_runtime(folder: str, name: str) -> bool:
     if not folder:
-        return name in ("Lib", "DLLs") or _RUNTIME_TOP.fullmatch(name) is not None
-    return name.lower() not in _RUNTIME_SKIP
+        return name.casefold() in ("lib", "dlls") or _RUNTIME_TOP.fullmatch(name) is not None
+    return name.casefold() not in _RUNTIME_SKIP
 
 
 def _copy_runtime(source: Path, target: Path, cap: int) -> None:
@@ -307,6 +369,7 @@ if _IS_WINDOWS:
         (_k32, "DuplicateHandle", _B, _P, _P, _P, _P, _D, _B, _D),
         (_k32, "CreateDirectoryW", _B, _S, _P),
         (_k32, "CreateFileW", _P, _S, _D, _D, _P, _D, _D, _P),
+        (_k32, "GetFinalPathNameByHandleW", _D, _P, w.LPWSTR, _D, _D),
         (_k32, "ReadFile", _B, _P, _P, _D, _P, _P),
         (_k32, "WriteFile", _B, _P, _P, _D, _P, _P),
         (_k32, "SetFileInformationByHandle", _B, _P, ctypes.c_int, _P, _D),
@@ -418,7 +481,17 @@ def _open_folder(path: str, access: int) -> Any:
     return None if handle in (None, _INVALID) else handle
 
 
-def _make_folder(path: Path, sddl: str) -> None:
+def _final_path(handle: Any) -> Path:
+    """The long path without links under which Windows knows an open file or folder."""
+    text = ctypes.create_unicode_buffer(1 << 15)
+    size = _k32.GetFinalPathNameByHandleW(handle, text, len(text), 0)
+    path = text.value.removeprefix("\\\\?\\")
+    _need(0 < size < len(text) and _DRIVE_PATH.fullmatch(path), "read the path of an open file")
+    return Path(path)
+
+
+def _make_folder(path: Path, sddl: str) -> Path:
+    """Make the folder, verify its rights, and return its final path."""
     with _security(sddl) as descriptor:
         attributes = _SECURITY_ATTRIBUTES(
             ctypes.sizeof(_SECURITY_ATTRIBUTES), descriptor, False)
@@ -426,6 +499,7 @@ def _make_folder(path: Path, sddl: str) -> None:
     handle = _need(_open_folder(_long(path), 0x20000), "open a folder")  # READ_CONTROL
     try:
         _verify_rights(handle, _SE_FILE_OBJECT, sddl, "a folder")
+        return _final_path(handle)
     finally:
         _k32.CloseHandle(handle)
 
@@ -700,9 +774,12 @@ def _read_mark(mark: Any) -> str | None:
     return raw.raw[:done.value].decode("ascii", "replace")
 
 
-def _drop_mark(mark: Any) -> None:
+def _drop_mark(mark: Any) -> bool:
+    """Whether the mark goes when its handle is closed. One that stays has no folder any
+    more, and the next call in the same work root takes it away."""
     gone = w.BOOL(True)
-    _k32.SetFileInformationByHandle(mark, 4, ctypes.byref(gone), ctypes.sizeof(gone))
+    return bool(_k32.SetFileInformationByHandle(
+        mark, 4, ctypes.byref(gone), ctypes.sizeof(gone)))
 
 
 def _take_back(path: str) -> None:
@@ -756,7 +833,7 @@ def _remove_tree(path: Path) -> bool:
             time.sleep(0.05)
         try:
             _remove_once(top)
-        except OSError:
+        except (OSError, FenceRefused):  # the second: the rights could not be taken back
             pass
         if not os.path.lexists(top):
             return True
@@ -792,11 +869,14 @@ def _clean_leftovers(root: Path) -> None:
 
 def _drain(stream: Any, cap: int, sink: bytearray, over: list[bool]) -> None:
     # Reads on past the cap, so the child never blocks on a full pipe.
-    while chunk := stream.read(_CHUNK):
-        room = cap - len(sink)
-        if len(chunk) > room:
-            over[0] = True
-        sink += chunk[:max(room, 0)]
+    try:
+        while chunk := stream.read(_CHUNK):
+            room = cap - len(sink)
+            if len(chunk) > room:
+                over[0] = True
+            sink += chunk[:max(room, 0)]
+    except OSError:  # the end of the pipe is no error, so there may have been more
+        over[0] = True
 
 
 def _close(handles: list[Any], index: int) -> None:
@@ -804,8 +884,9 @@ def _close(handles: list[Any], index: int) -> None:
     handles[index] = None
 
 
-def _end_tree(job: Any, made: Any) -> None:
-    """Nothing of the tree lives when this returns, so nothing writes any more."""
+def _end_tree(job: Any, made: Any) -> str:
+    """End the tree. "" says that nothing of it lives, so nothing writes any more; any
+    other text says why that is not known."""
     if made is not None:
         _k32.TerminateProcess(made.hProcess, 1)  # also when it is not in the job
     _k32.TerminateJobObject(job, 1)
@@ -816,8 +897,11 @@ def _end_tree(job: Any, made: Any) -> None:
     try:
         for _ in range(1500):
             if _job_processes(job) == 0:
-                break
+                return ""
             time.sleep(0.02)
+        return "the job still holds a process after the wait for its end"
+    except FenceRefused as exc:
+        return exc.detail
     finally:
         _k32.CloseHandle(job)
 
@@ -829,7 +913,8 @@ def _command_line(command: tuple[str, ...]) -> str:
 
 
 def _watch(token: Any, container: str, desktop: Any, command: tuple[str, ...], folder: Path,
-           limits: Limits, clock: Callable[[], float]) -> FenceResult:
+           limits: Limits, clock: Callable[[], float]) -> tuple[FenceResult, str]:
+    """The result, and what ``_end_tree`` says of the end of the tree."""
     import msvcrt
 
     sinks, over = (bytearray(), bytearray()), [False]
@@ -857,32 +942,39 @@ def _watch(token: Any, container: str, desktop: Any, command: tuple[str, ...], f
         _need(_k32.ResumeThread(made.hThread) == 1, "let the process run")
         while (state := _k32.WaitForSingleObject(made.hProcess, 50)) == _WAIT_TIMEOUT:
             if clock() - started >= limits.timeout_s:
-                timed_out = True
                 break
-        code = _D()
-        if state == 0 and _k32.GetExitCodeProcess(made.hProcess, ctypes.byref(code)):
-            exit_code = code.value
+        # Once more after the loop: the process can end past its limit within one wait.
         duration = clock() - started
+        timed_out = duration >= limits.timeout_s
+        code = _D()
+        if (state == 0 and not timed_out
+                and _k32.GetExitCodeProcess(made.hProcess, ctypes.byref(code))):
+            exit_code = code.value
     finally:
-        _end_tree(job, made)
-        for reader, stream in readers:
-            reader.join(timeout=30)
-            if reader.is_alive():
-                over[0] = True  # closing now would hang on the lock of the stream
-            else:
-                stream.close()
+        # A refusal on its way out stays the answer: then the process was never resumed.
+        try:
+            problem = _end_tree(job, made)
+        finally:
+            for reader, stream in readers:
+                if reader.ident is not None:  # one that never started cannot be joined
+                    reader.join(timeout=30)
+                if reader.is_alive():
+                    over[0] = True  # closing now would hang on the lock of the stream
+                else:
+                    stream.close()
     stdout, stderr = (sink.decode("utf-8", "replace") for sink in sinks)
-    return FenceResult(command, exit_code, duration, stdout, stderr, over[0], timed_out, False)
+    return (FenceResult(command, exit_code, duration, stdout, stderr, over[0], timed_out, False),
+            problem)
 
 
 def _run_in(folder: Path, call: str, argv: tuple[str, ...], program: Path, runtime: Path,
-            limits: Limits, clock: Callable[[], float]) -> FenceResult:
+            limits: Limits, clock: Callable[[], float]) -> tuple[FenceResult, str]:
     _verify_network_block()
     user = _user_sid()
     with _container_token(_PREFIX + call) as (token, container), \
             _private_desktop(_PREFIX + call, user, container) as desktop:
         ours = f"D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)"
-        _make_folder(folder, ours)
+        folder = _make_folder(folder, ours)  # all below is built on its final path
         _make_folder(folder / "runtime", ours + f"(A;OICI;0x1200a9;;;{container})")
         for name in ("program", "tmp"):  # read, write, run, delete; not: change rights
             _make_folder(folder / name, ours + f"(A;OICI;0x1301ff;;;{container})")
@@ -899,7 +991,8 @@ def _run_in(folder: Path, call: str, argv: tuple[str, ...], program: Path, runti
 def run(argv: Sequence[str], copy: Any, runtime: Any, limits: Limits, *,
         clock: Callable[[], float] = time.monotonic) -> FenceResult:
     """Run ``argv`` (``["python", ...]``) in a copy of the folder ``copy``, with a copy of
-    the Python installation ``runtime``; refuse with ``FenceRefused``.
+    the Python installation ``runtime``; refuse with ``FenceRefused``. ``FenceBroken``
+    says that the program ran and its end could not be verified.
 
     Neither ``copy`` nor ``runtime`` is changed: what the program writes is gone with
     the folder of the call, only the output comes back.
@@ -913,13 +1006,13 @@ def run(argv: Sequence[str], copy: Any, runtime: Any, limits: Limits, *,
     call = secrets.token_hex(16)
     folder = root / (_PREFIX + call)
     mark = _need(_open_mark(root / f"{_PREFIX}{call}.mark", new=True), "make the mark")
-    cleaned = False
     try:
         _write_mark(mark, call)
-        result = _run_in(folder, call, checked, program, source, limits, clock)
+        result, problem = _run_in(folder, call, checked, program, source, limits, clock)
     finally:
-        cleaned = _remove_tree(folder)
-        if cleaned:
-            _drop_mark(mark)
+        cleaned = _remove_tree(folder) and _drop_mark(mark)
         _k32.CloseHandle(mark)
-    return replace(result, cleaned=cleaned)
+    result = replace(result, cleaned=cleaned)
+    if problem:
+        raise FenceBroken(problem, result)
+    return result
