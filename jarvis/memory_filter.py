@@ -21,6 +21,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 from .contracts import credential_bearing
+from .phone_form import reads_as_phone
 
 #: Memory candidates are short notes; anything longer is refused unread.
 MAX_CANDIDATE_CHARS = 8_000
@@ -127,24 +128,15 @@ _THEN_DATE = (
     r"\d{3}[\s./-]{1,3}" + _DATE_DAY + r"(?:\." + _DATE_MONTH + r"\.|/" + _DATE_MONTH + r"/|-" + _DATE_MONTH + r"-)"
     r"(?:19|20)?\d{2}(?!\d)"
 )
-# Four more groupings seen in Turkey. Each needs its own exact groups: with fewer
-# gaps "05.10 250 1500" (date, amount, amount) would be refused as well.
-# Right after a clock time ("9:30-0850 100 20 30") a number begins all the same.
-_NO_NUMBER_BEFORE = r"(?:(?<![\d+])(?<!\d[.,/-])|(?<=\d:\d\d[.,/+-]))"
-_NO_NUMBER_AFTER = r"(?!\d|[.,]\d{1,3}(?!\d))"  # "0532 12 34 567,0533 ..." are two numbers
 _GAP = r"[\s./_-]{1,3}"
-_MOBILE_AREA = r"5(?:0[1-9]|1[013-9]|[2-9]\d)"  # no operator uses 500 or 512
-_THEN_TIME = r"\.\d{3}\s[\s./-]?(?:[01]\d|2[0-3])[./][0-5]\d"  # 90 250.500 14.30
+# Turkish numbers are read from their joined digits (phone_form); the patterns here are for
+# foreign numbers and for a trunk 0 number with four or five signs between two groups.
 _PHONE_PATTERNS = (
-    # TR mobile and landline: 0532 123 45 67, +90 532 123 4567, 5321234567, 0212 345 67 89
-    re.compile(
-        r"(?<![\d+])(?:\+?90[\s-]?)?\(?(?:0?5|0[2-4])\d{2}\)?[\s-]?\d{3}[\s-]?\d{2}[\s-]?\d{2}(?!\d)"
-    ),
     # international with a leading +
     re.compile(r"(?<![\w+])\+\d{1,3}[\s.-]?(?:\(\d{1,4}\)[\s.-]?)?\d{2,4}(?:[\s.-]?\d{2,4}){1,3}(?!\d)"),
     # North American: (415) 555-0132, 415-555-0132
     re.compile(r"(?<![\w(])\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}(?!\d)"),
-    # The three patterns below add separators to the ones above and never replace them.
+    # The two patterns below add separators to the ones above and never replace them.
     # TR with its trunk 0: any punctuation or space between the groups, mixed or
     # doubled (the same class the subject-key normalizer folds). Not the pair
     # "34.0522, -118.2437", the address "10.0.250.100:8080" or "0.3333333333".
@@ -154,15 +146,6 @@ _PHONE_PATTERNS = (
         r"0[\s./-]{0,3}\(?[2-5]\d{2}(?![\W_]{0,5}" + _THEN_DATE + r")"
         r"[\W_]{0,5}\d{3}[\W_]{0,5}\d{2}[\W_]{0,5}\d{2}(?!\d)"
     ),
-    # TR without the trunk 0 (532.123.45.67, +90/532/...): only space . / _ - because
-    # "500, 100, 20, 30" is a list; no operator uses 500 or 512, common in amounts
-    # and sizes. Not an amount before a time, year or date ("550.000 14.30").
-    re.compile(
-        r"(?<![\d+])(?:\+?90[\s./_-]{0,3})?\(?5(?:0[1-9]|1[013-9]|[2-9]\d)\)?"
-        r"(?!\.\d{3}\s[\s./-]?(?:[01]\d|2[0-3])[./][0-5]\d)(?!\.\d[05]0[\s/-]{1,3}(?:19|20)\d{2}(?!\d))"
-        r"(?![\s./-]{0,3}" + _THEN_DATE + r")"
-        r"[\s./_-]{0,3}\d{3}[\s./_-]{0,3}\d{2}[\s./_-]{0,3}\d{2}(?!\d|\.\d{2}(?!\d))"
-    ),
     # international with a leading +, ten digits or more; not the signed amounts
     # "+12.500 / -11.250" and not "+3 / 22.12.2026"
     re.compile(
@@ -170,29 +153,6 @@ _PHONE_PATTERNS = (
         r"(?!\+\d{1,3}(?:\.\d{3}){1,3}\s?[/-]\s?[+-]?\d{1,3}(?:\.\d{3}){1,3}(?![.\d]))"
         r"(?!\+\d{1,2}\s?/\s?" + _DATE_DAY + r"\." + _DATE_MONTH + r"\.(?:19|20)\d{2})"
         r"\+\d{1,3}[\s./_-]{0,3}(?:\(\d{1,4}\)[\s./_-]{0,3})?\d{1,4}(?:[\s./_-]{0,3}\d{2,4}){1,5}(?!\d)"
-    ),
-    # 0532 12 34 567; no bare gap after the 0, "0 550 10 20 500" is a row of values
-    re.compile(
-        _NO_NUMBER_BEFORE + r"\(?0(?:\s?\()?(?:[2-4]\d{2}|" + _MOBILE_AREA + r")\)?"
-        + _GAP + r"\d{2}" + _GAP + r"\d{2}" + _GAP + r"\d{3}" + _NO_NUMBER_AFTER
-    ),
-    # 05 32 123 45 67, not the date in "05.10 250 14.30"
-    re.compile(
-        _NO_NUMBER_BEFORE + r"(?<!\d:)(?!05[./-](?:0[1-9]|1[0-2])\s)05" + _GAP + _MOBILE_AREA[1:] + r"(?!" + _GAP + _THEN_DATE + r")"
-        + _GAP + r"\d{3}" + _GAP + r"\d{2}" + _GAP + r"\d{2}" + _NO_NUMBER_AFTER
-    ),
-    # 90 212 345 67 89, not the address in "90.200.100.20/24"
-    re.compile(
-        _NO_NUMBER_BEFORE + r"(?<!\d:)(?!90\.2(?:[0-4]\d|5[0-5])\.(?:1\d\d|2[0-4]\d|25[0-5])\.\d{2}(?!\.\d))"
-        r"90" + _GAP + r"\(?[2-4]\d{2}\)?(?!" + _GAP + _THEN_DATE + r"|" + _THEN_TIME + r")"
-        + _GAP + r"\d{3}" + _GAP + r"\d{2}" + _GAP + r"\d{2}" + _NO_NUMBER_AFTER
-    ),
-    # 0850 123 45 67, not the decimal "0.850 123 45 67" or the file number "0850/123/2026";
-    # with spaces, dots, dashes or "_" ("0850-123-2026") the same digits are a phone number
-    re.compile(
-        _NO_NUMBER_BEFORE + r"\(?0(?:\s?\()?850\)?"
-        r"(?![\s./_-]{0,3}" + _THEN_DATE + r"|" + _THEN_TIME + r"|/\d{3}/20\d\d(?!\d))"
-        r"[\s./_-]{0,3}\d{3}[\s./_-]{0,3}\d{2}[\s./_-]{0,3}\d{2}" + _NO_NUMBER_AFTER
     ),
 )
 
@@ -547,12 +507,15 @@ def _joined_phone_in(text: str, tolerance_only: bool) -> bool:
 # as "+49 151 ...". In "C++ (2017) 2020" the "+" belongs to the word.
 _BRACKET_AFTER_PLUS = re.compile(r"(?<!\+)(\+\s?)\s?\([\s(]{0,2}(?=\d)")
 _BRACKET_AFTER_COUNTRY = re.compile(r"(\+\s?\d{1,3})\s?\)\s?")
+_ROUND_BRACKET = re.compile(r"[()]")
 
 
 def _has_phone(text: str) -> bool:
     bare = _BRACKET_AFTER_COUNTRY.sub(r"\1 ", _BRACKET_AFTER_PLUS.sub(r"\1", text))
     forms = tuple(dict.fromkeys((text, bare)))
-    return any(_has_dialled_phone(form) for form in forms) or any(
+    # Without its brackets as well: "(0850) - 123 ..." has four signs in one gap.
+    turkish = dict.fromkeys((text, _ROUND_BRACKET.sub("", text)))
+    return any(_has_dialled_phone(form) for form in forms) or any(map(reads_as_phone, turkish)) or any(
         any(p.search(form) for p in _PHONE_PATTERNS)
         or _key_has_foreign_phone(form)
         or _has_dialled_country(form)

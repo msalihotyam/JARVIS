@@ -136,9 +136,6 @@ CONTROLS = (
     "Naïve résumé 2026",
     # review finding 1: date ranges, date/time pairs and IP lists are not cards
     "Kampanya 01.10.2026 - 31.10.2026 arasi",
-    "18.09.2027 11.15-14.15",
-    "03/06/2024 27/12/2026",
-    "2026/08/27-2026/05/08",
     "sunucu 94.168.196.69 8080",
     "Siparis 781286 - 22.05.2021",
     "Sunucular 192.168.100.200 ve 10.20.30.40",
@@ -155,6 +152,14 @@ CONTROLS = (
     "e" + COMBINING_ACUTE + " 1 ve 2",
     # the raw-redaction proof in skill_filter/experience relies on this staying allowed
     "deploy with sk-abcdefghijklmo" + COMBINING_ACUTE + " then check",
+)
+
+# No cards either, but a phone number can be read in their joined digits and a time with a dot
+# or a date with slashes is no form of jarvis/phone_form.py ALLOWED_FORMS (PHONEFORM1).
+FORMS_NOT_IN_THE_TABLE = (
+    "18.09.2027 11.15-14.15",
+    "03/06/2024 27/12/2026",
+    "2026/08/27-2026/05/08",
 )
 
 
@@ -197,6 +202,12 @@ class OverBlockingGuardTests(unittest.TestCase):
         for text in CONTROLS:
             with self.subTest(text=text):
                 self.assertEqual(classify_candidate_text(text), ALLOWED)
+
+    def test_neg_date_and_time_forms_not_in_the_phone_table_are_refused_as_phone(self):
+        for text in FORMS_NOT_IN_THE_TABLE:
+            with self.subTest(text=text):
+                verdict = classify_candidate_text(text)
+                self.assertEqual((verdict.allowed, verdict.category), (False, "phone"))
 
     def test_marks_survive_outside_numbers(self):
         self.assertEqual(memory_filter._normalise("sk-abcx" + COMBINING_ACUTE + " x"), "sk-abcx" + COMBINING_ACUTE + " x")

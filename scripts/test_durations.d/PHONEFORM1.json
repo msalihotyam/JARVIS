@@ -1,0 +1,5 @@
+{"version": 1, "classes": {
+  "tests.test_phone_form.AllowedFormTests": 0.1,
+  "tests.test_phone_form.LinearWorkTests": 0.3,
+  "tests.test_phone_form.RefusedNumberTests": 0.5
+}}
