@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_check_sandbox.CopyTest": 0.5,
+    "tests.test_check_sandbox.EndTest": 15.0,
+    "tests.test_check_sandbox.FilesTest": 5.1,
+    "tests.test_check_sandbox.NetworkTest": 16.4,
+    "tests.test_check_sandbox.OtherProgramsTest": 11.7,
+    "tests.test_check_sandbox.PlainUnittestTest": 3.2,
+    "tests.test_check_sandbox.RefusalTest": 1.5,
+    "tests.test_check_sandbox.ResultTest": 9.3,
+    "tests.test_check_sandbox.ValuesTest": 0.3
+  }
+}
