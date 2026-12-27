@@ -13,6 +13,7 @@ No network, nothing sent. No public function raises: a failure is Refused.
 """
 
 import json
+import logging
 import os
 import re
 import threading
@@ -28,6 +29,8 @@ LOCK_FILE = LINKS_FILE + ".lock"  # held by every writer: Windows replaces no op
 NEW_FILE = LINKS_FILE + ".new"
 RECORD_FILE = "pc_keyed.jsonl"  # the talk record beside <talk_state>, only read here
 RECORD_CAP = 256 * 1024 * 1024  # a larger record is not read: then no turn counts as ended
+RECORD_LINE = 12 * tb.REPLY_CAP + 1024  # a reply at its cap, each character as two \uXXXX, and the other fields
+RENEW_TRIES = 3
 KEEP_S = 30 * 24 * 3600
 STOPPED = "stopped"
 NOT_STOPPED = "not_stopped"
@@ -39,6 +42,7 @@ _TURN = re.compile(r"in:pc:[0-9a-z.-]{1,40}", re.ASCII)
 _NAMED = re.compile(rb'"turn"\s*:\s*"(in:pc:[0-9a-z.-]{1,40})"')  # the turn a corrupt line still names
 _CORRUPT = object()
 _APPEND_LOCK = threading.Lock()
+_log = logging.getLogger(__name__)
 
 
 def turn_ok(value):
@@ -58,6 +62,18 @@ def _link(line):
     if not turn_ok(value["turn"]) or not jr._id_ok(value["root"]):
         return None
     return value["turn"], value["root"]
+
+
+def _whole(fd):
+    """The bytes of a link file, at most one past the cap; OSError when it ends before its size."""
+    left, parts = min(os.fstat(fd).st_size, jr.FILE_CAP + 1), []
+    while left:
+        part = os.read(fd, left)
+        if not part:
+            raise OSError("short read")
+        parts.append(part)
+        left -= len(part)
+    return b"".join(parts)
 
 
 class FileTurnLinks:
@@ -127,22 +143,37 @@ class FileTurnLinks:
         """True once the file is in place without the rows of long ended turns; False when no row may go.
 
         Every other row stays byte for byte and in order: a corrupt one, and each row of a turn a corrupt
-        one names. The old file is whole until os.replace; a cut before that leaves only NEW_FILE, which the next call removes."""
+        one names. The old file is whole until os.replace; a cut before that leaves only NEW_FILE, which the next call
+        removes. A file that another writer changed since it was read is read again, RENEW_TRIES times in all."""
+        over = self._ended()  # the long read comes first, not between the read of the file and its replace
+        for _ in range(RENEW_TRIES):
+            raw = self._raw()
+            if raw is None or len(raw) > jr.FILE_CAP:
+                return False
+            *lines, tail = raw.split(b"\n")
+            rows = [(line, _link(line)) for line in lines]
+            torn = [line for line, got in rows if got is None] + [tail]
+            ended = over - {t.decode("ascii") for line in torn for t in _NAMED.findall(line)}
+            kept = [line for line, got in rows if got is None or got[0] not in ended]
+            if len(kept) == len(lines):
+                return False
+            if self._swap(raw, b"\n".join(kept + [tail])):
+                return True
+        return False
+
+    def _raw(self):
+        """The bytes of the link file, at most one past the cap; None when there is no plain file."""
         fd = jr._open_plain(self._path(), os.O_RDONLY)
         if fd is None or isinstance(fd, Refused):
-            return False
-        with os.fdopen(fd, "rb") as handle:
-            raw = handle.read(jr.FILE_CAP + 1)
-        if len(raw) > jr.FILE_CAP:
-            return False
-        *lines, tail = raw.split(b"\n")
-        rows = [(line, _link(line)) for line in lines]
-        torn = [line for line, got in rows if got is None] + [tail]
-        ended = self._ended() - {t.decode("ascii") for line in torn for t in _NAMED.findall(line)}
-        kept = [line for line, got in rows if got is None or got[0] not in ended]
-        if len(kept) == len(lines):
-            return False
-        data, new = b"\n".join(kept + [tail]), self._path(NEW_FILE)
+            return None
+        try:
+            return _whole(fd)
+        finally:
+            os.close(fd)
+
+    def _swap(self, raw, data):
+        """True once data is in the place of a file that still holds raw; False when it holds something else."""
+        new = self._path(NEW_FILE)
         try:
             os.unlink(new)  # what a cut left behind
         except FileNotFoundError:
@@ -153,8 +184,16 @@ class FileTurnLinks:
             os.fsync(handle.fileno())
             if os.fstat(handle.fileno()).st_size != len(data):
                 raise OSError("short write")
-        _retry_busy(lambda: os.replace(new, self._path()))
-        return True
+
+        def put():
+            if self._raw() != raw:
+                return False
+            os.replace(new, self._path())
+            return True
+        if _retry_busy(put):
+            return True
+        os.unlink(new)
+        return False
 
     def _ended(self):
         """The turns whose reply line in the talk record is older than KEEP_S; empty when it cannot be read."""
@@ -163,9 +202,15 @@ class FileTurnLinks:
             return set()
         ends = {}
         with os.fdopen(fd, "rb") as handle:
-            if os.fstat(fd).st_size > RECORD_CAP:
+            size = os.fstat(fd).st_size
+            if size > RECORD_CAP:
+                _log.warning("turn jobs: konuşma kaydı sınırdan büyük, okunmadı")
                 return set()
-            for raw in handle:  # splits on b"\n" only
+            while raw := handle.readline(RECORD_LINE + 1):  # splits on b"\n" only
+                if len(raw) > RECORD_LINE:
+                    while raw and not raw.endswith(b"\n"):
+                        raw = handle.readline(RECORD_LINE + 1)
+                    continue
                 try:
                     held = tb._line(json.loads(raw.decode("ascii"), object_pairs_hook=jr._no_dupes,
                                                parse_constant=jr._no_constant))
@@ -174,6 +219,9 @@ class FileTurnLinks:
                 if held is not None and held.key.startswith("reply:"):
                     turn = "in:pc:" + held.key[len("reply:"):]
                     ends[turn] = max(held.time, ends.get(turn, held.time))
+            if handle.tell() < size:
+                _log.warning("turn jobs: konuşma kaydı sonuna kadar okunamadı")
+                return set()
         before = (self._clock() - KEEP_S) * 1000
         return {turn for turn, at in ends.items() if at < before}
 
@@ -193,7 +241,7 @@ class FileTurnLinks:
             try:
                 if os.fstat(fd).st_size > jr.FILE_CAP:
                     return Refused("too large")
-                raw = os.read(fd, jr.FILE_CAP + 1)
+                raw = _whole(fd)
             finally:
                 os.close(fd)
         except Exception:

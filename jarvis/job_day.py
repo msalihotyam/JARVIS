@@ -74,11 +74,11 @@ def _write(path, line):
         jr._lock(fd)
         try:
             size = os.fstat(fd).st_size
-            if size + len(line) > jr.FILE_CAP:
+            if size > jr.FILE_CAP:
+                return Refused("too large")
+            end = _whole(fd).rfind(b"\n") + 1
+            if end + len(line) > jr.FILE_CAP:  # the tail goes, so it takes no room
                 return Refused("too large")  # never grow past the cap load() accepts
-            os.lseek(fd, 0, os.SEEK_SET)  # _lock moves the position
-            with open(fd, "rb", closefd=False) as fh:
-                end = fh.read().rfind(b"\n") + 1
             if end < size:
                 os.ftruncate(fd, end)
                 _log.warning("day journal: yarım kalan kayıt atıldı")
@@ -115,7 +115,8 @@ def load(folder, wall):
     """[(title, state, started ms, ended ms | None)], one per job of yesterday and today, or Refused.
 
     The rows fit day_summary.summarize_at. One doubtful line in either file refuses the whole read.
-    A job is all its rows: the first start, the first title that is not empty, the newest state and end.
+    A job is all its rows: the first start (never after its end), the first title that is not empty, the newest state
+    and end.
     Newest is the line order inside one file. Between the files it is the later time, as a clock set back over
     midnight puts the newer row in the file read first; when the times do not tell, the later file wins.
     Job times can be whole seconds, so when today's file repeats yesterday's finish and then holds a line without an
@@ -160,9 +161,29 @@ def _time(row):
 
 
 def _join(first, row, older=False):
-    """first and the row read after it as one row; older = row tells of an earlier state than first."""
+    """first and the row read after it as one row; older = row tells of an earlier state than first.
+
+    A clock set back can put the end of last before the first start; then last keeps its own start.
+    """
     last = first if older or first[1] == jr.UNKNOWN_OUTCOME else row  # unknown is final
-    return first[0] or row[0], last[1], first[2], last[3]
+    start = last[2] if last[3] is not None and last[3] < first[2] else first[2]
+    return first[0] or row[0], last[1], start, last[3]
+
+
+def _whole(fd):
+    """The file's bytes, at most one more than the cap; raises OSError when it gives fewer than its size.
+
+    One os.read may hand over less than was asked for, and the rest would then look like jobs that never were.
+    """
+    os.lseek(fd, 0, os.SEEK_SET)  # _lock moves the position
+    left, parts = min(os.fstat(fd).st_size, jr.FILE_CAP + 1), []
+    while left:
+        part = os.read(fd, left)
+        if not part:
+            raise OSError("short read")
+        parts.append(part)
+        left -= len(part)
+    return b"".join(parts)
 
 
 def _read(path):
@@ -175,8 +196,7 @@ def _read(path):
     try:
         jr._lock(fd)  # a reader without it could see a line half written
         try:
-            os.lseek(fd, 0, os.SEEK_SET)  # _lock moves the position
-            raw = os.read(fd, jr.FILE_CAP + 1)
+            raw = _whole(fd)
         finally:
             jr._unlock(fd)
     finally:

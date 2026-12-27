@@ -374,6 +374,74 @@ class RenewNegativeTest(LongUse):
                     self.assertEqual(self.file.read_bytes(), first if hit is after else data)
                     self.stays(first)
 
+    def room(self, rows):
+        """A full file less its last rows: a long message does not fit, short rows of another writer do."""
+        data = b"".join(self.fill().splitlines(True)[:-rows])
+        self.file.write_bytes(data)
+        return data
+
+    def writer(self, times):
+        """fsync after which another writer that does not know the lock file has added a row, that many times."""
+        rows, real = iter([row(f"in:pc:{i}", "j") for i in range(times)]), os.fsync
+
+        def fsync(fd):
+            real(fd)
+            line = next(rows, None)
+            if line is not None:
+                with self.file.open("ab") as handle:
+                    handle.write(line)
+        return mock.patch.object(tj.os, "fsync", fsync)
+
+    def test_row_added_before_replace_is_kept(self):
+        self.room(1)
+        with self.writer(1):
+            self.assertIsNone(self.links.append(LONG_TURN, "r" * 60))
+        self.assertEqual(self.file.read_bytes(), row("in:pc:0", "j") + row(LONG_TURN, "r" * 60))
+        self.assertFalse(self.new.exists())
+
+    def test_neg_a_file_that_changes_every_time_is_refused_and_keeps_all(self):
+        data = self.room(2)
+        with self.writer(tj.RENEW_TRIES):
+            self.assertEqual(self.links.append(LONG_TURN, "r" * 60), tj.Refused("too large"))
+        self.assertEqual(self.file.read_bytes(),
+                         data + b"".join(row(f"in:pc:{i}", "j") for i in range(tj.RENEW_TRIES)))
+        self.assertFalse(self.new.exists())
+
+    def test_overlong_line_is_refused(self):
+        first = row("in:pc:pad") + row("in:pc:rest")
+        self.fill(first)
+        pad = reply("in:pc:pad")
+        self.say(pad[:-1] + b" " * (tj.RECORD_LINE + 1 - len(pad)) + b"\n",  # one byte over the bound
+                 b" " * (tj.RECORD_LINE + 1) + reply("in:pc:rest"),  # what is left of a line is no line
+                 b" " * (3 * tj.RECORD_LINE))
+        self.stays(first)
+        self.fill(row("in:pc:pad"))
+        self.say(pad[:-1] + b" " * (tj.RECORD_LINE - len(pad)) + b"\n")  # at the bound; the lines after it count too
+        self.stays(b"")
+
+    def test_record_above_cap_is_reported(self):
+        data = self.fill()
+        size = self.record.stat().st_size
+        with mock.patch.object(tj, "RECORD_CAP", size - 1), self.assertLogs(tj.__name__, "WARNING") as logs:
+            self.refused(data)
+        self.assertEqual(len(logs.records), 1)
+        with mock.patch.object(tj, "RECORD_CAP", size), self.assertNoLogs(tj.__name__, "WARNING"):
+            self.stays(b"")
+
+    def test_neg_a_record_that_ends_before_its_size_ends_no_turn(self):
+        """The part not read may hold a newer reply of the same turn."""
+        data = self.fill()
+        real, size = os.fstat, self.record.stat().st_size
+
+        def fstat(fd):
+            got = real(fd)
+            return mock.Mock(wraps=got, st_size=size + 1, st_mode=got.st_mode, st_ino=got.st_ino, st_dev=got.st_dev,
+                             st_nlink=got.st_nlink, st_file_attributes=got.st_file_attributes,
+                             st_reparse_tag=got.st_reparse_tag) if got.st_size == size else got
+        self.assertNotEqual(size, len(data))
+        with mock.patch.object(tj.os, "fstat", fstat), self.assertLogs(tj.__name__, "WARNING"):
+            self.refused(data)
+
     def test_neg_a_half_written_new_file_never_takes_the_place(self):
         data = self.fill()
         self.new.write_bytes(b"left by a cut")
@@ -476,6 +544,31 @@ class RenewTest(LongUse):
         links, corrupt = tj.FileTurnLinks(self.dir).load()
         self.assertEqual((sorted(links), corrupt), (sorted([turns[0], PC_TURN, TG_TURN]), 0))
         self.assertEqual(self.record.read_bytes(), before)  # the talk itself is only read
+
+
+class ShortReadTest(LongUse):
+    def test_neg_a_read_that_stops_early_loses_no_link(self):
+        data, real = self.fill(), os.read
+        with mock.patch.object(tj.os, "read", lambda fd, n: real(fd, min(n, 7))):
+            links, corrupt = self.links.load()
+        self.assertEqual((len(links), corrupt), (data.count(b"\n"), 0))
+
+    def test_neg_a_file_that_ends_before_its_size_is_refused(self):
+        data, real = self.fill(ended=False), os.read
+        for left in (0, len(row("in:pc:old-0"))):
+            with self.subTest(left=left):
+                parts = iter([left])
+                with mock.patch.object(tj.os, "read", lambda fd, n: real(fd, min(n, next(parts, 0)))):
+                    self.assertEqual(self.links.load(), tj.Refused("io"))
+        self.assertEqual(self.file.read_bytes(), data)
+
+    def test_neg_a_short_read_at_the_cap_drops_no_row(self):
+        data, real = self.fill(row("in:pc:open")), os.read
+        parts = iter([1, len(data) - len(row("in:pc:old-0"))])  # the last byte for the append, then not the whole file
+        with mock.patch.object(tj.os, "read", lambda fd, n: real(fd, min(n, next(parts, 0)))):
+            self.assertEqual(self.links.append("in:pc:now", "job-now"), tj.Refused("io"))
+        self.assertEqual(self.file.read_bytes(), data)
+        self.assertFalse(self.new.exists())
 
 
 class StaticTest(unittest.TestCase):
