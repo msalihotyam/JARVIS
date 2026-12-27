@@ -44,7 +44,8 @@ VOICE_SECONDS = 30 * 60
 WAIT_SECONDS = 30 * 60  # the longest a voice message waits for the engine to take it
 PHOTO_MAX = 10 * 1024 * 1024
 FILE_MAX = 20 * 1024 * 1024
-INDEX_MAX = 16 * 1024 * 1024  # the attachment index's own file cap: a larger document is stored, not indexed
+INDEX_MAX = 20 * 1024 * 1024  # the cap of one attachment at the PC: a larger document is stored, not indexed
+_SAME_ENDING = {".jpg": (".jpg", ".jpeg")}  # the endings that already name a plan extension's kind
 MAX_TEXT = 4000  # the queue's done-text cap
 _CUT = " … [kesildi]"  # ends a text that did not fit: a cut one must not read as the whole
 MEDIA_DIR = ("data", "tg_media")
@@ -187,7 +188,7 @@ def _own(hint, stored, ext):
     """The sender's own file name ending in the plan's extension, or the stored name when there is none."""
     if type(hint) is not str or not hint:
         return stored
-    return hint if hint.lower().endswith(ext) else hint + ext
+    return hint if hint.lower().endswith(_SAME_ENDING.get(ext, (ext,))) else hint + ext
 
 
 def _plan(entry, plan_download):
@@ -207,7 +208,10 @@ def _plan(entry, plan_download):
     desc["mime_type"] = "image/jpeg" if kind == "photo" else getattr(rec, "mime_type", None)
     own = getattr(rec, "file_name", None)
     if kind == "document" and type(own) is str:
-        desc["file_name"] = own  # the plan checks it against the type and keeps it as a display hint only
+        # the plan checks the name against the type and keeps it as a display hint only
+        got = plan_download(dict(desc, file_name=own), max_bytes=cap)
+        if getattr(got, "value", None) != "mime_name_mismatch":
+            return got  # a name that does not fit the type is dropped, not the document: the type decides
     return plan_download(desc, max_bytes=cap)
 
 

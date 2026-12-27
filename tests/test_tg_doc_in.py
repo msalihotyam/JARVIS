@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
 
+from jarvis import talk_attach
 from jarvis import talk_attach_index
 from jarvis import talk_tg_media_work as work
 from jarvis import telegram_client
@@ -28,34 +29,19 @@ def doc(n, size=len(PDF), mime="application/pdf", caption=None, name=None):
     return wire.Document(7, n, 1700000000, "doc-%d" % n, size, mime, caption, name)
 
 
-class Named:
-    """The real queue, except that every entry it hands the worker carries the sender's file name: the
-    queue's own line does not keep file_name on this base (the report's OPEN ISSUES)."""
-
-    def __init__(self, queue, name):
-        self._queue, self._name = queue, name
-
-    def __getattr__(self, attr):
-        return getattr(self._queue, attr)
-
-    def _named(self, got):
-        if not isinstance(got, list):
-            return got
-        return [dataclasses.replace(e, descriptor=dataclasses.replace(e.descriptor, file_name=self._name))
-                for e in got]
-
-    def pending(self, limit):
-        return self._named(self._queue.pending(limit))
-
-    def unfinished(self, limit):
-        return self._named(self._queue.unfinished(limit))
+def parsed(**document):
+    """A document update through the wire parser, the way the poller reads it."""
+    fixture = Path(__file__).with_name("fixtures") / "telegram" / "updates.json"
+    message = dict(json.loads(fixture.read_text(encoding="utf-8"))["document"]["message"])
+    message["document"] = dict(message["document"], **document)
+    return wire.parse_update(json.dumps({"message": message}).encode(), frozenset({-42}))
 
 
 class Base(tmi.Base):
     def run_named(self, rec, name, payload=PDF, attach=None):
+        """rec under the sender's name, screened as the wire does, through the real queue's own line."""
         w = self.worker(tmw.Client(payload), attach=attach)
-        w._q = Named(self.q, name)
-        self.q.put(rec.message_id, rec)
+        self.q.put(rec.message_id, dataclasses.replace(rec, file_name=wire._display_name(name)))
         self.assertTrue(w.step())
         return self.q.get(rec.message_id)
 
@@ -75,12 +61,33 @@ class UnsupportedTypeTest(Base):  # F7, negatives first
         self.assertEqual(self.ix.for_entry("in:pc:tg.1"), ())
         self.assertEqual(self.client.seen, [])  # nothing was fetched
 
-    def test_name_that_contradicts_the_type_is_the_same_refusal(self):
-        e = self.run_named(doc(1), "rapor.exe", attach=self.ix)
-        self.assertEqual((e.state, e.reason), ("failed", "mime_name_mismatch"))
+    def test_name_that_contradicts_the_type_is_dropped_and_the_turn_stays(self):  # CLREV F4: the type decides
+        names = ("rapor.exe", "rapor.txt", "Rapor 12.2026", "rapor.pdf.exe", "rapor.v2", "x.docx", "a.b.c", ".pdf.js")
+        for n, name in enumerate(names, 1):
+            with self.subTest(name=name):
+                self.q.close()
+                self.q = type(self.q)(self.root / "talk" / "state" / ("c%d.jsonl" % n))
+                e = self.run_named(doc(n, caption="bak"), name, attach=self.ix)
+                self.assertEqual((e.state, e.text), ("done", "[dosya: %d.pdf, %d B]\nbak" % (n, len(PDF))))
+                self.assertEqual([r.name for r in self.ix.for_entry("in:pc:tg.%d" % n)], ["%d.pdf" % n])  # never shown
+        self.assertEqual(self.lines, [])
+
+    def test_contradicting_name_never_widens_the_type(self):  # negative: the retry drops the name only
+        e = self.run_named(doc(1, mime="application/zip"), "rapor.pdf", ZIP, attach=self.ix)
+        self.assertEqual((e.state, e.reason), ("failed", "mime_not_allowed"))
         self.assertEqual(self.lines, [work.TYPE_LINE])
-        self.assertEqual(self.take()[0], [])
-        self.assertEqual(self.ix.for_entry("in:pc:tg.1"), ())
+        e = self.run_named(doc(2, size=2), "x.exe", b"MZ", attach=self.ix)  # bytes that are no PDF: stored, not bound
+        self.assertEqual(e.state, "done")
+        self.assertEqual(self.ix.for_entry("in:pc:tg.2"), ())
+        seen = []
+
+        def plan(desc, **kw):
+            seen.append(dict(desc))
+            return NS(value="mime_name_mismatch" if "file_name" in desc else "size_over_cap")
+        entry = NS(kind="document", update_id=1, descriptor=NS(file_id="f", file_size=5, mime_type="application/pdf",
+                                                               file_name="a.exe"))
+        self.assertEqual(work._plan(entry, plan).value, "size_over_cap")  # the second answer stands, refusal or not
+        self.assertEqual(["file_name" in d for d in seen], [True, False])
 
     def test_refused_type_does_not_hold_back_the_next_turn(self):
         self.run_one(doc(1, mime="application/zip"), ZIP)
@@ -169,7 +176,16 @@ class DocumentTurnTest(Base):  # F1
             f.truncate(work.INDEX_MAX)  # at the cap it is asked
         self.assertIsNone(w._index(big, "big.pdf", 3, ("big.pdf", "pdf")))
         self.assertEqual([c[0] for c in fake.calls], ["pending", "add", "bind"])
-        self.assertEqual(work.INDEX_MAX, talk_attach_index.MAX_FILE)
+        self.assertEqual(work.INDEX_MAX, talk_attach.DEFAULT_MAX_BYTES)  # CLREV F3: the cap of one attachment
+
+    def test_document_the_pc_would_take_is_bound_from_the_phone_too(self):  # CLREV F3: 17 MiB
+        big = self.root / "data" / "tg_media" / "9.pdf"
+        big.parent.mkdir(parents=True, exist_ok=True)
+        big.write_bytes(PDF)
+        with open(big, "r+b") as f:
+            f.truncate(17 * 1024 * 1024)
+        self.worker(attach=self.ix)._index(big, "9.pdf", 9, ("buyuk.pdf", "pdf"))
+        self.assertEqual([(r.name, r.bytes) for r in self.ix.for_entry("in:pc:tg.9")], [("buyuk.pdf", 17 * 1024 * 1024)])
 
     def test_a_broken_index_never_stops_the_document(self):
         e = self.run_one(doc(1), PDF, attach=tmi.FakeIx(boom=True))
@@ -202,6 +218,11 @@ class DocumentTurnTest(Base):  # F1
         self.assertEqual(work._own("a.pdf", "1.pdf", ".pdf"), "a.pdf")
         self.assertEqual(work._own("A.PDF", "1.pdf", ".pdf"), "A.PDF")
         self.assertEqual(work._own("not", "1.pdf", ".pdf"), "not.pdf")
+        self.assertEqual(work._own("foto.jpeg", "1.jpg", ".jpg"), "foto.jpeg")  # CLREV F5: jpeg already names a jpg
+        self.assertEqual(work._own("FOTO.JPEG", "1.jpg", ".jpg"), "FOTO.JPEG")
+        self.assertEqual(work._own("foto.jpg", "1.jpg", ".jpg"), "foto.jpg")
+        self.assertEqual(work._own("foto.jpeg", "1.png", ".png"), "foto.jpeg.png")  # only its own kind's ending
+        self.assertEqual(work._own("a.jpeg", "1.pdf", ".pdf"), "a.jpeg.pdf")
         for odd in (None, "", 5, b"a.pdf", ["a.pdf"]):
             self.assertEqual(work._own(odd, "1.pdf", ".pdf"), "1.pdf")
 
@@ -234,6 +255,67 @@ class DocumentTurnTest(Base):  # F1
         self.assertEqual(self.lines, [])
         self.assertEqual(self.take()[0], [{"id": "tg.1", "kind": "text", "text": e.text}])
 
+    def test_own_name_survives_the_wire_the_queue_and_a_restart(self):  # CLREV F1: the production chain
+        rec = parsed(file_name=OWN, file_size=len(PDF))
+        path = self.root / "talk" / "state" / "r.jsonl"
+        self.q.close()
+        self.q = type(self.q)(path)
+        self.assertEqual(self.q.put(1, rec).descriptor.file_name, OWN)
+        self.q.close()
+        self.q = type(self.q)(path)  # the worker starts on a queue read back from its file
+        self.assertEqual(self.q.get(1).descriptor, rec)
+        self.assertTrue(self.worker(tmw.Client(PDF), attach=self.ix).step())
+        self.assertEqual(self.q.get(1).state, "done")
+        self.assertEqual([r.name for r in self.ix.for_entry("in:pc:tg.1")], [OWN])
+
+    def test_line_without_the_name_key_is_still_read(self):  # CLREV F1: a queue file written before the key
+        path = self.root / "talk" / "state" / "o.jsonl"
+        self.q.close()
+        self.q = type(self.q)(path)
+        self.q.put(1, doc(1))
+        self.q.put(2, doc(2, name="a.pdf"))
+        self.q.close()
+        old, new = path.read_bytes().splitlines()[-2:]
+        self.assertNotIn(b"file_name", old)  # a document without a name is written as it always was
+        self.assertIn(b'"file_name":"a.pdf"', new.replace(b": ", b":"))
+        self.q = type(self.q)(path)
+        self.assertEqual([self.q.get(n).descriptor.file_name for n in (1, 2)], [None, "a.pdf"])
+        self.assertTrue(self.worker(tmw.Client(PDF), attach=self.ix).step())
+        self.assertEqual([r.name for r in self.ix.for_entry("in:pc:tg.1")], ["1.pdf"])
+
+    def test_queue_line_with_a_misplaced_name_key_is_no_line(self):  # negative: the queue's key guard
+        path = self.root / "talk" / "state" / "b.jsonl"
+        self.q.close()
+        self.q = type(self.q)(path)
+        self.q.put(1, doc(1, name="a.pdf"))
+        self.q.put(2, tmw.photo(2))
+        self.q.close()
+        good = path.read_bytes()
+        named, photo = good.splitlines()[-2:]
+        null = named.replace(b'"a.pdf"', b"null")
+        other = photo[:-2] + b',"file_name":"a.jpg"}}'
+        self.assertNotEqual((null, json.loads(other)["d"]["file_name"]), (named, None))
+        for n, bad in enumerate((null, other, named.replace(b'"a.pdf"', b"5"), named.replace(b'"a.pdf"', b'""')), 1):
+            with self.subTest(bad=bad[-40:]):
+                trial = self.root / "talk" / "state" / ("b%d.jsonl" % n)
+                trial.write_bytes(good.replace(named if b"document" in bad else photo, bad))
+                q = type(self.q)(trial)
+                self.addCleanup(q.close)
+                want = n == 4  # an empty name is text, as an empty caption is
+                self.assertEqual(hasattr(q.get(1 if b"document" in bad else 2), "descriptor"), want)
+
+    def test_name_forms_the_review_did_not_name(self):  # CLREV F1: more forms, end to end; the PC store cuts at 120
+        long = "a" * 200 + ".pdf"
+        for n, (name, bound) in enumerate(((long, "a" * 116 + ".pdf"), ("..\\..\\x.pdf", "1"), ("x.exe", "1"), ("rapor", "rapor.pdf"),
+                                           ("RAPOR.PDF", "RAPOR.PDF"), ("a" * 252 + ".pdf", "1")), 1):
+            with self.subTest(name=name[-12:]):
+                self.q.close()
+                self.q = type(self.q)(self.root / "talk" / "state" / ("f%d.jsonl" % n))
+                self.q.put(n, parsed(file_name=name, file_size=len(PDF)))
+                self.assertTrue(self.worker(tmw.Client(PDF), attach=self.ix).step())
+                got = [r.name for r in self.ix.for_entry("in:pc:tg.%d" % n)]
+                self.assertEqual(got, ["%d.pdf" % n if bound == "1" else bound])
+
     def test_document_keeps_the_senders_own_name(self):
         e = self.run_named(doc(1), OWN, attach=self.ix)
         self.assertEqual([r.name for r in self.ix.for_entry("in:pc:tg.1")], [OWN])  # the attachment has the own name
@@ -261,19 +343,17 @@ class DocumentTurnTest(Base):  # F1
 
 
 class WireNameTest(unittest.TestCase):
-    def setUp(self):
-        fixture = Path(__file__).with_name("fixtures") / "telegram" / "updates.json"
-        self.update = json.loads(fixture.read_text(encoding="utf-8"))["document"]
-
     def parse(self, **document):
-        message = dict(self.update["message"])
-        message["document"] = dict(message["document"], **document)
-        return wire.parse_update(json.dumps({"message": message}).encode(), frozenset({-42}))
+        return parsed(**document)
 
-    def test_bad_file_name_is_a_typed_refusal(self):  # negative: the _optional_string guard
-        for odd in ("", 5, None, ["a.pdf"], {"a": 1}, True, 1.5):
+    def test_bad_file_name_is_dropped_and_the_document_stays(self):  # CLREV F2: the name is shown, never a gate
+        for odd in ("", 5, None, ["a.pdf"], {"a": 1}, True, 1.5, "a\ud800.pdf", "a\x00.pdf", "a" * 256, 0, False):
             with self.subTest(odd=odd):
-                self.assertIs(self.parse(file_name=odd), wire.Refusal.INVALID_UPDATE)
+                got = self.parse(file_name=odd)
+                self.assertEqual((type(got), got.file_name), (wire.Document, None))
+        for fine in ("a", "a" * 255, " ", "ş.pdf", "\U0001f600.pdf"):
+            self.assertEqual(self.parse(file_name=fine).file_name, fine)
+        self.assertIs(self.parse(file_id=5, file_name="a.pdf"), wire.Refusal.INVALID_UPDATE)  # the rest still gates
 
     def test_file_name_is_carried_and_optional(self):
         self.assertEqual(self.parse(file_name=OWN).file_name, OWN)

@@ -135,8 +135,22 @@ def _parse_message(message: dict, envelope: tuple[int, int, int]) -> InboundReco
     document = _object(message["document"])
     return Document(
         *envelope, _string(document.get("file_id")), _file_size(document),
-        _optional_string(document, "mime_type"), caption, _optional_string(document, "file_name"),
+        _optional_string(document, "mime_type"), caption, _display_name(document.get("file_name")),
     )
+
+
+NAME_MAX = 255  # chars; no file system keeps a longer name
+
+
+def _display_name(value: object) -> str | None:
+    """The sender's file name when it can be kept as text, else None: the name is shown, it never refuses."""
+    if type(value) is not str or not value or len(value) > NAME_MAX or "\x00" in value:
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:  # a lone surrogate
+        return None
+    return value
 
 
 def parse_update(raw: bytes, allowed_chat_ids: AbstractSet[int]) -> InboundRecord | Refusal:

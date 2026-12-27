@@ -57,8 +57,9 @@ _KINDS = {
     "photo": (wire.Photo, _BASE + (("file_id", _STR), ("file_size", "optint"), ("mime_type", None),
                                    ("caption", _OPT))),
     "document": (wire.Document, _BASE + (("file_id", _STR), ("file_size", "optint"), ("mime_type", _OPT),
-                                         ("caption", _OPT))),
+                                         ("caption", _OPT), ("file_name", _OPT))),
 }
+_LATER = frozenset(("file_name",))  # keys added after the first lines: written only when set, absent reads as None
 _REASON = re.compile(r"[a-z0-9_]{1,40}", re.ASCII)
 # One entry's longest finish (fetching, transcribing, done with every text char escaped to 12 bytes): a put
 # keeps this much room per open entry, so an accepted entry can always finish.
@@ -132,7 +133,7 @@ def _fields(kind, record):
         return None
     if got["chat_id"] == 0:
         return None
-    return got
+    return {name: v for name, v in got.items() if v is not None or name not in _LATER}
 
 
 def _follows(kind, old, new):
@@ -664,8 +665,11 @@ class MediaQueue:
         if state == "queued":
             if type(line["k"]) is not str or line["k"] not in _KINDS or type(line["d"]) is not dict:
                 return None
-            if set(line["d"]) != {name for name, _ in _KINDS[line["k"]][1]}:
+            names = {name for name, _ in _KINDS[line["k"]][1]}
+            if set(line["d"]) not in (names, names - _LATER):
                 return None
+            if any(line["d"][name] is None for name in _LATER & set(line["d"])):
+                return None  # one form a line: a name that is not set has no key
         if state == "done" and not _text_ok(line["t"], MAX_TEXT):
             return None
         if state == "failed" and not (type(line["r"]) is str and _REASON.fullmatch(line["r"])):

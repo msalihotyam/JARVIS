@@ -185,16 +185,16 @@ class GoodWayTest(Base):
     def test_a_pdf_and_an_xlsx_arrive_whole_under_their_own_ending(self):
         self.phone.document(1, b"%PDF-1.7 fatura", "application/pdf", "fatura.pdf", caption="özetle")
         self.phone.document(2, b"PK\x03\x04 tablo", XLSX, "tablo.xlsx")
-        self.assertEqual(self.journey(), ["[dosya: 1.pdf, 15 B]\nözetle", "[dosya: 2.xlsx, 10 B]"])
-        self.assertEqual(self.stored(), {"1.pdf": b"%PDF-1.7 fatura", "2.xlsx": b"PK\x03\x04 tablo"})
+        self.assertEqual(self.journey(), ["[dosya: 1_fatura.pdf, 15 B]\nözetle", "[dosya: 2_tablo.xlsx, 10 B]"])
+        self.assertEqual(self.stored(), {"1_fatura.pdf": b"%PDF-1.7 fatura", "2_tablo.xlsx": b"PK\x03\x04 tablo"})
         self.assertEqual(self.phone.lines, [])
 
     def test_two_files_in_one_message_are_two_items_and_the_caption_stays(self):
         """Telegram sends an album as one update per file, the caption on the first."""
         self.phone.document(5, b"%PDF-1.7 a", "application/pdf", "a.pdf", media_group_id="9", caption="karşılaştır")
         self.phone.document(6, b"%PDF-1.7 b", "application/pdf", "b.pdf", media_group_id="9")
-        self.assertEqual(self.journey(), ["[dosya: 5.pdf, 10 B]\nkarşılaştır", "[dosya: 6.pdf, 10 B]"])
-        self.assertEqual(self.stored(), {"5.pdf": b"%PDF-1.7 a", "6.pdf": b"%PDF-1.7 b"})
+        self.assertEqual(self.journey(), ["[dosya: 5_a.pdf, 10 B]\nkarşılaştır", "[dosya: 6_b.pdf, 10 B]"])
+        self.assertEqual(self.stored(), {"5_a.pdf": b"%PDF-1.7 a", "6_b.pdf": b"%PDF-1.7 b"})
 
     def test_the_same_photo_sent_twice_is_two_turns_each_with_its_picture(self):
         self.phone.photo(1)
