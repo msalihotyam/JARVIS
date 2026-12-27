@@ -13,10 +13,15 @@ cannot fill itself. One object belongs to one run and keeps what must live as lo
 
 A record ``<work_root>/projects/run-<run_id>.json`` says which project folder the run made. It is written
 before the folder, so a restart knows its own folder and never takes one of somebody else. A second file
-``folder-<sha256 of the folder>.json`` claims the folder, so two runs never make the same one.
+``folder-<sha256 of the folder>.json`` claims the folder, so two runs never make the same one. A record is
+published whole, so a power cut leaves none or a finished one.
 
-The budget is read from the ledger each time: the time since the WorkRun was made and the sessions of
-writer and reviewer together. So a restart gives nothing back.
+``projects/slot.lock`` is the one running place of a work root: the first ports of a run take an OS lock on it
+and keep it until the process ends. So two drivers never both start, and a crashed one frees the place.
+
+The budget is read from the ledger each time: the time since the WorkRun was made, the sessions of writer and
+reviewer together (each is one model call too) and the revisions of the running slice. So a restart gives
+nothing back.
 
 Nothing here raises: a doubtful value is ``Refused(<closed word>)``, a budget that cannot be read is
 exhausted. No path has a default, and nothing starts a model by itself.
@@ -29,9 +34,11 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import combinations
@@ -40,9 +47,10 @@ from typing import Any, cast
 
 from jarvis import app_home, new_project, stage_git, work_checks, work_plan
 from jarvis.memory import SQLiteMemoryStore
+from jarvis.n6_lease import _os_lock  # pyright: ignore[reportPrivateUsage]
 from jarvis.trusted_exec import TrustedExecutableError
 from jarvis.work_controls import Usage
-from jarvis.work_ledger import StepState, WorkStep, step_key
+from jarvis.work_ledger import MAX_REVISIONS, REVISION_FROM, StepState, WorkStep, step_key
 from jarvis.work_live_review import LiveReview
 from jarvis.work_live_writer import LiveClaudeWriter
 from jarvis.work_plan import Plan, PlanSlice
@@ -66,6 +74,8 @@ _MAX_RECORD = 8192
 
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+_SLOTS: dict[str, tuple[int, str]] = {}  # What this process holds: lock file -> open handle and run.
+_SLOTS_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -140,27 +150,37 @@ def _apart(home: str, repo: str, stages: str, work: str, folder: str) -> None:
 # --- the project folder ----------------------------------------------------------------------------
 
 
-def _create(path: Path, record: Mapping[str, str]) -> None:
-    """A new record; FileExistsError when somebody else was first."""
-    with open(path, "x", encoding="utf-8", newline="\n") as file:
-        try:
-            json.dump(dict(record), file, sort_keys=True)
-            file.flush()
-            os.fsync(file.fileno())
-        except BaseException:
-            file.close()
-            path.unlink()  # half a record would stop the run for ever
-            raise
-
-
-def _write_record(path: Path, record: Mapping[str, str]) -> None:
-    """All or nothing: a crash leaves the old record or the new one."""
+def _whole(path: Path, record: Mapping[str, str]) -> str:
+    """The record in a finished file beside ``path``, still under another name."""
     handle, temp = tempfile.mkstemp(dir=path.parent, prefix=".new-")
     try:
         with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as file:
             json.dump(dict(record), file, sort_keys=True)
             file.flush()
             os.fsync(file.fileno())
+    except BaseException:
+        os.unlink(temp)
+        raise
+    return temp
+
+
+def _create(path: Path, record: Mapping[str, str]) -> None:
+    """A new record, whole or not there at all; FileExistsError when somebody else was first."""
+    temp = _whole(path, record)
+    try:
+        if os.name == "nt":
+            os.rename(temp, path)  # never replaces on Windows
+        else:
+            os.link(temp, path)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(temp)
+
+
+def _write_record(path: Path, record: Mapping[str, str]) -> None:
+    """All or nothing: a crash leaves the old record or the new one."""
+    temp = _whole(path, record)
+    try:
         os.replace(temp, path)
     except BaseException:
         os.unlink(temp)
@@ -170,6 +190,8 @@ def _write_record(path: Path, record: Mapping[str, str]) -> None:
 def _read_record(path: Path) -> dict[str, str] | None:
     """The record, or None when there is none. Anything else that is wrong refuses."""
     try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            raise _Stop("project_record_unreadable")
         with open(path, "rb") as file:
             raw = file.read(_MAX_RECORD + 1)
     except FileNotFoundError:
@@ -207,6 +229,52 @@ def _untouched(folder: str) -> str | None:
     return None
 
 
+def _take_back(claim: Path, path: Path, folder: str) -> None:
+    """Withdraw the claim that this call made, once the run took another folder and nothing is in this one."""
+    with suppress(_Stop, OSError):
+        winner = _read_record(path)
+        if winner is not None and winner.get("folder", folder) != folder \
+                and not (os.path.lexists(folder) and os.listdir(folder)):
+            claim.unlink()
+
+
+def _take_slot(path: Path, run_id: str, open_runs: Callable[[], set[str]]) -> bool:
+    """Take the one running place in one step; False when this run already has it.
+
+    The lock is on an open handle that stays until the process ends, so the system frees it after a crash.
+    Inside this process another run gets it only when the run that holds it is over.
+    """
+    key = os.path.normcase(path)
+    with _SLOTS_LOCK:
+        held = _SLOTS.get(key)
+        if held is not None:
+            if held[1] == run_id:
+                return False
+            if held[1] in open_runs():
+                raise _Stop("other_slice_running")
+            _SLOTS[key] = (held[0], run_id)
+            return True
+        try:
+            handle = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            raise _Stop("slot_unusable") from None
+        try:
+            _os_lock(handle)
+        except OSError:
+            os.close(handle)
+            raise _Stop("other_slice_running") from None
+        _SLOTS[key] = (handle, run_id)
+        return True
+
+
+def _free_slot(path: Path) -> None:
+    """Closing the handle frees the lock."""
+    with _SLOTS_LOCK:
+        held = _SLOTS.pop(os.path.normcase(path), None)
+        if held is not None:
+            os.close(held[0])
+
+
 def _project(parent: str, name: str, records: Path, run_id: str) -> Path:
     """The folder of this run: made now, or proved to be the one that this run made before."""
     folder = os.path.join(parent, name)
@@ -224,15 +292,19 @@ def _project(parent: str, name: str, records: Path, run_id: str) -> Path:
         raise _Stop("project_record_of_another")
     elif record.get("state") not in ("made", "intent"):
         raise _Stop("project_record_unreadable")
+    claimed = True
     try:
         _create(claim, mine)
     except FileExistsError:
+        claimed = False
         if _read_record(claim) != mine:
             raise _Stop("project_folder_taken") from None
     if record is None:
         try:
             _create(path, {**mine, "state": "intent", "baseline": ""})
         except FileExistsError:  # the same run asked twice at one time; the first one goes on
+            if claimed:
+                _take_back(claim, path, folder)
             raise _Stop("project_record_taken") from None
     elif record.get("state") == "made":
         baseline = record.get("baseline", "")
@@ -358,7 +430,10 @@ class _Fixed:
     now: Callable[[], datetime]
     sleep: Callable[[float], object]
     sessions: int
+    calls: int
+    revisions: int
     wall_s: float
+    slot: Path
 
 
 def _links(stage: Stage) -> list[str]:
@@ -402,6 +477,9 @@ class LivePorts:
             return Refused("ports_failed")
         fixed = self._fixed
 
+        def budget_exhausted() -> bool:
+            return self._exhausted(own)
+
         def worker(route: object) -> LiveClaudeWriter | _RefusedWriter:
             return fixed.writer if route == ROUTE else _RefusedWriter("route_unknown")
 
@@ -429,7 +507,7 @@ class LivePorts:
             "locked_fixture_hash": fixture_list_hash(fixed.fixtures),
             "fixture_hash": fixture_hash,
             "review": review,
-            "budget_exhausted": self._exhausted,
+            "budget_exhausted": budget_exhausted,
             "needs_input": _needs_input,
         }
 
@@ -479,11 +557,26 @@ class LivePorts:
         return run_check
 
     def _alone(self, step: WorkStep) -> None:
-        """At most one running slice, over all open runs."""
-        store = self._fixed.store
+        """At most one running slice: first the running place, then the ledger over all open runs."""
+        slot = self._fixed.slot
+        took = _take_slot(slot, step.run_id, self._open_runs)
         try:
-            runs = {step.run_id, *(run.run_id for run in store.work_runs_open())}
-            others = [other for run in runs for other in store.work_steps(run)
+            self._no_other(step)
+        except BaseException:
+            if took:
+                _free_slot(slot)
+            raise
+
+    def _open_runs(self) -> set[str]:
+        try:
+            return {run.run_id for run in self._fixed.store.work_runs_open()}
+        except Exception:
+            raise _Stop("steps_unknown") from None
+
+    def _no_other(self, step: WorkStep) -> None:
+        runs = {step.run_id, *self._open_runs()}
+        try:
+            others = [other for run in runs for other in self._fixed.store.work_steps(run)
                       if (other.run_id, other.key) != (step.run_id, step.key)]
         except Exception:
             raise _Stop("steps_unknown") from None
@@ -501,21 +594,32 @@ class LivePorts:
 
     def _sessions(self, own: int) -> int:
         """Sessions of writer and reviewer so far, by what is persisted and without the ``own`` review that
-        is starting; the cap when the time is over or anything cannot be read."""
+        is starting; the cap when the time or the model calls are used up or anything cannot be read."""
         fixed = self._fixed
         try:
             used, run = fixed.usage(fixed.run_id), fixed.store.latest_work_run(fixed.run_id)
             reviews = self._rows("regression", True) - own  # the driver writes this row before each review
             if type(used) is Usage and type(used.sessions) is int and used.sessions >= 0 and reviews >= 0 \
+                    and type(used.model_calls) is int and used.model_calls >= 0 \
+                    and max(used.model_calls, used.sessions + reviews) < fixed.calls \
                     and run is not None and 0 <= (fixed.now() - run.created_at).total_seconds() < fixed.wall_s:
                 return used.sessions + reviews
         except Exception:
             return fixed.sessions
         return fixed.sessions
 
-    def _exhausted(self) -> bool:
-        """True unless the use is known and below every cap."""
-        return not self._sessions(0) < self._fixed.sessions
+    def _exhausted(self, step: WorkStep) -> bool:
+        """True unless the use is known and below every cap, for the run and for this slice."""
+        return not self._sessions(0) < self._fixed.sessions or self._revised(step)
+
+    def _revised(self, step: WorkStep) -> bool:
+        """True when the next session of the slice would be one revision too many or that cannot be read."""
+        try:
+            rows = [row for row in self._fixed.store.work_steps(step.run_id) if row.key == step.key] or [step]
+            return any(type(row.attempt) is not int  # the first attempt is no revision
+                       or row.attempt - (row.state not in REVISION_FROM) > self._fixed.revisions for row in rows)
+        except Exception:
+            return True
 
     def _task(self, part: PlanSlice, checks: Sequence[Sequence[str]], findings: object) -> str:
         lines = [self._spec(part, checks), "", "Brief:", self._fixed.brief]
@@ -638,6 +742,14 @@ def live_ports(
         return Refused("ports_failed")
 
     sessions = min(MAX_SESSIONS, plan.budgets.worker_sessions)
+    wall_s = float(min(MAX_WALL_S, plan.budgets.wall_clock_seconds))
+
+    def time_left() -> float:
+        """What is left of the wall time of the run; nothing when that is not known."""
+        run = store.latest_work_run(run_id)
+        gone = -1.0 if run is None else (now() - run.created_at).total_seconds()
+        return wall_s - gone if gone >= 0 else 0.0
+
     try:
         writer: LiveClaudeWriter | _RefusedWriter = LiveClaudeWriter(
             # One writer serves every slice, so it gets the paths of all; the scope gate holds each slice.
@@ -645,7 +757,8 @@ def live_ports(
                          frozenset(path for part in plan.slices for path in part.targets), False, MAX_TURNS, sessions),
             manager=manager, runner=writer_runner, command=writer_command, max_budget_usd=max_budget_usd,
             jarvis_repo=repo, home=own_home, environ=writer_environ, time_limit_s=time_limit_s,
-            stop_requested=stop_requested, renew_lease=renew_lease, clock=clock, sleep=sleep, renew_s=renew_s)
+            stop_requested=stop_requested, renew_lease=renew_lease, clock=clock, sleep=sleep, renew_s=renew_s,
+            time_left=time_left)
     except WorkerRefused as error:
         writer = _RefusedWriter(error.code)
     except Exception:
@@ -658,15 +771,18 @@ def live_ports(
     return LivePorts(_Fixed(
         run_id=run_id, plan=plan, brief=brief, store=store, usage=usage, manager=manager, target=target,
         fixtures=manifest, writer=writer, reviewer=reviewer, now=now, sleep=sleep,
-        sessions=sessions, wall_s=float(min(MAX_WALL_S, plan.budgets.wall_clock_seconds))))
+        sessions=sessions, calls=plan.budgets.model_calls,
+        revisions=min(MAX_REVISIONS, plan.budgets.revisions_per_slice), wall_s=wall_s, slot=records / "slot.lock"))
 
 
 def _plan(plan: Plan, folder: str) -> None:
     """The plan by the rules of ``work_plan``; and none of its checks may stay without a slice that runs it."""
-    limits: list[object] = [plan.budgets.worker_sessions, plan.budgets.wall_clock_seconds]
+    limits: list[object] = [plan.budgets.worker_sessions, plan.budgets.wall_clock_seconds, plan.budgets.model_calls]
     for check in plan.checks:
         limits += [check.timeout_seconds, check.output_cap_bytes]
-    if any(type(limit) is not int or limit < 1 for limit in limits):
+    revisions: object = plan.budgets.revisions_per_slice
+    if any(type(limit) is not int or limit < 1 for limit in limits) \
+            or type(revisions) is not int or revisions < 0:
         raise _Stop("plan_invalid")
     refusals = work_plan.validate(plan, folder, jarvis_repo=False)
     if refusals:

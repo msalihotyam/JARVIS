@@ -5,7 +5,9 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import tempfile
+import threading
 import unittest
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -15,8 +17,9 @@ from unittest.mock import patch
 
 from jarvis import new_project, stage_git, work_live_ports, work_provider
 from jarvis.memory import SQLiteMemoryStore
+from jarvis.n6_lease import _os_lock
 from jarvis.work_controls import Usage
-from jarvis.work_ledger import RunState, StepState, WorkRun, WorkStep, step_key
+from jarvis.work_ledger import MAX_REVISIONS, RunState, StepState, WorkRun, WorkStep, step_key
 from jarvis.work_live_ports import LivePorts, Refused, live_ports
 from jarvis.work_live_writer import LiveClaudeWriter
 from jarvis.work_plan import Plan, PlanBudget, PlanCheck, PlanSlice
@@ -88,6 +91,7 @@ class _Case(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(dir=os.environ["TEMP"])
         self.addCleanup(tmp.cleanup)
         self.root = Path(os.path.realpath(tmp.name))
+        self.addCleanup(self.end_process)
         for name in ("projects", "work", "jarvis", "home", "scratch"):
             (self.root / name).mkdir()
         patcher = patch.object(tempfile, "tempdir", str(self.root / "scratch"))
@@ -103,6 +107,12 @@ class _Case(unittest.TestCase):
         self.reviews.next_code = 0
         self.reviews.next_out = test_workers_codex_review.message(test_workers_codex_review.REVIEW)
         self.renewals = []
+
+    def end_process(self):
+        """What the system does at the end of a process: the open handles of this test are closed."""
+        for path in list(work_live_ports._SLOTS):
+            if path.startswith(os.path.normcase(self.root)):
+                work_live_ports._free_slot(Path(path))
 
     def sleep(self, seconds):
         self.now += seconds
@@ -477,7 +487,8 @@ class ValueTests(_Case):
 
     def test_session_cap_is_the_smaller_one(self):
         for allowed, last in ((4, 3), (50, 9)):
-            exhausted = self.ports(plan=plan(budgets={"worker_sessions": allowed}))["budget_exhausted"]
+            caps = {"worker_sessions": allowed, "model_calls": 99}
+            exhausted = self.ports(plan=plan(budgets=caps))["budget_exhausted"]
             self.used = Usage(sessions=last)
             self.assertIs(exhausted(), False)
             self.used = Usage(sessions=last + 1)
@@ -614,12 +625,20 @@ class PlanTests(_Case):
     def test_limit_that_is_no_positive_whole_number_refused(self):
         for odd in (0, -1, None, True, 1.5, float("nan"), "60"):
             for part, field in (("budgets", "wall_clock_seconds"), ("budgets", "worker_sessions"),
-                                ("checks", "timeout_seconds"), ("checks", "output_cap_bytes")):
+                                ("budgets", "model_calls"), ("checks", "timeout_seconds"),
+                                ("checks", "output_cap_bytes")):
                 with self.subTest(odd=odd, field=field):
                     given = plan(project_root=str(self.folder), checks=(replace(self.UNIT),), budgets={})
                     # The plan's own types refuse most of these; a value set past them is refused too.
                     object.__setattr__(given.budgets if part == "budgets" else given.checks[0], field, odd)
                     self.assertNothingMade("plan_invalid", plan=given)
+
+    def test_neg_revisions_that_are_no_whole_number_refused(self):
+        for odd in (-1, None, True, 1.5, float("nan"), "2"):
+            with self.subTest(odd=odd):
+                given = plan(project_root=str(self.folder), budgets={})
+                object.__setattr__(given.budgets, "revisions_per_slice", odd)
+                self.assertNothingMade("plan_invalid", plan=given)
 
     def test_huge_wall_clock_is_the_cap(self):
         exhausted = self.ports(plan=plan(budgets={"wall_clock_seconds": 10 ** 400}))["budget_exhausted"]
@@ -866,6 +885,295 @@ class WorkerTests(_Case):
             with self.assertRaises(WorkerRefused) as caught:
                 call()
             self.assertEqual(caught.exception.code, "reviewer_without_stage")
+
+
+def odd_usage(**fields):
+    """A Usage with values that its own constructor would refuse."""
+    used = Usage()
+    for name, value in fields.items():
+        object.__setattr__(used, name, value)
+    return used
+
+
+class SliceCapTests(_Case):
+    """The revisions of one slice and the model calls of the run."""
+
+    def exhausted(self, *rows, allowed=2, of=None):
+        self.store.steps = {RUN: list(rows)}
+        return self.ports(of=of, plan=plan(budgets={"revisions_per_slice": allowed}))["budget_exhausted"]()
+
+    def test_neg_a_slice_never_gets_more_revisions_than_the_plan(self):
+        for allowed, cap in ((0, 0), (2, 2), (MAX_REVISIONS, MAX_REVISIONS), (50, MAX_REVISIONS)):
+            for state in (StepState.ACCEPTING, StepState.BLOCKED_BY_GATE, StepState.TIMEOUT):
+                for attempt in range(1, MAX_REVISIONS + 2):  # the next session is revision number ``attempt``
+                    with self.subTest(allowed=allowed, state=state, attempt=attempt):
+                        row = replace(step(state=state), attempt=attempt)
+                        self.assertIs(self.exhausted(row, allowed=allowed), attempt > cap)
+
+    def test_revision_that_already_runs_is_counted_once(self):
+        for state in (StepState.PENDING, StepState.RUNNING):
+            for attempt, answer in ((1, False), (3, False), (4, True)):
+                with self.subTest(state=state, attempt=attempt):
+                    self.assertIs(self.exhausted(replace(step(state=state), attempt=attempt)), answer)
+
+    def test_revisions_of_another_slice_do_not_count(self):
+        other = replace(step(2, state=StepState.BLOCKED_BY_GATE), attempt=6)
+        self.assertIs(self.exhausted(step(), other), False)
+        self.assertIs(self.exhausted(step(), other, of=step(2)), True)
+
+    def test_neg_slice_without_a_row_counts_by_what_the_driver_gave(self):
+        self.assertIs(self.exhausted(of=replace(step(state=StepState.TIMEOUT), attempt=3)), True)
+        self.assertIs(self.exhausted(of=replace(step(state=StepState.TIMEOUT), attempt=2)), False)
+
+    def test_neg_revisions_that_cannot_be_read_are_used_up(self):
+        for odd in (None, True, 1.0, float("nan"), "1"):
+            with self.subTest(odd=odd):
+                row = step()
+                object.__setattr__(row, "attempt", odd)
+                self.assertIs(self.exhausted(row), True)
+        exhausted = self.ports()["budget_exhausted"]
+        with patch.object(self.store, "work_steps", side_effect=OSError("locked")):
+            self.assertIs(exhausted(), True)
+
+    def test_neg_a_reviewer_call_over_the_cap_is_refused(self):
+        self.used = Usage(sessions=1)
+        decision = self.reviewed(plan=plan(budgets={"model_calls": 1}))
+        self.assertEqual((decision.outcome, decision.reason), ("blocked:budget", "session_budget"))
+        self.assertEqual(self.reviews.starts, [])
+        self.store.events = []
+        self.assertEqual(self.reviewed(plan=plan(budgets={"model_calls": 2})).outcome, "accepted")
+        self.assertEqual(len(self.reviews.starts), 1)
+
+    def test_neg_writer_and_reviewer_calls_have_one_cap(self):
+        for calls, sessions, reviews, answer in ((3, 1, 1, False), (3, 2, 1, True), (3, 1, 2, True), (3, 0, 3, True)):
+            with self.subTest(sessions=sessions, reviews=reviews):
+                self.store.events, self.used = [], Usage(sessions=sessions)
+                for _ in range(reviews):
+                    self.store.add()
+                self.assertIs(self.ports(plan=plan(budgets={"model_calls": calls}))["budget_exhausted"](), answer)
+
+    def test_neg_calls_that_the_ledger_already_counts_hold(self):
+        exhausted = self.ports()["budget_exhausted"]
+        for calls, answer in ((8, False), (9, True)):
+            self.used = Usage(sessions=1, model_calls=calls)
+            self.assertIs(exhausted(), answer)
+
+    def test_neg_an_unreadable_count_is_used_up(self):
+        exhausted = self.ports()["budget_exhausted"]
+        self.assertIs(exhausted(), False)
+        for odd in (None, True, -1, 1.5, float("nan"), "1"):
+            with self.subTest(odd=odd):
+                self.used = odd_usage(model_calls=odd)
+                self.assertIs(exhausted(), True)
+                self.store.events = []
+                self.assertEqual(self.reviewed().outcome, "blocked:budget")
+        self.assertEqual(self.reviews.starts, [])
+
+    def test_neg_writer_is_told_the_time_that_is_left(self):
+        with patch.object(work_live_ports, "LiveClaudeWriter") as made:
+            self.live()
+        left = made.call_args.kwargs["time_left"]
+        self.assertEqual(left(), 100.0)
+        self.now += 70
+        self.assertEqual(left(), 30.0)
+        for run in (None, SimpleNamespace(created_at=NOW + timedelta(seconds=71))):  # none, or from the future
+            self.store.run = run
+            self.assertEqual(left(), 0.0)
+
+    def test_neg_no_writer_starts_when_the_run_has_no_minute_left(self):
+        ports = self.ports()
+        stage = ports["manager"].create(ports["target"], RUN, step().key)
+        ports["verify_cwd"](stage)
+        self.now += 41
+        with self.assertRaises(WorkerRefused) as caught:
+            ports["worker"]("claude").start(ports["task"](step(), stage, ()))
+        self.assertEqual(caught.exception.code, "no_time_left")
+        self.assertEqual(self.writes.started, [])
+
+
+class SlotTests(_Case):
+    """Two drivers: the running place is taken in one step."""
+
+    def setUp(self):
+        super().setUp()
+        self.store.steps = {RUN: [], "run2": []}
+        self.slot = self.root / "work" / "projects" / "slot.lock"
+
+    def second(self):
+        return self.live(run_id="run2", project_name="tool2")
+
+    def of_another_process(self):
+        self.slot.parent.mkdir(exist_ok=True)
+        handle = os.open(self.slot, os.O_RDWR | os.O_CREAT)
+        try:
+            _os_lock(handle)
+        except OSError:
+            os.close(handle)
+            raise
+        return handle
+
+    def test_neg_two_drivers_at_once_start_one_session(self):
+        drivers = {RUN: self.live(), "run2": self.second()}
+        gate, got = threading.Barrier(2), {}
+        self.store.work_runs_open = lambda: [SimpleNamespace(run_id=run_id) for run_id in drivers]
+
+        def drive(run_id):
+            mine = step(run_id=run_id)
+            gate.wait(60)
+            ports = got[run_id] = drivers[run_id](run_id, mine)
+            if isinstance(ports, dict):
+                stage = ports["manager"].create(ports["target"], run_id, mine.key)
+                ports["verify_cwd"](stage)
+                ports["worker"]("claude").start(ports["task"](mine, stage, ()))
+
+        threads = [threading.Thread(target=drive, args=(run_id,)) for run_id in drivers]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(120)
+        self.assertEqual([one for one in got.values() if not isinstance(one, dict)], [Refused("other_slice_running")])
+        self.assertEqual((len(got), len(self.writes.started)), (2, 1))
+
+    def test_neg_place_of_another_process_is_not_shared_and_free_after_its_crash(self):
+        held = self.live()
+        other = self.of_another_process()
+        for _ in range(2):  # the refused one leaves nothing behind that would let it in
+            self.assertRefused("other_slice_running", held(RUN, step()))
+        self.assertEqual(work_live_ports._SLOTS.get(os.path.normcase(self.slot)), None)
+        os.close(other)  # what the system does with a crashed process; the file stays
+        self.assertTrue(self.slot.exists())
+        self.ports(held)
+        with self.assertRaises(OSError):  # and now nobody else gets it
+            self.of_another_process()
+
+    def test_the_same_run_keeps_its_place(self):
+        held = self.live()
+        self.ports(held)
+        self.ports(held, step(2))
+        self.assertRefused("other_slice_running", self.second()("run2", step(run_id="run2")))
+
+    def test_place_goes_to_the_next_run_only_when_the_first_is_over(self):
+        self.ports(self.live())
+        second = self.second()
+        self.assertRefused("other_slice_running", second("run2", step(run_id="run2")))
+        del self.store.steps[RUN]
+        self.assertIsInstance(second("run2", step(run_id="run2")), dict)
+        self.store.steps[RUN] = []
+        self.assertRefused("other_slice_running", self.live()(RUN, step()))
+
+    def test_place_that_the_ledger_refuses_is_free_again(self):
+        self.store.steps["run2"] = [step(run_id="run2", state=StepState.RUNNING)]
+        self.assertRefused("other_slice_running", self.live()(RUN, step()))
+        self.assertIsInstance(self.second()("run2", self.store.steps["run2"][0]), dict)
+
+    def test_neg_refusal_of_a_later_question_keeps_the_place(self):
+        held = self.live()
+        self.ports(held)
+        self.store.error = OSError("locked")
+        self.assertRefused("steps_unknown", held(RUN, step()))
+        self.assertIn(os.path.normcase(self.slot), work_live_ports._SLOTS)
+
+    def test_neg_place_that_cannot_be_opened_is_refused(self):
+        held = self.live()
+        self.slot.mkdir()
+        self.assertRefused("slot_unusable", held(RUN, step()))
+
+
+class PowerCut(BaseException):
+    """The process is gone here; nothing after it runs."""
+
+
+class RecordTests(_Case):
+    """A record is there whole or not at all."""
+
+    def claims(self):
+        return sorted(self.record.parent.glob("folder-*.json"))
+
+    def rest(self):
+        return sorted(self.record.parent.glob(".new-*"))
+
+    def test_a_power_cut_while_the_claim_is_made_can_be_continued(self):
+        publish = "rename" if os.name == "nt" else "link"
+        real = work_live_ports._create
+
+        def claim_only(path, record):
+            if path == self.record:
+                raise PowerCut
+            real(path, record)
+
+        for name, cut in (("half written", patch.object(os, "fsync", side_effect=PowerCut)),
+                          ("not published", patch.object(os, publish, side_effect=PowerCut)),
+                          ("claim only", patch.object(work_live_ports, "_create", side_effect=claim_only))):
+            with self.subTest(cut=name), patch.object(os, "unlink"), cut, self.assertRaises(PowerCut):
+                self.ask()
+            for path in self.claims():
+                self.assertEqual(json.loads(path.read_text())["run_id"], RUN)
+            self.assertFalse(self.folder.exists())
+        self.assertTrue(self.rest())  # what a cut leaves, and it stops nobody
+        self.assertEqual(self.live().target, self.folder)
+
+    def test_neg_a_record_is_never_replaced_and_leaves_no_rest(self):
+        self.record.parent.mkdir()
+        self.record.write_text("first")
+        with self.assertRaises(FileExistsError):
+            work_live_ports._create(self.record, {"run_id": "x"})
+        self.assertEqual((self.record.read_text(), self.rest()), ("first", []))
+        with patch.object(os, "fsync", side_effect=OSError("full")), self.assertRaises(OSError):
+            work_live_ports._create(self.record.with_name("new.json"), {"run_id": "x"})
+        self.assertEqual([path.name for path in self.record.parent.iterdir()], [self.record.name])
+
+    def test_neg_a_record_that_is_no_regular_file_is_refused(self):
+        self.live()
+        real = os.lstat
+        for mode in (stat.S_IFLNK, stat.S_IFIFO, stat.S_IFCHR, stat.S_IFDIR):  # the content is a good record
+            def special(path, *args, mode=mode, **kwargs):
+                found = real(path, *args, **kwargs)
+                return os.stat_result((mode | 0o600, *found[1:10])) if Path(path) == self.record else found
+
+            with self.subTest(mode=mode), patch.object(os, "lstat", side_effect=special):
+                self.assertRefused("project_record_unreadable", self.ask())
+        self.live()
+
+    def raced(self, winner, fill=False):
+        """The run record appears, by another process, just before this call would make its own."""
+        real = work_live_ports._create
+
+        def create(path, record):
+            if path == self.record:
+                path.write_text(winner)
+                if fill:
+                    self.folder.mkdir()
+                    (self.folder / "work.txt").write_text("x")
+            real(path, record)
+
+        with patch.object(work_live_ports, "_create", side_effect=create):
+            self.assertRefused("project_record_taken", self.ask())
+
+    def winner(self, folder):
+        return json.dumps({"run_id": RUN, "folder": str(folder), "state": "intent", "baseline": ""})
+
+    def test_claim_of_a_lost_run_record_is_taken_back(self):
+        self.raced(self.winner(self.root / "projects" / "other"))
+        self.assertEqual(self.claims(), [])
+        self.live(run_id="run2")  # the folder is free for another run
+
+    def test_neg_claim_that_somebody_may_need_is_kept(self):
+        other = self.winner(self.root / "projects" / "other")
+        for name, winner, fill in (("the winner uses this folder", self.winner(self.folder), False),
+                                   ("names no folder", json.dumps({"run_id": RUN}), False),
+                                   ("cannot be read", "{", False), ("not empty", other, True)):
+            with self.subTest(name):
+                self.raced(winner, fill)
+                self.assertEqual(len(self.claims()), 1)
+                self.claims()[0].unlink()
+                self.record.unlink()
+
+    def test_neg_claim_that_an_earlier_call_made_is_kept(self):
+        self.live()
+        self.record.unlink()
+        shutil.move(self.folder, self.root / "moved")
+        self.raced(self.winner(self.root / "projects" / "other"))
+        self.assertEqual(len(self.claims()), 1)
 
 
 if __name__ == "__main__":

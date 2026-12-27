@@ -2,7 +2,7 @@
 
 The driver builds its worker from the route alone, while ``ClaudeWriterWorker`` needs the
 stage. So the writer is built late: ``verify_cwd(stage)`` (the driver's port of that name)
-checks the stage and keeps it for exactly one ``start``. ``collect`` then waits for the
+checks the stage and keeps it for exactly one ``start`` of the same thread. ``collect`` then waits for the
 program, and it ends the program on the stop mark, the time limit or a lost lease. Only a
 program that ended by itself and reported success is committed, once, by ``commit_stage``.
 
@@ -32,6 +32,7 @@ from jarvis.write_stage import Stage, StageManager
 MAX_TIME_LIMIT_S = 6 * 3600.0
 MAX_POLL_S = 10.0
 MAX_RENEW_S = 600.0  # A third of the driver's lease: two renewals may come late before it is lost.
+MIN_SESSION_S = 60.0  # With less wall time than this no session starts.
 
 
 class _Kept:
@@ -153,6 +154,7 @@ class LiveClaudeWriter(Worker):
         model: str | None = None,
         effort: str | None = None,
         parent: AgentProfile | None = None,
+        time_left: Callable[[], float] | None = None,
     ) -> None:
         if type(profile) is not AgentProfile or type(profile.budget_sessions) is not int:
             raise WorkerRefused("profile_invalid")
@@ -175,6 +177,8 @@ class LiveClaudeWriter(Worker):
             raise WorkerRefused("renew_invalid")
         if not all(callable(call) for call in (stop_requested, renew_lease, clock, sleep)):
             raise WorkerRefused("callback_invalid")
+        if time_left is not None and not callable(time_left):
+            raise WorkerRefused("callback_invalid")
         self._profile = profile
         self._manager = manager
         self._runner = runner
@@ -184,13 +188,15 @@ class LiveClaudeWriter(Worker):
             "environ": environ, "home": _folder(home, "home_invalid"), "parent": parent,
         }
         self._time_limit_s = float(time_limit_s)
+        self._time_left = time_left  # Wall time that is left for the whole run, in seconds.
         self._poll_s = float(poll_s)
         self._renew_s = float(renew_s)
         self._stop_requested = stop_requested
         self._renew_lease = renew_lease
         self._clock = clock
         self._sleep = sleep
-        self._verified: tuple[Stage, str] | None = None
+        # One slot per thread: ``start`` names no stage, and the driver checks and starts a stage on one thread.
+        self._verified = threading.local()
         self._runs: dict[str, _Live] = {}
         self._starting: list[str] = []  # The folders of starts that hold a slot and have no run yet.
         self._count = 0
@@ -199,20 +205,21 @@ class LiveClaudeWriter(Worker):
         self._lock = threading.RLock()
 
     def verify_cwd(self, stage: Stage) -> None:
-        """Check the stage and keep it for the next ``start``, and only for that one."""
-        self._verified = None
+        """Check the stage and keep it for the next ``start`` of this thread, and only for that one."""
+        self._verified.stage = None
         if type(stage) is not Stage or not isinstance(stage.path, Path):
             raise WorkerRefused("stage_invalid")
         # The home and denied-root checks compare text with plain drive paths, so a second spelling of
         # the same folder (extended, device, UNC) would pass them. Refused before the path is opened.
         if not re.fullmatch(r"[A-Za-z]:", stage.path.drive):
             raise WorkerRefused("stage_not_drive_path")
-        self._verified = stage, os.path.normcase(stage_directory(stage.path))
+        self._verified.stage = stage, os.path.normcase(stage_directory(stage.path))
 
     def start(self, task: str) -> str:
         # The slot is taken under one lock, before the launch: two starts at once never share the last one.
         with self._lock:
-            verified, self._verified = self._verified, None
+            verified: tuple[Stage, str] | None = getattr(self._verified, "stage", None)
+            self._verified.stage = None
             if verified is None:
                 raise WorkerRefused("stage_not_verified")
             stage, folder = verified
@@ -241,6 +248,7 @@ class LiveClaudeWriter(Worker):
         word = self._blocked()
         if word is not None:
             raise WorkerRefused(word)
+        limit = self._limit()
         now = self._now(None)
         kept = _Kept(self._runner)
         try:
@@ -251,7 +259,19 @@ class LiveClaudeWriter(Worker):
             raise
         except Exception as exc:
             raise WorkerRefused("program_start_failed") from exc
-        return _Live(worker, inner_id, kept, stage, folder, now, now + self._time_limit_s, now)
+        return _Live(worker, inner_id, kept, stage, folder, now, now + limit, now)
+
+    def _limit(self) -> float:
+        """The time limit of the session that starts now: never more than the wall time that is left."""
+        if self._time_left is None:
+            return self._time_limit_s
+        try:
+            left: object = self._time_left()
+        except Exception:
+            left = None
+        if type(left) not in (int, float) or not left >= MIN_SESSION_S:  # NaN is refused too.
+            raise WorkerRefused("no_time_left")
+        return min(self._time_limit_s, float(left))
 
     def status(self, run_id: str) -> str:
         return self._state(self._run(run_id))
@@ -415,21 +435,20 @@ class LiveClaudeWriter(Worker):
         return replace(result, evidence=(*result.evidence, *self._evidence(run.stage, done)))
 
     def _onto(self, run: _Live) -> str:
-        """The commit to build on: the base, or for a revision the commit this writer made here before.
+        """The commit to build on: the base, or for a revision the judged commit of the slice.
 
-        The latter only while it is the judged commit of the slice, pinned by the scope check in the run's own
-        repo, out of the worker's reach. With the base instead, a stage that has moved on is refused."""
-        made = self._made.get(run.folder)
-        if made is None:
-            return run.stage.base
+        The scope check of this run pins the latter in the run's own repo, out of the worker's reach, so it is
+        found again after a restart. ``commit_stage`` then wants the tip to be exactly it. A commit that this
+        writer made and that is not the judged one leaves the base, so a stage that has moved on is refused."""
         root = self._manager.root
         _, run_name, slice_name = run.stage.branch.split("/")
         try:
-            judged = stage_git.run(root.parent / (root.name + "-repos") / run_name, "rev-parse", "--verify",
-                                   "--end-of-options", f"refs/jarvis/judged/{run_name}/{slice_name}^{{commit}}")
+            raw = stage_git.run(root.parent / (root.name + "-repos") / run_name, "rev-parse", "--verify",
+                                "--end-of-options", f"refs/jarvis/judged/{run_name}/{slice_name}^{{commit}}")
         except (RuntimeError, OSError, ValueError):
             return run.stage.base
-        return made if judged.decode("ascii", "replace").strip() == made else run.stage.base
+        judged = raw.decode("ascii", "replace").strip()
+        return judged if self._made.get(run.folder) in (None, judged) else run.stage.base
 
     @staticmethod
     def _evidence(stage: Stage, done: Committed) -> tuple[str, ...]:

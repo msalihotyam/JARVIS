@@ -387,6 +387,37 @@ class LiveWriterCommitTests(_Case):
     def test_revision_without_a_judged_commit_is_refused(self):
         self.refused_revision("-d", "refs/jarvis/judged/run1/slice1")
 
+    def test_a_revision_goes_on_after_a_restart(self):
+        writer, run = self.begin()
+        writer.collect(run)
+        first, repo = self.tip(), self.judge()
+        self.runner.edit = lambda: (self.stage.path / "a.txt").write_bytes(b"three\n")
+        again, run = self.begin()  # A new writer knows nothing of the first one.
+        self.assertIsNot(again, writer)
+        evidence = again.collect(run).evidence
+        self.assertIn(f"commit={self.tip()}", evidence)
+        self.judge()
+        self.assertEqual(self.manager._git(repo, "rev-list", f"{self.stage.base}..{self.tip()}").decode().split(),
+                         [self.tip(), first])
+        self.assertEqual(self.manager._git(repo, "show", f"{self.tip()}:a.txt"), b"three\n")
+
+    def test_neg_an_unknown_tip_after_a_restart_is_refused(self):
+        writer, run = self.begin()
+        writer.collect(run)
+        first, repo = self.tip(), self.judge()
+        git = self.manager._git
+        other = git(self.stage.path, "commit-tree", f"{first}^{{tree}}", "-p", first, "-m", "other").decode().strip()
+        self.runner.edit = lambda: (self.stage.path / "a.txt").write_bytes(b"three\n")
+        ref = "refs/jarvis/judged/run1/slice1"
+        for name, tip, judged in (("unjudged", first, ("-d", ref)), ("other_judged", first, (ref, self.stage.base)),
+                                  ("moved_on", other, (ref, first))):
+            with self.subTest(name):
+                git(self.stage.path, "update-ref", f"refs/heads/{self.stage.branch}", tip)
+                git(repo, "update-ref", *judged)
+                again, run = self.begin()
+                self.refused("commit_refused_tip_moved", again.collect, run)
+                self.assertEqual(self.tip(), tip)
+
     def test_unedited_stage_is_reported_unchanged(self):
         self.runner.edit = None
         writer, run = self.begin()
@@ -754,6 +785,67 @@ class LiveWriterGuardTests(_Case):
             self.begin(parent=parent)
         self.assertTrue(caught.exception.code.startswith("parent_"), caught.exception.code)
         self.assertEqual(self.runner.started, [])
+
+
+class LiveWriterTimeTests(_Case):
+    def test_neg_no_session_starts_with_no_time_left(self):
+        def broken():
+            raise OSError("x")
+        for name, left in (("none", lambda: 0.0), ("below", lambda: 59.9), ("nan", lambda: float("nan")),
+                           ("bool", lambda: True), ("text", lambda: "900"), ("nothing", lambda: None),
+                           ("broken", broken)):
+            with self.subTest(name):
+                self.refused("no_time_left", self.begin, time_limit_s=1, time_left=left)
+                self.assertEqual(self.runner.started, [])
+
+    def test_neg_time_that_cannot_be_asked_is_refused(self):
+        self.refused("callback_invalid", self.writer, time_left=900.0)
+
+    def test_limit_is_the_smaller_of_its_own_and_the_time_left(self):
+        for own, left, limit in ((600, 60, 60), (600, 90.5, 90.5), (30, 90, 30), (30, float("inf"), 30)):
+            with self.subTest(own=own, left=left):
+                self.runner = FakeRunner(polls=None)
+                writer, run = self.begin(time_limit_s=own, time_left=lambda left=left: left)
+                before = self.now
+                self.assertEqual(writer.collect(run).status, "timeout")
+                self.assertGreaterEqual(self.now - before, limit)
+                self.assertLess(self.now - before, limit + 2)  # The injected clock: one poll more at most.
+
+
+class LiveWriterThreadTests(_Case):
+    @staticmethod
+    def aside(call, *args):
+        """``call`` in a thread of its own: its result, or the code of its refusal."""
+        found = []
+
+        def run():
+            try:
+                found.append(call(*args))
+            except WorkerRefused as exc:
+                found.append(str(exc))
+        thread = threading.Thread(target=run)
+        thread.start()
+        thread.join()
+        return found[0]
+
+    def test_two_stages_keep_their_own_check(self):
+        other = self.manager.create(self.repo, "run1", "slice2")
+        writer = self.writer()
+
+        def second():
+            writer.verify_cwd(other)
+            return writer.start("two")
+        writer.verify_cwd(self.stage)
+        two = self.aside(second)  # Between the check and the start of the first stage.
+        one = writer.start("one")
+        self.assertEqual([writer._runs[run].stage for run in (one, two)], [self.stage, other])
+
+    def test_neg_a_check_is_good_for_its_own_thread_only(self):
+        writer = self.writer()
+        writer.verify_cwd(self.stage)
+        self.assertIn("stage_not_verified", self.aside(writer.start, "task"))
+        self.assertEqual(self.runner.started, [])
+        writer.start("task")  # And the other thread did not use it up.
 
 
 if __name__ == "__main__":

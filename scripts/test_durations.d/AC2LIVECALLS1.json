@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_work_live_ports.RecordTests": 6.0,
+    "tests.test_work_live_ports.SliceCapTests": 15.0,
+    "tests.test_work_live_ports.SlotTests": 10.0,
+    "tests.test_work_live_writer.LiveWriterThreadTests": 12.0,
+    "tests.test_work_live_writer.LiveWriterTimeTests": 5.0
+  }
+}
