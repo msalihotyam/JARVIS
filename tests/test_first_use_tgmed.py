@@ -82,6 +82,7 @@ class Engine:
 
     def __init__(self, clock, text="yarın saat üçte ara", after=0):
         self.clock, self.text, self.after, self.jobs = clock, text, after, {}
+        self.limit = 130  # talk_stt: a cold load, or twice the audio it measured
 
     def submit(self, audio, source="pc"):
         self.jobs["%032x" % len(self.jobs)] = self.clock.now + self.after
@@ -90,6 +91,9 @@ class Engine:
     def result(self, job):
         ready = self.clock.now >= self.jobs[job]
         return NS(status="done" if ready else "pending", text=self.text if ready else None, reason=None)
+
+    def engine_limit(self, job):
+        return self.limit
 
     def forget(self, job):
         pass
@@ -224,6 +228,7 @@ class RefusedFileTest(Base):
 class VoiceNoteTest(Base):
     def hear(self, seconds=3, **engine):
         self.engine = Engine(self.clock, **engine)
+        self.engine.limit = max(130, 2 * seconds)
         self.start()
         self.phone.voice(1, seconds)
         return self.journey()

@@ -469,7 +469,8 @@ class Worker:
                 return
             ix = self._attach
             for stale in ix.pending(TG_DEVICE):  # a crash between add and bind must not ride into this turn
-                ix.remove(TG_DEVICE, stale.attachment_id)
+                if hasattr(ix.remove(TG_DEVICE, stale.attachment_id), "reason"):
+                    return  # refused, so still pending: bind would give it to this turn too
             turn, bound = TG_ENTRY % uid, getattr(ix, "for_entry", None)
             if bound is not None and bound(turn):
                 return  # a crash between bind and the done move: this turn already has its photo
@@ -570,8 +571,10 @@ class Worker:
                 job = self._stt.submit(audio, source="phone")
             if type(job) is not str:
                 return self._fail(entry, _reason(job, "no_engine"), path)
-            # never shorter than talk_stt waits for the same job: a cold load, or twice the note's length
-            end = self._clock() + self._timeout + 2 * entry.descriptor.duration
+            # The clock starts when the engine takes the job, not while it waits behind others (the transcriber
+            # bounds both that queue and each run). The sender's claimed duration is not trusted: the transcriber
+            # measures the audio itself, and this limit is never shorter than its own.
+            limit_of, end = getattr(self._stt, "engine_limit", None), None
             while True:
                 res = self._stt.result(job)
                 status = getattr(res, "status", None)
@@ -583,7 +586,11 @@ class Worker:
                     return self._done(entry, "sesli not: " + text, path)
                 if status != "pending":
                     return self._fail(entry, _reason(res, "failed"), path)
-                if self._clock() >= end:
+                if end is None:
+                    limit = limit_of(job) if callable(limit_of) else 0
+                    if limit is not None:
+                        end = self._clock() + self._timeout + _engine_seconds(limit)
+                elif self._clock() >= end:
                     return self._fail(entry, "timeout", path)
                 if cancel.is_set():
                     return self._fail(entry, "stopped", path)
@@ -744,6 +751,11 @@ class Worker:
                 _remove(path)
 
 
+def _engine_seconds(limit):
+    """A transcriber's own limit in seconds: anything odd is 0, never more than twice the longest voice message."""
+    return min(limit, 2 * VOICE_SECONDS) if type(limit) in (int, float) and limit >= 0 else 0
+
+
 class MediaSource:
     """A raw inbox port (take/ack) over the finished entries; the acked cursor survives a restart.
 
@@ -755,6 +767,7 @@ class MediaSource:
         self._q, self._cursor, self._lock = queue, cursor, threading.Lock()
         self._is_stopped = stopped if callable(stopped) else None  # Worker.stopped(uid), or nothing is skipped
         self._after, self._acked, self._ids = -1, set(), {}
+        self._chats = {}  # update_id -> chat of each entry seen here; shortcut: one int per phone file, never pruned
         self._refused = set()  # handled but not yet in a saved cursor: take skips them, every save folds them in
         try:
             text = cursor.load()  # another process wrote it: ASCII form and size checked before int()
@@ -766,10 +779,13 @@ class MediaSource:
             pass
         self._saved = (self._after, frozenset(self._acked))  # what the cursor file holds; replaced whole
 
-    def taken(self, uid):
+    def taken(self, uid, chat_id=None):
         """True once the saved cursor holds uid: no restart offers it again. No lock and no queue call: the queue
-        asks under its own lock, while take and ack call the queue under theirs."""
+        asks under its own lock, while take and ack call the queue under theirs. With chat_id, an id seen here from
+        another chat is not taken; the cursor file holds no chat, so an id known only from it is judged alone."""
         after, acked = self._saved
+        if chat_id is not None and self._chats.get(uid) not in (None, chat_id):
+            return False
         return uid <= after or uid in acked
 
     def _was_stopped(self, uid):
@@ -795,6 +811,7 @@ class MediaSource:
                     for entry in got:
                         if len(out) >= limit:
                             break
+                        self._chats[entry.update_id] = getattr(getattr(entry, "descriptor", None), "chat_id", None)
                         if entry.update_id in self._acked or entry.update_id in self._refused:
                             continue
                         if entry.state == "failed" and self._was_stopped(entry.update_id):

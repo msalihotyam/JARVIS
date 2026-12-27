@@ -285,6 +285,13 @@ class DecodingTranscriber:
         except Exception:
             return None  # unknown job
 
+    def engine_limit(self, job):
+        """inner's answer (None: the job still waits); 0.0 when inner cannot tell. Never raises."""
+        try:
+            return self._inner.engine_limit(job)
+        except Exception:
+            return 0.0
+
     def forget(self, job):
         try:
             return self._inner.forget(job)
