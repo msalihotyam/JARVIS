@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_memory_filter_obfuscation.SeparatedIbanTests": 0.1,
+    "tests.test_phone_form.TurkishIbanTests": 0.1
+  }
+}

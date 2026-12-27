@@ -93,6 +93,10 @@ ALLOWED_FORMS = (
     ("file number yyyy-n", _FORM, re.compile(_YEAR + r"-[0-9]{1,6}")),
     ("network address", _ADDRESS, re.compile(
         r"(?!0)" + _OCTET + r"(?:\." + _OCTET + r"){3}(?:[:/][0-9]{1,5}|-[0-9]{1,3})?")),
+    # Only with the signs and the ends the IBAN rules of the memory filter read: they refuse a valid one,
+    # whatever stands before it, so here a digit is wrong.
+    ("Turkish IBAN", _SURE, re.compile(
+        r"(?<![^\W_]..)(?<=[Tt][Rr])[0-9]{2}(?P<sign>[- ]?)(?:[0-9]{4}(?P=sign)){5}[0-9]{2}(?![^\W_])")),
     ("place in degrees", _SURE, re.compile(r"[1-9][0-9]?\.[0-9]{4,6},\s-?[1-9][0-9]{0,2}\.[0-9]{4,6}")),
     ("list of round numbers", _FORM, re.compile(r"[1-9][0-9]{0,2}0" + _LIST.format(r"[1-9][0-9]{0,2}0"))),
     ("list of short numbers", _LISTED, re.compile(

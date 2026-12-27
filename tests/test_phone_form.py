@@ -43,6 +43,9 @@ FORM_SAMPLES = {
     "file number yyyy/n": ("2025/123456 2026/12", "2025/53212 2026/34567"),
     "file number yyyy-n": ("1995-123456, 2026-14",),
     "network address": ("10.0.250.100:8080", "94.54.120.33:587", "90.200.100.20-30", "90.200.100.20/24"),
+    "Turkish IBAN": (  # the last digit is wrong, so it is no account
+        "TR33-0006-1005-1978-6457-8413-27", "TR330006100519786457841327", "tr33-0006-1005-1978-6457-8413-27.",
+    ),
     "place in degrees": ("34.0522, -118.2437", "53.2123, 45.6789"),
     "list of round numbers": ("6730, 6150, 9030, 08.08.2040", "1170, 1120, 9020, 8660, 12:54"),
     "list of short numbers": ("531, 409/61, 91.3", "563, 295, 53, 23.3"),
@@ -347,6 +350,62 @@ class RefusedNumberTests(PhoneFormTestCase):
         self.assertFalse(reads_as_phone("a" * MAX_CHARS))
         self.assertTrue(reads_as_phone("a" * (MAX_CHARS + 1)))
         self.assertEqual(MAX_CHARS, memory_filter.MAX_CANDIDATE_CHARS)
+
+
+class TurkishIbanTests(PhoneFormTestCase):
+    """The form may excuse a mistyped IBAN only: a valid one and a phone number beside one stay refused."""
+
+    WRONG = "TR33-0006-1005-1978-6457-8413-27"
+
+    def test_a_wrong_check_digit_is_kept(self):
+        for text in (
+            self.WRONG,
+            self.WRONG.replace("-", ""),
+            self.WRONG.replace("-", " "),
+            self.WRONG.replace("-", "\u2013"),
+            "IBAN: " + self.WRONG + ", 1.500 TL",
+            "TR33-0006-1005-1978-6457-8431-26",  # two digits swapped
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(classify_candidate_text(text).allowed)
+
+    def test_neg_a_valid_one_is_refused_with_every_sign(self):
+        for sign in ("", " ", "-", ".", "/", "_", ",", ":", "\u2013"):
+            for before, after in (("", ""), ("IBAN ", "."), ("_", "_"), ("", "x"), ("5-", "-5")):
+                text = before + self.WRONG.replace("27", "26").replace("-", sign) + after
+                if (sign, after) != (" ", "x"):  # never a phone number, and no IBAN to the IBAN rule
+                    with self.subTest(text=text):
+                        self.assertFalse(classify_candidate_text(text).allowed)
+
+    def test_neg_a_phone_number_beside_one_is_refused(self):
+        for text in (
+            self.WRONG + " 532 123 45 67",
+            self.WRONG + "-532-123-45-67",
+            self.WRONG + ", 5321234567",
+            "532 123 45 67 " + self.WRONG,
+            "0532-123-45-67-" + self.WRONG,
+            self.WRONG.replace("-", "") + " 0532 123 45 67",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(classify_candidate_text(text).allowed)
+
+    def test_neg_a_shape_that_is_not_exact_is_a_phone_number(self):
+        for text in (
+            self.WRONG[:-3],  # cut short
+            "TR12532123456712345678",
+            self.WRONG + "5",
+            self.WRONG + "x",
+            "X" + self.WRONG,
+            self.WRONG.replace("TR", "RT"),
+            self.WRONG.replace("-", "."),
+            self.WRONG.replace("-", "/"),
+            self.WRONG.replace("-", ".", 1),  # two kinds of signs
+            "\u0422" + self.WRONG[1:],  # a Cyrillic letter
+            "TR0532-1234-567",
+            "TR05-3212-3456-7",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(reads_as_phone(text))
 
 
 class AllowedFormTests(PhoneFormTestCase):

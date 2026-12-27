@@ -6,6 +6,7 @@ spec's extra spellings; the control table keeps ordinary text allowed.
 
 import time
 import unittest
+from unittest import mock
 
 from jarvis import memory_filter
 from jarvis.memory_filter import FilterVerdict, classify_candidate_text
@@ -189,6 +190,86 @@ class ObfuscatedSpellingTests(unittest.TestCase):
         for text in ("Beni 0532 123 45 67'den ara", "+90 532 123 45 67", "0212 345 67 89"):
             with self.subTest(text=text):
                 self.assertRefusedAs(text, "phone")
+
+
+class SeparatedIbanTests(unittest.TestCase):
+    """An IBAN in which the phone rule reads a number is still named an IBAN."""
+
+    IBANS = (
+        "TR33 0006 1005 1978 6457 8413 26",
+        "tr33 0006 1005 1978 6457 8413 26",
+        "DE89 3704 0044 0532 0130 00",
+        "GB82 WEST 1234 5698 7654 32",
+        "BE68 5390 0754 7034",
+    )
+    SIGNS = (".", "..", "/", "//", ",", ":", "|", "*", "~", "\\", "\u00b7", "\u2022", "\uff0e")
+
+    def name(self, text):
+        return classify_candidate_text(text).category
+
+    def test_any_sign_between_the_groups(self):
+        for iban in self.IBANS:
+            for sign in self.SIGNS:
+                with self.subTest(iban=iban, sign=sign):
+                    self.assertEqual(self.name("IBAN " + iban.replace(" ", sign)), "iban")
+
+    def test_other_places_and_spellings(self):
+        dotted = "TR33.0006.1005.1978.6457.8413.26"
+        for text in (
+            "No 1 " + dotted,  # a word and a digit before it look like a country code
+            dotted + " numaralı hesaba 1.500 TL",
+            "Tel 0532 123 45 67, IBAN " + dotted,
+            "TR.33.0006.1005.1978.6457.8413.26",
+            "TR33.00061005.19786457.841326",
+            "TR33.0006/1005-1978_6457.8413,26",
+            "TR33_0006_1005_1978_6457_8413_26",
+            "TR" + arabic_indic("33") + "." + ".".join(map(arabic_indic, dotted.split(".")[1:])),
+            "CZ65.0800.0000.1920.0014.5399",  # a country without a length in the table
+            "CZ65.0800.0000.1920.0014.5399 numaralı hesap",
+            "AE07.0331.2345.6789.0123.456 numaralı hesap",
+            "be68.5390.0754.7034 numaralı hesap",
+            "be68.5390.0754.7034-5",
+            "TR33\u30fc0006\u30fc1005\u30fc1978\u30fc6457\u30fc8413\u30fc26",  # letters drawn as a dash
+            "DE89\uff703704\uff700044\uff700532\uff700130\uff7000",
+            "TR33\u02c90006\u02c91005\u02c91978\u02c96457\u02c98413\u02c926",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.name(text), "iban")
+
+    def test_neg_a_number_that_is_no_iban_stays_a_phone_number(self):
+        for text in (
+            "TR33.0006.1005.1978.6457.8413.27",  # the checksum fails
+            "TR33.0006.1005.1978.6457.8413",  # cut short
+            "TR33-0006-1005-1978-6457-8413",
+            "TR33.0006.1005.1978.6457.8431.26",  # two digits swapped
+            "XTR33.0006.1005.1978.6457.8413.26",
+            "No 1, 0532.123.45.67",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.name(text), "phone")
+
+    def test_a_valid_turkish_iban_after_a_short_token(self):
+        # the first IBAN rule starts at the token and reads over the number after it
+        for before in ("AB12 ", "ab12 ", "DE89 ", "NO 12 ", "No 12 ", "TR12 ", "Kat 3 DE12 ", "PK34-"):
+            for iban in ("TR33 0006 1005 1978 6457 8413 26", "tr75 2454 5327 1103 3410 5052 93"):
+                for sign in ("", " ", "-", "\u2013"):
+                    for after in ("", " Ali", ")"):
+                        text = before + iban.replace(" ", sign) + after
+                        with self.subTest(text=text):
+                            self.assertEqual(self.name(text), "iban")
+
+    def test_neg_only_the_name_changes_for_a_foreign_one_or_one_with_letters(self):
+        ibans = [iban for iban in self.IBANS if iban[:2].upper() != "TR"]
+        texts = [iban.replace(" ", sign) for iban in ibans for sign in (*self.SIGNS, " ", "-")]
+        # no phone number is read in these: the memory filter lets them through as before, also the
+        # Turkish one, because it holds letters
+        texts += ["NL91.ABNA.0417.1643.00", "TR26.0006.1005.19AB.CDEF.8413.26"]
+        checks = tuple(row for row in memory_filter._CHECKS if row[2] is not memory_filter._phone_is_iban)
+        self.assertEqual(len(checks), len(memory_filter._CHECKS) - 1)
+        with mock.patch.object(memory_filter, "_CHECKS", checks):
+            without = [classify_candidate_text(text).allowed for text in texts]
+        self.assertEqual([classify_candidate_text(text).allowed for text in texts], without)
+        self.assertEqual(set(without), {True, False})
 
 
 class OverBlockingGuardTests(unittest.TestCase):

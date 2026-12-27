@@ -109,6 +109,12 @@ _IBAN_LENGTHS = {
     "CH": 21, "AT": 20, "PL": 28, "SE": 24, "NO": 15, "DK": 18, "FI": 18, "IE": 22,
     "PT": 25, "LU": 20, "GR": 27,
 }
+# The same number with any other signs between its groups ("TR33.0006.1005 ..."). A lookahead,
+# so that "No 1 TR33.0006 ..." is tried from "TR" too.
+_IBAN_WITH_SIGNS = re.compile(
+    r"(?<![A-Za-z0-9])(?=([A-Za-z]{2}[\W_]{0,4}\d(?:[\W_]{0,4}[A-Za-z0-9]){12,31}))"
+)
+_IBAN_SIGNS = re.compile(r"[\W_]")
 
 # --- government ids: TC kimlik (checksum), US SSN ---
 _TC_CANDIDATE = re.compile(r"(?<!\d)[1-9]\d{10}(?!\d)")
@@ -694,6 +700,25 @@ def _has_iban(text: str) -> bool:
     return False
 
 
+def _phone_is_iban(text: str) -> bool:
+    # For the IBANs _has_iban does not find. ALLOWED_FORMS explains the digits of a Turkish one, so a
+    # valid one is refused here ("AB12 TR33 0006 ..."). For any other only the name changes: the phone
+    # rule reads a phone number across the groups, and what it does not refuse stays its answer.
+    found = False
+    for match in _IBAN_WITH_SIGNS.finditer(_normalise(text)):
+        written = match.group(1)
+        # without a length in the table the words after the number may be a part of the match
+        for part in (written, written.split()[0]):
+            compact = _IBAN_SIGNS.sub("", part).upper()
+            length = _IBAN_LENGTHS.get(compact[:2], len(compact))
+            if len(compact) < length or not compact[2:4].isdecimal() or not _iban_valid(compact[:length]):
+                continue
+            if compact.startswith("TR") and compact[2:length].isdecimal():
+                return True
+            found = True
+    return found and _has_phone(text)
+
+
 def _has_national_id(text: str) -> bool:
     if any(_tc_kimlik_valid(match.group()) for match in _TC_CANDIDATE.finditer(text)):
         return True
@@ -718,6 +743,7 @@ _CHECKS = (
     ("iban", "contains an IBAN", _has_iban),
     ("payment_card", "contains a payment card number", _has_card),
     ("national_id", "contains a government ID number", _has_national_id),
+    ("iban", "contains an IBAN", _phone_is_iban),
     ("phone", "contains a phone number", _has_phone),
     ("address", "contains a precise home address", lambda text: any(p.search(text) for p in _ADDRESS_PATTERNS)),
     ("health", "contains health data", _HEALTH_PATTERN.search),
