@@ -22,9 +22,12 @@ number or date field, a link, an equation, a merged cell or one that it covers i
 content placeholder that is a link itself, but a link on the frame of a table is not looked at. The new text
 takes the format of the first run it replaces, or of the paragraph end when there is no run; the bullet level
 stays. A format with a bookmark or an extension list is kept, never written again: a text of more than one line,
-which needs a run for each, is refused there.
+which needs a run for each, is refused there. So is any text where another run or a break has one, for it would be
+lost; what the paragraph end has stays there and is not copied into the new run.
 A new slide uses the first "title and content" layout of the deck, all slide masters searched, or, where there is
-none, the first with one title and one body; its bullets are of the first level. pptx_verify follows the same rule.
+none, the first with one title and one body; its bullets are of the first level. A layout that can be read in two
+ways, with a second slide tree or a second mark on one shape, does not fit, and is refused if it is the one of type
+"title and content". pptx_verify follows the same rule.
 It may be the first slide: a deck without a slide list is accepted.
 Adding, deleting or moving is refused in a deck with sections or custom shows, whose lists name the slides, and
 when the file holds a part under /ppt/slides/, in capitals or not, that is not in the slide list, or when a
@@ -245,9 +248,10 @@ class _Slide:
         run = paragraph.find(_A + "r")
         style = end if run is None else run.find(_A + "rPr")
         pieces = text.split("\n")
-        if len(pieces) > 1 and style is not None and (
-                style.get("bmk") is not None or style.find(_A + "extLst") is not None):
+        if len(pieces) > 1 and style is not None and _is_marked(style):
             raise _Stop(TARGET_NOT_PLAIN)
+        if any(other is not style and _is_marked(other) for other in paragraph.iter(_A + "rPr")):
+            raise _Stop(TARGET_NOT_PLAIN)  # it goes with its run or break
         self.count += 2 * len(pieces) * (2 + _weight(style, paragraph))  # a run and a break for each
         if self.count > MAX_ELEMENTS:
             raise _Stop(SLIDE_TOO_LARGE)
@@ -265,6 +269,11 @@ class _Slide:
         new = self.tree.makeelement(_A + name, {})
         if style is not None:
             props = copy.deepcopy(style)  # whole: a value may use a prefix that only this element declares
+            if style.tag == _A + "endParaRPr":  # it stays where it is, with its bookmark and its extension lists
+                props.attrib.pop("bmk", None)
+                for node in list(props.iter()):
+                    for own in node.findall(_A + "extLst"):
+                        node.remove(own)
             props.tag = _A + "rPr"
             props.tail = None
             new.append(props)
@@ -300,8 +309,28 @@ def _placeholder(shape):
     return None if mark is None else mark.get("type", "obj")
 
 
+def _is_marked(style):
+    """Whether a format holds what must be in the file only once: a bookmark or an extension list."""
+    return style.get("bmk") is not None or next(style.iter(_A + "extLst"), None) is not None
+
+
+def _is_clear(layout):
+    """Whether a layout can be read in one way only: one slide tree, and on each shape one mark at most."""
+    slides = layout.findall(_P + "cSld")
+    frames = [frame for slide in slides for frame in slide.findall(_P + "spTree")]
+    if len(slides) != 1 or len(frames) != 1:
+        return False
+    for shape in frames[0].findall("*"):
+        marks = [mark for own in shape.findall("*") for mark in own.findall(_P + "nvPr")]
+        if len(marks) > 1 or sum(len(mark.findall(_P + "ph")) for mark in marks) > 1:
+            return False
+    return True
+
+
 def _fits(layout):
     """Whether a slide can be added with this layout, which is not of type "obj": one title, one body."""
+    if layout.tag != _P + "sldLayout" or not _is_clear(layout):
+        return False
     kinds = []
     for shape in layout.findall(f"{_P}cSld/{_P}spTree/*"):
         mark = next((mark for own in shape if (mark := own.find(f"{_P}nvPr/{_P}ph")) is not None), None)
@@ -434,18 +463,23 @@ class _Editor:
         if self.layout is None:
             layouts = (layout for master in self.presentation.slide_masters for layout in master.slide_layouts)
             spare, number = None, 0
+            seen = {}  # by id, each kept so that its id stays its own; a layout named twice is read once
             for number, layout in zip(range(1, MAX_LAYOUTS + 1), layouts):
-                if layout.element.get("type") == "obj":
-                    self.layout = layout
+                element = layout.element
+                if id(element) in seen:
+                    continue
+                seen[id(element)] = element
+                if element.tag == _P + "sldLayout" and element.get("type") == "obj":
+                    self.layout = layout if _is_clear(element) else None
                     break
-                if spare is None and _fits(layout.element):
+                if spare is None and _fits(element):
                     spare = layout
             else:
                 self.layout = spare if number < MAX_LAYOUTS else None  # one of type "obj" may stand further on
-        if self.layout is None:
-            raise _Stop(LAYOUT_MISSING)
-        if sum(1 for _ in self.layout.element.iter(_P + "ph")) > MAX_PLACEHOLDERS:
-            raise _Stop(SLIDE_TOO_LARGE)
+            if self.layout is None:
+                raise _Stop(LAYOUT_MISSING)
+            if sum(1 for _ in self.layout.element.iter(_P + "ph")) > MAX_PLACEHOLDERS:
+                raise _Stop(SLIDE_TOO_LARGE)
         return self.layout
 
     def delete_slide(self, step):

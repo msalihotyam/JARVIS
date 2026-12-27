@@ -5,11 +5,12 @@ Every deck is built by hand in memory; no file, clock or PowerPoint library is u
 from __future__ import annotations
 
 import io
+import re
 import unittest
 import zipfile
 from unittest import mock
 
-from jarvis import pptx_verify
+from jarvis import pptx_edit, pptx_verify
 from jarvis.pptx_verify import MATCH, MISMATCH, Refused, compare_decks
 
 PKG = "http://schemas.openxmlformats.org/package/2006/"
@@ -1426,13 +1427,52 @@ class LayoutRuleTests(Case):
                 self.picks(MATCH, 2, odd, GOOD)
                 self.picks(pptx_verify.NO_LAYOUT, 1, odd)
 
+    def test_neg_a_layout_that_can_be_read_in_two_ways_does_not_fit(self) -> None:
+        mark = '<p:nvPr><p:ph idx="1"/></p:nvPr>'
+        two = GOOD.replace("<p:cSld>", "<p:cSld><p:spTree/>"), GOOD.replace("</p:cSld>", "<p:spTree/></p:cSld>")
+        for odd in (*two, GOOD.replace("<p:cSld>", "<p:cSld/><p:cSld>"), GOOD.replace("</p:cSld>", "</p:cSld><p:cSld/>"),
+                    GOOD.replace("sldLayout", "sldMaster"), GOOD.replace("p:sldLayout", "a:sldLayout"),
+                    GOOD.replace(mark, "<p:nvPr/>" + mark), GOOD.replace(mark, mark + "<p:nvPr/>"),
+                    GOOD.replace("<p:spPr/>", "<p:spPr><p:nvPr/></p:spPr>"),
+                    GOOD.replace(mark, mark.replace("</p:nvPr>", '<p:ph type="ftr"/></p:nvPr>')),
+                    GOOD.replace("p:cSld", "p:x"), GOOD.replace("p:spTree", "p:x")):
+            with self.subTest(odd[:20] + odd[-500:]):
+                self.assertNotEqual(odd, GOOD)
+                self.picks(MATCH, 2, odd, GOOD)
+                self.picks(MISMATCH, 1, odd, GOOD)
+                usual = odd.replace('type="tx"', 'type="obj"')
+                named = "<p:sldLayout" in odd  # any other root is no layout, whatever type it gives
+                self.picks(pptx_verify.NO_LAYOUT if named else MATCH, 2, usual, GOOD)
+
+    def test_neg_no_more_is_looked_at_than_the_editor_does(self) -> None:
+        for name in ("MAX_LAYOUTS", "MAX_PLACEHOLDERS"):
+            self.assertEqual(getattr(pptx_edit, name), getattr(pptx_verify, name))
+        usual = layout('type="obj"', HEAD, TEXT)
+        with mock.patch.object(pptx_verify, "MAX_LAYOUTS", 2):
+            self.picks(MATCH, 1, GOOD)
+            self.picks(MATCH, 2, GOOD, usual)
+            self.picks(pptx_verify.NO_LAYOUT, 1, GOOD, GOOD)
+            self.picks(pptx_verify.NO_LAYOUT, 3, GOOD, GOOD, usual)
+            for part in ("ppt/slideMasters/slideMaster1.xml", "ppt/presentation.xml"):
+                pair = []
+                for deck in chosen(1, GOOD):  # the same part named twice counts twice
+                    main = zipfile.ZipFile(io.BytesIO(deck.raw())).read(part).decode()
+                    pair.append(rewrite(deck.raw(), part, re.sub(r"<p:sld(Layout|Master)Id .*?/>", r"\g<0>\g<0>", main)))
+                self.says(pptx_verify.NO_LAYOUT, pair[1], ADD, original=pair[0])
+        foot = [shape(f'type="ftr" idx="{n}"') for n in range(10, 13)]
+        with mock.patch.object(pptx_verify, "MAX_PLACEHOLDERS", 4):
+            for more in ("", 'type="obj"'):
+                self.picks(MATCH, 1, layout(more, HEAD, TEXT, *foot[:2]))
+                self.picks(pptx_verify.NO_LAYOUT, 1, layout(more, HEAD, TEXT, *foot))
+
     def test_date_footer_and_number_do_not_count(self) -> None:
         self.picks(MATCH, 1, layout("", HEAD, TEXT, *(shape(f'type="{kind}" idx="1{n}"')
                                                       for n, kind in enumerate(("dt", "ftr", "sldNum")))))
 
 
-def sum_of(words: str) -> str:
-    return f'<a14:m xmlns:a14="urn:a14" xmlns:m="urn:m"><m:r><m:t>{words}</m:t></m:r></a14:m>'
+def sum_of(words: str, more: str = "") -> str:
+    math = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+    return f'<a14:m xmlns:a14="urn:a14" xmlns:m="{math}">{more}<m:r><m:t>{words}</m:t></m:r></a14:m>'
 
 
 class UnknownParagraphTests(Case):
@@ -1457,6 +1497,34 @@ class UnknownParagraphTests(Case):
         self.beside(pptx_verify.NO_TARGET, para("Sum ", sum_of("&#x1D465;")), "Sum x")  # an italic x
         self.beside(pptx_verify.NO_TARGET, para(sum_of("x")), "...")
         self.beside(pptx_verify.NO_TARGET, para("Sum ", '<a14:m xmlns:a14="urn:a14">x<a14:b/>y</a14:m>'), "Sum xy")
+
+    def test_neg_an_accent_at_the_start_of_an_equation_counts_with_the_letter_before(self) -> None:
+        for before, start, said in (("e", "\u0301", "\xe9"), ("e", "\u0301", "e\u0301"), ("caf\xe9", "x", "cafe\u0301x"),
+                                    ("\u1100", "\u1161", "\uac00"), ("a\u0323", "\u0302", "\u1ead"),
+                                    ("\u03b9", "\u0308\u0301", "\u0390"), ("s", "s", "\xdf")):
+            self.beside(pptx_verify.NO_TARGET, para(before, sum_of(start)), said)
+
+    def test_neg_a_letter_in_an_attribute_of_an_equation_counts(self) -> None:
+        for name, value in (("begChr", "a"), ("endChr", "a"), ("sepChr", "&#x1D44E;"), ("chr", "&#xE1;"), ("new", "a")):
+            for said in ("Sum axy", "Sum xay", "Sum xya", "Sum axaya"):
+                self.beside(pptx_verify.NO_TARGET, para("Sum ", sum_of("xy", f'<m:{name} m:val="{value}"/>')), said)
+        self.beside(pptx_verify.NO_TARGET, para("Sum ", '<a14:m xmlns:a14="urn:a14" says="a"/>'), "Sum a")
+
+    def test_neg_an_equation_with_letters_in_attributes_only_is_not_known(self) -> None:
+        for more, letter in (('<m:begChr m:val="a"/>', "a"), ('<m:chr m:val="1"/>', "1"),
+                             ('<x:y xmlns:x="urn:x" says="b"/>', "b")):
+            self.beside(pptx_verify.NO_TARGET, para("Sum ", sum_of("", more)), "Sum " + letter)
+            self.beside(MATCH, para("Sum ", sum_of("", more)), "Sum y")
+
+    def test_a_setting_of_an_equation_does_not_count(self) -> None:
+        for name, value in (("sty", "p"), ("scr", "double-struck"), ("limLoc", "undOvr"), ("jc", "center"), ("type", "lin")):
+            self.beside(MATCH, para("Sum ", sum_of("xy", f'<m:{name} m:val="{value}"/>')), f"Sum {value[0]}xy")
+        look = '<a:rPr lang="en-US"><a:latin typeface="Cambria Math"/></a:rPr>'
+        self.beside(MATCH, para("Sum ", sum_of("xy", look)), "Sum exy")
+        word = ('<w:rPr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'  # as Word writes one
+                '<w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/><w:lang w:val="en-US"/></w:rPr>')
+        for said in ("Chair", "Matrix", "Beta"):
+            self.beside(MATCH, para(sum_of("x", word)), said)
 
     def test_a_bullet_beside_an_equation_is_edited(self) -> None:
         for said in ("Beta", "x", "x+1", "Sum 1x", "Sum xy", "Total x+1"):
@@ -1497,10 +1565,18 @@ class KeptFormatTests(Case):
         self.kept(MISMATCH, (f"<a:pPr>{EXT}</a:pPr>", ""), (f"<a:pPr>{EXT.replace('7', '8')}</a:pPr>", ""))
 
     def test_neg_a_link_in_what_is_kept_is_refused(self) -> None:
-        for tag in ("hlinkClick", "hlinkMouseOver"):
-            deep = f'<a:extLst><a:ext uri="x"><a:{tag} r:id="rId2"/></a:ext></a:extLst>'
+        for link in ('<a:hlinkClick r:id="rId2"/>', '<a:hlinkMouseOver r:id="rId2"/>', '<a:hlinkHover r:id="rId2"/>',
+                     "<a:hlinkHover/>", '<a:hlinkNew r:id="rId2"/>', '<a:snd r:embed="rId2" name="x"/>', "<a:new/>",
+                     '<x:hlinkClick xmlns:x="urn:x"/>', '<x:HyperLink xmlns:x="urn:x"/>', "<hlinkHover/>",
+                     '<x:y xmlns:x="urn:x" r:id="rId2"/>', '<x:y xmlns:x="urn:x"><a:hlinkHover r:id="rId2"/></x:y>',
+                     '<a:blip r:embed="rId2" r:id="rId2"/>', '<x:y xmlns:x="urn:x" r:link="rId2"/>',
+                     '<x:y xmlns:x="urn:x" xmlns:s="http://purl.oclc.org/ooxml/officeDocument/relationships" s:id="rId2"/>',
+                     '<x:y xmlns:x="urn:x" hlinkClick="rId2"/>', '<x:y xmlns:x="urn:x" href="http://e.x/"/>',
+                     '<x:y xmlns:x="urn:x" xmlns:l="http://www.w3.org/1999/xlink" l:href="#a"/>'):
+            deep = f'<a:extLst><a:ext uri="x">{link}</a:ext></a:extLst>'
             for look in ((f"<a:pPr>{deep}</a:pPr>", ""), ("", f"<a:rPr>{deep}</a:rPr>"),
-                         (f'<a:pPr><a:buBlip><a:{tag} r:id="rId2"/></a:buBlip></a:pPr>', "")):
+                         (f"<a:pPr><a:buBlip>{link}</a:buBlip></a:pPr>", ""),
+                         (f'<a:pPr><a:buBlip><a:blip r:embed="rId2">{deep}</a:blip></a:buBlip></a:pPr>', "")):
                 self.kept(pptx_verify.NO_TARGET, look)
 
     def test_neg_words_in_what_is_kept_are_refused(self) -> None:
@@ -1515,6 +1591,9 @@ class KeptFormatTests(Case):
     def test_a_paragraph_with_a_picture_bullet_is_edited(self) -> None:
         self.kept(MATCH, (DOT, ""))
         self.kept(MATCH, (DOT.replace("</a:pPr>", EXT + "</a:pPr>"), ""))
+        drawn = ('<a:lum bright="1"/><a:duotone><a:prstClr val="black"/><a:srgbClr val="FF0000"/></a:duotone><a:extLst>'
+                 '<a:ext uri="x"><s:svgBlip xmlns:s="urn:s" r:embed="rId2"/></a:ext></a:extLst>')  # as PowerPoint writes one
+        self.kept(MATCH, (DOT.replace('<a:blip r:embed="rId2"/>', f'<a:blip r:embed="rId2">{drawn}</a:blip>'), ""))
 
     def test_a_run_with_an_extension_list_is_edited(self) -> None:
         for look in (f'<a:rPr b="1">{EXT}</a:rPr>', '<a:rPr b="1" bmk="7"/>', f'<a:rPr bmk="">{EXT}</a:rPr>'):

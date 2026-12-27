@@ -20,16 +20,19 @@ one, is refused; so is one outside a text placeholder that stands directly on th
 Text counts in runs, fields and line breaks directly in a paragraph. Where a paragraph has text anywhere else, in an
 equation or in extension data, what the slide shows of it is not known. No bullet is looked up that such a paragraph
 of the slide might say: one with all letters and digits of its runs, in their order, and no others than it has.
+Accents do not count, and a letter in an attribute, like the bracket of an equation, may stand anywhere in it.
 
 Text is replaced only in a paragraph of plain runs and breaks; what their formats may hold is a closed list (_PLAIN).
 A link, a field, a picture or anything unknown in it, at any depth, is refused: its loss would not be seen.
 What the edit leaves where it is may be there and stays as it was: a picture as bullet and an extension list in the
-format of the paragraph, an extension list and a bookmark (bmk) in that of the first run, but no link in them. A text
-of more than one line would copy the format of the run, so there the last two are refused.
+format of the paragraph, an extension list and a bookmark (bmk) in that of the first run, but no link in them: of the
+elements of DrawingML only those of a closed list (_KEPT), and nothing else that names a link or refers to a part, but
+for a picture. A text of more than one line would copy the format of the run, so there the last two are refused.
 New text takes the format of the first run it replaces, or else the end format of the paragraph. An added slide has
 the first layout of type "obj" or, where no layout is of that type, the first with one title and one body, with an
 empty copy of its placeholders (date, footer and number left out), and the title and the bullets, a paragraph each, in
-them. Text steps on it are followed like on any other.
+them. Text steps on it are followed like on any other. A layout that can be read in two ways, with a second slide tree
+or a second mark on one shape, does not fit, and is refused if it is the one of type "obj".
 
 Everything is equal, byte for byte, but for what the library really changes. Only this may differ:
   - part names of slides, when the new name is of the usual form; saving a deck gives them anew
@@ -58,6 +61,7 @@ import re
 import string
 import unicodedata
 import zipfile
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from xml.parsers import expat
 
@@ -74,6 +78,8 @@ MAX_PART = 8 * 1024 * 1024  # bytes of one part that is parsed
 MAX_TOTAL = 500_000   # characters of all new texts
 MAX_LINES = 7_500     # of the texts of one step; the editor writes no slide with that many
 MAX_PLACES = 100      # placeholders of a layout from which a slide is added
+MAX_LAYOUTS = 10_000  # layouts looked at for one deck, each time that a master names it; as the editor
+MAX_PLACEHOLDERS = 1_000  # of the layout of an added slide, those not copied included; as the editor
 MAX_NODES = 500_000   # elements, attributes, comments, instructions and namespace declarations kept of one deck
 MAX_DEPTH = 200       # open elements
 
@@ -93,6 +99,9 @@ _SLIDE_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.slid
 _USUAL = {(".rels", "application/vnd.openxmlformats-package.relationships+xml"), (".xml", "application/xml")}
 _BLANK = " \t\r\n"    # white space of XML; a no-break space is text
 _LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)  # part names: only these are alike
+_MC = "http://schemas.openxmlformats.org/markup-compatibility/2006 "
+_MATH = "http://schemas.openxmlformats.org/officeDocument/2006/math "
+_WORD = "http://schemas.openxmlformats.org/wordprocessingml/2006/main "  # an equation may bring its formats along
 _XML_SPACE = "http://www.w3.org/XML/1998/namespace space"
 _XML_KINDS = {
     *("application/vnd.openxmlformats-officedocument.presentationml." + kind + "+xml" for kind in (
@@ -208,6 +217,13 @@ def _find(node: _Node | None, *tags: str) -> _Node | None:
     for tag in tags:
         node = None if node is None else next((kid for kid in node.kids if kid.tag == tag), None)
     return node
+
+
+def _all(nodes: list[_Node], *tags: str) -> list[_Node]:
+    """As _find, but all of them, below each of some elements."""
+    for tag in tags:
+        nodes = [kid for node in nodes for kid in node.kids if kid.tag == tag]
+    return nodes
 
 
 def _has_bad_namespace(blob: bytes) -> bool:
@@ -331,7 +347,7 @@ class _Slide:
     read: bool = False                    # the rest is filled when a text step comes
     titles: list[_Node] = field(default_factory=list)   # title shapes, at any depth
     texts: list[_Node] = field(default_factory=list)    # paragraphs, at any depth
-    unsure: list[tuple[str, str]] = field(default_factory=list)  # of the texts whose words are not known: _hints
+    unsure: list[tuple[str, str, set[str]]] = field(default_factory=list)  # of the texts whose words are not known: _hints
     tables: list[_Node] = field(default_factory=list)   # tables, at any depth
     places: set[int] = field(default_factory=set)       # id() of those of the three that a step may write
 
@@ -443,12 +459,12 @@ def _place(shape: _Node) -> str | None:
 
 def _says(paragraph: _Node) -> str | None:
     """Its words: the texts of the runs and fields, and the line breaks, that stand directly in it. None if there is
-    text anywhere else in it: what a slide shows of that is not known. Comments are no words."""
+    text anywhere else in it, or a sign in an attribute: what a slide shows of that is not known. Comments are no words."""
     shown: list[_Node] = []
     for kid in paragraph.kids:
         shown += [kid] if kid.tag == _A + "br" else [one for one in kid.kids if one.tag == _A + "t"] \
             if kid.tag in (_A + "r", _A + "fld") else []
-    known, clear, todo = {id(one) for one in shown}, True, [paragraph]
+    known, clear, todo = {id(one) for one in shown}, not _signs(paragraph), [paragraph]
     while todo:
         node = todo.pop()
         if node.tag in ("#comment", "#instruction"):
@@ -464,12 +480,38 @@ def _says(paragraph: _Node) -> str | None:
 
 
 def _letters(text: str) -> str:
-    """What is left of a text when the way it is set does not matter: an italic x of an equation is an x."""
-    return "".join(filter(str.isalnum, unicodedata.normalize("NFKC", text).casefold()))
+    """What is left of a text when the way it is set does not matter: an italic x of an equation is an x.
+
+    Taken apart, not put together: so the letters of two texts are those of the texts joined, and an accent, which may
+    stand at the start of the second one, is gone."""
+    apart = unicodedata.normalize("NFKD", unicodedata.normalize("NFKD", text).casefold())
+    return "".join(filter(str.isalnum, apart))
 
 
-def _hints(paragraph: _Node) -> tuple[str, str]:
-    """Of a paragraph whose words are not known: the letters that it shows for certain, and all that are in it."""
+# The elements of an equation whose value says how it is set; that of any other may be shown, as that of a bracket is.
+_SETTINGS = frozenset(_MATH + name for name in (
+    "aln argSz baseJc brk cGp cGpRule cSp count degHide diff grow hideBot hideLeft hideRight hideTop jc limLoc lit "
+    "maxDist mcJc noBreak nor objDist opEmu plcHide pos rSp rSpRule scr shp show strikeBLTR strikeH strikeTLBR strikeV "
+    "sty subHide supHide transp type vertJc zeroAsc zeroDesc zeroWid").split())
+
+
+def _signs(paragraph: _Node) -> set[str]:
+    """The letters in attributes that it may show, in any place: the closing bracket of an equation stands before its
+    content. Formats are left out: what they hold is not shown."""
+    found: set[str] = set()
+    todo = [paragraph]
+    while todo:
+        node = todo.pop()
+        if node.tag not in (_A + "pPr", _A + "rPr", _A + "endParaRPr", _WORD + "rPr"):
+            if not node.tag.startswith((_A, _MC)) and node.tag not in _SETTINGS:
+                found.update(*(_letters(value) for name, value in node.attrs.items() if name != _XML_SPACE))
+            todo += node.kids
+    return found
+
+
+def _hints(paragraph: _Node) -> tuple[str, str, set[str]]:
+    """Of a paragraph whose words are not known: the letters that it shows for certain, all that are in its texts, and
+    those in attributes."""
     sure = [one.text for run in paragraph.kids if run.tag == _A + "r" for one in run.kids if one.tag == _A + "t"]
     every: list[str] = []
     todo: list[_Node | str] = [paragraph]
@@ -482,13 +524,15 @@ def _hints(paragraph: _Node) -> tuple[str, str]:
             every.append(first)
             for kid, text in zip(node.kids[::-1], rest[::-1], strict=True):
                 todo += [text, kid]
-    return _letters("".join(sure)), _letters("".join(every))
+    return _letters("".join(sure)), _letters("".join(every)), _signs(paragraph)
 
 
-def _within(few: str, many: str) -> bool:
-    """Whether all of the first is in the second, in that order; there may be more between."""
+def _within(few: str, many: str, loose: Collection[str] = ()) -> bool:
+    """Whether all of the first but the loose ones is in the second, in that order; there may be more between."""
     at = 0
     for one in few:
+        if one in loose:
+            continue
         at = many.find(one, at) + 1
         if not at:
             return False
@@ -575,6 +619,21 @@ _PLAIN: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     }.items() for name in (_A + one for one in names.split())}
 _PLAIN[_A + "t"] = (frozenset({_XML_SPACE}), frozenset())
 
+# The elements of DrawingML that may stand in what is kept: those above, and what a picture and an extension list are of.
+_KEPT = _PLAIN.keys() | {_A + name for name in (
+    "extLst ext buBlip blip alphaBiLevel alphaCeiling alphaFloor alphaInv alphaMod alphaModFix alphaRepl biLevel "
+    "clrChange clrFrom clrTo clrRepl duotone fillOverlay grayscl hsl lum tint").split()}
+
+
+def _is_kept(node: _Node) -> bool:
+    """Whether an element may stay in a format that the edit leaves where it is: it is no link and refers to none."""
+    space, _, name = node.tag.rpartition(" ")
+    if node.tag not in _KEPT if space + " " == _A else "link" in name.lower():
+        return False
+    fine = (_R + " embed", _R + " link") if node.tag == _A + "blip" else (_R + " embed",)  # of a picture
+    return not any("link" in key.lower() or "href" in key.lower() or key.rpartition(" ")[0].endswith("/relationships")
+                   for key in node.attrs if key not in fine)
+
 
 def _is_plain(paragraph: _Node) -> bool:
     tags = [kid.tag for kid in paragraph.kids]
@@ -587,7 +646,7 @@ def _is_plain(paragraph: _Node) -> bool:
     kept = {id(one) for one in left}
     while left:
         node = left.pop()
-        if node.tag in (_A + "hlinkClick", _A + "hlinkMouseOver"):
+        if not _is_kept(node):
             return False
         left.extend(node.kids)
     todo = [paragraph]
@@ -639,10 +698,17 @@ _STEMS = {"title": "Title", "ctrTitle": "Title", "subTitle": "Subtitle", "hdr": 
 
 def _copied(layout: _Node | None) -> list[_Node]:
     """The placeholders of a layout that an added slide copies, if they are one title, one body and others."""
-    frame = _find(layout, _P + "cSld", _P + "spTree")
+    slides = _all([layout] if layout else [], _P + "cSld")
+    frames = _all(slides, _P + "spTree")
+    if len(slides) != 1 or len(frames) != 1:
+        raise _Stop(NO_LAYOUT)
     places = []
-    for shape in frame.kids if frame else ():
-        place = next((ph for kid in shape.kids if (ph := _find(kid, _P + "nvPr", _P + "ph"))), None)
+    for shape in frames[0].kids:
+        marks = _all(shape.kids, _P + "nvPr")
+        found = _all(marks, _P + "ph")
+        if len(marks) > 1 or len(found) > 1:
+            raise _Stop(NO_LAYOUT)  # which one counts is not agreed
+        place = found[0] if found else None
         if place is None or place.attrs.get("type") in ("dt", "ftr", "sldNum"):
             continue
         if shape.tag != _P + "sp" or place.attrs.get("type", "obj") not in _STEMS:
@@ -734,7 +800,7 @@ class _Replay:
     def set_bullet(self, step: dict) -> None:
         slide = self._open(step["slide"])
         asked = _letters(step["bullet"])
-        if any(_within(sure, asked) and _within(asked, every) for sure, every in slide.unsure):
+        if any(_within(sure, asked) and _within(asked, every, loose) for sure, every, loose in slide.unsure):
             raise _Stop(NO_TARGET)
         found = [one for one in slide.texts if one.said == step["bullet"]]
         if len(found) != 1:
@@ -777,32 +843,51 @@ class _Replay:
         slides.insert(step["to"] - 1, slides.pop(step["slide"] - 1))
 
     def _listed(self, part: _Part, top: str, rows: str, row: str) -> list[_Part]:
-        """The parts that a list of relationship ids in a part names, in its order, each once."""
+        """The parts that a list of relationship ids in a part names, in its order, one as often as it is named."""
         found = _find(part.tree(), _P + top, _P + rows)
         ids = [one.attrs[_R + " id"] for one in (found.kids if found else ()) if one.tag == _P + row]
-        return [self.deck.part(name) for name in dict.fromkeys(part.links[one][1] for one in ids)]
+        return [self.deck.part(name) for name in (part.links[one][1] for one in ids)]
 
     def _content(self) -> tuple[str, list[_Node]]:
         """The layout of an added slide: its name and the placeholders to copy. It is the first of type "obj" or, if
         there is none, the first that will do."""
         spare = None
+        number = 0
+        rows: dict[str, list[_Part]] = {}  # of each master; one may be named twice, and is read once
         seen = set()  # masters may share a layout; it is read once
         for master in self._listed(self.deck.main, "presentation", "sldMasterIdLst", "sldMasterId"):
-            for layout in self._listed(master, "sldMaster", "sldLayoutIdLst", "sldLayoutId"):
-                if layout.name in seen:
-                    continue
-                seen.add(layout.name)
-                top = _find(layout.tree(), _P + "sldLayout")
-                if top is not None and top.attrs.get("type") == "obj":
-                    return layout.name, _copied(top)
-                if spare is None:
-                    try:
-                        spare = layout.name, _copied(top)
-                    except (_Stop, _Odd):
-                        pass  # it does not fit; the next one may
+            if master.name not in rows:
+                rows[master.name] = self._listed(master, "sldMaster", "sldLayoutIdLst", "sldLayoutId")
+            for layout in rows[master.name]:
+                number += 1
+                if layout.name not in seen:
+                    seen.add(layout.name)
+                    root = layout.tree()
+                    top = _find(root, _P + "sldLayout")
+                    if top is not None and top.attrs.get("type") == "obj":
+                        return self._chosen(layout.name, root, _copied(top))
+                    if spare is None:
+                        try:
+                            spare = layout.name, root, _copied(top)
+                        except (_Stop, _Odd):
+                            pass  # it does not fit; the next one may
+                if number == MAX_LAYOUTS:
+                    raise _Stop(NO_LAYOUT)  # one of type "obj" may stand further on
         if spare is None:
             raise _Stop(NO_LAYOUT)
-        return spare
+        return self._chosen(*spare)
+
+    @staticmethod
+    def _chosen(name: str, root: _Node, places: list[_Node]) -> tuple[str, list[_Node]]:
+        """The name and the placeholders of the layout, if it has not too many, which no slide gets copies of."""
+        number, todo = 0, [root]
+        while todo:
+            node = todo.pop()
+            number += node.tag == _P + "ph"
+            todo.extend(node.kids)
+        if number > MAX_PLACEHOLDERS:
+            raise _Stop(NO_LAYOUT)
+        return name, places
 
     def add_slide(self, step: dict) -> None:
         slides = self._order()

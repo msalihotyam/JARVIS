@@ -176,7 +176,8 @@ class Deck:
             self.append(slide_xml(inner))
 
     def add_master(self, *layouts):
-        layouts = [SimpleNamespace(element=ET.Element("l", {"type": name})) for name in layouts]
+        layouts = [SimpleNamespace(element=parse(
+            f'<p:sldLayout {SPACES} type="{name}"><p:cSld><p:spTree/></p:cSld></p:sldLayout>')) for name in layouts]
         self.slide_masters.append(SimpleNamespace(slide_layouts=layouts))
 
     @property
@@ -850,6 +851,25 @@ class TextTests(Case):
                     self.refused("target_not_plain", deck, set_cell(1, 1, 1, 1, "x\ny"))
                     self.assertEqual(texts(self.edited(deck, set_title(1, "x")))[0], "x")
 
+    def test_neg_a_bookmark_or_an_extension_list_is_not_lost_with_a_later_run(self):
+        for look in ("<a:rPr bmk='b'/>", "<a:rPr bmk=''/>", "<a:rPr><a:extLst/></a:rPr>",
+                     "<a:rPr><a:ln><a:extLst><a:ext uri='u'/></a:extLst></a:ln></a:rPr>"):
+            for odd in (para(run("a"), run("b", look)), para(run("a", look), run("b", look)),
+                        para(run("a"), f"<a:br>{look}</a:br>", run("b")), para(f"<a:br>{look}</a:br>", run("a"))):
+                with self.subTest(odd):
+                    deck = Deck(title(odd) + table([cell(odd)]))
+                    self.refused("target_not_plain", deck, set_title(1, "x"))
+                    self.refused("target_not_plain", deck, set_cell(1, 1, 1, 1, "x"))
+
+    def test_what_the_paragraph_end_has_is_not_copied(self):
+        lists = "<a:ln><a:extLst><a:ext uri='u'/></a:extLst></a:ln><a:extLst><a:ext uri='v'/></a:extLst>"
+        end = f"<a:endParaRPr b='1' bmk='b'>{lists}</a:endParaRPr>"
+        deck = self.edited(Deck(title(para(end=end))), set_title(1, "x"))
+        style = next(deck.tree(1).iter(A + "r")).find(A + "rPr")
+        self.assertEqual((dict(style.attrib), [node.tag for node in style.iter()]), ({"b": "1"}, [A + "rPr", A + "ln"]))
+        kept = next(deck.tree(1).iter(A + "endParaRPr"))
+        self.assertEqual(ET.tostring(kept), ET.tostring(next(Deck(title(para(end=end))).tree(1).iter(A + "endParaRPr"))))
+
     def test_a_kept_format_stays_as_it_was(self):
         mark = "<a:pPr><a:buBlip><a:blip r:embed='rId2'/></a:buBlip><a:extLst><a:ext uri='p'/></a:extLst></a:pPr>"
         look = "<a:rPr bmk='b'><a:extLst><a:ext uri='u'/></a:extLst></a:rPr>"
@@ -900,6 +920,40 @@ class LayoutRuleTests(Case):
             with self.subTest("".join(shapes)[-120:]):
                 self.missing(self.deck(shapes))
                 self.assertEqual(self.taken(self.deck(shapes, self.TWO)), 1)
+
+    def test_neg_a_layout_that_can_be_read_in_two_ways_does_not_fit(self):
+        good, mark = slide_xml("".join(self.TWO), root="sldLayout"), '<p:nvPr><p:ph type="title"/></p:nvPr>'
+        for odd in (good.replace("<p:cSld>", "<p:cSld><p:spTree/>"), good.replace("</p:cSld>", "<p:spTree/></p:cSld>"),
+                    good.replace("<p:cSld>", "<p:cSld/><p:cSld>"), good.replace("</p:cSld>", "</p:cSld><p:cSld/>"),
+                    good.replace("sldLayout", "sldMaster"), good.replace("p:sldLayout", "a:sldLayout"),
+                    good.replace(mark, "<p:nvPr/>" + mark), good.replace(mark, mark + "<p:nvPr/>"),
+                    good.replace("<p:spPr/>", "<p:spPr><p:nvPr/></p:spPr>"),
+                    good.replace(mark, mark.replace("</p:nvPr>", '<p:ph type="ftr"/></p:nvPr>')),
+                    good.replace("p:cSld", "p:x"), good.replace("p:spTree", "p:x")):
+            with self.subTest(odd[-700:]):
+                self.assertNotEqual(odd, good)
+                deck = self.deck((), self.TWO)
+                deck.slide_layouts[0].element = parse(odd)
+                self.assertEqual(self.taken(deck), 1)
+                for kind in ("tx", "obj"):
+                    deck = self.deck((), self.TWO)
+                    deck.slide_layouts[0].element = parse(odd)
+                    deck.slide_layouts[0].element.set("type", kind)
+                    if kind == "obj" and "<p:sldLayout" in odd:
+                        self.missing(deck)
+                    else:  # any other root is no layout, whatever type it gives
+                        self.assertEqual(self.taken(deck), 1)
+
+    def test_a_layout_that_is_named_again_is_read_once(self):
+        deck = self.deck((), self.TWO)
+        deck.slide_layouts[:] = deck.slide_layouts[:1] * 50 + deck.slide_layouts[1:] * 50
+        with mock.patch.object(pptx_edit, "_fits", wraps=pptx_edit._fits) as fits:
+            self.edited(deck, add(0, "x", "b"), add(0, "y", "b"))
+        self.assertEqual(fits.call_count, 2)
+        with mock.patch.object(pptx_edit, "MAX_LAYOUTS", 100):
+            again = self.deck(self.TWO)
+            again.slide_layouts *= 100  # each counts, though it is not read again
+            self.missing(again)
 
     def test_neg_a_layout_with_too_many_placeholders_is_not_taken(self):
         self.assertEqual(pptx_edit.MAX_COPIED, pptx_verify.MAX_PLACES)
