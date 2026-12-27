@@ -15,7 +15,7 @@ every other kind, for a refusal and before the first write: nothing was checked.
 ``write(name, ".xlsx", text, source)`` writes an edited copy (XLSXFROM1): source is the bytes of a workbook,
 text the strict JSON list of steps of xlsx_edit.apply_steps, and studio_xlsx.derive_report makes the bytes. The
 copy is a new file like any other; the source is bytes here, so no file of it can be touched. A workbook that
-cannot be changed without a loss (a picture, a chart, a macro) is Refusal("not_editable"). The producer also
+cannot be changed without a loss (a picture, a drawing, a macro) is Refusal("not_editable"). The producer also
 says where each step wrote (Landing). No step is done a second time here: the copy and the source are read back
 cell by cell, each landed place must hold the value and the kind its step asked for and every other cell what
 the source holds there; anything else is Refusal("check_mismatch"), nothing written. So a wrong landing is
