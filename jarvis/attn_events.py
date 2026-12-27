@@ -36,8 +36,10 @@ QUOTA_LIMIT_PCT = 95  # the limit line the board draws (board_view "limitPct")
 MAX_ROWS = 10_000  # as job_registry.JOB_CAP
 SAME_RESET_S = 60  # half a minute of rounding and half a minute of drift
 QUOTA_MAX_PCT = 200  # as face/board.py: a larger number is not a usage value
-# The live conversation itself: Salih is there when these end.
-QUIET_JOB_KINDS = frozenset({"speech", "dictation"})
+# Every job_registry.KINDS stands in exactly one of these two lists (a test compares them).
+# Quiet: a part of talking, in every end state. The answer or its failure already stands in the chat.
+QUIET_JOB_KINDS = frozenset({"speech", "dictation", "brain_turn", "send_to_phone", "phone_media"})
+TOLD_JOB_KINDS = frozenset({"conveyor_slice", "work_run"})  # work that ends while Salih does something else
 _ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")  # what attn_plan accepts
 _QUOTA_ID = re.compile(r"quota_limit:[0-9]{1,11}")
 
@@ -123,7 +125,7 @@ class _Refuse(Exception):
 
 
 def job_events(jobs: object, now: object) -> Found | Refusal:
-    """One C event per ended job (job_sources.Sources.jobs()); live voice jobs make none."""
+    """One C event per ended job (job_sources.Sources.jobs()); QUIET_JOB_KINDS make none."""
     return _each(jobs, now, _job)
 
 

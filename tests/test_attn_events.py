@@ -132,7 +132,31 @@ class TestNeverDoes(unittest.TestCase):
     def test_neg_live_voice_job_makes_no_event(self):
         for kind in jr.KINDS:
             got = ae.job_events([job(kind=kind)], NOW)
-            self.assertEqual(len(got.events), kind not in ("speech", "dictation"), kind)
+            self.assertEqual(len(got.events), kind not in (
+                "speech", "dictation", "brain_turn", "send_to_phone", "phone_media"), kind)
+
+    def test_neg_a_question_raises_no_alert(self):
+        for state in sorted(jr.ENDED_STATES):
+            self.assertEqual(ae.job_events([job(state, "brain_turn")], NOW), Found((), ()), state)
+        mixed = ae.job_events([job(kind="brain_turn", id="q"), job(id="w")], NOW)  # it hides nothing beside it
+        self.assertEqual([e.id for e in mixed.events], [f"job_done:w:{MS - 5000}"])
+
+    def test_neg_a_failed_phone_send_raises_no_job_alert(self):
+        sources = js.Sources(job_stop.make_engine(FakeStore(), 5.0, clock=lambda: 1.0), lambda: NOW)
+        for kind in ("send_to_phone", "phone_media"):
+            self.assertIsNone(sources.end(sources.begin(kind, "x", stoppable=False), False))
+        self.assertEqual(ae.job_events(sources.jobs(), NOW), Found((), ()))
+        self.assertEqual({(j.kind, j.state) for j in sources.jobs()},  # the job list still shows the failure
+                         {("send_to_phone", "failed"), ("phone_media", "failed")})
+
+    def test_neg_every_job_kind_is_quiet_or_told(self):
+        for kind in jr.KINDS:
+            with self.subTest(kind):
+                self.assertEqual((kind in ae.QUIET_JOB_KINDS) + (kind in ae.TOLD_JOB_KINDS), 1)
+                for state in jr.ENDED_STATES:
+                    got = ae.job_events([job(state, kind)], NOW)
+                    self.assertEqual((len(got.events), got.refused), (kind in ae.TOLD_JOB_KINDS, ()), state)
+        self.assertEqual(ae.QUIET_JOB_KINDS | ae.TOLD_JOB_KINDS, set(jr.KINDS))  # and no name that is no kind
 
     def test_neg_no_money_security_or_deadline_event(self):
         self.assertEqual(set(ae.TIER_OF), {
@@ -162,6 +186,18 @@ class TestEvents(unittest.TestCase):
         got = ae.job_events([job("failed")], NOW)
         self.assertEqual(got, Found((Event(f"job_failed:j1:{MS - 5000}", "job_failed", "C", NOW - 5),), ()))
 
+    def still_told(self, kind):
+        for state, event in (("done", "job_done"), ("failed", "job_failed"), ("stopped", "job_stopped"),
+                             ("unknown_outcome", "job_unknown_outcome")):
+            self.assertEqual(ae.job_events([job(state, kind)], NOW),
+                             Found((Event(f"{event}:j1:{MS - 5000}", event, "C", NOW - 5),), ()), state)
+
+    def test_a_failed_work_run_is_still_told(self):
+        self.still_told("work_run")
+
+    def test_a_failed_slice_is_still_told(self):
+        self.still_told("conveyor_slice")
+
     def test_every_job_end_has_its_own_kind(self):
         got = ae.job_events([job(s, id=s) for s in ("done", "stopped", "unknown_outcome")], NOW)
         self.assertEqual([e.kind for e in got.events], ["job_done", "job_stopped", "job_unknown_outcome"])
@@ -169,7 +205,7 @@ class TestEvents(unittest.TestCase):
 
     def test_real_job_source_feeds_the_events(self):
         sources = js.Sources(job_stop.make_engine(FakeStore(), 5.0, clock=lambda: 1.0), lambda: NOW)
-        jobs = [sources.begin("send_to_phone", "x", stoppable=False) for _ in range(2)]
+        jobs = [sources.begin("conveyor_slice", "x", stoppable=False) for _ in range(2)]
         sources.end(jobs[0], True)
         sources.end(jobs[1], False)
         got = ae.job_events(sources.jobs(), NOW)

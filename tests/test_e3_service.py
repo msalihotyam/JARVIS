@@ -427,7 +427,7 @@ class PartTest(unittest.TestCase):
     def known(self):
         return attn_ledger.load(self.ledger)
 
-    def finished(self, count, kind="brain_turn", at=MS - 60_000):
+    def finished(self, count, kind="conveyor_slice", at=MS - 60_000):
         return [jr.make_job(f"j{n}", kind, f"t{n}", "done", None, False, at - 1000, at + n * 1000) for n in range(count)]
 
     def test_neg_shadow_never_calls_telegram_and_live_does(self):
@@ -452,10 +452,20 @@ class PartTest(unittest.TestCase):
         self.assertIsNotNone(self.part()._loop._pass(NOW)[0])
 
     def test_neg_a_row_that_is_no_job_does_not_silence_the_others(self):
-        for odd in (None, 7, "j", {}, job("done", "brain_turn", "t", "x", 1)):
+        for odd in (None, 7, "j", {}, job("done", "conveyor_slice", "t", "x", 1)):
             with self.subTest(type(odd).__name__):
                 self.jobs = [odd, *self.finished(1)]
                 self.assertEqual(2, len(self.part()._job_rows()))
+
+    def test_neg_a_question_or_a_phone_send_never_gets_into_the_ledger(self):
+        self.jobs = [jr.make_job(f"{kind}-{state}", kind, "t", state, None, False, MS - 9000, MS - 5000)
+                     for kind in ("brain_turn", "send_to_phone", "phone_media") for state in ("done", "failed", "stopped")]
+        self.passes(self.part())
+        self.assertEqual({}, self.known())
+        self.jobs.append(self.ended("slice", MS - 60_000))  # older than all of them: told alone, with no number of theirs
+        self.passes(self.part(), now=NOW + 10)
+        self.assertEqual([f"job_done:slice:{MS - 60_000}"], list(self.known()))
+        self.assertNotIn("brain_turn", self.groups.read_text(encoding="utf-8") if self.groups.exists() else "")
 
     def test_several_finished_jobs_ring_once_with_their_number(self):
         ladder_live(self)
@@ -515,7 +525,7 @@ class PartTest(unittest.TestCase):
         ids = lambda part: [row.id for row in part._job_rows()]  # noqa: E731
         self.assertEqual(["j2"], ids(self.part(attention_runs=lambda: ((), ("r1",)))))
         self.assertEqual([], ids(self.part(attention_runs=leave_plainly)))  # nobody knows: none of them
-        self.jobs = [job("done", "brain_turn", "r1", "j3")]
+        self.jobs = [job("done", "conveyor_slice", "r1", "j3")]
         self.assertEqual(["j3"], ids(self.part(attention_runs=leave_plainly)))
 
     def test_neg_a_broken_ledger_gives_no_job(self):
@@ -524,7 +534,7 @@ class PartTest(unittest.TestCase):
         self.assertEqual((), self.part()._job_rows())
 
     def test_dora_is_false_only_for_a_title_that_the_screen_passes(self):
-        for title, kind, dora in (("plain", "brain_turn", False), ("Dora plan", "brain_turn", True), ("r1", "work_run", True)):
+        for title, kind, dora in (("plain", "conveyor_slice", False), ("Dora plan", "conveyor_slice", True), ("r1", "work_run", True)):
             with self.subTest(title):
                 self.jobs = [job("done", kind, title, "j1")]
                 part = self.part()
@@ -561,7 +571,7 @@ class PartTest(unittest.TestCase):
         for later in range(count):
             self.go(part, now + later)
 
-    def ended(self, name, at, kind="brain_turn"):
+    def ended(self, name, at, kind="conveyor_slice"):
         return jr.make_job(name, kind, name, "done", None, False, at - 1000, at)
 
     def same_end(self, *names):
@@ -569,7 +579,7 @@ class PartTest(unittest.TestCase):
 
     def test_neg_nobody_knows_the_runs_so_no_finished_run_is_told_and_that_is_said_once(self):
         lines = []
-        self.jobs = [job("done", "work_run", "r1", "j3"), job("done", "brain_turn", "t", "j2")]
+        self.jobs = [job("done", "work_run", "r1", "j3"), job("done", "conveyor_slice", "t", "j2")]
         part = self.part(attention_runs=service_host.default_parts()["attention_runs"], say=lines.append)
         for later in range(3):
             self.assertEqual([], [p for p in part._loop._pass(NOW + later)[1] if p.startswith(("runs", "waiting"))])

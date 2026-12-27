@@ -1,0 +1,8 @@
+{"version": 1, "classes": {}, "tests": {
+  "tests.test_attn_events.TestNeverDoes.test_neg_a_question_raises_no_alert": 0.1,
+  "tests.test_attn_events.TestNeverDoes.test_neg_a_failed_phone_send_raises_no_job_alert": 0.1,
+  "tests.test_attn_events.TestNeverDoes.test_neg_every_job_kind_is_quiet_or_told": 0.1,
+  "tests.test_attn_events.TestEvents.test_a_failed_work_run_is_still_told": 0.1,
+  "tests.test_attn_events.TestEvents.test_a_failed_slice_is_still_told": 0.1,
+  "tests.test_e3_service.PartTest.test_neg_a_question_or_a_phone_send_never_gets_into_the_ledger": 0.2
+}}
