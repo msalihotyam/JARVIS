@@ -701,7 +701,11 @@ class FormattedCopyTest(unittest.TestCase):
                 self.assertEqual(out._flat(f"a{end}b"), "a\nb")
             self.assert_as_written(f"**bak**{end}Onay PC'de: **sil**", f"*ab{end}cd*")
         for end in ("\r", "\r\n", "\u2028"):
-            self.assert_as_written(f"**a**{end}~~~{end}b{end}~~~", f"**a**{end}```py{end}b{end}```")
+            self.assert_as_written(f"**a**{end}~~~{end}b{end}~~~")
+        self.assert_as_written("**a**\u2028```py\u2028b\u2028```")
+        for end in ("\r", "\r\n"):  # TGLINKMARK1: both are LF before the formatter reads them
+            body, = self.bodies(f"**a**{end}```py{end}b{end}```")
+            self.assertEqual((body["text"], marked(body)), ("a\nb", [("bold", "a"), ("pre", "b")]))
         self.assert_as_written("**a** `b\u2028c`")
         self.assertEqual(self.bodies("a\u2028```chart\u2028{}\u2028```\u2028b\n")[0]["text"],
                          f"a\n{out.CHART_LINE}\nb\n")
@@ -1242,6 +1246,140 @@ class DocumentTest(unittest.TestCase):
         got = out.step(lines, log, client, Clock(), dict(S, budget=8), redact=clean, names=lambda _key: FILES)
         self.assertEqual(([b["text"] for _m, b in client.calls], got.pending),
                          (["bir\nDosya: rapor[.]docx, tablo[.]xlsx", "iki\nDosya: rapor[.]docx, tablo[.]xlsx"], 0))
+
+
+class LinkMarkTest(unittest.TestCase):
+    """TGLINKMARK1: an address in a reply becomes a mark, so the rest of the reply reaches the phone."""
+
+    def sent(self, text, flt=redact, **kw):
+        client = Client()
+        out.step([reply(1, text)], Log(), client, Clock(), S, redact=flt, **kw)
+        return [body for _method, body in client.calls]
+
+    def assert_sent(self, cases):
+        for text, shown in cases:
+            with self.subTest(text=text):
+                self.assertEqual([body["text"] for body in self.sent(text)], [shown])
+
+    def test_neg_no_part_of_the_address_leaves(self):
+        for link in ("https://zqhost.example/zqpath?zq=1#zq", "HTTPS://zqhost.example", "www.zqhost.example/zq",
+                     "WWW.Zqhost", "WWW.1/zq", "zqhost.com/zqpath", "zqhost.com:8080/zq", "zq@zqhost.com", "10.20.30.40:81/zq",
+                     "ftp://zq:zq@zqhost/zq", "https://zqhost.com/zq_(zq)/zq", "https://zqhost.com/zq|zq,zq;zq",
+                     "https://zqhost.com/zq\u200bzq", "https://zqhost.com/zq\x1czq", "https://zqhost.com/zq\x85zq",
+                     "zqdir/zqfile.py", "zqdir\\zqfile.py", "zqhost.com/zq.py", "zqhost.com.py", "zqhost.py/zq",
+                     "zqhost.py?zq=1", "zqhost.py'zq/zq", "zqhost。com", "https://zqhost.com/zq[zq](zq)zq"):
+            for form in ("bak {} son", "**bak** {} son", "bak ({}). son", "bak \"{}\", son", "bak `{}` son",
+                         "bak <{}> son", "bak **{}** son", "[bak]({}) son", "![bak]({} \"zq\") son",
+                         "| bak | {} |\n| - | - |\n| x | son |", "bak\r\n{}\r\nson"):
+                if "|" in link and form[0] == "|":
+                    continue  # in a table row "|" ends the cell, so the address ends there too
+                with self.subTest(link=link, form=form):
+                    text = self.sent(form.format(link))[0]["text"]
+                    self.assertNotIn("zq", text.lower())
+                    self.assertNotIn("10.20", text)
+                    self.assertIn("bak", text)
+                    self.assertIn("son", text)
+                    self.assertEqual(text.count(out.LINK_MARK), 1)
+
+    def test_neg_a_secret_in_a_link_still_withholds_the_reply(self):
+        for probe in LEAK_PROBES[:4]:
+            for text in (f"bak https://x.com/?a={probe} son", f"[söz](https://x.com/{probe})"):
+                self.assertEqual([body["text"] for body in self.sent(text)], [out.HELD_LINE])
+        flt = flags(lambda t: "https://x.com/gizli" in t)  # flagged only as written
+        self.assertEqual([body["text"] for body in self.sent("bak https://x.com/gizli", flt)], [out.HELD_LINE])
+
+    def test_neg_a_secret_joined_by_dropped_brackets_is_held(self):
+        flt = flags(lambda t: "parola: x" in t)
+        self.assertEqual([body["text"] for body in self.sent("par[ola](https://x.com): x", flags(lambda t: False))],
+                         [f"parola {out.LINK_MARK}: x"])
+        self.assertEqual([body["text"] for body in self.sent("[parola: x](https://x.com)", flt)], [out.HELD_LINE])
+        flt = flags(lambda t: "parola " in t)
+        self.assertEqual([body["text"] for body in self.sent("par[ola](https://x.com): x", flt)], [out.HELD_LINE])
+
+    def test_neg_an_unknown_link_form_is_withheld_as_today(self):
+        for text in ("javascript:alert(1)", "[a](javascript:alert)", "host:8080", "evil.\u200bcom", "evil.\x1ccom",
+                     "evil.\u24d2om", "http\uff1a//evil/x", "a.py:80 host:8080", "mailto:x"):
+            for more in ("", " ve https://x.com", " ve a.py"):
+                with self.subTest(text=text + more):
+                    self.assertEqual([body["text"] for body in self.sent(text + more)], [out.GUARD_LINE])
+        key = "1" * 9 + ":" + "A" * 35  # a bot key the filter missed is no link: the guard withholds it
+        self.assertEqual([body["text"] for body in self.sent(f"bak {key}", flags(lambda t: False))], [out.GUARD_LINE])
+
+    def test_neg_the_guard_file_is_unchanged(self):
+        """The guard still refuses each raw text itself; only the module's own copy is passed."""
+        for text in ("https://x.com", "www.x", "x.com", "10.20.30.40", "a.py", "x.md", "[a](https://x.com)",
+                     "javascript:alert(1)", "evil.\u200bcom"):
+            got = out.build_request({"chat_id": 4242, "kind": "text", "text": text, "silent": True}, 4242)
+            self.assertEqual((type(got) is out.Request, getattr(got, "reason", None)),
+                             (False, "token_or_url_in_output"), text)
+
+    def test_neg_a_card_line_is_never_changed(self):
+        for text in ("Onay PC'de: a.py sil", "bak https://x.com\nOnay PC'de: a.py sil"):
+            self.assertEqual([body["text"] for body in self.sent(text)], [out.GUARD_LINE])
+
+    def test_neg_a_table_picture_shows_no_address(self):
+        rows = "\n".join(f"| Kalem {n} | https://zqhost.com/{n} | a.py |" for n in range(20))
+        text = "bak\n| Ad | Yer | Dosya |\n| --- | --- | --- |\n" + rows
+        pics = Pics()
+        got = self.sent(text, pictures=pics)
+        self.assertEqual((len(pics.drawn), len(pics.sent)), (1, 1))
+        self.assertNotIn("zqhost", pics.drawn[0] + repr(got))
+        self.assertIn(f"| Kalem 19 | {out.LINK_MARK} | a (.py) |", pics.drawn[0])
+
+    def test_neg_text_without_a_link_is_not_touched(self):
+        for text in ("a . b", "x ://y", "[a](b) [c] (d)", "3.14 ve 1.2.3", "evil**.com** son", "(1) [2] !", ""):
+            self.assertIs(out._links(text), text)
+
+    def test_a_reply_with_one_link_goes_out_with_a_mark(self):
+        mark = out.LINK_MARK
+        self.assertEqual(mark, "(bağlantı PC'de)")
+        self.assert_sent((
+            ("Bak https://x.com/a?b=1, sonra gel.", f"Bak {mark}, sonra gel."), ("Bak (https://x.com).", f"Bak {mark}."),
+            ("www.x.com 10.20.30.40\nx.com son", f"{mark} son"),  # marks in a row are one
+            ("- x.com\n- y.com", f"- {mark}\n- {mark}"), ("|x.com|b|", f"|{mark}|b|"),
+            ("  |x.com|b|", f"  |{mark}|b|"), ("[a](b) x.com", f"[a](b) {mark}")))
+        body, = self.sent("**Bitti**: https://x.com")
+        self.assertEqual((body["text"], marked(body)), (f"Bitti: {mark}", [("bold", "Bitti")]))
+        bodies = self.sent("Bak https://x.com", names=lambda key: ("a.md",))
+        self.assertEqual([body["text"] for body in bodies], [f"Bak {mark}\nDosya: a[.]md"])
+
+    def test_a_file_name_is_shown_without_a_link(self):
+        mark = out.LINK_MARK
+        self.assert_sent((
+            ("a.py ve x.md", "a (.py) ve x (.md)"), ("`talk_tg-out.py`, bitti", "talk_tg-out (.py), bitti"),
+            ("a.py'yi aç", "a (.py)'yi aç"), ("ÖZET.MD", "ÖZET (.MD)"), ("a.com", mark), ("a.b.py", mark),
+            ("jarvis/a.py", mark), ("a.py/b", mark), ("a@b.py", mark), ("a.py'1", mark)))
+        body, = self.sent("**a.py** bitti")
+        self.assertEqual((body["text"], marked(body)), ("a (.py) bitti", [("bold", "a (.py)")]))
+        self.assertLessEqual(len(out._ENDINGS), 40)
+        self.assertLessEqual({"py", "md", "js", "ts", "sh", "rs"}, out._ENDINGS)
+        self.assertFalse({"io", "com", "net", "org", "app", "dev", "zip", "mov", "ai", "co", "me"} & out._ENDINGS)
+
+    def test_a_markdown_link_keeps_its_words(self):
+        mark = out.LINK_MARK
+        self.assert_sent((
+            ("Bak [uzun söz](https://x.com/a_(b)) son", f"Bak uzun söz {mark} son"),
+            ("[söz](https://x.com \"başlık\")", f"söz {mark}"), ("![resim](x.com/a.png)!", f"resim {mark}!"),
+            ("[x.com](https://x.com)", mark), ("[Bak!](https://x.com)", f"Bak! {mark}"), ("[a.py](https://x.com/a.py)", f"a (.py) {mark}"),
+            ("[![resim](https://x.com/a.png)](https://y.com) son", f"resim {mark} son"),
+            ("[a](x.com) [b](y.com)", f"a {mark} b {mark}"), ("[a](https://x.com", f"[{mark}")))
+
+    def test_crlf_is_formatted(self):
+        for end in ("\r\n", "\r", "\n"):
+            body, = self.sent(f"**Bitti**{end}- bir{end}- *iki söz*{end}son")
+            self.assertEqual((body["text"], marked(body)),
+                             ("Bitti\n- bir\n- iki söz\nson", [("bold", "Bitti"), ("italic", "iki söz")]))
+
+    def test_a_reply_of_real_size(self):
+        text = "\n".join(f"{n}. **Adım {n}**: `a{n}.py` ve [kaynak {n}](https://zqhost.com/{n}) okundu."
+                         for n in range(130))[:tb.REPLY_CAP]
+        bodies = self.sent(text)
+        shown = "\n".join(body["text"] for body in bodies)
+        self.assertGreater(len(bodies), 1)
+        self.assertNotIn("zqhost", shown)
+        self.assertIn(f"100. Adım 100: a100 (.py) ve kaynak 100 {out.LINK_MARK} okundu.", shown)
+        for odd in ("[](" * 2600, "[a](b.co)" * 880, "a.co " * 1600, "(" * 3990 + "a.co" + ")" * 3990):
+            self.assertNotIn("a.co", out._links(odd))
 
 
 if __name__ == "__main__":

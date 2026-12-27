@@ -24,19 +24,23 @@ record; one that is not drawn or not sent stays CHART_LINE or the table as writt
 TGDOC1: documents is optional: send(name, chat_id) -> bool. With it the files named on a clean reply's "Dosya:" line
 follow the text as documents, each tried once under the same one attempt record; one that is refused or not sent
 stays a name. Without it nothing changes.
+
+TGLINKMARK1: after the filter has passed a reply as written, each web address in it becomes LINK_MARK and each file name
+like "a.py" becomes "a (.py)". The outbound guard still judges the result: a link form not known here is withheld.
 """
 
 from dataclasses import dataclass, replace
 
 from jarvis import talk_boundary as tb
 from jarvis.talk_mirror import plan_mirror
-from jarvis.telegram_out import Request, build_request
+from jarvis.telegram_out import _BARE_LINK_RE, _LEAK_RE, Request, build_request
 from jarvis.tg_format import _tables, to_entities
 
 SENT, FAILED, UNKNOWN, NONE = "sent", "failed", "unknown", "none"
 HELD_LINE = "[gizli içerik var; PC'de bak]"  # equals the filter's FIXED_LINE (tested)
 CHART_LINE = "[grafik: PC'de]"  # CHARTFENCE1: a chart fence, valid or not, never reaches the phone
 GUARD_LINE = "[bu cevap telefona uygun değil; PC'de bak]"  # TGOUTGUARD1: a copy the outbound guard refuses
+LINK_MARK = "(bağlantı PC'de)"  # TGLINKMARK1: stands where a web address was
 VIEW_TEXT = {SENT: "telefon kopyası: gönderildi", FAILED: "telefon kopyası: gönderilemedi",
              UNKNOWN: "telefon kopyası: belirsiz", NONE: ""}
 _CARD_LINE = "Onay PC'de: "  # equals the wire's PC_LINE (tested)
@@ -56,6 +60,11 @@ _SENTENCE = ".,;:!?)"  # what may stand between a closing star with a dot or que
 _INNER_FIRST, _INNER_LAST = "([\"'`%$#@", ".,;:!?)]\"'`%"  # ASCII signs next to the mark, inside
 _STAND_IN = {"*": "⧆", "_": "⧇"}  # one column wide, no markup, never in a real reply
 _BREAKS = dict.fromkeys(map(ord, "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"), "\n")  # line ends too
+
+# TGLINKMARK1: what may stand around an address besides _OPENING and _CLOSING, and the endings shown as "a (.py)"
+_AROUND = "\"'<>*_`~|"
+_ENDINGS = frozenset(("py pyw pyi ipynb md txt rst js mjs cjs ts jsx tsx sh bat cmd ps1 rs cpp hpp java css html qml "
+                      "json yaml yml toml ini cfg xml sql csv log pdf docx xlsx pptx").split())
 
 
 @dataclass(frozen=True)
@@ -213,6 +222,80 @@ def _chart_lines(lines, nested, put=None):
     return out
 
 
+def _address(text):
+    """True for a link the outbound guard refuses in one of its plain forms: scheme://, www., a.com or an IPv4."""
+    return bool(_BARE_LINK_RE.search(text)
+                or _LEAK_RE.search(text) and ("://" in text or "www." in text.lower()))
+
+
+def _word(word):
+    """One word without its address: the signs around it stay, everything between them goes."""
+    if not _address(word):
+        return word
+    core = word.lstrip(_OPENING + _AROUND)
+    before, core = word[:len(word) - len(core)], core.rstrip(_CLOSING + _AROUND)
+    after = word[len(before) + len(core):]
+    name, _, rest = core.partition(".")
+    end = min((rest.find(sign) for sign in "'’" if sign in rest), default=len(rest))
+    ending, suffix = rest[:end], rest[end:]  # "a.py'yi"
+    if (name.replace("_", "").replace("-", "").isalnum() and ending.lower() in _ENDINGS
+            and (not suffix or suffix[1:].isalpha())):
+        return f"{before}{name} (.{ending}){suffix}{after}"
+    return before + LINK_MARK + after
+
+
+def _words(text, cells):
+    """text with _word on each word. The guard drops a control character, so only a real space ends a word."""
+    out, at = [], 0
+    for i, c in enumerate(text):
+        if c in " \t\r" or c.isspace() and c > "\x85" or cells and c == "|":
+            out += [_word(text[at:i]), c]
+            at = i + 1
+    return "".join(out) + _word(text[at:])
+
+
+def _line_links(line):
+    """One line without its addresses; "[words](address)" keeps its words."""
+    if _card_lines(line) or not _address(line):  # a card's line goes out as the wire checked it, or not at all
+        return line
+    rounds, close = [], {}
+    for i, c in enumerate(line):
+        if c == "(":
+            rounds.append(i)
+        elif c == ")" and rounds:
+            close[rounds.pop()] = i
+    out, squares, i = [], [], 0
+    while i < len(line):
+        if line[i] == "[":
+            squares.append(len(out))
+        elif line[i] == "]" and squares:
+            start, end = squares.pop(), close.get(i + 1)
+            if end is not None:
+                if _address(line[i + 2:end]):
+                    out[start] = ""
+                    if start and out[start - 1] == "!":  # "![words](address)"
+                        out[start - 1] = ""
+                    out.append(" " + LINK_MARK)
+                else:
+                    out.append(line[i:end + 1])
+                i = end + 1
+                continue
+        out.append(line[i])
+        i += 1
+    return _words("".join(out), line.lstrip().startswith("|")).replace(f"({LINK_MARK})", LINK_MARK)
+
+
+def _links(text):
+    """TGLINKMARK1: text with LINK_MARK for each web address and "a (.py)" for a file name (pure).
+
+    Only what the outbound guard refuses is touched; a link form not known here stays, so the guard withholds it."""
+    out = "\n".join(map(_line_links, text.split("\n")))
+    if out == text:
+        return text
+    first, *rest = out.split(LINK_MARK)
+    return LINK_MARK.join([first, *(part for part in rest[:-1] if part.strip()), *rest[-1:]])  # marks in a row are one
+
+
 def _requests(text, key, chat_id, redact):
     """The send requests for one copy (pure), or None when the copy cannot be built.
 
@@ -220,8 +303,11 @@ def _requests(text, key, chat_id, redact):
     Chart fences become CHART_LINE first, so the filter scans the final text.
     TGOUTGUARD1: when the outbound guard refuses any chunk, the whole copy is GUARD_LINE alone (never silence).
     """
-    text = _call(lambda: _charts(text))
-    clean = getattr(_call(lambda: redact(text)), "flagged", None) is False
+    written = _call(lambda: _charts(text))
+    clean = _clean(written, redact)
+    text = _call(lambda: _links(written)) if clean else written
+    if text != written:  # words that lost their brackets can show a secret the filter did not see
+        clean = _clean(text, redact)
     entry = {"id": key, "source": "pc", "who": "jarvis", "kind": "text", "needs_you": False,
              "text": text if clean else HELD_LINE, "delivered": {"pc": True}}
     actions = _call(lambda: plan_mirror(entry))
@@ -412,7 +498,7 @@ def _only_markup_dropped(text, shown):
 
 def _formatted(key, text, names, plain, run):
     """The formatted requests, or None on any doubt; the filter has already passed the text as written."""
-    text = _charts(text)
+    text = _links(_charts(text).replace("\r\n", "\n").replace("\r", "\n"))
     if any((_fence(line) or "`")[0] == "~" for line in _flat(text).split("\n")):
         return None  # the formatter does not know "~~~" fences and would read their code as markup
     shown, entities = to_entities(text)
@@ -506,8 +592,8 @@ def _pictures(line, run, base):
         return {}  # the whole text as written, chart sources included, has passed the filter
     sources = []
 
-    def note(_word, source, old):
-        sources.append(source)
+    def note(kind, source, old):
+        sources.append(_links(source) if kind == "tablo" else source)  # no address goes out inside a picture
         return old
 
     _call(lambda: _swap(line.text, note))
