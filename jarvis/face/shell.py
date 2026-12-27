@@ -738,6 +738,42 @@ def stow(app, win, tray):
     return show, made
 
 
+class _OnceStore:
+    """E3VIEW1: which alert this window process has notified about, in memory only: a restarted window may tell an
+    alert that is still open once more. claim() is one atomic step (dict.setdefault) and is never given back."""
+
+    def __init__(self):
+        self._claimed = {}
+
+    def claim(self, alert_id, channel):
+        mine = object()
+        return self._claimed.setdefault((alert_id, channel), mine) is mine
+
+
+def wire_alert(face, icon, tray, store, mode="shadow"):
+    """E3VIEW1: the alert the view shows at step "toast" goes to tray.notify, once per alert (the store's claim).
+    shadow shows nothing, and tray.MODES has no other mode yet. No sound and no voice here (Salih, 23 Dec 12:40).
+    Only a refusal's code is printed, never the alert. Returns the listener, None without a view."""
+    changed = getattr(face, "alertChanged", None)
+    if changed is None:
+        return None
+
+    def tell():
+        try:
+            alert = face.alert
+            if alert.get("step") != "toast":
+                return
+            got = tray.notify(icon, alert["id"], alert["text"], store, mode)
+            reason = getattr(got, "reason", None)
+        except Exception:  # a listener that raises would only fill the log, with the alert's words in it
+            reason = "internal"
+        if reason is not None and reason != "already_claimed":
+            print(f"alert: not notified, {reason}", file=sys.stderr)
+    changed.connect(tell)
+    tell()  # the first view may have come before the icon
+    return tell
+
+
 @ui_gc.uninstalled_after   # main's frame is gone then: the window it dropped is freed on the UI thread
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
@@ -908,6 +944,7 @@ def main(argv=None) -> int:
                 _show()
         icon.on_tick = look
         icon.show()
+        wire_alert(_face, icon, tray, _OnceStore())
     win.show()
     if instance is not None:
         tick = icon.startTimer(NOTE_TICK_MS)

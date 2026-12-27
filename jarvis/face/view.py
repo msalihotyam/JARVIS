@@ -348,6 +348,15 @@ def _warm_map(vm, link):
     return dict(warm)
 
 
+def _alert_map(vm, can_see):
+    """E3VIEW1: {id, text, step, canSee} of the one alert the service shows; {} (no strip) without a good one.
+    A lost link keeps the text (nobody has said "Gördüm"); only the button goes with canSee."""
+    alert = getattr(vm, "alert", None)
+    if alert is None or not port.is_canonical_alert(alert):
+        return {}
+    return {"id": alert["id"], "text": alert["text"], "step": alert["step"], "canSee": can_see is True}
+
+
 _BRAIN_FAMILIES = ("fable", "opus", "sonnet", "haiku")  # BRAINPICK3B: the closed lists, in the order the menu shows
 _BRAIN_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
@@ -426,6 +435,7 @@ class FaceView(QObject):
     jobsChanged = Signal()  # FACEJOBS1
     jobDetailChanged = Signal()  # AC3UI1
     warmChanged = Signal()  # E1SHOW1
+    alertChanged = Signal()  # E3VIEW1
     brainChanged = Signal()  # BRAINPICK3B
     brainNoticeChanged = Signal()  # BRAINPICK3B
     speechChanged = Signal()  # FACESPEAKBIND1A2
@@ -455,6 +465,7 @@ class FaceView(QObject):
         self._jobs = {}  # FACEJOBS1: JOBVIEW1 output; {} draws no job section
         self._job_detail = {}  # AC3UI1: job id -> what its row shows; {} draws every row as before
         self._warm = {}  # E1SHOW1: {} draws no chip
+        self._alert = {}  # E3VIEW1: {} draws no strip
         self._brain = {}  # BRAINPICK3B: {} draws no chip
         self._brain_raw = None  # the service's last answer, never read on a watch tick
         self._brain_notice = ""
@@ -700,6 +711,7 @@ class FaceView(QObject):
                     ("_jobs", self.jobsChanged, dict(getattr(vm, "jobs", None) or {})),
                     ("_job_detail", self.jobDetailChanged, _detail_map(vm)),
                     ("_warm", self.warmChanged, _warm_map(vm, self._link)),
+                    ("_alert", self.alertChanged, _alert_map(vm, self._link == "ok" and self._own_window())),
                     ("_brain", self.brainChanged,
                      _brain_map(self._brain_raw, self._link == "ok" and self._export_local())),
                     ("_proposals", self.proposalsChanged, remaining.proposals_view(getattr(vm, "proposals", None))),
@@ -762,6 +774,19 @@ class FaceView(QObject):
                 return self._send(d)
             finally:
                 self._inflight.discard(card_id)
+        except Exception:
+            return self._refuse("internal")
+
+    @Slot(str)
+    def alertSeen(self, alert_id):
+        """E3VIEW1 "Gördüm": this PC's own window only, and only the alert it shows (validate compares the id).
+        The strip stays until the service's view has no alert. An alert never speaks (Salih, 23 Dec 12:40)."""
+        try:
+            if not self._own_window():  # read at tap time; the service refuses another PC too
+                return self._refuse("not_local")
+            if type(alert_id) is not str:
+                return self._refuse("unknown_alert")
+            return self._submit(("alert", alert_id), {"name": "alert_seen", "alert_id": alert_id}, "alert_busy")
         except Exception:
             return self._refuse("internal")
 
@@ -2345,6 +2370,7 @@ class FaceView(QObject):
     jobDetail = Property("QVariantMap", lambda self: {k: dict(v) for k, v in self._job_detail.items()},
                          notify=jobDetailChanged)  # AC3UI1
     warm = Property("QVariantMap", lambda self: dict(self._warm), notify=warmChanged)  # E1SHOW1: {on, minutes} or {}
+    alert = Property("QVariantMap", lambda self: dict(self._alert), notify=alertChanged)  # E3VIEW1: _alert_map
     brain = Property("QVariantMap", lambda self: dict(self._brain), notify=brainChanged)  # BRAINPICK3B: _brain_map
     brainNotice = Property(str, lambda self: self._brain_notice, notify=brainNoticeChanged)
     proposals = Property("QVariantList", lambda self: [dict(p) for p in self._proposals],

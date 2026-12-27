@@ -452,7 +452,8 @@ NAMES = {"faceWindow", "panel", "railSlot", "paneSlot", "copyNotice", "footer", 
          "ringArea", "ringMenu", "quitItem", "header", "headerMark", "focusLabel", "statusDot",
          "statusWord", "sampleTag", "warmChip", "brainChip", "brainMenu", "brainScroll", "brainNotice", "brainEntry", "fullButton", "shrinkButton", "closeButton", "cardDrag","exportDialog", "attachFileDialog",
          "serviceOff", "serviceOffText", "serviceStart", "ctlPopup", "ctlQuestion",
-         "ctlBusy", "ctlYes", "ctlNo"}
+         "ctlBusy", "ctlYes", "ctlNo",
+         "alertStrip", "alertText", "alertSeen"}
 
 
 class StaticTests(unittest.TestCase):

@@ -732,7 +732,7 @@ Window {
             id: readingSlot
             opacity: win.ink
             anchors.top: header.bottom
-            anchors.bottom: footer.top
+            anchors.bottom: alertStrip.top
             anchors.horizontalCenter: middle.horizontalCenter
             width: Math.min(middle.width - 2, win.t.size_reader_width - 2)
             ReadingView {
@@ -753,12 +753,58 @@ Window {
             id: copyNotice
             objectName: "copyNotice"
             visible: win.notice !== ""
-            anchors.bottom: footer.top
+            anchors.bottom: alertStrip.top
             anchors.horizontalCenter: middle.horizontalCenter
             text: win.notice
             textFormat: Text.PlainText
             color: win.t.color_text2
             font.pixelSize: win.t.type_small_size
+        }
+        Item {                                             // E3VIEW1: the open alert, above the composer; no alert = no height
+            id: alertStrip
+            objectName: "alertStrip"
+            readonly property var alert: face.alert
+            visible: typeof alert.text === "string" && alert.text !== ""
+            opacity: win.ink
+            anchors.bottom: footer.top
+            anchors.horizontalCenter: middle.horizontalCenter
+            width: win.bar
+            height: visible ? alertBar.height : 0
+            Rectangle {
+                id: alertBar
+                width: parent.width
+                height: Math.max(alertText.implicitHeight, win.t.size_control_min) + 2 * win.t.space_6
+                color: win.t.color_danger_surface
+                radius: win.t.radius_button
+                border.width: 1
+                border.color: win.t.color_danger_line
+                Accessible.role: Accessible.AlertMessage
+                Accessible.name: alertText.text
+                Text {
+                    id: alertText
+                    objectName: "alertText"
+                    anchors.left: parent.left
+                    anchors.leftMargin: win.t.space_14
+                    anchors.right: alertSeen.visible ? alertSeen.left : parent.right
+                    anchors.rightMargin: win.t.space_10
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: alertStrip.visible ? alertStrip.alert.text : ""
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    color: win.t.color_text1
+                    font.pixelSize: win.t.type_control_size
+                }
+                AskButton {
+                    id: alertSeen
+                    objectName: "alertSeen"
+                    visible: alertStrip.alert.canSee === true   // only this PC's own window may close it
+                    anchors.right: parent.right
+                    anchors.rightMargin: win.t.space_6
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "Gördüm"
+                    onClicked: face.alertSeen(alertStrip.alert.id)
+                }
+            }
         }
         Item {
             id: footer
