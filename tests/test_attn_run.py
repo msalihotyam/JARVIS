@@ -329,6 +329,23 @@ class LadderTest(LiveWorld):
                 self.assertEqual([step.channel for step in got.steps if step.alert_id == key], route)
                 self.assertIs(attn_ledger.mark_seen(self.path, key, NOW + n), True)
 
+    def test_wake_is_never_early(self):
+        """A ledger time can hold a part of a second (another caller wrote it); the wake is a whole second."""
+        def given_back(path):
+            self.assertIs(attn_ledger.release_step(path, A, "telegram", 1, NOW + .25, NOW + .5), True)
+        for name, after, wait in (("given back", given_back, attn_run.RETRY_S),
+                                  ("sent", lambda path: None, attn_plan.TELEGRAM_EVERY_S)):
+            with self.subTest(name):
+                self.path = str(Path(self.path).with_name(f"{name}.jsonl"))
+                self.urgent()
+                for step in ROUTE:
+                    self.assertIs(attn_ledger.claim_step(self.path, A, step, 1, NOW + .25), True)
+                after(self.path)
+                got = self.tick(NOW + 1)
+                self.assertEqual((self.took(got), got.wake_at), ([], NOW + 1 + wait))
+                self.assertEqual(self.took(self.tick(NOW + wait)), [])  # a part of a second too early
+                self.assertEqual(self.took(self.tick(got.wake_at)), ["telegram"])
+
 
 class CallerDutyTest(LiveWorld):
     """What attn_plan asks of its caller (CDX-E3PLAN1 F3, F5, F6) and CROSSREV2 F3-F7."""
@@ -1322,6 +1339,46 @@ class TodayTest(LiveWorld):
         self.assertEqual(self.cut(groups, whole // 2), rows[2:])
         self.assertEqual(self.tick().problems, ())
         self.assertEqual(self.cut({**groups, "job_done:big:1": ["x" * whole]}, whole), rows)  # one that never fits
+
+    # a file of groups that cannot be read now is not an empty one
+
+    def unread(self, path):
+        """A start of the host while the file cannot be read."""
+        self.addCleanup(attn_run._GROUPS_KEPT.clear)
+        with mock.patch("builtins.open", side_effect=PermissionError):
+            self.assertEqual(attn_run.load_groups(path), {})
+
+    def test_read_error_never_empties_the_groups(self):
+        path = Path(self.path).with_name("groups.json")
+        old, new = {"job_done:a:1": ["job_done:b:1"], "job_done:c:1": ["job_done:d:1"]}, {"job_done:e:1": ["job_done:f:1"]}
+        self.assertIs(attn_run.save_groups(path, old), True)
+        before = path.read_bytes()
+        self.unread(path)
+        with mock.patch("builtins.open", side_effect=PermissionError):
+            self.assertIs(attn_run.save_groups(path, new), False)  # still not readable: not written
+        self.assertEqual((path.read_bytes(), list(path.parent.glob("*.tmp"))), (before, []))
+        self.assertIs(attn_run.save_groups(path, new), True)
+        self.assertEqual(json.loads(path.read_bytes()), {**old, **new})
+        later = {"job_done:c:1": ["job_done:g:1"]}  # the host never saw the old rows; its own word is the newer one
+        self.assertIs(attn_run.save_groups(path, later), True)
+        self.assertEqual(json.loads(path.read_bytes()), {**old, **later})
+
+    def test_groups_that_were_read_or_are_not_there_are_written_as_given(self):
+        path, new = Path(self.path).with_name("groups.json"), {"job_done:e:1": ["job_done:f:1"]}
+        for damage in (None, b"", b"{", b"\xff", b"[]"):
+            with self.subTest(damage=damage):
+                self.assertIs(attn_run.save_groups(path, {"job_done:a:1": ["job_done:b:1"]}), True)
+                self.unread(path)
+                if damage is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(damage)
+                self.assertIs(attn_run.save_groups(path, new), True)
+                self.assertEqual(attn_run.load_groups(path), new)
+        self.unread(path)
+        self.assertEqual(attn_run.load_groups(path), new)  # a start that read it: its rows are the host's again
+        self.assertIs(attn_run.save_groups(path, {}), True)
+        self.assertEqual(attn_run.load_groups(path), {})
 
 
 if __name__ == "__main__":

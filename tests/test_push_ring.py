@@ -297,6 +297,19 @@ class LimitTests(_Base):
 
     def test_neg_a_clock_that_went_back_does_not_open_the_limit(self):
         self.refused(Store((NOW + HOUR,)), "too_soon")
+        self.refused(Store((NOW + 24 * HOUR,)), "too_soon")
+
+    def test_future_ring_time_does_not_silence(self):
+        far = NOW + 24 * HOUR + 1  # further ahead than a day: written by a wrong clock
+        self.refused(Store((NOW - 1, far)), "too_soon")  # the real times still count
+        self.refused(Store((*(NOW - n * HOUR for n in range(11, 0, -1)), NOW - 5 * MINUTE)), "day_limit")
+        for state, kept in (((far,), ()), ((NOW - HOUR, NOW + 9000 * HOUR), (NOW - HOUR,)),
+                            ((far,) * 12, ())):
+            with self.subTest(state=state[:2]):
+                store, wire = Store(state), Wire()
+                self.assertEqual(self.ring(wire, store), Ringing(RECEIPT))
+                self.assertEqual((store.state, len(wire.requests)), ((*kept, NOW), 1))
+                self.refused(store, "too_soon", NOW + 1)
 
     def test_neg_the_thirteenth_ring_of_a_day_is_refused(self):
         store = Store()
@@ -338,6 +351,14 @@ class LimitTests(_Base):
         wire = Wire()
         result = ring(self.keys, wire, state=(), now=NOW, claim=mock.Mock(side_effect=OSError))
         self.assertEqual((result, wire.requests), (Refused("claim_failed"), []))
+
+    def test_bad_transport_is_refused_before_the_claim(self):
+        for n, transport in enumerate((None, 7, "https", {}, [Wire()], object())):
+            with self.subTest(n=n):
+                store = Store((NOW - HOUR,))
+                self.assertEqual(self.ring(transport, store), Refused("invalid_transport"))
+                self.assertEqual((store.claims, store.state), (0, (NOW - HOUR,)))
+                self.assertEqual(self.ring(Wire(), store), Ringing(RECEIPT))  # the slot is still free
 
     def test_neg_the_claim_is_kept_whatever_the_send_brings(self):
         for answer in (TimeoutError(), RuntimeError(), http_error(503), http_error(400),

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import tempfile
 from collections.abc import Callable
@@ -55,6 +56,7 @@ _TAKEN = ("already_raised", "already_claimed", "already_seen", "already_over", "
 _Pending = list[tuple[str, str, int, int]]  # (alert id, step, n, when it was claimed)
 _PENDING: dict[str, _Pending] = {}  # by ledger: claims to give back that the ledger refused to take back
 _GROUPS_CUT: dict[str, bool] = {}  # by file of groups that was cut to GROUPS_CAP: was that named
+_GROUPS_KEPT: dict[str, dict[str, list[str]] | None] = {}  # by file load_groups could not read: its rows, None = not read yet
 
 REASONS = {
     "bad_time": "time must be integer epoch seconds",
@@ -254,7 +256,7 @@ def _pass(path: object, now: int, facts: Facts, focus_calls: object, outputs: Ou
             continue
         again = max((at for name, _, at in alert.released if name == channel), default=-RETRY_S) + RETRY_S
         if again > now:
-            waits.append(int(again))
+            waits.append(math.ceil(again))  # the ledger can know parts of a second; rounded down this is too early
             continue
         n = 1 + max((count for name, count in alert.steps if name == channel), default=0)
         if step.sound:  # a meeting may have begun since the plan was made
@@ -424,7 +426,7 @@ def _rows(alerts: dict[str, Any], clock: attn_ledger.Clock, dora: object, output
     before a clock set back stays as it is.
     """
     def time(at: float) -> int:
-        return int(at if clock.back and at > clock.at else min(at, clock.now))
+        return int(at) if clock.back and at > clock.at else math.ceil(min(at, clock.now))
     words: dict[str, attn_tg.Alert] = {}
     rows: list[attn_plan.Alert] = []
     left: list[Any] = []
@@ -579,13 +581,26 @@ def _do(step: attn_plan.Step, alert: attn_tg.Alert, store: _Claims, outputs: Out
 
 
 def load_groups(path: Any) -> dict[str, list[str]]:
-    """{told job: [the others of its line]}; a file that cannot be read is empty and a bad row is left out, never an error."""
+    """{told job: [the others of its line]}; a file that cannot be read is empty and a bad row is left out, never an error.
+    After a read error save_groups keeps the rows that the caller did not get here."""
+    rows = _read_groups(path)
+    if rows is None:
+        _GROUPS_KEPT[str(path)] = None
+        return {}
+    _GROUPS_KEPT.pop(str(path), None)
+    return rows
+
+
+def _read_groups(path: Any) -> dict[str, list[str]] | None:
+    """The rows of the file, {} when there is none or it is damaged; None = it may hold rows, but cannot be read now."""
     try:
         with open(path, "rb") as file:
             raw = file.read(GROUPS_CAP + 1)
         rows = json.loads(raw.decode("utf-8")) if len(raw) <= GROUPS_CAP else None
-    except (OSError, ValueError, RecursionError):
+    except (FileNotFoundError, ValueError, RecursionError):
         return {}
+    except OSError:
+        return None
     return {lead: list(dict.fromkeys(others)) for lead, others in (rows.items() if type(rows) is dict else ())
             if type(others) is list and all(type(key) is str for key in others)}
 
@@ -602,7 +617,15 @@ def _fitting(groups: dict[str, list[str]]) -> dict[str, list[str]]:
 
 def save_groups(path: Any, groups: dict[str, list[str]]) -> bool:
     """Whole or not at all: a crash leaves the old file or the new one. False: not written, the next pass tries again.
-    What the reader would not take is left out, and the next pass names that once."""
+    What the reader would not take is left out, and the next pass names that once.
+    A file that load_groups could not read is read first: its rows stay, and while it cannot be read it is not written."""
+    if str(path) in _GROUPS_KEPT:
+        kept = _GROUPS_KEPT[str(path)]
+        if kept is None:
+            kept = _GROUPS_KEPT[str(path)] = _read_groups(path)
+        if kept is None:
+            return False
+        groups = {**kept, **groups}
     temp = None
     try:
         fitting = _fitting(groups)

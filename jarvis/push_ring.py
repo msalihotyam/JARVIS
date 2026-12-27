@@ -149,6 +149,8 @@ def ring(keys: Keys, transport: Transport, *, state: State, now: int,
     """
     if type(keys) is not Keys:
         return Refused("invalid_keys")
+    if not callable(transport):  # known before the claim: nothing can ring, so no ring is used up
+        return Refused("invalid_transport")
     new_state = _next_state(state, now)
     if type(new_state) is Refused:
         return new_state
@@ -191,7 +193,10 @@ def _next_state(state: State, now: int) -> State | Refused:
     if (type(state) is not tuple or len(state) > RINGS_PER_DAY
             or any(type(at) is not int for at in state)):
         return Refused("invalid_state")
-    # A time after now (the clock went back) counts as just rung: the limit stays shut.
+    # More than a day ahead is no ring of today but one written by a wrong clock: it is left out,
+    # or it would silence every urgent ring until the clock has passed it.
+    state = tuple(at for at in state if at - now <= DAY_S)
+    # Another time after now (the clock went back) counts as just rung: the limit stays shut.
     if any(now - at < RING_GAP_S for at in state):
         return Refused("too_soon")
     today = tuple(at for at in state if now - at < DAY_S)

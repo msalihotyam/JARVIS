@@ -1,0 +1,7 @@
+{"version": 1, "classes": {}, "tests": {
+  "tests.test_attn_run.LadderTest.test_wake_is_never_early": 0.1,
+  "tests.test_attn_run.TodayTest.test_groups_that_were_read_or_are_not_there_are_written_as_given": 0.1,
+  "tests.test_attn_run.TodayTest.test_read_error_never_empties_the_groups": 0.1,
+  "tests.test_push_ring.LimitTests.test_bad_transport_is_refused_before_the_claim": 0.1,
+  "tests.test_push_ring.LimitTests.test_future_ring_time_does_not_silence": 0.1
+}}
