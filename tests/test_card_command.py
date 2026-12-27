@@ -102,6 +102,7 @@ class Case(test_shell_card.Base):
         self.spawn = test_shell_card.EnvSpawn(child)
         self.broker = self.make(**{"spawn": self.spawn, **kw})
         self.flow = self.flow_of(self.broker)
+        (self.box / f"{ref()}.out.json").unlink(missing_ok=True)  # the client of the run before has read its answer
         self.poll()
         self.tap(self.carded())
         return self.answer()
@@ -334,7 +335,11 @@ class AskTest(Case):
         (self.box / "notes.txt").write_bytes(b"x")
         self.broker = self.make()
         self.refused("restarted")
-        self.assertEqual(sorted(os.listdir(self.box)), [f"{ref()}.out.json", "notes.txt"])
+        kept = [f"{ref()}.out.json", f"{ref(5)}.out.json", "notes.txt"]  # its client may not have read that answer yet
+        for wait, names in ((0, kept), (card_command.CLIENT_WAIT_S - 1, kept), (1, [kept[0], kept[2]])):
+            self.now += wait
+            self.poll()
+            self.assertEqual(sorted(os.listdir(self.box)), names)
 
     def test_an_approved_row_does_not_end_the_ask(self):
         card_id = self.carded()
@@ -559,20 +564,20 @@ class ClientTest(Case):
         for code in sorted(card_command.CODES):
             with self.subTest(code):
                 self.assertEqual(self.ask(reply=self.reply(code, "")), Refused(code))
-        self.assertEqual(self.ask(reply=self.reply("C:\\secret")), Refused("bad_answer"))
+        self.assertEqual(self.ask(reply=self.reply("C:\\secret")), Refused("no_answer"))
         self.assertEqual(self.ask(reply=self.reply()), Answer("x"))
         self.assertEqual(os.listdir(self.box), [])
 
     def test_only_the_exact_record_is_an_answer(self):
         for changes in ({"v": 2}, {"v": True}, {"id": ref(99)}, {"text": 1}, {"more": "x"}, {"status": None}):
             with self.subTest(changes=changes):
-                self.assertEqual(self.ask(reply=self.reply(**changes)), Refused("bad_answer"))
+                self.assertEqual(self.ask(reply=self.reply(**changes)), Refused("no_answer"))
         for data in (b"", b"{", b"[]", b"[" * 100_000, b" " * (card_command.MAX_ANSWER + 1), b"\xff"):
             with self.subTest(data=data[:10], size=len(data)):
                 got = self.ask(reply=lambda ref_, data=data: (self.box / f"{ref_}.out.json").write_bytes(data))
-                self.assertEqual(got, Refused("bad_answer"))
+                self.assertEqual(got, Refused("no_answer"))
         room = card_command.MAX_ANSWER - len(card_command._encode({"v": 1, "id": ref(), "status": "done", "text": ""}))
-        self.assertEqual(self.ask(reply=self.reply(text="x" * (room + 1))), Refused("bad_answer"))
+        self.assertEqual(self.ask(reply=self.reply(text="x" * (room + 1))), Refused("no_answer"))
         self.assertEqual(self.ask(reply=self.reply(text="x" * room)), Answer("x" * room))
         self.assertEqual(os.listdir(self.box), [])
 
@@ -584,8 +589,15 @@ class ClientTest(Case):
         for odd in (b"x", object(), {1, 2}):
             with self.subTest(odd=type(odd).__name__):
                 self.assertEqual(self.ask(odd), Refused("failed"))
-        self.assertEqual(self.ask(reply=mock.Mock(side_effect=RuntimeError)), Refused("failed"))
+        self.assertEqual(self.ask(reply=mock.Mock(side_effect=RuntimeError)), Refused("no_answer"))
         self.assertEqual(os.listdir(self.box), [])  # withdrawn, so nothing can start for it
+
+    def test_neg_an_answer_that_cannot_be_read_may_have_run(self):
+        for odd in (OSError(5, "I/O"), MemoryError(), ValueError("odd")):
+            with self.subTest(odd=odd), mock.patch.object(card_command, "_read", side_effect=odd):
+                self.assertEqual(self.ask(reply=self.reply()), Refused("no_answer"))
+        with mock.patch.object(card_command, "_parse", side_effect=MemoryError):
+            self.assertEqual(self.ask(reply=self.reply()), Refused("no_answer"))
 
     def test_an_ask_that_cannot_be_left_is_failed(self):
         with mock.patch.object(card_command.os, "link", side_effect=OSError("full")):
@@ -728,8 +740,43 @@ class OutputTest(Case):
             self.held(text.encode())
 
     def test_words_near_a_label_pass(self):
-        for text in ("Key : x", "Content : x", "Anahtar : x", "Parol x"):
+        for text in ("Key : x", "Content : x", "Parol x", "Pinging 10.0.0.1:  x", "Shipping: x", "the password", "pwd"):
             with self.subTest(text):
+                self.assertEqual(self.ran(FakeChild(text.encode()))[1], f"exit code 0\n[stdout]\n{text}\n[stderr]\n")
+
+    def withheld(self, *texts):
+        for text in texts:
+            with self.subTest(text):
+                self.assertEqual(self.ran(FakeChild(text.encode())), ("done", HELD.format(0, len(text.encode()))))
+
+    def test_neg_a_short_value_behind_each_label_is_withheld(self):
+        self.withheld(*(f"a: b\n  {label}: x1\nc" for label in (
+            "password", "PASSWD", "Pwd", "Pass phrase", "passphrase", "Parola", "\u015eifre", "\u015e\u0130FRE", "sifre", "S\u0327ifre",
+            "\u015fifreniz", "PIN", "P\u0130N", "PIN code", "Secret", "Token", "API key", "api_key", "ApiKey", "Access Key",
+            "client secret", "client_secret", "Key-Content", "Anahtar", "Kimlik bilgisi", "K\u0130ML\u0130K B\u0130LG\u0130LER\u0130",
+            "Connection string", "ConnectionString", "DB_PASSWORD", "AccessToken", "\uff30assword", "Pass\u200bword", "Pass\nword",
+            "token-value", "my.secret.value", "password[0]", "PIN no", "pin-number", "pinNumber", "PIN 2", "Pinim")))
+        with mock.patch.object(cmd_run, "_oem_code_page", return_value=857):
+            for page in ("cp857", "cp1254"):  # the letter is another one, or none, in the wrong code page
+                self.assertIn("\n[output withheld (", self.ran(FakeChild("\u015eifre : x1".encode(page)))[1])
+
+    def test_neg_a_short_value_behind_each_separator_is_withheld(self):
+        self.withheld(*(f"Password{sign}x1" for sign in (
+            ":", "=", " : ", " = ", "  ", " " * 10, "\t", " \t", "\n", "\r\n", "\n\n    ", ":\n", "\uff1a", "\u00a0\u00a0", " . . . . : ",
+            " (admin): ", "\": \"", "' => '", "  | ", ">", "\n--------\n", "  User\n--------  ----\n")))
+        self.assertEqual(self.ran(FakeChild(b"Password", b"\n: x1")), ("done", HELD.format(0, 13)))  # over both streams
+        self.assertEqual(self.ran(FakeChild(b"x1", b"Password:")), ("done", HELD.format(0, 11)))  # and the other way round
+
+    def test_ordinary_output_passes(self):
+        for text in (
+                "Windows IP Configuration\n\n   Host Name . . . . . . . : PC1\n   Primary Dns Suffix  . . . :\n"
+                "   IPv4 Address. . . . . . : 192.168.1.20(Preferred)\n   Default Gateway . . . . : 192.168.1.1",
+                " Volume in drive C is Windows\n Directory of C:\\dev\n\n24.12.2026  10:00    <DIR>          .\n"
+                "24.12.2026  10:01             1.204 README.md\n               1 File(s)          1.204 bytes",
+                "Host Name:                 PC1\nOS Name:                   Microsoft Windows 11 Home\nHotfix(s):  2 Hotfix(s)\n"
+                "                           [01]: KB5000001\nDomain:                    WORKGROUP",
+                "Ana Bilgisayar Ad\u0131:  PC1\n\u0130\u015fletim Sistemi:  Windows 11\n24.12.2026  10:01    1.204 \u015eirket.txt"):
+            with self.subTest(text[:20]):
                 self.assertEqual(self.ran(FakeChild(text.encode()))[1], f"exit code 0\n[stdout]\n{text}\n[stderr]\n")
 
 
@@ -813,9 +860,41 @@ class LeftTest(Case):
         with mock.patch.object(card_command, "_drop", drop):
             self.assertEqual(self.ran()[0], "done")
             self.assertTrue(self.mark().exists())
+        said = self.answer()
         self.restart()
-        self.assertEqual(self.answer(), ("unknown_outcome", ""))
+        self.assertEqual((self.answer(), os.listdir(self.box)), (said, [f"{ref()}.out.json"]))  # the unread answer stands
         self.assertEqual(self.spawn.calls[1:], [])
+
+    def test_neg_an_answer_that_cannot_be_left_keeps_the_mark(self):
+        real = os.link
+
+        def link(src, dst):
+            if dst.endswith(".out.json"):
+                raise OSError(28, "full")
+            return real(src, dst)
+        with mock.patch.object(card_command.os, "link", link):
+            self.assertIsNone(self.ran())
+            self.poll()
+        self.assertEqual(sorted(os.listdir(self.box)), [f"{ref()}.ask.json", f"{ref()}.run"])
+        self.restart()
+        self.assertEqual((self.answer(), os.listdir(self.box)), (("unknown_outcome", ""), [f"{ref()}.out.json"]))
+        self.assertEqual((len(self.spawn.calls), [row["state"] for row in self.rows]), (1, ["PENDING", "APPROVED"]))
+
+    def test_neg_a_folder_in_the_answers_place_is_no_answer(self):
+        card_id = self.carded()
+        (self.box / f"{ref()}.out.json").mkdir()
+        self.tap(card_id)
+        self.assertTrue(self.mark().exists())
+
+    def test_an_unread_answer_that_is_held_is_dropped_later(self):
+        self.ran()
+        self.restart()
+        self.now += card_command.CLIENT_WAIT_S
+        with mock.patch.object(card_command, "_drop", return_value=False):
+            self.poll()
+        self.assertEqual(self.answer()[0], "done")
+        self.poll()
+        self.assertEqual(os.listdir(self.box), [])
 
     def test_neg_an_unreadable_ask_does_not_stop_the_round(self):
         (self.box / f"{ref(1)}.ask.json").mkdir()  # cannot be opened as a file
@@ -869,6 +948,27 @@ class AskerTest(Case):
         self.assertEqual(self.outcome.line, "Komut çalıştırılmadı: withdrawn.")
         self.assert_no_run("withdrawn")
         self.assertFalse(self.ledger.exists())
+
+    def test_neg_an_asker_that_dies_while_the_grant_is_written_runs_nothing(self):
+        real = card_grant_store.commit
+
+        def commit(ledger, record):
+            self.living = False
+            return real(ledger, record)
+        with mock.patch.object(card_grant_store, "commit", commit):
+            self.tap(self.carded())
+        self.assertTrue(self.ledger.exists())  # the grant is spent
+        self.assert_no_run("withdrawn")
+
+    def test_neg_an_ask_withdrawn_while_the_grant_is_written_runs_nothing(self):
+        real = card_grant_store.commit
+
+        def commit(ledger, record):
+            (self.box / f"{ref()}.ask.json").unlink(missing_ok=True)
+            return real(ledger, record)
+        with mock.patch.object(card_grant_store, "commit", commit):
+            self.tap(self.carded())
+        self.assert_no_run("withdrawn")
 
     def test_neg_an_asker_that_cannot_be_told_is_gone(self):
         for n, odd in enumerate((None, 1, "yes", RuntimeError("odd")), 1):

@@ -11,8 +11,8 @@ to the ledger before the command starts and is good for one start. Output reache
 plain text and the screen passes every reading of it.
 
 What a dead process leaves: a start mark lies in the box from before the start until the answer is out, so an ask found
-at the next service start says "restarted" only when nothing was started. An ask names the process that made it, and
-its card ends when that process is gone.
+at the next service start says "restarted" only when nothing was started. An answer found then stays for as long as its
+client may still wait. An ask names the process that made it, and its card ends when that process is gone.
 """
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ GRANT_S = 60.0
 OUT_CAP = 12 * 1024  # bytes per stream: both fit into one tool answer
 MAX_ASK = 64 * 1024
 MAX_ANSWER = 256 * 1024
-# Why nothing came back, as the brain sees it. Closed: anything else is "not_run" or "bad_answer".
+# Why nothing came back, as the brain sees it. Closed: anything else is "not_run" or "no_answer".
 CODES = frozenset((
     "bad_command", "bad_shell", "bad_workdir", "bad_roots", "needs_admin", "cwd_link", "cwd_forbidden", "unparseable",
     "forbidden", "no_system_dir", "failed", "bad_request", "not_showable", "too_long", "busy", "rejected", "expired",
@@ -43,15 +43,26 @@ CODES = frozenset((
 
 _REF = r"cmd-[0-9a-f]{32}"
 _ASK_NAME = re.compile(rf"({_REF})\.ask\.json")
-_LITTER = re.compile(rf"{_REF}\.(?:ask\.part|out\.part|out\.json)")
+_LITTER = re.compile(rf"{_REF}\.(?:ask|out)\.part")
+_OUT_NAME = re.compile(rf"{_REF}\.out\.json")
 _ROW = re.compile(rf"{KIND} ({_REF})\n")
 _MARK_NAME = re.compile(rf"({_REF})\.run")  # the start mark
 _ASK_KEYS = frozenset(("v", "id", "command", "shell", "folder", "pid", "born"))
 _ANSWER_KEYS = frozenset(("v", "id", "status", "text"))
 # What the card shows exactly as it runs: no tab, control, invisible, right-to-left or combining character.
 _PLAIN = re.compile("[ -~\u00a1-\u00ac\u00ae-\u017f]*")
-# Labels Windows prints a secret behind that the screen does not know, as _fold() writes them.
+# Labels Windows prints a secret behind that the screen does not know, as _plain() writes them, without blanks.
 _LABELS = ("keycontent", "anahtaricerigi", "parola")
+# A secret behind its label, in text as _plain() writes it: a label word with its ending, then a sign, two blanks, a tab
+# or a line end, then anything. "ifre" is sifre also where the code page has no s-cedilla. A false hit costs one output.
+_GAP = r"[\W_]{0,8}"
+_SECRET = re.compile(
+    r"(?:(?:pass(?:wd|GAP(?:word|phrase))|pwd|parola|ifre|secret|token|(?:api|access)GAPkey|keyGAP(?:content|material)"
+    r"|anahtar|kimlikGAPbilgi|connectionGAPstring)['\u2019\w]{0,40}(?:[-.\[]\w{1,40}\]?){0,4}"
+    r"|pin(?:GAP(?:code|kod|no|num)\w{0,40}|\s?['\u2019\d_]\w{0,40}|s|i(?:m|niz)?)?)"  # not every word that holds "pin"
+    r"(?:\s?\([^()\r\n]{0,40}\))?"
+    r"(?:[^\w:=\r\n]{0,80}[:=>|]\s*\S|[\"'`\])>*#]{0,8}(?:\s\s+|[\t\r\n\u2028\u2029])\S"
+    r"|[^\n]{0,200}\n\s*-{3})".replace("GAP", _GAP))  # the head of a table
 # Blanks that are letters or symbols to Unicode, and the two signs that stand for something that is not text.
 _UNSEEN = "\u115f\u1160\u2800\u3164\uffa0\ufffc\ufffd"
 
@@ -160,7 +171,7 @@ def make_client(box, *, clock=time.monotonic, sleep=time.sleep, random_bytes=os.
     def ask(command, shell, folder):
         try:
             return _ask(box, command, shell, folder, clock, sleep, random_bytes)
-        except Exception:  # noqa: BLE001 - fail closed: the ask is withdrawn, so nothing starts after this
+        except Exception:  # noqa: BLE001 - fail closed: no ask was left, so nothing starts
             return Refused("failed")
     return ask
 
@@ -183,21 +194,23 @@ def _ask(box, command, shell, folder, clock, sleep, random_bytes):
     if not _publish(box, ref + ".ask", data):
         return Refused("failed")
     out = os.path.join(box, ref + ".out.json")
-    until = clock() + CLIENT_WAIT_S
     try:
+        until = clock() + CLIENT_WAIT_S
         while (got := _arrived(out)) is None:
             if clock() >= until:
                 return Refused("no_answer")
             sleep(POLL_S)
+        record = _parse(got, _ANSWER_KEYS, ref)
+    except Exception:  # noqa: BLE001 - the ask was out: its command may have run
+        return Refused("no_answer")
     finally:
         _drop(os.path.join(box, ref + ".ask.json"))  # withdrawn: an approval after this runs nothing
         _drop(out)
-    record = _parse(got, _ANSWER_KEYS, ref)
     if record is None:
-        return Refused("bad_answer")
+        return Refused("no_answer")  # what stands there cannot be read: the command may have run
     if record["status"] == "done":
         return Answer(record["text"])
-    return Refused(record["status"] if record["status"] in CODES else "bad_answer")
+    return Refused(record["status"] if record["status"] in CODES else "no_answer")
 
 
 def ref_of(text):
@@ -220,10 +233,16 @@ def _seen(text):
     return bare(unicodedata.normalize("NFKC", bare(text)))
 
 
-def _fold(text):
-    """text without case, accents, the dots of the Turkish i, or any blank: what _LABELS is compared with."""
-    plain = _seen(unicodedata.normalize("NFKD", text)).casefold().replace("\u0131", "i")
-    return "".join(plain.split())
+def _plain(text):
+    """text without case, accents or the dots of the Turkish i."""
+    return _seen(unicodedata.normalize("NFKD", text)).casefold().replace("\u0131", "i")
+
+
+def _labelled(text):
+    """True when a secret stands behind its label, also one whose label is broken over two lines."""
+    plain = _plain(text)
+    return any(label in "".join(plain.split()) for label in _LABELS) or any(
+        map(_SECRET.search, (plain, "".join(line.strip() for line in plain.splitlines()))))
 
 
 def _forms(text):
@@ -238,6 +257,7 @@ class _Job:
     def __init__(self, ref, data, card, until, asker):
         self.ref, self.data, self.card, self.until, self.asker = ref, data, card, until, asker
         self.state, self.card_id = "asked", None
+        self.gone = False  # the ask or its asker went away just before the start
 
 
 class _Child:
@@ -264,6 +284,7 @@ class Broker:
         self._job = self._child = None
         self._done = set()  # answered asks: one whose file could not be removed is not asked again
         self._ready = self._closed = False
+        self._kept, self._kept_until = [], 0.0  # answers of an earlier run that a client may still read
 
     def poll(self, create, ended=None):
         """One round: answer what waits, put at most one ask on a card through create(kind, text, ref, hash).
@@ -288,6 +309,8 @@ class Broker:
             self._left(names)
             self._ready = True
             return
+        if self._kept and self._clock() >= self._kept_until:
+            self._kept = [name for name in self._kept if not _drop(os.path.join(self._box, name))]
         for found in filter(None, map(_ASK_NAME.fullmatch, names)):
             try:
                 self._take(found[1], create)
@@ -298,6 +321,7 @@ class Broker:
         """Answer the asks of an earlier run. One with a start mark may have run; one without it did not start."""
         for name in filter(_LITTER.fullmatch, names):
             _drop(os.path.join(self._box, name))
+        self._kept, self._kept_until = list(filter(_OUT_NAME.fullmatch, names)), self._clock() + CLIENT_WAIT_S
         asked = {found[1] for found in map(_ASK_NAME.fullmatch, names) if found}
         started = {found[1] for found in map(_MARK_NAME.fullmatch, names) if found}
         for ref in sorted(asked):
@@ -411,13 +435,20 @@ class Broker:
 
     def _start(self, job, made):
         """(status, text) of the one run."""
+        def spawn(*args, **kw):  # writing the grant takes time: the ask or its asker may have gone meanwhile
+            if self._ask_of(job.ref) != job.data or not self._asks(job.asker):
+                job.gone = True
+                raise OSError("ask gone")
+            return self._own(*args, **kw)
         card = job.card
         out = self._run(card["text"], card["shell"], card["folder"], self._roots, made.grant.grant_id, made.book,
-                        self._wall, commit=self._commit, timeout_s=RUN_S, out_cap=OUT_CAP, spawn=self._own)
+                        self._wall, commit=self._commit, timeout_s=RUN_S, out_cap=OUT_CAP, spawn=spawn)
         if out.status in ("refused", "card_required"):
             return ("changed" if out.reason == "action_changed" else "not_run"), ""
         with self._lock:
             closed, self._child = self._closed, None
+        if job.gone:
+            return "withdrawn", ""
         if out.status != "done" or closed:  # close() ends the process, which then looks like a normal end
             return "unknown_outcome", ""
         self._commit(out.records[1])  # the grant is spent either way; without this line its outcome reads unknown
@@ -452,9 +483,12 @@ class Broker:
         # A letter of the console's code page can hide a key: the runner's other reading must pass too.
         marked = [other or part for other, part in zip(result.marked, said)]
         shown = "exit code {}\n[stdout]\n{}\n[stderr]\n{}".format(result.exit_code, *said)
-        for text in (shown, "\n".join(said), "\n".join(marked)):  # without the headings: a key may cross the streams
-            if any(label in _fold(text) for label in _LABELS) or not all(map(self._passes, _forms(text))):
-                return None
+        crossed = "\n".join(said), "\n".join(marked)  # without the headings: a key may cross the streams
+        turned = "\n".join(said[::-1]), "\n".join(marked[::-1])  # either stream may have come first
+        if any(map(_labelled, crossed + turned)):
+            return None
+        if not all(self._passes(form) for text in (shown, *crossed) for form in _forms(text)):
+            return None
         return shown
 
     def _passes(self, text):
@@ -476,7 +510,9 @@ class Broker:
     def _answer(self, ref, status, text=""):
         with self._lock:
             self._done.add(ref)
-        _publish(self._box, ref + ".out", _encode({"v": 1, "id": ref, "status": status, "text": text}))
+        sent = _publish(self._box, ref + ".out", _encode({"v": 1, "id": ref, "status": status, "text": text}))
+        if not sent and not os.path.isfile(os.path.join(self._box, ref + ".out.json")):
+            return  # no answer is out: ask and mark stay, so the next start of the service can tell what happened
         if _drop(os.path.join(self._box, ref + ".ask.json")):
             _drop(self._mark(ref))  # last: an ask that stays keeps its mark
 
