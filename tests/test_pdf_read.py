@@ -1213,13 +1213,38 @@ class SilentLossTests(unittest.TestCase):
 
     def test_what_an_inline_image_in_a_text_filter_expands_to_is_counted(self):
         for name, body, size, whole in (
-            (b"A85", b"z" * 1000 + b"~>", 1, 4001), (b"A85", b"!!!!!\n" * 800 + b"~>", 1, 3201), (b"A85", b"z~>", 5000, 5000),
-            (b"ASCII85Decode", b"z!!!!!" * 100 + b"~>", 1, 801), (b"AHx", b"41 " * 1000 + b">", 1, 1000),
+            (b"A85", b"z" * 1000 + b"~>", 1, 4000), (b"A85", b"!!!!!\n" * 800 + b"~>", 1, 3200), (b"A85", b"z~>", 5000, 5000),
+            (b"ASCII85Decode", b"z!!!!!" * 100 + b"~>", 1, 800), (b"AHx", b"41 " * 1000 + b">", 1, 1000),
         ):
             with self.subTest(name, body=body[:6], size=size):
                 file = pdf_read._File(b"")
                 self.assertEqual(file.packed_end(body, 0, pdf_read._Name(name), size), len(body))
                 self.assertEqual((file.decoded, file.unpacked), (whole, whole))
+
+    def test_end_mark_is_not_counted(self):
+        for body, whole in ((b"!!!!!~>", 4), (b"~>", 0), (b"z~>", 4), (b"!!~>", 1), (b"!!!!! \n~>", 4)):
+            with self.subTest(body=body):
+                file = pdf_read._File(b"")
+                self.assertEqual(file.packed_end(body, 0, pdf_read._Name(b"A85"), 0), len(body))
+                self.assertEqual((file.decoded, file.unpacked), (whole, whole))
+
+    def test_inline_image_is_charged_once(self):
+        for wide, high in ((2000, 2000), (3000, 2000)):  # 12 and 18 million bytes, twice the second is over the limit
+            size = wide * high * 3
+            packed = zlib.compress(bytes(size))
+            with self.subTest(size=size):
+                self.assertLess(size, pdf_read.MAX_DECODED)
+                image = b"BI /W %d /H %d /BPC 8 /CS /RGB /F /Fl ID " % (wide, high) + packed + b" EI "
+                self.assertEqual(read_pdf(pdf(image + show(b"Name:"))).pages, ("Name:",))
+                file = pdf_read._File(b"")
+                self.assertEqual(file.packed_end(packed, 0, pdf_read._Name(b"Fl"), size), len(packed))
+                self.assertEqual((file.decoded, file.unpacked), (size, size))
+        # the larger of the two sizes: what comes out beyond the declared one is charged too
+        for declared, out in ((100, 5000), (5000, 100), (0, 70_000)):
+            with self.subTest(declared=declared, out=out):
+                file = pdf_read._File(b"")
+                file.packed_end(zlib.compress(bytes(out)), 0, pdf_read._Name(b"Fl"), declared)
+                self.assertEqual((file.decoded, file.unpacked), (max(declared, out),) * 2)
 
     def test_damaged_inline_image_is_unsupported_also_with_little_left_to_unpack(self):
         with mock.patch.object(pdf_read, "MAX_DECODED", 100):

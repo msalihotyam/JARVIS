@@ -687,6 +687,30 @@ class ReadingTests(Gate):
             with self.subTest(kind=kind):
                 self.unread("embedded", docx(*chart(kind=kind), types=chart_types()))
 
+    def test_neg_other_target_that_a_reader_may_take_for_the_workbook_refused(self):
+        for target in ("embeddings/Sheet1.xlsx?x.png", "embeddings/Sheet1.xlsx#x.png", "embeddings/Sheet1.xlsx;x.png",
+                       "embeddings/Sheet1.xlsx/x/..", "embeddings/Sheet1.xlsx/.", "embeddings/Sheet1.xlsx/",
+                       "embeddings/Sheet1.xlsx%00.png", "embeddings/Sheet1.xlsx%23.png", "embeddings/Sheet1.xlsx%3Fx.png",
+                       "embeddings/\u017fheet1.xlsx.png", "../../word/embeddings/Sheet1.xlsx.png",
+                       "embeddings/Sheet1.xlsx", "embeddings/Sheet1.%78lsx"):
+            with self.subTest(target=target):
+                self.unread("embedded", docx(*chart(), links=rels(rel("image", target)), types=chart_types()))
+
+    def test_picture_named_xlsx_png_is_accepted(self):
+        for name in ("report.xlsx.png", "Sheet1.xlsx.png", "my report.xlsx (2).png", "Budget.XLSX-1.png"):
+            for target in ("media/" + name, "/word/media/" + name, "../word/media/" + name.replace(" ", "%20")):
+                with self.subTest(target=target):
+                    self.reads(docx(*chart(), member("word/media/" + name, b"\x89PNG\r\n"),
+                                    links=rels(rel("image", target)), types=chart_types()), charts=1)
+
+    def test_an_extended_chart_is_a_chart(self):
+        kinds = types(f'<Default Extension="xlsx" ContentType="{BOOK}"/>',
+                      '<Override PartName="/word/charts/chart1.xml" ContentType="application/vnd.ms-office.chartex+xml"/>')
+        self.reads(docx(*chart(), types=kinds), charts=1)
+        self.reads(docx(chart()[0], types=kinds), charts=1)
+        self.unread("embedded", docx(*chart(target="../embeddings/Sheet2.xlsx"), types=kinds))
+        self.unread("embedded", docx(*chart(), types=kinds.replace(b"chartex", b"chartstyle")))
+
     def test_neg_workbook_target_that_leaves_the_file_refused(self):
         # each one folds back to the name of the workbook when its ".." parts are resolved as a path
         for target in ("https://evil.example/../../../embeddings/Sheet1.xlsx", "file:///../../embeddings/Sheet1.xlsx",

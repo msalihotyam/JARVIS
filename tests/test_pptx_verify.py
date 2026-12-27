@@ -796,6 +796,29 @@ class NotCheckedTests(Case):
         self.says(MATCH, plain, TITLE, {**TITLE, "text": "Plan"}, original=plain)
         self.says(pptx_verify.BAD_XML, crafted, TITLE, original=crafted)
 
+    def test_neg_a_declaration_behind_what_looks_like_one_is_refused(self) -> None:
+        bad = '<x xmlns:k="\u00e9"/>'
+        for before in ("", ' xmlnsVersion="\u00e9" ', "<!-- ' > <x -->", "<!-->-->", "<?a ' \" <x ?>", "<![CDATA[ <x a='>]]>", "it's ",
+                       '<y a=">" b=\'"<\'/>', '<y a="&#233; xmlns:k=\'\u00e9\'"/>', "<y></y >"):
+            for code in ("utf-8", "utf-16", "utf-16-le", "utf-16-be"):
+                with self.subTest(before, code=code):
+                    self.assertTrue(pptx_verify._has_bad_namespace(f"<t>{before}{bad}</t>".encode(code)))
+                    self.assertTrue(pptx_verify._has_bad_namespace(f"<t a='>' {bad[3:-2]}>{before}</t>".encode(code)))
+        for kind in ('<!DOCTYPE x [<!ENTITY a "<!--">]>', "<!DOCTYPE x>"):  # what one holds is not looked into
+            self.assertTrue(pptx_verify._has_bad_namespace((kind + bad).encode()))
+
+    def test_xmlns_in_slide_text_is_text(self) -> None:
+        looks = ('set xmlnsVersion="\u00e9" here', "a xmlns:k='\u0436' b", ' xmlns="' + "u" * 300 + '"')
+        for look in looks:
+            with self.subTest(look[:20]):
+                deck = Deck().swap(S1, para("Alpha"), para(look))
+                self.says(MATCH, deck.swap(S1, "Plan", "New"), TITLE, original=Deck().swap(S1, para("Alpha"), para(look)))
+                self.says(MATCH, Deck().swap(S1, "Plan", look), {**TITLE, "text": look})
+        for look in ("<!-- xmlns:k='\u00e9' -->", "<!-- xmlns:k='\u00e9'", "<?a xmlns:k='\u00e9' ?>", "<![CDATA[ xmlns:k='\u00e9' <]]>",
+                     "<y a=\" xmlns:k='\u00e9'\"/>", '<y xmlnsX="\u00e9" x:xmlns="\u00e9"/>', '</y> xmlns:k="\u00e9"'):
+            with self.subTest(look):
+                self.assertFalse(pptx_verify._has_bad_namespace(f"<t>{look}</t>".encode()))
+
     def test_large_part_is_refused_before_it_is_parsed(self) -> None:
         with mock.patch.object(pptx_verify, "MAX_PART", 50):
             self.assertEqual(pptx_verify._Reader(b"<x>" + b" " * 43 + b"</x>", [99]).top.kids[0].tag, "x")
@@ -1516,6 +1539,29 @@ class UnknownParagraphTests(Case):
             self.beside(pptx_verify.NO_TARGET, para("Sum ", sum_of("", more)), "Sum " + letter)
             self.beside(MATCH, para("Sum ", sum_of("", more)), "Sum y")
 
+    def test_many_equations_end_in_bounded_time(self) -> None:
+        said, one = "b" * 4001, para("Sum ", sum_of("x"))
+        with mock.patch.object(pptx_verify, "_within", wraps=pptx_verify._within) as asked:
+            self.beside(MATCH, one * 3000, said)  # all alike: one look
+        self.assertEqual(asked.call_count, 1)
+        many = "".join(para(f"Sum {n} ", sum_of("x")) for n in range(300))
+        with mock.patch.object(pptx_verify, "_within", wraps=pptx_verify._within) as asked:
+            self.beside(MATCH, many, said)
+            self.assertEqual(asked.call_count, 300)
+            with mock.patch.object(pptx_verify, "MAX_COMPARED", 100 * len(said)):
+                self.beside(pptx_verify.NO_TARGET, many, said)
+        self.assertLess(asked.call_count, 400)
+
+    def test_neg_the_letters_compared_are_counted_over_all_steps(self) -> None:
+        odd = para("Sum ", sum_of("x"))
+        steps = [{**BULLET, "bullet": old, "text": new} for old, new in (("Beta", "Gamma"), ("Gamma", "Delta"))]
+        first, last = (Deck().swap(S1, para("Alpha"), odd).swap(S1, para("Beta"), para(text)) for text in ("Beta", "Delta"))
+        cost = [len("sum") + len(old) + len("sumx") + 1 for old in ("Beta", "Gamma")]
+        with mock.patch.object(pptx_verify, "MAX_COMPARED", sum(cost)):
+            self.says(MATCH, last, *steps, original=first)
+        with mock.patch.object(pptx_verify, "MAX_COMPARED", sum(cost) - 1):
+            self.says(pptx_verify.NO_TARGET, last, *steps, original=first)
+
     def test_a_setting_of_an_equation_does_not_count(self) -> None:
         for name, value in (("sty", "p"), ("scr", "double-struck"), ("limLoc", "undOvr"), ("jc", "center"), ("type", "lin")):
             self.beside(MATCH, para("Sum ", sum_of("xy", f'<m:{name} m:val="{value}"/>')), f"Sum {value[0]}xy")
@@ -1587,6 +1633,13 @@ class KeptFormatTests(Case):
     def test_neg_a_kept_format_is_not_written_again(self) -> None:
         self.kept(pptx_verify.NO_TARGET, ("", '<a:rPr bmk="7"/>'), new="a\nb")
         self.kept(pptx_verify.NO_TARGET, ("", f"<a:rPr>{EXT}</a:rPr>"), new="a\nb")
+
+    def test_embed_outside_a_picture_is_refused(self) -> None:
+        for odd in ('<p:snd r:embed="rId2" name="x"/>', '<x:y xmlns:x="urn:x" r:embed="rId2"/>',
+                    '<x:y xmlns:x="urn:x" r:link="rId2"/>', '<s:svgBlip xmlns:s="urn:s" r:link="rId2"/>'):
+            look = f'<a:extLst><a:ext uri="x">{odd}</a:ext></a:extLst>'
+            self.kept(pptx_verify.NO_TARGET, (f"<a:pPr>{look}</a:pPr>", ""))
+            self.kept(pptx_verify.NO_TARGET, ("", f"<a:rPr>{look}</a:rPr>"))
 
     def test_a_paragraph_with_a_picture_bullet_is_edited(self) -> None:
         self.kept(MATCH, (DOT, ""))

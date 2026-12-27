@@ -345,8 +345,8 @@ def _fits(layout):
 
 
 def _linked(shape):
-    """Whether the shape itself, not its text, is a link."""
-    return any(node.tag in _LINKS for own in shape.findall(_P + "nvSpPr") for node in own.iter())
+    """Whether the shape itself, not its text, is a link; one in the data of an extension opens nothing."""
+    return any(node.tag in _LINKS for node in shape.findall(f"{_P}nvSpPr/{_P}cNvPr/*"))
 
 
 def _one_paragraph(body):

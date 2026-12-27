@@ -94,6 +94,7 @@ _AWAY = re.compile(r"//|[^!-~]|.*(?:[\x00-\x1f\x7f:\\]|%(?:2[fF]|3[aA]|5[cC]))",
 _LINK_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"
 _BOOK_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/package"
 _CHART = _OOXML + "drawingml.chart+xml"
+_CHARTS = (_CHART, "application/vnd.ms-office.chartex+xml")  # the second: waterfall, funnel and the like
 _BOOK = _OOXML + "spreadsheetml.sheet"
 _BOOK_NAME = re.compile(r"(?:word|ppt)/embeddings/[^/]+\.xlsx", re.I)
 # A path inside the file: from the root or up from the chart, then only plain names,
@@ -236,10 +237,10 @@ def _check(raw: object, name: object, let: _Let | None) -> str:
 
 def _books_hang_on_charts(let: _Let, used: dict[str, str]) -> None:
     """Refuse a package that is not a chart's workbook, and a workbook no chart names."""
-    let.charts = sum(kind_of == _CHART for kind_of in used.values())
+    let.charts = sum(kind_of in _CHARTS for kind_of in used.values())
     named: set[str] = set()
     for part, target in let.hung:
-        if used.get(part) != _CHART:
+        if used.get(part) not in _CHARTS:
             raise _No("embedded")
         named.add(posixpath.normpath(posixpath.join("/", posixpath.dirname(part), target))[1:].casefold())
     if named != let.books:
@@ -482,6 +483,13 @@ def _type_of(name: str, types: dict[str, str]) -> str:
     return found
 
 
+def _is_plain(target: str, owner: str) -> bool:
+    """Whether every reader takes the target of a relationship of ``owner`` for the same member."""
+    if not (target.isascii() and _BOOK_TARGET.fullmatch(target)) or _ODD_ESCAPE.search(target):
+        return False
+    return target.count("../") <= owner.count("/")  # above the root readers disagree
+
+
 def _relationships(data: bytes, left: list[int], let: _Let | None = None, owner: str = "") -> list[str]:
     """Screen one .rels part; answer the targets that claim to be the main part."""
     mains: list[str] = []
@@ -494,17 +502,17 @@ def _relationships(data: bytes, left: list[int], let: _Let | None = None, owner:
             if (row["Type"], row["TargetMode"]) == (_BOOK_REL, "Internal"):
                 if _AWAY.match(target):
                     raise _No("external")
-                if not (target.isascii() and _BOOK_TARGET.fullmatch(target)) or _ODD_ESCAPE.search(target):
-                    raise _No("embedded")
-                if target.count("../") > owner.count("/"):  # above the root, where readers disagree
+                if not _is_plain(target, owner):
                     raise _No("embedded")
                 let.hung.append((owner, target))  # judged when every part is known
                 continue
         _screen(row["Type"])
         if row["TargetMode"] != "Internal" or _AWAY.match(target):
             raise _No("external")
-        if let is not None and let.books and ".xlsx" in unquote(target).casefold():
-            raise _No("embedded")  # a workbook used as something else
+        if let is not None and let.books and ".xlsx" in (path := unquote(target).casefold()):
+            # a workbook used as something else; "report.xlsx.png" is none, when all readers take it for one name
+            if path.endswith(".xlsx") or not _is_plain(target, owner):
+                raise _No("embedded")
         if _bare(row["Type"]) == _MAIN_REL:
             mains.append(target)
     return mains

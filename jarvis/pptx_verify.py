@@ -51,7 +51,8 @@ A slide id and the number (idx) of a placeholder that an added slide copies are 
 leading zero. Another spelling is refused in the original and a change in the result. The idx of any other placeholder
 is not read as a number; it has to stay as it is. A DOCTYPE is refused in every part that is read here, and so is a deck
 of which more than MAX_NODES things would be kept, or that goes deeper than MAX_DEPTH. So is, before it is parsed, a
-part above MAX_PART and one with a namespace, or text that looks like one, that is not plain ASCII within MAX_NAMESPACE.
+part above MAX_PART and one with a namespace that is not plain ASCII within MAX_NAMESPACE; text that looks like one is
+text. A deck whose bullets take more than MAX_COMPARED to tell from what its equations may say is refused as well.
 """
 from __future__ import annotations
 
@@ -82,6 +83,7 @@ MAX_LAYOUTS = 10_000  # layouts looked at for one deck, each time that a master 
 MAX_PLACEHOLDERS = 1_000  # of the layout of an added slide, those not copied included; as the editor
 MAX_NODES = 500_000   # elements, attributes, comments, instructions and namespace declarations kept of one deck
 MAX_DEPTH = 200       # open elements
+MAX_COMPARED = 20_000_000  # letters looked at, all steps together, to tell bullets from texts that are not known
 
 BAD_STEPS = "bad_input:steps"
 NO_ORIGINAL = "unverifiable:original"
@@ -226,13 +228,41 @@ def _all(nodes: list[_Node], *tags: str) -> list[_Node]:
     return nodes
 
 
+_MARKS = ((b"<!--", b"-->"), (b"<?", b"?>"), (b"<![CDATA[", b"]]>"))  # nothing between the two is a tag
+_TAG = re.compile(rb"""<(?:[^<>"']++|"[^"]*"|'[^']*')*+""")
+_VALUES = re.compile(rb"""([^"']*+)("[^"]*"|'[^']*'|\Z)""")  # each value of a tag, with what stands before it
+
+
 def _has_bad_namespace(blob: bytes) -> bool:
-    """Told from the bytes: the parser copies it into every name of a tag, and one wide character makes them all wide."""
+    """Told from the bytes: the parser copies it into every name of a tag, and one wide character makes them all wide.
+
+    Only a start tag declares one. What looks like it in a text, a comment or another value is passed over."""
     wide = "utf-16-be" if blob[:1] in (b"\0", b"\xfe") else "utf-16-le" if blob[1:2] in (b"\0", b"\xfe") else ""
     if wide:  # the parser tells it by the same two bytes; in all else that it reads, ASCII is itself
         blob = blob.decode(wide, "replace").encode()
-    return re.search(rb"""(?<=[ \t\r\n])xmlns[^ \t\r\n=]*[ \t\r\n]*=[ \t\r\n]*"""
-                     rb"""(["'])(?!(?:(?!\1|&\#)[\0-\x7f]){0,%d}\1)""" % MAX_NAMESPACE, blob) is not None
+    if re.search(rb"""(?<=[ \t\r\n])xmlns[^ \t\r\n=]*[ \t\r\n]*=[ \t\r\n]*"""
+                 rb"""(["'])(?!(?:(?!\1|&\#)[\0-\x7f]){0,%d}\1)""" % MAX_NAMESPACE, blob) is None:
+        return False  # not even something that looks like one
+    at = blob.find(b"<")
+    while at >= 0:
+        close = next((end for start, end in _MARKS if blob.startswith(start, at)), None)
+        if close is not None:
+            at = blob.find(close, at + (9 if close == b"]]>" else 4 if close == b"-->" else 2))
+            if at < 0:
+                return False  # never closed: the parser finds no tag behind it either
+        elif blob.startswith(b"<!", at):
+            return True  # a DOCTYPE, which is refused anyway, or no XML
+        else:
+            tag = _TAG.match(blob, at)
+            end = tag.end() if tag else at + 1
+            for before, value in _VALUES.findall(blob[at:end]):
+                name = before.partition(b"=")[0].split()[-1:]
+                if name and (name[0] == b"xmlns" or name[0].startswith(b"xmlns:")) and (
+                        len(value) > MAX_NAMESPACE + 2 or not value.isascii() or b"&#" in value):
+                    return True
+            at = end
+        at = blob.find(b"<", at)
+    return False
 
 
 class _Reader:
@@ -347,7 +377,7 @@ class _Slide:
     read: bool = False                    # the rest is filled when a text step comes
     titles: list[_Node] = field(default_factory=list)   # title shapes, at any depth
     texts: list[_Node] = field(default_factory=list)    # paragraphs, at any depth
-    unsure: list[tuple[str, str, set[str]]] = field(default_factory=list)  # of the texts whose words are not known: _hints
+    unsure: dict[tuple[str, str, frozenset[str]], None] = field(default_factory=dict)  # _hints, each that differs once
     tables: list[_Node] = field(default_factory=list)   # tables, at any depth
     places: set[int] = field(default_factory=set)       # id() of those of the three that a step may write
 
@@ -509,7 +539,7 @@ def _signs(paragraph: _Node) -> set[str]:
     return found
 
 
-def _hints(paragraph: _Node) -> tuple[str, str, set[str]]:
+def _hints(paragraph: _Node) -> tuple[str, str, frozenset[str]]:
     """Of a paragraph whose words are not known: the letters that it shows for certain, all that are in its texts, and
     those in attributes."""
     sure = [one.text for run in paragraph.kids if run.tag == _A + "r" for one in run.kids if one.tag == _A + "t"]
@@ -524,7 +554,7 @@ def _hints(paragraph: _Node) -> tuple[str, str, set[str]]:
             every.append(first)
             for kid, text in zip(node.kids[::-1], rest[::-1], strict=True):
                 todo += [text, kid]
-    return _letters("".join(sure)), _letters("".join(every)), _signs(paragraph)
+    return _letters("".join(sure)), _letters("".join(every)), frozenset(_signs(paragraph))
 
 
 def _within(few: str, many: str, loose: Collection[str] = ()) -> bool:
@@ -630,7 +660,8 @@ def _is_kept(node: _Node) -> bool:
     space, _, name = node.tag.rpartition(" ")
     if node.tag not in _KEPT if space + " " == _A else "link" in name.lower():
         return False
-    fine = (_R + " embed", _R + " link") if node.tag == _A + "blip" else (_R + " embed",)  # of a picture
+    # of a picture, or of the drawing that a newer program shows in its place
+    fine = (_R + " embed", _R + " link") if node.tag == _A + "blip" else (_R + " embed",) if name == "svgBlip" else ()
     return not any("link" in key.lower() or "href" in key.lower() or key.rpartition(" ")[0].endswith("/relationships")
                    for key in node.attrs if key not in fine)
 
@@ -754,6 +785,7 @@ class _Replay:
         self.gone: set[str] = set()
         self.layout: tuple[str, list[_Node]] | None = None
         self.count = 0  # of added slides
+        self.compared = 0  # letters, against MAX_COMPARED
 
     def _open(self, number: int) -> _Slide:
         """A slide with its places found, once."""
@@ -782,7 +814,7 @@ class _Replay:
                 node.said = _says(node)
                 slide.texts.append(node)
                 if node.said is None:
-                    slide.unsure.append(_hints(node))
+                    slide.unsure[_hints(node)] = None
                 continue
             if node.tag == _P + "sp" and _place(node) in ("title", "ctrTitle"):
                 slide.titles.append(node)
@@ -800,8 +832,12 @@ class _Replay:
     def set_bullet(self, step: dict) -> None:
         slide = self._open(step["slide"])
         asked = _letters(step["bullet"])
-        if any(_within(sure, asked) and _within(asked, every, loose) for sure, every, loose in slide.unsure):
-            raise _Stop(NO_TARGET)
+        for sure, every, loose in slide.unsure:
+            self.compared += len(sure) + len(asked) + len(every) + 1
+            if self.compared > MAX_COMPARED:
+                raise _Stop(NO_TARGET)
+            if _within(sure, asked) and _within(asked, every, loose):
+                raise _Stop(NO_TARGET)
         found = [one for one in slide.texts if one.said == step["bullet"]]
         if len(found) != 1:
             raise _Stop(NO_BULLET)

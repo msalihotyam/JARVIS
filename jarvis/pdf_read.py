@@ -927,8 +927,8 @@ class _File:
                 raise _Stop("unsupported")
             self.spend((end.end() - at) // 16)
             data = end[0].translate(None, _BLANKS)
-            zeros = data.count(b"z")  # one z is four bytes, other characters are four bytes for five
-            out = 4 * zeros + 4 * (len(data) - zeros) // 5 if data.endswith(b"~>") else len(data) // 2
+            zeros = data.count(b"z")  # one z is four bytes, other characters are four bytes for five, "~>" is none
+            out = 4 * zeros + 4 * (len(data) - 2 - zeros) // 5 if data.endswith(b"~>") else len(data) // 2
             self.count_image(max(0, out - size))
             return end.end()
         if first not in (b"Fl", b"FlateDecode"):

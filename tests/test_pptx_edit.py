@@ -705,6 +705,19 @@ class PlainTests(Case):
                 self.edited(Deck(title() + points + body(para("two"))), set_title(1, "x"), set_bullet(1, "two", "y"))
                 self.edited(Deck(head + body(para("two"))), set_bullet(1, "two", "y"))
 
+    def test_extension_link_does_not_refuse(self):
+        named, plain = "<p:cNvPr id='2' name='x'/>", "</p:nvPr>"
+        data = "<p:extLst><p:ext uri='x'><a:hlinkClick r:id='rId1'/></p:ext></p:extLst></p:nvPr>"
+        head, points = title().replace(plain, data), body(para("one"), para("two")).replace(plain, data)
+        self.assertIn("hlinkClick", head)
+        self.assertIn("hlinkClick", points)
+        for kind in (ET.Element, PptxElement):
+            deck = self.edited(Deck(head + points, kind=kind), set_title(1, "x"), set_bullet(1, "one", "y"))
+            self.assertEqual(sum(node.tag == A + "hlinkClick" for node in deck.tree(1).iter()), 2)
+        linked = head.replace(named, "<p:cNvPr id='2' name='x'><a:hlinkClick r:id='rId1'/></p:cNvPr>")
+        self.assertNotEqual(linked, head)
+        self.refused("target_not_plain", Deck(linked), set_title(1, "x"))  # beside it a link of the shape still counts
+
     def test_comment_inside_a_text_is_not_read(self):
         for split in ("o<!--comment-->ne", "o<?pi comment?>ne", "<!--c-->one", "one<!--c-->"):
             old = para(f"<a:r><a:t>{split}</a:t></a:r>")
@@ -904,6 +917,17 @@ class LayoutRuleTests(Case):
         before = state(deck)
         self.assertEqual(apply_steps(deck, [add(0, "x")]), Refused("layout_missing"))
         self.assertEqual(state(deck), before)
+
+    def test_other_layout_is_found(self):
+        """A deck as Google writes it: no layout is of type "obj", the usual one is called "tx"."""
+        head, text = self.TWO
+        first = (holder('<p:ph type="ctrTitle"/>'), holder('<p:ph type="subTitle" idx="1"/>'))
+        two = (*self.TWO, holder('<p:ph type="body" idx="2"/>'))
+        number = holder('<p:ph type="sldNum" idx="12"/>')
+        deck = self.deck((*first, number), (head, number), two, (head, text, number), (text, number),
+                         kinds=("title", "titleOnly", "twoColTx", "tx", "blank"))
+        self.assertEqual(self.taken(deck), 3)
+        self.missing(self.deck((head, number), two, (text, number), kinds=("titleOnly", "twoColTx", "blank")))
 
     def test_neg_a_layout_with_two_bodies_is_not_taken(self):
         second = holder('<p:ph type="body" idx="2"/>')
