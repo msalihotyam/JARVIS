@@ -41,6 +41,8 @@ Item {
     }
     // Vazgeç is on screen; the window reads it too (FaceWindow.held).
     readonly property bool cancelShown: bar.listening || bar.transcribing || bar.reviewing || bar.dictNote !== null
+    // The attach menu is open; it can lie over the alert strip (FaceWindow, alertSeen.covered).
+    readonly property bool attachOpen: attachMenu.visible
     property bool syncing: false                                    // true while the model's text is written in
     property bool ready: false                                      // TextEdit reports its load-time text unguarded
     implicitHeight: col.implicitHeight
@@ -588,11 +590,13 @@ Item {
                                     parent: bar                                             // out of the clipped field: drawn and clicked over every later item
                                     z: 2
                                     x: shown ? attachBtn.mapToItem(bar, 0, 0).x : 0
-                                    y: shown ? attachBtn.mapToItem(bar, 0, 0).y - height - bar.t.space_6 : 0
+                                    y: shown ? attachBtn.mapToItem(bar, 0, 0).y - height - bar.t.space_6 : -height   // closed: rests outside bar, else Qt keeps "all children inside" and sends an open menu no press above the footer
                                     radius: bar.t.radius_control
                                     color: bar.t.color_surface2
                                     border.color: bar.t.color_line_menu
                                     border.width: 1
+                                    // under the rows, so no press and no hover goes through the menu, also where a row is off
+                                    MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; hoverEnabled: true }
                                     Item {
                                         id: attachShot
                                         objectName: "attachShot"

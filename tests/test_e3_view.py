@@ -6,18 +6,22 @@ an alert never asks for speech. Live is not reachable in the product; the cases 
 import contextlib
 import inspect
 import io
+import re
 import threading
 import unittest
+from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
 from tests import test_wintray2 as T                                         # first: it sets the Qt platform
-from PySide6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, Qt
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, QPoint, QPointF, QRectF, Qt, QUrl
+from PySide6.QtGui import QImage, QKeyEvent
+from PySide6.QtQml import QQmlComponent
 from PySide6.QtTest import QTest
 
 from jarvis import attn_ledger, attn_plan
-from jarvis.face import net_server, port, service_host, shell, tray, view, wire
+from jarvis.dora_shot import Ask
+from jarvis.face import net_server, port, service_host, shell, shot_attach, tray, view, wire
 from tests import test_e3_service as S
 from tests import test_e3_toast as toast_mod
 from tests import test_face_host_parity as parity_mod
@@ -63,6 +67,60 @@ class Service:
 
     def spoken(self):
         return [d for d in self.sent if "speak" in d["name"]]
+
+
+class Attaching(Service):
+    """The same service with everything that opens a menu: it takes pictures and it has models to choose from."""
+
+    def upload(self, kind, name, data):
+        return "blob-1"
+
+    def brain_pick(self):
+        return {"family": view._BRAIN_FAMILIES[0], "effort": "",
+                "menu": {family: list(view._BRAIN_EFFORTS) for family in view._BRAIN_FAMILIES}}
+
+
+def box(item):
+    return QRectF(item.mapToScene(QPointF(0, 0)), item.mapToScene(QPointF(item.width(), item.height())))
+
+
+def places(area):
+    """Points on every part of the area, its edges too."""
+    x, y, right, bottom = area.left() + 1, area.top() + 1, area.right() - 1, area.bottom() - 1
+    return [QPoint(round(x + (right - x) * i / 4), round(y + (bottom - y) * j / 4)) for j in range(5) for i in range(5)]
+
+
+QML = Path(shell.__file__).parent / "qml"
+# Every place in the QML where one thing can be laid over another: file -> its lines, in order. A new one fails
+# test_neg_no_click_on_an_overlay_reaches_the_button: can it lie over the alert? Then give it a row in overlays().
+OVER = {
+    "BlockMenu.qml": ["Popup {"],
+    "BlockView.qml": ["Popup {"],
+    "BoardTab.qml": ["parent: tab"],                       # the focus frame of the board
+    "Composer.qml": ["parent: bar", "z: 2"],               # the attach menu
+    "FaceWindow.qml": ["z: 1",                             # the ring; the panel is off under it
+                       "Popup {", "Popup {",               # the control popup, the drawer
+                       "parent: win.railFits ? panel : drawer.contentItem",
+                       "parent: win.paneFits ? panel : drawer.contentItem",
+                       "parent: paneScroll", "BlockView {", "parent: readingSlot", "BlockMenu {", "parent: panel",
+                       "FileDialog {", "FileDialog {"],    # windows of their own
+    "Header.qml": ["Popup {", "parent: brainChip"],        # the brain menu
+    "IconButton.qml": ["ToolTip.visible: area.containsMouse"],
+    "ReadingView.qml": ["z: 1"],                           # inside the reading area
+    "RingWindow.qml": ["Menu {"],                          # the window of the ring, no panel there
+    "TopicRail.qml": ["z: 1"],                             # inside the rail
+}
+OVER_LINE = re.compile(r"(?:\w+\.)?(?:\w*(?:Popup|Menu|Drawer|Dialog|ToolTip)|BlockView)\s*\{|parent:|z:\s*[^-\s]|ToolTip\.visible:")
+
+
+def over_lines(folder=QML):
+    found = {}
+    for path in sorted(folder.glob("*.qml")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            code = line.split("//")[0].strip()
+            if OVER_LINE.match(code):
+                found.setdefault(path.name, []).append(code)
+    return found
 
 
 def window(case, service, mode="local", address=""):
@@ -619,12 +677,13 @@ class WindowTests(unittest.TestCase):
                          lambda: self.win.setProperty("shellState", "reader")),
                 "drawer": (lambda: self.layer("opener", "open"), lambda: self.layer("opener", "close")),
                 "block menu": (lambda: self.layer("wantX", "open"), lambda: self.layer("wantX", "close")),
+                "attach menu": (lambda: self.press("attachButton"), lambda: self.press("attachButton")),
                 # the ring while its picture still moves: drawn, but it takes no input (last: this ends the binding)
                 "panel off": (lambda: self.item("panel").setProperty("enabled", False),
                               lambda: self.item("panel").setProperty("enabled", True))}
         for name, (away, back) in ways.items():
             with self.subTest(name):
-                service = Service()
+                service = Attaching()
                 self.focused(service)
                 away()
                 self.assertFalse(self.armed())
@@ -632,6 +691,121 @@ class WindowTests(unittest.TestCase):
                 self.assertFalse(self.armed())
                 self.stand()
                 self.assertEqual([], self.seen(service))
+
+    def asked(self, service, area=shell2.AREAS[0]):
+        """The window while a screenshot waits for its answer: the first row of the attach menu is off."""
+        def image():
+            return QImage(8, 8, QImage.Format.Format_RGB32)
+        with mock.patch.object(shell2, "AREAS", [area]), mock.patch.object(shot_attach, "_settle_once", lambda: None):
+            self.open(service)
+        with mock.patch("jarvis.dora_shot.look", lambda *_: Ask("dora", "Dora")), \
+                mock.patch.object(shot_attach, "screen_of", lambda _window: image):
+            self.face.attachScreenshot()
+            self.assertTrue(shell2.wait_until(lambda: self.face.shotQuestion != "", shell2.CHECK_FLOOR_MS))
+        self.settle()
+
+    def test_neg_a_click_on_the_row_that_is_off_does_not_close_the_alert_under_it(self):
+        service = Attaching()
+        self.asked(service)
+        self.stand()
+        self.press("attachButton")
+        shell2.frame(self, self.win)
+        row = self.item("attachShot")
+        self.assertTrue(self.item("attachMenu").isVisible())
+        self.assertFalse(row.isEnabled())
+        both = box(row).intersected(box(self.item("alertSeen")))
+        self.assertGreater(min(both.width(), both.height()), 10, "the row does not lie over the button")
+        for act in (QTest.mouseClick, QTest.mouseDClick):
+            act(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, both.center().toPoint())
+            self.assertEqual([], self.seen(service))
+        self.assertTrue(self.item("attachMenu").isVisible())
+        self.press("attachButton")  # the menu goes; the alert has to stand there again
+        self.assertFalse(self.item("attachMenu").isVisible())
+        self.assertFalse(self.armed())
+        self.stand()
+        self.mouse(QTest.mouseClick)
+        self.assertEqual([S.ID], self.seen(service))
+
+    def test_neg_the_attach_menu_takes_every_press_and_the_pointer(self):
+        """Whatever lies under the menu gets nothing: here a second area that would take every button."""
+        self.asked(Attaching())
+        part = QQmlComponent(self.engine)
+        part.setData(b"import QtQuick\nMouseArea { property int taken: 0; anchors.fill: parent; hoverEnabled: true;"
+                     b" acceptedButtons: Qt.AllButtons; onPressed: taken += 1 }", QUrl())
+        under = part.create()
+        self.assertIsNotNone(under, part.errorString())
+        under.setParentItem(self.item("alertStrip"))
+        buttons = (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton)
+        self.press("attachButton")
+        shell2.frame(self, self.win)
+        menu, row = box(self.item("attachMenu")), box(self.item("attachShot"))
+        off = menu.intersected(box(under))
+        off.setBottom(min(off.bottom(), row.bottom()))  # the row that is off; the next one opens a file dialog
+        edge = QPoint(round(off.left()) + 40, round(menu.bottom()) - 2)  # under the last row there is only the menu
+        for point in [*places(off), edge]:
+            for button in buttons:
+                QTest.mouseMove(self.win, point)
+                self.assertFalse(under.property("containsMouse"), point)
+                QTest.mouseClick(self.win, button, Qt.KeyboardModifier.NoModifier, point)
+                self.assertEqual(0, under.property("taken"), (button, point))
+        self.press("attachButton")
+        for count, button in enumerate(buttons, 1):  # and without the menu it does take them
+            QTest.mouseClick(self.win, button, Qt.KeyboardModifier.NoModifier, off.center().toPoint())
+            self.assertEqual(count, under.property("taken"))
+
+    def popup(self, prop):
+        """The one popup with this object name, or else with this property."""
+        found = [o for o in self.win.findChildren(QObject) if o.inherits("QQuickPopup")
+                 and (o.objectName() == prop or o.metaObject().indexOfProperty(prop) >= 0)]
+        self.assertEqual(1, len(found), prop)
+        return found[0]
+
+    def overlays(self):
+        """name -> (the popup, or None for the attach menu; whether the button counts it as covering)."""
+        return {"drawer": (self.popup("opener"), True), "block menu": (self.popup("wantX"), True),
+                "attach menu": (None, True), "brain menu": (self.popup("brainMenu"), False),
+                "control popup": (self.popup("ctlPopup"), False), "block view": (self.popup("blockView"), False)}
+
+    def test_neg_no_click_on_an_overlay_reaches_the_button(self):
+        """The button is set armed by hand under each overlay, so only the overlay itself keeps the click away."""
+        self.assertEqual(OVER, over_lines(), "a new overlay: see OVER")
+        service = Attaching()
+        self.asked(service, (0, 0, 640, 400))  # the smallest window: everything lies over everything
+        layers, button = self.overlays(), self.item("alertSeen")
+        known = {popup for popup, _covers in layers.values() if popup is not None}
+        self.assertEqual(["ringMenu"], [o.objectName() for o in self.win.findChildren(QObject)  # in the ring's window
+                                        if o.inherits("QQuickPopup") and o not in known])
+        files = next(o for o in self.win.findChildren(QObject) if o.objectName() == "attachFileDialog")
+        for name, (popup, covers) in layers.items():
+            def act(what):
+                if popup is None:
+                    self.item("attachMenu").setProperty("shown", what == "open")
+                else:
+                    QMetaObject.invokeMethod(popup, what)
+                shell2.frame(self, self.win)
+            with self.subTest(name):
+                service.sent.clear()
+                service.now = model()
+                self.settle()
+                target = box(button)
+                if name == "block menu":  # it opens where the pointer was
+                    popup.setProperty("wantX", target.left())
+                    popup.setProperty("wantY", target.top())
+                self.stand()
+                act("open")
+                self.assertEqual(not covers, self.armed())
+                own = self.item("attachMenu") if popup is None else popup.property("contentItem").parentItem()
+                modal = popup is not None and popup.property("modal")
+                over = target if modal else target.intersected(box(own))  # a modal one lies over the whole window
+                self.assertGreater(min(over.width(), over.height()), 10)
+                for point in places(over):
+                    act("open")
+                    button.setProperty("armedId", S.ID)
+                    self.assertTrue(self.armed())
+                    QTest.mouseClick(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
+                    self.assertNotIn("alert_seen", [d["name"] for d in service.sent], point)
+                    QMetaObject.invokeMethod(files, "close")
+                act("close")
 
     def test_the_tray_icon_is_there_while_the_window_is_open(self):
         _show, icon = shell.stow(T.APP, self.win, tray)

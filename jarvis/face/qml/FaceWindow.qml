@@ -805,7 +805,7 @@ Window {
                     // One rule for every input: armed only while ONE alert has stood on the screen for standMs, and
                     // what is sent is the armed alert. Off = a press that has begun is dropped (Qt lets go of it).
                     property int standMs: 700
-                    readonly property bool covered: drawer.visible || blockMenu.visible   // these can lie over the strip
+                    readonly property bool covered: drawer.visible || blockMenu.visible || composer.attachOpen   // they can lie over it
                     readonly property string standing: visible && panel.enabled && !covered && !win.unseen() ? alertStrip.alert.id : ""
                     property string armedId: ""
                     property int undrawn: 0   // frames to wait for: the first may have been under way before the change
