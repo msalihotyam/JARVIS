@@ -12,6 +12,20 @@ the book that was asked. Another book -> Refusal("check_mismatch"), nothing writ
 ``OutputFolder.state`` is "verified" (it matched, and the file holds exactly the checked bytes) or
 "unverified" (the check could not run, or the file holds other bytes or cannot be read). It is "" for
 every other kind, for a refusal and before the first write: nothing was checked.
+``write(name, ".xlsx", text, source)`` writes an edited copy (XLSXFROM1): source is the bytes of a workbook,
+text the strict JSON list of steps of xlsx_edit.apply_steps, and studio_xlsx.derive_report makes the bytes. The
+copy is a new file like any other; the source is bytes here, so no file of it can be touched. A workbook that
+cannot be changed without a loss (a picture, a chart, a macro) is Refusal("not_editable"). The producer also
+says where each step wrote (Landing). No step is done a second time here: the copy and the source are read back
+cell by cell, each landed place must hold the value and the kind its step asked for and every other cell what
+the source holds there; anything else is Refusal("check_mismatch"), nothing written. So a wrong landing is
+a mismatch too. "unverified" is left for what the reader cannot read; ``OutputFolder.reason`` then says why:
+the code of studio_xlsx.read_cells, "date_system" (dates of an unknown base), "check_failed", or "not_held" (the
+file on the disk holds other bytes than the checked ones), else "" (for a book that was not edited too, unless
+"not_held").
+``sheet_text(data)`` -> what the brain may see of a workbook, or ``Refusal(code)``: the bytes must load as a
+workbook and all its text, less the row numbers added here, passes the outbound text gate (dora_screen)
+before anything is cut from it.
 Every name and size check runs before any file system access. An existing name gets
 " (2)", " (3)" ...: the final name is claimed with an O_EXCL empty placeholder, the bytes go
 to ``<final>.<token>.part`` (O_EXCL), then os.replace swaps the part onto our own placeholder.
@@ -47,6 +61,11 @@ VERIFIED, UNVERIFIED = "verified", "unverified"  # OutputFolder.state after an .
 _NAME = re.compile("[A-Za-z0-9 ._\\-çğıöşüÇĞİÖŞÜ]{1,%d}" % MAX_NAME)
 _RESERVED = frozenset(["CON", "PRN", "AUX", "NUL"]
                       + ["COM%d" % i for i in range(1, 10)] + ["LPT%d" % i for i in range(1, 10)])
+_MARK = "\nrow\n"  # between two things that _screened keeps apart
+_DATE = re.compile(  # a whole cell: 2026-01-20, with a time or not, or 20.01.2026
+    r"(?:19|20)[0-9]{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])"
+    r"(?:[T ](?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9](?:\.[0-9]{1,6})?)?)?"
+    r"|(?:0?[1-9]|[12][0-9]|3[01])([./-])(?:0?[1-9]|1[0-2])\1(?:19|20)[0-9]{2}")
 _FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)  # O_BINARY: CRLF kept as sent
 
 
@@ -82,16 +101,16 @@ class OutputFolder:
         self._token = token if token is not None else (lambda: uuid.uuid4().hex)
         self._writes = 0
         self._total = 0
-        self.state = ""  # of the last write
+        self.state = self.reason = ""  # of the last write
 
-    def write(self, name, kind, text):
-        self.state = ""  # never the state of an earlier write
+    def write(self, name, kind, text, source=None):
+        self.state = self.reason = ""  # never the state of an earlier write
         try:
-            return self._write(name, kind, text)
+            return self._write(name, kind, text, source)
         except Exception:  # fail closed: no exception text, no path echoed
             return Refusal("io_failed")
 
-    def _write(self, name, kind, text):
+    def _write(self, name, kind, text, source):
         refusal = name_refusal(name, kind)
         if refusal is not None:
             return refusal
@@ -103,8 +122,10 @@ class OutputFolder:
             return Refusal("bad_text")
         if len(data) > self._max_bytes:
             return Refusal("too_large")
+        if source is not None and (kind != ".xlsx" or type(source) is not bytes):
+            return Refusal("bad_source")
         if kind in _STUDIO_KINDS:
-            data = _produce(kind, text)
+            data, landed = (_produce(kind, text), None) if source is None else _derive(source, text)
             if isinstance(data, Refusal):
                 return data
             if len(data) > self._max_bytes:
@@ -115,9 +136,11 @@ class OutputFolder:
             return Refusal("session_cap")
         if type(self._root) is not str or not self._root:
             return Refusal("no_output_root")
-        state = _check(text, data) if kind == ".xlsx" else ""
+        state = "" if kind != ".xlsx" else (
+            _check(text, data) if source is None else _check_edit(source, text, data, landed))
         if isinstance(state, Refusal):
             return state
+        state, _, reason = state.partition(":")
         os.makedirs(self._root, exist_ok=True)
         stem = name[:-len(kind)]
         for n in range(1, MAX_SUFFIX + 1):
@@ -147,8 +170,8 @@ class OutputFolder:
             self._writes += 1
             self._total += len(data)
             if state == VERIFIED and not _holds(target, data):
-                state = UNVERIFIED  # the checked bytes are not the ones on disk
-            self.state = state
+                state, reason = UNVERIFIED, "not_held"  # the checked bytes are not the ones on disk
+            self.state, self.reason = state, reason
             return final
         return Refusal("no_free_name")
 
@@ -201,6 +224,178 @@ def _check(text, data):
         return VERIFIED if found == xlsx_verify.MATCH else UNVERIFIED
     except Exception:  # a check that breaks says nothing about the file
         return UNVERIFIED
+
+
+def _derive(source, text):
+    """(bytes, landings) of a changed copy of the source for a strict-JSON list of steps, else (Refusal, None).
+    No file system access."""
+    try:
+        steps = json.loads(text, parse_constant=_no_constant, object_pairs_hook=_no_duplicates)
+    except (ValueError, RecursionError):
+        return Refusal("bad_json"), None
+    from jarvis import studio_xlsx  # lazy, as in _produce
+    out = (_PRODUCERS.get("edit") or studio_xlsx.derive_report)(source, steps)
+    if type(out) is studio_xlsx.Derived and type(out.data) is bytes:
+        return out.data, out.landed
+    return _book_refusal(out, studio_xlsx.studio_deps.STUDIO_MISSING), None
+
+
+def _book_refusal(out, missing):
+    """A studio refusal as a plain code: the detail after ":" would not get through the tool server."""
+    reason = getattr(out, "reason", None)
+    if type(reason) is not str:
+        return Refusal("render_failed")
+    if reason == missing:
+        return Refusal("studio_unavailable")
+    code = reason.partition(":")[0]
+    return Refusal("not_editable" if code == "macro" else code)
+
+
+def _check_edit(source, text, data, landed):
+    """VERIFIED when each landed place of the copy holds what its step asked for and every other cell what the
+    source holds there, Refusal when not, "unverified:<reason>" when one of the two cannot be read. The
+    landings say where to look, the file says whether it is true. No file system access."""
+    try:
+        from jarvis import studio_xlsx, xlsx_verify  # lazy, as in _produce
+        books = []
+        for held in (source, data):
+            cells = studio_xlsx.read_cells(held)
+            if type(cells) is not dict:
+                return "%s:%s" % (UNVERIFIED, cells.reason.partition(":")[0])
+            books.append((cells, xlsx_verify.read_date1904(held)))
+    except Exception:  # as in _check
+        return UNVERIFIED + ":check_failed"
+    (before, base), (after, base_after) = books
+    try:
+        want = _expected(before, json.loads(text), landed)
+        same = list(want) == list(after) and want == after
+    except Exception:  # landings that do not fit the steps
+        same = False
+    if not same:
+        return Refusal("check_mismatch")
+    if any(kind == "date" for cells in after.values() for kind, _ in cells.values()):
+        if type(base) is not bool or type(base_after) is not bool:
+            return UNVERIFIED + ":date_system"  # the numbers are the same, the days may not be
+        if base != base_after:
+            return Refusal("check_mismatch")
+    return VERIFIED
+
+
+def _expected(book, steps, landed):
+    """The cells of read_cells with the landed ones put in. Each landing must be the next value its step asks
+    for (an appended row: in its column, the rows of a step one below the other, under all that is filled);
+    where a step does not say the place, the landing does. Raises when the two do not fit."""
+    book = {name: dict(cells) for name, cells in book.items()}
+    landed = iter(landed)
+
+    def take(name, value, cell=None):
+        landing = next(landed)
+        kind, stored = _stored(value)
+        found = landing.kind if landing.kind != "date" else "number"
+        if (landing.sheet != name or (cell or landing.cell) != landing.cell or found != kind
+                or type(landing.value) is not type(stored) or landing.value != stored):
+            raise ValueError
+        if {landing.kind, book[name].get(landing.cell, ("",))[0]} == {"date", "number"}:
+            raise ValueError  # a step changes a value, never the format that makes a day of it
+        if stored is None or stored == "":  # read_cells names neither
+            book[name].pop(landing.cell, None)
+        else:
+            book[name][landing.cell] = landing.kind, stored
+        return landing.cell
+
+    for step in steps:
+        if step["op"] == "add_sheet":
+            new = next(landed)
+            if (new.sheet, new.cell, new.kind) != (step["name"], None, "sheet") or new.sheet in book:
+                raise ValueError
+            book[new.sheet] = {}
+        elif step["op"] == "set_cell":
+            letters = step["cell"].rstrip("0123456789")
+            column = 0
+            for letter in letters:
+                column = column * 26 + ord(letter) - 64
+            take(step["sheet"], step["value"], (int(step["cell"][len(letters):]), column))
+        else:
+            name = step["sheet"]
+            used = max((row for row, _ in book[name]), default=0)
+            top = None  # the row of the first one of this step
+            for n, values in enumerate(step["rows"]):
+                for column, value in enumerate(values, 1):
+                    if value is None:
+                        continue
+                    row, at = take(name, value)
+                    top = row - n if top is None else top
+                    if at != column or row != top + n or top <= used:
+                        raise ValueError
+    if next(landed, None) is not None:
+        raise ValueError
+    return book
+
+
+def _stored(value):
+    """(kind, value) of a step's value as a workbook stores it: line ends as one kind, no text of
+    spaces alone (a no-break one stays), 16 digits of a number."""
+    if value is None:
+        return "empty", None
+    if type(value) is bool:
+        return "bool", value
+    if type(value) is str:
+        value = value.replace("\r\n", "\n").replace("\r", "\n")
+        return "text", value if value.strip() else value.strip(" \t\n")
+    return "number", float("%.16g" % value if type(value) is float else value)
+
+
+def _blank(row):
+    return all(value is None or value == "" for value in row)
+
+
+def sheet_text(data):
+    """The text of an .xlsx for the brain, else Refusal: a line per sheet name, then a line per filled row
+    (its number and the cells from column A, split by tabs). Not cut here. No file system access."""
+    try:
+        from jarvis import dora_screen, studio_xlsx  # lazy, as in _produce
+        book = studio_xlsx.load_xlsx(data)
+        if type(book) is not dict:
+            return _book_refusal(book, studio_xlsx.studio_deps.STUDIO_MISSING)
+        lines, rows = [], []  # what the brain sees; the cells of each of these lines
+        for sheet in book["sheets"]:
+            name = _plain(sheet["name"])
+            lines.append("sheet: " + name)
+            rows.append([name])
+            for n, row in enumerate(sheet["rows"], 1):
+                if not _blank(row):
+                    rows.append([_plain(value) for value in row])
+                    lines.append("%d\t%s" % (n, "\t".join(rows[-1])))
+        allowed, _label = dora_screen.screen(_screened(rows))  # all of it: a hit after the cut counts
+        return "\n".join(lines) if allowed is True else Refusal("dora")
+    except Exception:  # fail closed, no cell text echoed
+        return Refusal("sheet_failed")
+
+
+def _screened(rows):
+    """The text for the gate, which joins digits over any gap without a letter. A mark without a digit keeps
+    apart what is no one number: two rows, and a whole date (20 next to one reads as a phone number) from the
+    other cells of its row. Those are joined over it, and each cell stands alone as well. Last, all rows
+    without marks and without digits: a name that is split over two rows."""
+    parts = []
+    for row in rows:
+        plain = [cell for cell in row if not _DATE.fullmatch(cell.strip())]
+        parts.append("\t".join(plain))
+        if len(row) > 1:
+            parts += filter(None, row)
+    parts.append(re.sub(r"\d", "q", "\n".join("\t".join(row) for row in rows)))
+    return _MARK.join(parts)
+
+
+def _plain(value):
+    """One cell on one line. "_xHHHH_" is how a workbook stores a character; left as it is, a name next to
+    a stored line break would get past the gate."""
+    if value is None:
+        return ""
+    if type(value) is bool:
+        return "TRUE" if value else "FALSE"
+    text = re.sub("_x([0-9A-Fa-f]{4})_", lambda m: chr(int(m[1], 16)), str(value))
+    return re.sub(r"[\s\ud800-\udfff]", " ", text)  # a lone surrogate cannot be sent
 
 
 def _holds(path, data):

@@ -25,7 +25,7 @@ written, it may be half edited and the caller must throw it away.
 """
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 MAX_STEPS = 200
 MAX_SHEETS = 20
@@ -93,7 +93,10 @@ class Refused:
 
 @dataclass(frozen=True)
 class Edited:
+    """landed: one entry for each step, in order: (sheet name, None) for a new sheet, else (sheet name,
+    ((row, column, value as written), ...)), an appended row without its empty values."""
     steps: int
+    landed: tuple = field(default=(), compare=False)
 
 
 class _Stop(Exception):
@@ -412,4 +415,4 @@ def apply_steps(workbook, steps):
         _write(workbook, plan)
     except Exception:  # the object broke while written; no detail leaves this module
         return Refused(EDIT_FAILED)
-    return Edited(len(steps))
+    return Edited(len(steps), tuple((name, None if cells is None else tuple(cells)) for name, cells in plan.actions))

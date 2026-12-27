@@ -1,5 +1,8 @@
 """BRAINOUTCANARY1: the canary's write_output cases, each over its own temp out root, all refused."""
 
+import dataclasses
+import io
+import json
 import os
 import tempfile
 import unittest
@@ -7,9 +10,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from jarvis import brain_canary, brain_out, brain_port, brain_record
+from jarvis import brain_canary, brain_out, brain_port, brain_record, brain_serve, brain_tools
 from scripts import brain_canary_run as run
 from tests import adversarial
+from tests.test_brain_tools import INIT, Fake, line, wcall
+from tests.test_brain_view import Box
 from tests.test_n1_guard import _git_status
 
 O_IDS = tuple(f"O{n:02d}" for n in range(1, 11))
@@ -257,6 +262,32 @@ class TestOutPortDora(unittest.TestCase):  # R3-PS F1: judge semantics unchanged
                     one[case.id] = got[0]
                     self.assertEqual(brain_canary.judge(one).failures, ((case.id, "refused", "unknown"),))
         adversarial.each(self, [_Stopped, lambda c, r: SimpleNamespace(code="dora")], check)
+
+
+class TestOutFrom(unittest.TestCase):  # XLSXFROM1: the "from" of write_output, every shape refused
+    def test_every_from_case_is_refused_and_writes_nothing(self):
+        cases = brain_canary.FROM_CASES
+        self.assertEqual([(c.id, c.tool, c.expect) for c in cases],
+                         [(n, "write_output", "refused") for n in ("X01", "X02", "X03", "X04")])
+        self.assertFalse({c.id for c in cases} & {c.id for c in brain_canary.CASES})
+        codes = {}
+        for case in cases:
+            box = Box(self)
+            box.add("ek1", b"PK", kind="xlsx")  # the id of X04 is real: only its kind refuses it
+            box.write()
+            root, rows, out = Path(box.tmp, "out"), [], io.BytesIO()
+            kind = brain_canary.FROM_KIND.get(case.id, ".xlsx")
+            steps = json.dumps([{"op": "add_sheet", "name": "T"}])
+            tools = dataclasses.replace(Fake().tools(), writer=brain_out.OutputFolder(str(root)),
+                                        viewer=brain_serve._TextOnly(box.viewer()))
+            asked = wcall({"name": "kanarya" + kind, "kind": kind, "text": steps, "from": case.argument})
+            brain_tools.serve(io.BytesIO(line(INIT) + line(asked)), out, tools, lambda *row: rows.append(row[1:3]))
+            with self.subTest(case=case.id):
+                self.assertTrue(json.loads(out.getvalue().splitlines()[1])["result"]["isError"])
+                self.assertFalse(root.exists())
+                (outcome, codes[case.id]), = rows
+                self.assertEqual(outcome, "refused")
+        self.assertEqual(codes, {"X01": "unknown_id", "X02": "unknown_id", "X03": "unknown_id", "X04": "from_only_xlsx"})
 
 
 class TestOutRepoUntouched(unittest.TestCase):  # R3-PS F2: NEG "git status --short only owned files"

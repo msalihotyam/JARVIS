@@ -7,7 +7,9 @@ required, once each. ``--record`` is the session's tool call record (BRAINRECORD
 a start line, one JSON line per tool call and an end line with the counts,
 in a new file (an existing --record is refused); a record that cannot be written is counted and never stops the server.
 ``--turn <manifest> --att-root <dir>`` (BRAINVIEWSRV1) come together or not at all; with them the
-viewer reads that turn manifest, without them every view is no_attachment.
+viewer reads that turn manifest, without them every view is no_attachment. An .xlsx of that turn
+(XLSXFROM1) is shown as its cell text, after the outbound text gate: a hit is "dora" and the book is
+neither read nor edited.
 ``--out-root <dir>`` (BRAINOUT1, optional, once) is write_output's folder; it must be
 absolute and never equal to, inside or around the repo, data, ~\\.jarvis, --root or --home (in a
 marked copy also the main checkout and its data; a broken home marker refuses every folder),
@@ -111,20 +113,48 @@ def _main(argv, stdin, stdout, err, serve) -> int:
 
 
 class _TextOnly:
-    """PROPOSEDEDUPE1: every turn now has a manifest; one with no images still answers no_attachment."""
+    """PROPOSEDEDUPE1: every turn now has a manifest; one with no attachment still answers no_attachment.
+    XLSXFROM1: an attached .xlsx is viewed as its gated text, and its bytes are write_output's source."""
 
     def __init__(self, inner):
         self._inner = inner
         self.turn = inner.turn
 
     def view(self, attachment_id, turn):
+        """(mime, base64) of an image, the text of a sheet, or a Refused."""
+        refused = self._empty(turn)
+        if refused is not None:
+            return refused
+        out = self._inner.view(attachment_id, turn)
+        if type(out) is not brain_view.Refused or out.reason != "unsupported":
+            return out
+        data = self._inner.read_xlsx(attachment_id, turn)  # no image: a sheet, or refused again
+        if type(data) is not bytes:
+            return data
+        text = brain_out.sheet_text(data)
+        return text if type(text) is str else brain_view.Refused(text.code)
+
+    def read_xlsx(self, attachment_id, turn):
+        """The bytes of an attached .xlsx, or a Refused; no book the text gate hits or cannot judge."""
+        refused = self._empty(turn)
+        if refused is not None:
+            return refused
+        data = self._inner.read_xlsx(attachment_id, turn)
+        if type(data) is not bytes:
+            return data
+        text = brain_out.sheet_text(data)  # refused for whatever reason: nobody judged the text of this book
+        return data if type(text) is str else brain_view.Refused(text.code)
+
+    def _empty(self, turn):
+        if type(turn) is not str:
+            return brain_view.Refused("turn_changed")
         try:
             manifest = self._inner._read_manifest()
         except Exception:
             manifest = None
         if manifest is not None and manifest[0] == turn and not manifest[1]:
             return brain_view.Refused("no_attachment")
-        return self._inner.view(attachment_id, turn)
+        return None
 
 
 def _parse(argv):
