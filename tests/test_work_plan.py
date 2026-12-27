@@ -130,6 +130,63 @@ class PlanTests(unittest.TestCase):
                 self.assertEqual([f"{want} slices, at most 5"], told)
         self.assertNotIn("too_many_children", [r.code for r in self.refusals({**example(), "child_count": 5})])
 
+    def sized(self, pieces, count=None, **given):
+        """validate()'s answers for a plan of that many slices, as (code, detail)."""
+        data = example()
+        data["slices"] = [{**data["slices"][0], "slice_id": f"s{n}"} for n in range(pieces)]
+        data["child_count"] = pieces if count is None else count
+        return [(r.code, r.detail) for r in validate(Plan.from_dict(data), "projects/demo", jarvis_repo=False, **given)]
+
+    def test_neg_a_small_plan_of_six_slices_is_refused(self):
+        refused = [("too_many_children", "6 slices, at most 5")]
+        self.assertEqual(refused, self.sized(6, size="small"))
+        self.assertEqual(refused, self.sized(1, count=6, size="small"))  # the stated number counts as well
+        self.assertEqual(refused, self.sized(6))  # no size named: the small limit
+        self.assertEqual([], self.sized(5, size="small"))
+
+    def test_neg_sixteen_slices_are_refused_for_every_size(self):
+        self.assertEqual(("small", "medium", "large"), tuple(work_plan.MAX_CHILDREN_BY_SIZE))
+        for size, limit in (("small", 5), ("medium", 15), ("large", 15)):
+            with self.subTest(size=size):
+                refused = [("too_many_children", f"16 slices, at most {limit}")]
+                self.assertEqual(refused, self.sized(16, size=size))
+                self.assertEqual(refused, self.sized(1, count=16, size=size))
+                self.assertEqual([], self.sized(limit, size=size))
+                self.assertEqual([("too_many_children", f"{limit + 1} slices, at most {limit}")],
+                                 self.sized(limit + 1, size=size))
+
+    def test_a_medium_or_large_plan_of_fifteen_slices_passes(self):
+        for size in ("medium", "large"):
+            with self.subTest(size=size):
+                self.assertEqual([], self.sized(6, size=size))
+                self.assertEqual([], self.sized(15, size=size))
+                self.assertEqual([], self.sized(1, count=15, size=size))
+
+    def test_neg_an_unknown_size_is_refused_and_never_widens_the_limit(self):
+        odd = ("", "Medium", "medium ", "LARGE", "huge", "sızan ad", None, 15, True, 1.5, b"medium",
+               ["medium"], ("medium",), {"medium": 1}, {"medium"})
+        for size in odd:
+            with self.subTest(size=size):
+                self.assertEqual([("unknown_size", "size")], self.sized(5, size=size))  # the value is not repeated
+                self.assertEqual([("unknown_size", "size"), ("too_many_children", "6 slices, at most 5")],
+                                 self.sized(6, size=size))
+
+    def test_scope_hands_the_size_on(self):
+        data = example()
+        data["slices"] = [{**data["slices"][0], "slice_id": f"s{n}"} for n in range(10)]
+        plan = Plan.from_dict({**data, "child_count": 10})
+        self.assertIsNone(work_plan.scope(plan, "projects/demo", jarvis_repo=False))
+        self.assertIsNone(work_plan.scope(plan, "projects/demo", jarvis_repo=False, size="huge"))
+        self.assertEqual({"a.py": "file"}, work_plan.scope(plan, "projects/demo", jarvis_repo=False, size="medium"))
+
+    def test_the_planner_prompt_states_the_limits_validate_holds(self):
+        from jarvis.work_plan_model import PLAN_PROMPT
+        self.assertIn("- slices: 1 to 15 objects, in build order,", PLAN_PROMPT)
+        self.assertIn("- child_count: number of slices: at most 5 in a small project, at most\n"
+                      "  15 in a medium one and 15 in a large one.\n", PLAN_PROMPT)
+        self.assertNotIn("at most 5.", PLAN_PROMPT)
+        self.assertEqual({"small": 5, "medium": 15, "large": 15}, work_plan.MAX_CHILDREN_BY_SIZE)
+
     def test_duplicate_json_keys_refused(self):
         encoded = json.dumps(example())
         for value in (encoded.replace('"goal":', '"goal": "other", "goal":', 1),

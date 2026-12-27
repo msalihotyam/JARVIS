@@ -19,7 +19,9 @@ import unicodedata
 from urllib.parse import unquote
 
 
-MAX_CHILDREN = 5  # slices of one plan
+MAX_CHILDREN = 5  # slices of a small plan, and of a plan whose size nobody named
+#: PROJSIZE1: the slices one plan may hold, by its D4 size. A size outside this table is refused.
+MAX_CHILDREN_BY_SIZE = {"small": MAX_CHILDREN, "medium": 15, "large": 15}
 MAX_NAMED = 5  # missing fields named in one schema error
 
 
@@ -751,8 +753,12 @@ def _target_refusal(target, jarvis_repo, root=True):
     return None
 
 
-def validate(plan, project_root, *, jarvis_repo, repo_prefix=None):
+def validate(plan, project_root, *, jarvis_repo, repo_prefix=None, size="small"):
     """Return [] when plan passes PM10, else a list of Refusal reasons.
+
+    size is the plan's D4 size as classify() names it and sets how many slices
+    the plan may hold (MAX_CHILDREN_BY_SIZE); left out, the small limit holds.
+    Any other value is refused as "unknown_size" and judged by the small limit.
 
     project_root is the root the caller resolved for this plan and must name
     the same root as plan.project_root. jarvis_repo must be an explicit bool;
@@ -812,18 +818,24 @@ def validate(plan, project_root, *, jarvis_repo, repo_prefix=None):
             if check_id not in check_ids:
                 refusals.append(Refusal("unknown_check", check_id))
     count = max(plan.child_count, len(plan.slices))
-    if count > MAX_CHILDREN:
-        refusals.append(Refusal("too_many_children", f"{count} slices, at most {MAX_CHILDREN}"))
+    limit = MAX_CHILDREN_BY_SIZE.get(size) if type(size) is str else None
+    if limit is None:  # the value is never repeated: it may be anything
+        refusals.append(Refusal("unknown_size", "size"))
+        limit = MAX_CHILDREN
+    if count > limit:
+        refusals.append(Refusal("too_many_children", f"{count} slices, at most {limit}"))
     return refusals
 
 
-def scope(plan, project_root, *, jarvis_repo, repo_prefix=None):
+def scope(plan, project_root, *, jarvis_repo, repo_prefix=None, size="small"):
     """Return {target: "file" | "subtree"} when validate() passes, else None.
+
+    size is handed to validate() unchanged.
 
     A "subtree" target is a scope, not a file: the PM15 diff scope gate must
     check every real changed file under it one by one.
     """
-    if validate(plan, project_root, jarvis_repo=jarvis_repo, repo_prefix=repo_prefix):
+    if validate(plan, project_root, jarvis_repo=jarvis_repo, repo_prefix=repo_prefix, size=size):
         return None
     targets = list(plan.targets)
     for item in plan.slices:
