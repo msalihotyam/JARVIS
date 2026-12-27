@@ -287,6 +287,29 @@ class StageTests(Base):
         self.assert_start_refused("stage_codex_home_overlap", self.worker(environ=around))
         self.assert_nothing_started()
 
+    def other_case(self, **homes):
+        environ = {k: v for k, v in self.environ.items() if k != "CODEX_HOME"}
+        return dict(environ, **{k: str(v) for k, v in homes.items()})
+
+    def test_codex_home_in_other_case_is_checked(self):
+        for key in ("codex_home", "Codex_Home", "CODEX_HOMe"):
+            for home in (self.stage / "ch", self.stage.parent):
+                with self.subTest(key=key, home=home):
+                    self.assert_start_refused("stage_codex_home_overlap",
+                                              self.worker(environ=self.other_case(**{key: home})))
+        self.assert_nothing_started()
+
+    def test_codex_home_in_two_cases_refused(self):
+        environ = self.other_case(CODEX_HOME=self.outside / "a", codex_home=self.outside / "b")
+        self.assert_start_refused("codex_home_repeated", self.worker(environ=environ))
+        self.assert_nothing_started()
+
+    def test_child_reads_the_checked_codex_home(self):
+        good = self.outside / "ch"
+        self.worker(environ=self.other_case(codex_home=good)).start("task")
+        env = self.runner.starts[0][2]
+        self.assertEqual({k: v for k, v in env.items() if k.upper() == "CODEX_HOME"}, {"CODEX_HOME": str(good)})
+
     def test_sandbox_env_failure_refused(self):
         (self.stage / ".codex-tmp" / ".gitignore").mkdir(parents=True)
         self.assert_start_refused("sandbox_env_failed")

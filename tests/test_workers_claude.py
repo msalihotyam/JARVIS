@@ -16,6 +16,7 @@ import types
 import unicodedata
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from jarvis.workers.base import AgentProfile, Worker, _path_parts
 from jarvis.workers.claude import (
@@ -713,6 +714,18 @@ class DeniedRootTests(WorkerTestCase):
         for bad in (None, 1, b"C:\\repo", ["C:\\repo"], "C:\\re\0po", "C:\\repo\n"):
             with self.subTest(repr(bad)):
                 self.both_refuse([bad], "denied_root_invalid")
+
+    def test_realpath_error_is_a_refusal(self) -> None:
+        real = os.path.realpath
+        for error in (OSError("unreadable"), ValueError("bad path")):
+
+            def failing(path, *args, error=error, **kw):
+                if str(path) == "E:\\repo":
+                    raise error
+                return real(path, *args, **kw)
+
+            with self.subTest(repr(error)), mock.patch("jarvis.workers.claude.os.path.realpath", failing):
+                self.both_refuse(["E:\\repo"], "denied_root_invalid")
 
     def test_stage_inside_denied_root_refused(self) -> None:
         inner = self.stage / "pkg" / "deep"

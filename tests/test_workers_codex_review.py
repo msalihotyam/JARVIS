@@ -159,6 +159,56 @@ class CodexReviewWorkerTests(unittest.TestCase):
         worker.start("review")
         self.refused("budget_sessions_exhausted", worker.start, "review")
 
+    def test_two_runs_do_not_mix(self):
+        # The second start comes while the first one is still in the runner.
+        worker, inner = self.worker(profile(budget=2)), []
+
+        def second(_folder):
+            self.runner.before_spawn = None
+            self.runner.next_code, self.runner.next_out = 0, message("second")
+            inner.append(worker.start("two"))
+            self.refused("budget_sessions_exhausted", worker.start, "three")
+            self.runner.next_out = message("first")
+        self.runner.before_spawn = second
+        outer = worker.start("one")
+        self.assertNotEqual(outer, inner[0])
+        self.assertEqual([worker.collect(r).summary for r in (outer, inner[0])], ["first", "second"])
+        self.assertEqual([s[3] for s in self.runner.starts], ["two", "one"])
+        self.assertEqual(len({s[1] for s in self.runner.starts}), 2)
+
+    def test_runs_are_counted_under_the_lock(self):
+        worker, held = self.worker(), []
+
+        class Runs(dict):
+            def __len__(self):
+                held.append(worker._lock.locked())
+                return super().__len__()
+        worker._runs = Runs()
+        worker.start("review")
+        self.assertEqual(held, [True, True])
+
+    def test_failed_start_gives_its_place_back(self):
+        worker = self.worker(profile(budget=1))
+        with mock.patch.object(self.runner, "start", side_effect=OSError("x")):
+            for _ in range(2):
+                self.refused("start_failed", worker.start, "review")
+        self.assertEqual(worker._runs, {})
+        self.assertEqual(worker.status(worker.start("review")), "running")
+
+    def test_duplicate_key_is_refused(self):
+        bad, good = json.dumps({"verdict": "FAIL", "findings": []}), message(REVIEW)
+        item = '"item": {"type": "agent_message", "text": %s}'
+        one, two = item % json.dumps(bad), item % json.dumps(REVIEW)
+        lines = {"item twice": '{"type": "item.completed", %s, %s}' % (one, two),
+                 "text twice": '{"type": "item.completed", "item": {"type": "agent_message", "text": "a", "text": "b"}}',
+                 "type twice": '{"type": "turn.failed", "type": "turn.completed"}',
+                 "escaped key": '{"type": "turn.failed", "t\\u0079pe": "turn.completed"}',
+                 "deep, in another event": '{"type": "x", "a": [{"b": 1, "b": 1}]}'}
+        for name, line in lines.items():
+            for output in (line, line + "\n" + good, good + "\n" + line):
+                with self.subTest(name=name, output=output[:40]):
+                    self.assertEqual(self.finish(output).status, "failed")
+
     def test_missing_work_root_refused(self):
         self.start_refused("work_root_missing", work_root=self.base / "absent")
         self.start_refused("work_root_missing", work_root=self.file)
@@ -275,6 +325,20 @@ class CodexReviewWorkerTests(unittest.TestCase):
             for way, text in closed.items():
                 with self.subTest(name=name, way=way):
                     self.way_refused(form_code, name, text)
+
+    def test_volume_guid_path_is_refused(self):
+        out, alias = self.base / "outside", self.base / "alias"
+        (out / "place").mkdir(parents=True)
+        link(out, alias)
+        guid = "Volume{0b1c2d3e-0000-0000-0000-100000000000}\\outside"
+        targets = ["\\\\?\\" + guid, "\\??\\" + guid, "\\\\?\\UNC\\server\\share", "\\\\?\\GLOBALROOT\\Device\\x",
+                   "\\\\?\\C:outside", "\\\\?\\C:\\outside:stream", "\\\\?\\"]
+        real = os.readlink
+        for target in targets:
+            for name, (form_code, _stage_code) in self.INPUTS.items():
+                with self.subTest(target=target, name=name), mock.patch.object(
+                        cr.os, "readlink", lambda p, target=target: target if str(p) == str(alias) else real(p)):
+                    self.way_refused(form_code, name, alias / "place")
 
     def test_unreadable_part_of_the_way_refused(self):
         place = self.base / "locked" / "place"

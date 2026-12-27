@@ -35,6 +35,9 @@ LS_TIMEOUT = 60.0  # seconds for `git ls-files` to finish; past it the process i
 NEW_EXTENSIONS = (".py", ".qml", ".json", ".md", ".txt", ".ps1", ".toml", ".csv", ".svg", ".png")
 # READERKEY2: no child gets a JARVIS_* name with such an end; a copy of conveyor.SECRET_ENDS (conveyor imports this file)
 SECRET_ENDS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
+# PK4SEC1: all that the child git may see, in any key case: how to run, and where its own config is
+GIT_ENV = frozenset({"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
+                     "HOME", "HOMEDRIVE", "HOMEPATH", "USERPROFILE", "XDG_CONFIG_HOME"})
 MAX_PATH = 200
 MAX_OWNED = 200
 MAX_NAMES = 64
@@ -363,7 +366,7 @@ def _read(root: Path, rel: str) -> str | None:
 
 def _tracked(root: Path) -> set[str] | None:
     """Casefolded paths `git ls-files` lists under root (main's index, not the working tree); None on any failure."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")
+    env = {k: v for k, v in os.environ.items() if k.upper() in GIT_ENV and not k.startswith("GIT_")
            and not (k.upper().startswith("JARVIS_") and k.upper().endswith(SECRET_ENDS))}
     argv = ["git", "-c", "core.fsmonitor=false", "-C", str(root), "ls-files", "-z"]
     try:

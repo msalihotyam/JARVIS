@@ -461,8 +461,10 @@ class ChildEnvTests(unittest.TestCase):
 
     SECRETS = tuple(form(f"JARVIS_{mid}{end}") for end in ("KEY", "TOKEN", "SECRET", "PASSWORD")
                     for mid in ("", "X_") for form in (str.upper, str.lower, str.title))
-    KEPT = ("PATH", "JARVIS_HOME", "jarvis_mode", "JARVIS_KEY_FILE", "JARVIS_TOKENS_MAX", "JARVISKEY",
-            "MY_JARVIS_KEY", "OTHER_TOKEN")
+    KEPT = ("PATH", "Path", "SystemRoot", "HOME", "UserProfile", "TEMP", "XDG_CONFIG_HOME")
+    # PK4SEC1: the conveyor's rule lets these through, the short list of this child does not
+    DROPPED = ("JARVIS_HOME", "jarvis_mode", "JARVIS_KEY_FILE", "JARVIS_TOKENS_MAX", "JARVISKEY",
+               "MY_JARVIS_KEY", "OTHER_TOKEN")
 
     def child_env(self, environ: dict[str, str]) -> dict[str, str]:
         with mock.patch.object(sg.os, "environ", environ), \
@@ -471,8 +473,15 @@ class ChildEnvTests(unittest.TestCase):
         popen.assert_called_once()
         return popen.call_args.kwargs["env"]
 
+    def test_child_git_gets_no_api_key(self):
+        keys = ("ANTHROPIC_API_KEY", "openai_api_key", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "DB_PASSWORD",
+                "DATABASE_URL", "SSH_AUTH_SOCK", "git_dir", "PATH_KEY", "")
+        for key in keys:
+            with self.subTest(key=key):
+                self.assertEqual(self.child_env({key: "v", "Path": "p"}), {"Path": "p"})
+
     def test_neg_the_child_of_tracked_carries_no_jarvis_secret(self):
-        got = self.child_env(dict.fromkeys((*self.SECRETS, *self.KEPT, "GIT_DIR"), "v"))
+        got = self.child_env(dict.fromkeys((*self.SECRETS, *self.KEPT, *self.DROPPED, "GIT_DIR"), "v"))
         self.assertEqual(sorted(got), sorted(self.KEPT))
 
     def test_the_rule_is_the_one_of_the_conveyor(self):
@@ -482,10 +491,11 @@ class ChildEnvTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {name: conveyor}), mock.patch.object(sys, "path", list(sys.path)):
             spec.loader.exec_module(conveyor)
         self.assertEqual(sg.SECRET_ENDS, conveyor.SECRET_ENDS)
-        environ = dict.fromkeys((*self.SECRETS, *self.KEPT), "v")
+        environ = dict.fromkeys((*self.SECRETS, *self.KEPT, *self.DROPPED), "v")
         with mock.patch.object(conveyor.os, "environ", environ):
             want = conveyor.child_env()
-        self.assertEqual(self.child_env(environ), want)
+        self.assertEqual(sorted(want), sorted((*self.KEPT, *self.DROPPED)))
+        self.assertEqual(self.child_env(environ), {k: v for k, v in want.items() if k not in self.DROPPED})
 
 
 class FailClosedEdgeTests(Base):

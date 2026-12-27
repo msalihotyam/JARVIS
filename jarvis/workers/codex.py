@@ -273,6 +273,12 @@ class CodexWriterWorker(Worker):
         if _inside(self._home, cwd):
             raise WorkerRefused("stage_contains_home")
         env = scrubbed_env(self._environ)
+        # Windows reads a variable in any key case: find it that way, and hand on the checked one.
+        homes = [k for k in env if k.upper() == "CODEX_HOME"]
+        if len(homes) > 1:
+            raise WorkerRefused("codex_home_repeated")
+        if homes:
+            env["CODEX_HOME"] = env.pop(homes[0])
         codex_home = os.path.realpath(env.get("CODEX_HOME") or os.path.join(self._home, ".codex"))
         if _inside(codex_home, cwd) or _inside(cwd, codex_home):
             raise WorkerRefused("stage_codex_home_overlap")

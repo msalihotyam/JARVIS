@@ -1,0 +1,6 @@
+{"version": 1, "classes": {
+  "tests.test_spec_guard.ChildEnvTests": 0.039,
+  "tests.test_workers_claude.DeniedRootTests": 0.092,
+  "tests.test_workers_codex.StageTests": 0.085,
+  "tests.test_workers_codex_review.CodexReviewWorkerTests": 1.435
+}}

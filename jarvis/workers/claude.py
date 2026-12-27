@@ -321,7 +321,10 @@ def _denied_roots(roots: Any) -> tuple[str, ...]:
         # Windows drops a trailing dot or space and opens a stream's file: the rule would name nothing real.
         if any(part[-1] in ". " or ":" in part for part in PureWindowsPath(root).parts[1:]):
             raise WorkerRefused("rule_path_unsafe")
-        resolved.append(os.path.realpath(root))
+        try:
+            resolved.append(os.path.realpath(root))
+        except (OSError, ValueError):
+            raise WorkerRefused("denied_root_invalid") from None
     return tuple(resolved)
 
 

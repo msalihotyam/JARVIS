@@ -17,6 +17,7 @@ import re
 import shutil
 import stat
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -114,8 +115,12 @@ def _clear_of_stage(path: Any, stage: str, form: str, inside: str) -> str:
             if same:
                 raise WorkerRefused(inside)
             if target:
-                # Windows gives a link target back as \\?\C:\...; any other such form refuses.
-                target = target[4:] if target.startswith("\\\\?\\") else target
+                # Windows gives a link target back as \\?\C:\...; any other such form (a volume GUID,
+                # UNC) refuses here: without its prefix it would read as a folder next to the link.
+                if target.startswith(("\\\\?\\", "\\??\\")):
+                    target = target[4:]
+                    if not DRIVE_FORM.fullmatch(target):
+                        raise WorkerRefused(form)
                 ways.append(_absolute(os.path.join(os.path.realpath(os.path.dirname(step)), target), form))
     return real
 
@@ -142,12 +147,26 @@ def _verify_folder(folder: str) -> None:
         raise WorkerRefused("work_folder_changed")
 
 
+class _RepeatedKey(Exception):
+    """Not a ValueError: a line with a key twice fails the run, it is not skipped as noise."""
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise _RepeatedKey
+    return data
+
+
 def _answer(output: str) -> tuple[str, bool]:
-    """Last agent message, whole, and whether a failure event was seen."""
+    """Last agent message, whole, and whether a failure event or a repeated key was seen."""
     answer, failed = "", False
     for line in output.split("\n"):  # not splitlines: U+2028 may stand raw inside a JSON string
         try:
-            event = json.loads(line)
+            event = json.loads(line, object_pairs_hook=_unique_keys)
+        except _RepeatedKey:  # two readers could take two different answers from it
+            failed = True
+            continue
         except (ValueError, RecursionError):
             continue
         if type(event) is not dict:
@@ -193,12 +212,28 @@ class CodexReviewWorker(Worker):
         self._environ = environ
         self._sleep = sleep
         self._runs: dict[str, _Run] = {}
+        self._lock = threading.Lock()  # guards _runs and _starting, so two starts share no id or slot
+        self._starting = 0
 
     def start(self, task: str) -> str:
         if type(task) is not str or not task.strip():
             raise WorkerRefused("task_empty")
-        if len(self._runs) >= self.profile.budget_sessions:
-            raise WorkerRefused("budget_sessions_exhausted")
+        with self._lock:
+            if len(self._runs) + self._starting >= self.profile.budget_sessions:
+                raise WorkerRefused("budget_sessions_exhausted")
+            self._starting += 1
+        run = None
+        try:
+            run = self._spawn(task)
+        finally:
+            with self._lock:
+                self._starting -= 1
+                run_id = f"codex-reviewer-{len(self._runs) + 1}"
+                if run is not None:
+                    self._runs[run_id] = run
+        return run_id
+
+    def _spawn(self, task: str) -> _Run:
         env = scrubbed_env(self._environ)
         # Windows reads a variable in any key case, so look it up that way.
         homes = [k for k in env if k.upper() == "CODEX_HOME"]
@@ -229,9 +264,7 @@ class CodexReviewWorker(Worker):
             if isinstance(exc, WorkerRefused):
                 raise
             raise WorkerRefused("start_failed") from None
-        run_id = f"codex-reviewer-{len(self._runs) + 1}"
-        self._runs[run_id] = _Run(handle, folder)
-        return run_id
+        return _Run(handle, folder)
 
     def _run(self, run_id: str) -> _Run:
         run = self._runs.get(run_id) if type(run_id) is str else None
