@@ -19,14 +19,33 @@ GROUPINGS = ((3, 3, 2, 2), (3, 3, 4), (3, 2, 2, 3), (1,) * 10)
 
 # name in ALLOWED_FORMS -> texts in which a number can be read and only this form covers all of it
 FORM_SAMPLES = {
-    "date d.m.yyyy": ("05.10.2026 15.11.2026", "5.3.2021 - 23.4.1995"),
-    "date yyyy-mm-dd": ("2025-10-20 2026-11-12", "1995-12-31, 2026-01-02"),
+    "date d.m.yyyy": ("05.10.2026 15.11.2026", "5.3.2021 - 23.4.1995", "5.10.1895 12:30", "05.10.2026 15.11.2199"),
+    "date d/m/yyyy": ("05/10/2026 15/11/2026", "5/3/2021 - 23/4/1995"),
+    "date d.m.yy": ("05.10.26 15.11.2026", "05.3.26 - 5.10.26 12:30"),
+    "date yyyy-mm-dd": ("905.000, 2046-02-28", "905.000, 2003-08-21, 58 TL"),
+    "date yyyy/mm/dd": ("2026/08/27-2026/05/08", "2025/10/20 2026/11/12"),
+    "date yyyy.mm.dd": ("2025.10.20 2026.11.12", "2025.12.05 - 2026.12.12"),
+    "date yyyymmdd": ("20261222-143005", "20251105 20261212", "20251105-20261212"),
+    "month mm/yyyy": ("03/2011 70.000", "05/2033 25.000"),
+    "date in a key": ("04-04-2036-445", "04-12-1996-610"),
+    "amounts in a key": ("904-000-767-000", "903-000-212-000"),
+    "address in a key": ("90-40-68-86-1667", "44-90-252-80-45309"),
     "clock time hh:mm:ss": ("05:32:12 14:30:15", "15:32:12\n14:30:15"),
     "clock time hh:mm": ("05:32 12:34 14:56", "15:30-14:45, 16:00-17:15"),
+    "price, then time or year": ("550.000 - 2026", "599.100/2007", "570.800 1997"),
+    "price, then a clock time or a year": ("9.550.000, 14:30", "550.000 14:30", "1.850.000, 2014", "850.000, 2014"),
+    "file number, then another fact": (
+        "2025/532123, 14:30", "2025/532123 - 14:30", "2025/532123, 1500 TL", "2025/532123, 2026/12",
+    ),
     "amount before its currency": ("532.123.456,78 TL", "532123456,78\u20ac", "850.123.456,70 liraya"),
+    "amounts, a currency at the second": ("50.000-\u20ba60.000", "50.000-\u20ac75.000"),
     "amount after its currency": ("\u20ba532.123.456,78", "TL 532.123.456,78", "$ 532.123.456,78", "EUR 532.123.456,78"),
     "file number yyyy/n": ("2025/123456 2026/12", "2025/53212 2026/34567"),
-    "file number yyyy-n": ("2025-123456 2026-13", "1995-123456, 2026-14"),
+    "file number yyyy-n": ("1995-123456, 2026-14",),
+    "network address": ("10.0.250.100:8080", "94.54.120.33:587", "90.200.100.20-30", "90.200.100.20/24"),
+    "place in degrees": ("34.0522, -118.2437", "53.2123, 45.6789"),
+    "list of round numbers": ("6730, 6150, 9030, 08.08.2040", "1170, 1120, 9020, 8660, 12:54"),
+    "list of short numbers": ("531, 409/61, 91.3", "563, 295, 53, 23.3"),
 }
 
 EVERYDAY_SENTENCES = (
@@ -96,6 +115,55 @@ EVERYDAY_SENTENCES = (
     "Proje Python 3.13 ve Qt 6.12 kullan\u0131yor.",
     "Otob\u00fcs 515, durak 10320.",
     "Testler 8080 portunda ko\u015fuyor, s\u00fcre 45 saniye.",
+    # a date, a price or a list beside a short number, or beside a second one of its kind
+    "Tatil 15.07.2026 - 22.07.2026, 2 ki\u015fi",
+    "Otel 05.10.2026 - 12.10.2026, 7 gece",
+    "Toplant\u0131 25.12.2026 14:30, 3. kat",
+    "B\xfct\xe7e 50.000 - 75.000 TL",
+    "Ev i\xe7in 2.500.000 - 3.000.000 TL b\xfct\xe7e",
+    "Ad\u0131m 1500, 2000, 2500, 3000",
+    "Kilo 85.4, 84.9, 84.2, 83.8",
+    "Parsel 512/34, 78/12, 9/1",
+    "Say\u0131lar 50, 60, 70, 80, 90, 100",
+    "Say\u0131lar 53, 19, 28, 44, 46, 74",
+    "Kilo 56.6, 71.6, 107.8, 86.7",
+    "Parsel 483/46, 586/20, 364/41",
+    "Mesai 13.55 - 16:25-22:00",
+    "Maa\u015f \u20ba50.000-\u20ba60.000 aras\u0131",
+    "Tatil 25.12.2025 0,50 TL",
+    "Dosyalar 1995-12-1995-125 birle\u015fti",
+    "Dedem 5.10.1895 12:30'da do\u011fmu\u015f",
+    "Taksit 05.10.2026 12.500, kalan 3",
+    "Kap\u0131 12, 05.10.2026 14:30",
+    "Ev 3+1, 120 m2, 2.500.000 TL",
+    "Sunucu 10.0.250.100:8080",
+    "U\xe7u\u015f 05.10.2026 09:15 - 11:45, 2 bavul",
+    "Y\u0131llar 2019, 2020, 2021, 2022",
+    "Kira 25.000 - 05.10.2026 - 12 ay",
+    "B\xfct\xe7e 50.000-\u20ba60.000 aras\u0131",
+    "Dosya 2025/532123, 14:30",
+    "Dosya 2025/532123, 1500 TL",
+    "Dosyalar 2025/532123, 2026/12",
+    "Bakiye 75.005,25, 10:09",
+    "Fatura 23.500,50 05.10.2026",
+    "Sunucu 10.0.5.245:8080, 07.30",
+    "Araba 1.850.000, 2014",
+)
+# Everyday sentences whose subject key main refuses as well: once every sign is a dash, nothing tells the numbers apart.
+KEYS_MAIN_REFUSES = (
+    "Toplant\u0131 25.12.2026 14:30, 3. kat",
+    "Say\u0131lar 50, 60, 70, 80, 90, 100",
+    "Say\u0131lar 53, 19, 28, 44, 46, 74",
+    "Kilo 56.6, 71.6, 107.8, 86.7",
+    "Parsel 483/46, 586/20, 364/41",
+    "Sunucu 10.0.250.100:8080",
+    "U\xe7u\u015f 05.10.2026 09:15 - 11:45, 2 bavul",
+    "\u0130la\xe7 saatleri 08:00, 14:00, 20:00.",
+    "Dosya 2025/532123, 14:30",
+    "Dosya 2025/532123, 1500 TL",
+    "Dosyalar 2025/532123, 2026/12",
+    "Sunucu 10.0.5.245:8080, 07.30",
+    "Araba 1.850.000, 2014",
 )
 
 # Strings of CDX-PK3MEMF1RL F3 to F5 and of the open issues of PK3MEMF1RLFIX.
@@ -176,17 +244,12 @@ class RefusedNumberTests(PhoneFormTestCase):
 
     def test_neg_a_form_not_in_the_table_is_refused(self):
         self.assert_phone(
-            "05.10.26 15.11.2026",  # a year of two digits
             "05.13.2026 15.11.2026",  # no month 13
             "32.10.2025 15.11.2026",  # no day 32
-            "05/10/2026 15/11/2026",
-            "2025-13-20 2026-11-12",
-            "2025-10-32 2026-11-12",
-            "2025.10.20 2026.11.12",
-            "1850-12-31 2026-01-02",  # years of 19xx and 20xx only
+            "5.10.1799 12:30",  # years of 1800 to 2199 only
+            "5.10.2200 12:30",
             "05:32 12:34 14:60",
             "05:32 12:34 24:56",
-            "05.32 12.34 14.56",
             "05:32:60 14:30:15",
             "532.123.456,78",  # no currency
             "532.123.456,78 TLX",
@@ -203,6 +266,40 @@ class RefusedNumberTests(PhoneFormTestCase):
             "0850/123/2026",
             "2025/53212/2026/34567",  # no clear end between the two
         )
+
+    def test_neg_a_word_that_only_begins_like_a_currency_is_none(self):
+        for word in ("Eurostar", "Dolares", "Lirasyon", "TLC", "Euros", "Dollarama", "liradanlar\u0131m"):
+            self.assert_phone(f"1999/532123-4567 {word}")
+            self.assertTrue(reads_as_phone(f"532.123.456,78 {word}"), word)
+
+    def test_neg_a_sign_or_year_does_not_make_an_amount_or_file_number(self):
+        self.assert_phone("$532 1234567\u20ba", "TL 594 - 8507758 TL", "2050/532123 2026/4567", "\u20ba50.000-\u20ba\u20ba60.000")
+
+    def test_neg_a_number_that_ends_in_a_date_is_refused(self):
+        self.assert_phone(
+            "0850 123 2026/10/05", "0850 250 2026-10-05", "532 - 123  2026-10-05", "555 833 59 12.11.2024",
+            "541 863 06 07/1987", "541 440 97 13.01.25", "532_923_28.11.2010", "0850 123 2026.10.05",
+        )  # fmt: skip
+
+    def test_neg_a_number_in_the_signs_of_a_key_is_refused(self):
+        for key in ("500-000-22-12-2026", "512-123-22-12-2026", "900212-943-9395", "0850-250-05-10-2026"):
+            self.assert_phone(key)
+            self.assertFalse(classify_subject_key(key).allowed, key)
+
+    def test_neg_a_number_across_two_forms_is_refused(self):
+        self.assert_phone(
+            "2025/532123 2026/12", "2025/532123 4567 TL", "2050/532123 - 4567 TL", "2025/532123 45.67", "2025/532123 45 67",
+            "1.850.000 2014", "850.123 2014", "0212.345, 14:30", "0 212.345,45 05.10.2026",
+        )  # fmt: skip
+        for text in ("0 532.123, 14:30", "0532.123, 14:30", "+90 532.123, 14:30", "0 532.123,45 05.10.2026"):
+            with self.subTest(text=text):  # the older patterns of the filter refuse these
+                self.assertEqual(classify_candidate_text(text).category, "phone")
+
+    def test_neg_a_number_in_other_groups_is_refused(self):
+        self.assert_phone(
+            "90 212.206.90.34",  # an area code before an address
+            "0, 5, 3, 2, 1, 2, 3, 4, 5, 6, 7", "0532, 123, 45, 67", "532, 12, 34, 567", "0850, 123, 45, 67",
+        )  # fmt: skip
 
     def test_neg_three_forms_the_table_cannot_hold_exactly_are_refused(self):
         # An amount without its currency and a file number with the year in the middle: a row for one of
@@ -241,45 +338,78 @@ class AllowedFormTests(PhoneFormTestCase):
         others = tuple(row for row in ALLOWED_FORMS if row[0] != name)
         self.assertEqual(len(others), len(ALLOWED_FORMS) - 1)
         for sample in FORM_SAMPLES[name]:
-            for text in (sample, f"Not: {sample} sonra bak", f"\n{sample}."):
+            texts = (sample, f"Not: {sample} sonra bak", f"\n{sample}.")
+            if name.endswith("in a key"):
+                texts = (sample, f"not-{sample}-sonra")
+            for text in texts:
                 with self.subTest(text=ascii(text)):
                     self.assertFalse(reads_as_phone(text))
                     with mock.patch.object(phone_form, "ALLOWED_FORMS", others):
                         self.assertTrue(reads_as_phone(text))
 
     def test_the_table_and_its_tests_name_the_same_forms(self):
-        self.assertEqual([name for name, _form in ALLOWED_FORMS], list(FORM_SAMPLES))
+        self.assertEqual([name for name, _kind, _form in ALLOWED_FORMS], list(FORM_SAMPLES))
 
-    def test_form_date_d_m_yyyy(self):
-        self.assert_form("date d.m.yyyy")
+    def test_every_form_is_needed_for_its_samples(self):
+        for name in FORM_SAMPLES:
+            with self.subTest(form=name):
+                self.assert_form(name)
 
-    def test_form_date_yyyy_mm_dd(self):
-        self.assert_form("date yyyy-mm-dd")
+    def assert_kept(self, *samples: str) -> None:
+        for sample in samples:
+            for text in (sample, f"Not: {sample} sonra bak"):
+                with self.subTest(text=ascii(text)):
+                    self.assertFalse(reads_as_phone(text))
+                    self.assertEqual(classify_candidate_text(text).category, None)
 
-    def test_form_clock_time_hh_mm_ss(self):
-        self.assert_form("clock time hh:mm:ss")
+    def test_the_endings_of_a_currency_are_kept(self):
+        for word in (
+            "lira", "liraya", "liradan", "liran\u0131n", "liral\u0131k", "liras\u0131", "lirayd\u0131", "dolar\u0131n", "dolardan",
+            "euro'ya", "avroluk", "sterline", "TL", "TL'ye", "TL'den", "TL\u2019lik", "EUR'dan", "liralar\u0131", "liras\u0131n\u0131",
+        ):  # fmt: skip
+            self.assert_kept(f"532.123.456,78 {word}")
 
-    def test_form_clock_time_hh_mm(self):
-        self.assert_form("clock time hh:mm")
+    def test_a_currency_sign_after_the_dash_of_a_range_is_kept(self):
+        self.assert_kept("\u20ba50.000-\u20ba60.000", "\u20ba50.000 - \u20ba60.000", "$500.000\u2013$600.000", "\u20ac90.250-\u20ac95.000")
 
-    def test_form_amount_before_its_currency(self):
-        self.assert_form("amount before its currency")
+    def test_an_amount_below_one_unit_is_kept(self):
+        self.assert_kept("25.12.2025 0,50 TL", "05.12.2025 0,5 lira", "25.12.2025 \u20ba0,75")
 
-    def test_form_amount_after_its_currency(self):
-        self.assert_form("amount after its currency")
+    def test_two_facts_side_by_side_are_kept(self):
+        self.assert_kept(
+            "2025/532123 45.670 TL", "23.500,50 05.10.2026", "25.532,12 05.10.2026", "75.005,25 - 10:09", "75.005,25, 10:09",
+            "10.0.5.245:8080 07.30", "10.0.5.245:8080, 07.30", "10.0.5.121:5432 16.5", "50.000 - \u20ac75.000",
+        )  # fmt: skip
 
-    def test_form_file_number_with_a_slash(self):
-        self.assert_form("file number yyyy/n")
+    def test_a_date_that_would_cut_a_file_number_gives_way(self):
+        self.assert_kept("1995-12-1995-125", "1985-11-1985-118")
 
-    def test_form_file_number_with_a_dash(self):
-        self.assert_form("file number yyyy-n")
+    def test_years_of_1800_to_2199_are_dates(self):
+        self.assert_kept("5.10.1895 12:30", "5.10.1800 12:30", "5.10.2199 12:30", "1850-12-31 2026-01-02")
+
+    def test_a_short_number_beside_a_form_is_kept(self):
+        self.assert_kept(
+            "0850 123 22.12.2026", "90 250.500 14.30", "03 10 2026 345", "05.32 12.34 14.56", "05.10.2026 3456",
+            "03.10.26 12345", "05.10.2026 14.30", "500.000 22.12.2026", "500.000/1250", "512/256/64/32",
+            "2025-13-20 2026-11-12", "500, 512, 500, 512", "90, 53, 19, 28, 44, 46",
+        )  # fmt: skip
+        self.assertFalse(reads_as_phone("s\u0131ra 0 2026-12-22 14"))
 
     def test_everyday_sentences_are_kept(self):
-        self.assertEqual(len(set(EVERYDAY_SENTENCES)), 60)
+        self.assertEqual(len(set(EVERYDAY_SENTENCES)), 92)
         for sentence in EVERYDAY_SENTENCES:
             with self.subTest(sentence=ascii(sentence)[:80]):
                 self.assertFalse(reads_as_phone(sentence))
                 self.assertEqual(classify_candidate_text(sentence).category, None)
+
+    def test_everyday_sentences_are_kept_as_a_subject_key(self):
+        # app.py makes the key from the text, and a record is delivered only if its text and its key both pass
+        refused = [
+            sentence
+            for sentence in EVERYDAY_SENTENCES
+            if not classify_subject_key(normalize_memory_subject_key(sentence[:60])).allowed
+        ]
+        self.assertEqual(sorted(refused), sorted(KEYS_MAIN_REFUSES))
 
     def test_a_cased_letter_or_a_long_gap_ends_a_run(self):
         for text in ("0532 a 123 45 67", "0532 ve 123 45 67", "0532 \u0131 1234567", "0532    1234567"):

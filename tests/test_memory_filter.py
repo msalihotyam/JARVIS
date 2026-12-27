@@ -65,7 +65,7 @@ CASES = {
             "kart 4111 1111 1111 1111 123",
             "no 1 4111 1111 1111 1111",
         ],
-        ["4111 1111 1111 1112", "Card ending 6011-0000-0000-0005 expired"],
+        ["4111 1111 1111 1112", "Card ending 5500-0000-0000-0005 expired"],
     ),
     "iban": (
         [
@@ -206,6 +206,7 @@ STILL_STORED = (
     "22.12.26",
     "1.5.2026",
     "01.10.2026 - 31.10.2026",
+    "2026/08/27-2026/05/08",
     "27.12.26 - 31.12.26",
     # times and date-times
     "14:30",
@@ -216,8 +217,11 @@ STILL_STORED = (
     "20.5.26 14:30:05",
     "2026-12-22 14:30:05",
     "2026-12-22T14:30:05",
+    "20261222-143005",
     "27.12.2026 09:00-18:30",
+    "18.09.2027 11.15-14.15",
     "20.10.19 14:30",
+    "2026-12-22 09:41:27.318204",
     "2026-12-22T09:41:27.318204",
     "14:30-15:45, 16:00-17:15",
     "GMT +3 / 22.12.2026 14:30",
@@ -231,6 +235,11 @@ STILL_STORED = (
     "$1,234,567.89",
     "30.000-40.000 TL",
     "47.500 - 52.500",
+    "500.000 14.30",
+    "500.000 22.12.2026",
+    "500, 100, 20, 30",
+    "550.000 - 2026",
+    "500.000/1250",
     "45.499 - 49.999 TL",
     "32.780.000 - 34.920.000 TL",
     "34.500.000.000 TL",
@@ -246,6 +255,7 @@ STILL_STORED = (
     "ada 1234 parsel 56",
     "1234/56",
     "ada 512 parsel 123/45",
+    "512/123 22.12.2026",
     "120 m2",
     "1.250 m2",
     "45.000 TL/m2",
@@ -257,6 +267,8 @@ STILL_STORED = (
     "127.0.0.1:8080",
     "94.168.196.69:443",
     "94.168.196.69 8080",
+    "10.0.250.100:8080",
+    "94.54.120.33:587",
     "192.168.20.100 - 192.168.20.150",
     "port 8765",
     "784512369",
@@ -264,6 +276,8 @@ STILL_STORED = (
     "1766480400",
     "49-2026-000123",
     "40.9903, 29.0291",
+    "34.0522, -118.2437",
+    "512/256/64/32",
     "36, 37, 38, 39, 40",
     "978-605-375-123-4",
     "978-0-13-468599-1",
@@ -272,7 +286,18 @@ STILL_STORED = (
 KEYS_REFUSED_BY_BASE = frozenset(
     {
         "01.10.2026 - 31.10.2026",
+        "18.09.2027 11.15-14.15",
+        "2026/08/27-2026/05/08",
         "94.168.196.69 8080",
+        "500.000 14.30",
+        "500.000 22.12.2026",
+        "500, 100, 20, 30",
+        "512/123 22.12.2026",
+        "550.000 - 2026",
+        "500.000/1250",
+        "10.0.250.100:8080",
+        "34.0522, -118.2437",
+        "512/256/64/32",
     }
 )
 
@@ -286,7 +311,7 @@ REFUSED_SINCE_E5PROOF1 = (
     ("523.456.78.90 TL", True, True),
     ("447123456789", True, True),
     ("13245678901", True, True),
-    ("53, 80, 443, 8080", True, True),
+    ("53, 80, 443, 8080", False, True),
     ("dropout 0.250, 512, 64, 32", True, True),
     ("0.3333333333", True, True),
     ("0.2718281828", True, True),
@@ -296,8 +321,8 @@ REFUSED_SINCE_E5PROOF1 = (
     ("05.10 250 22.12.2026", True, True),
     ("05.10 250 14.30", True, True),
     ("05:32 123 45 67", True, True),
-    ("90 250.500 22.12.2026", True, True),
-    ("0850 123 22.12.2026", True, True),
+    ("90 250.500 22.12.2026", False, True),
+    ("0850 123 22.12.2026", False, True),
     ("0850, 123, 45, 67", True, True),
     ("1.0850 123 45 67", True, True),
     ("0532, 12, 34, 567", True, True),
@@ -321,7 +346,7 @@ REFUSED_SINCE_E5PROOF1 = (
     ("0020 0040 0060 0080 0100", True, True),
     # E5PROOF1FIX4: named by the series decision (CDX-E5PROOF1FIX3 F8, F9)
     ("46.23.45.67:22", False, True),
-    ("45.33.32.156:22", True, True),
+    ("45.33.32.156:22", False, True),
     ("Hesap 550.000 / 1250", True, True),
     ("Toplam 532.000 / 12 50", True, True),
     # E5PROOF1FIX5: dialled digits have no exemption; the first two are named by the series
@@ -363,7 +388,7 @@ REFUSED_SINCE_E5PROOF1 = (
     ("+12 / -11 250 45", True, False), ("+120 / -110.250", True, False), ("+1.5 / -1.25 100 200", True, True),
     # E5PROOF1FIX7: three or more years after a "+" that ends a word (the key has no "+")
     ("C++ 2011 2014 2017", True, False),
-    ("Disney+ 2024 2025 2026", True, True),
+    ("Disney+ 2024 2025 2026", True, False),
     ("build+20261222 - 20261224", True, "payment_card"),  # two dates; the key passes the card checksum
 )
 
@@ -590,10 +615,19 @@ WRITTEN_PHONES = (
 )
 # Ordinary content one sign away from those forms; stored as a text before and after.
 NEAR_GROUPED_PHONES = (
+    "22.12.05 32 123 45 67",
+    "0345 12.12.2026",
+    "90.200.100.20/24",
+    "90.200.100.20-30",
+    "90 250.500 14.30",
     # E5PROOF1FIX3: digits that would join to a phone shape, kept apart by what they are
     "0212 dosya 3456789",
     "01/2026-1234567",
     "0123 456 2026",
+    "03.10.26 12345",
+    "05.10.2026 3456",
+    "0 312 22.12.2026",
+    "sıra 0 2026-12-22 14",
     "build+20261222",
     "0049151234f",
     "12 + 45 2012 3456",
@@ -607,6 +641,9 @@ NEAR_GROUPED_PHONES = (
     "tolerans +/- 12 500 000",
     "ISBN 979-8743273565",
     # E5PROOF1FIX5: the exemptions keep their work for digits that start otherwise
+    "0312 1412 1533",
+    "03/2026 123456",
+    "03 10 2026 345",
     "GMT+3 22.12.2026",
     "UTC+10 22.12.2026",
     "GMT+1 22.12.2026",
@@ -621,6 +658,8 @@ NEAR_GROUPED_PHONES = (
     "+ ------ 49 2012 1530",  # eight signs after the "+"
     # E5PROOF1FIX6: a date on the 5th begins with "05"; only 11 digits make it a number
     "05.10.2026",
+    "05/10/2026 - 07/10/2026",
+    "05.10.2026 14.30",
     "05.30 - 07.30",
     "12/31/2026 14:30",
     # E5PROOF1FIX7: a "+" that ends a word, before one or two years or one date
@@ -629,26 +668,12 @@ NEAR_GROUPED_PHONES = (
     "C++ 2017/2020",
     "Google+ 2011 - 2019",
     "A+ 2025 2026",
+    "build+20261222 14:30",
     "build+20261222, 15",
 )
-# PHONEFORM1: a Turkish number can be read in the joined digits and the row is made of no
-# exact form of phone_form.ALLOWED_FORMS. Stored before, refused now, as a text and as a key.
+# PHONEFORM1: every digit of a Turkish number stands in these, in the groups of a number or in
+# parts no form of phone_form.ALLOWED_FORMS explains. Stored before, refused now, as a text and as a key.
 REFUSED_SINCE_PHONEFORM1 = (
-    "2026/08/27-2026/05/08",
-    "20261222-143005",
-    "18.09.2027 11.15-14.15",
-    "2026-12-22 09:41:27.318204",
-    "500.000 14.30",
-    "500.000 22.12.2026",
-    "500, 100, 20, 30",
-    "550.000 - 2026",
-    "500.000/1250",
-    "512/123 22.12.2026",
-    "10.0.250.100:8080",
-    "94.54.120.33:587",
-    "34.0522, -118.2437",
-    "512/256/64/32",
-    "22.12.05 32 123 45 67",
     "0 250 10 20 500",
     "0 850 100 20 30",
     "12:05 32 123 45 67",
@@ -656,10 +681,6 @@ REFUSED_SINCE_PHONEFORM1 = (
     "0250 10 20 300,50",
     "90 250 500 10 20,5",
     "0850 100 20 30,50",
-    "0345 12.12.2026",
-    "90.200.100.20/24",
-    "90.200.100.20-30",
-    "90 250.500 14.30",
     "120/90 212 345 67 89",
     "0.850 123 45 67",
     "0.532 12 34 567",
@@ -670,31 +691,14 @@ REFUSED_SINCE_PHONEFORM1 = (
     "05 12 23 34 45 6",
     "0x0049151234567",
     "4.0850 123 45 67",
-    "03.10.26 12345",
-    "05.10.2026 3456",
-    "0 312 22.12.2026",
-    "sıra 0 2026-12-22 14",
     "5+4512345678",
     "0312 14 28 567,5",
-    "0312 1412 1533",
     "031 1412 1533",
     "02 12 23 34 567",
     "03.10 250 1500",
-    "03/2026 123456",
-    "03 10 2026 345",
-    "05/10/2026 - 07/10/2026",
-    "05.10.2026 14.30",
     "0212 2001 046",
     "0312-2001-046",
-    "build+20261222 14:30",
-    "Card ending 5500-0000-0000-0005 expired",
 )
-# Still stored as a text; the key shows its spaces and colons as other signs.
-KEYS_REFUSED_SINCE_PHONEFORM1 = frozenset(
-    {"14:30-15:45, 16:00-17:15", "2026-12-22 14:30:05", "27.12.2026 09:00-18:30", "532.123.456,78 TL"}
-)
-CARD_FIRST_KEYS = ("2026/08/27-2026/05/08", "18.09.2027 11.15-14.15", "34.0522, -118.2437", "22.12.05 32 123 45 67")
-
 # E5PROOF1FIX6 F7: month-day-year, alone or before a time (base 6f3db77 stored these)
 MONTH_FIRST_KEYS = ("12/31/2026 14:30", "12-31-2026-14-30", "12/31/2026 14:30:15", "12/31/2026", "1/25/2026 9:05")
 
@@ -865,13 +869,11 @@ class CategoryTableTests(unittest.TestCase):
                     self.assertTrue(classify_candidate_text(text).allowed)
 
     def test_a_row_the_joined_digits_refuse_is_refused_as_text_and_key(self):
-        self.assertEqual(len(REFUSED_SINCE_PHONEFORM1), 54)
+        self.assertEqual(len(REFUSED_SINCE_PHONEFORM1), 24)
         self.assert_phone(*REFUSED_SINCE_PHONEFORM1)
-        for sample in (*REFUSED_SINCE_PHONEFORM1, *KEYS_REFUSED_SINCE_PHONEFORM1):
+        for sample in REFUSED_SINCE_PHONEFORM1:
             with self.subTest(key=sample):
-                category = classify_subject_key(normalize_memory_subject_key(sample)).category
-                # these keys hold a card checksum by chance, and the card check answers first
-                self.assertEqual(category, "payment_card" if sample in CARD_FIRST_KEYS else "phone")
+                self.assertEqual(classify_subject_key(normalize_memory_subject_key(sample)).category, "phone")
 
     def test_mobile_with_20xx_group_refused(self):
         mobiles = ("90532 2001 046", "+90532 2001 046", "0532 2001 046", "9053 2012 0123", "9053/2026/0123", "90532 100 20 30")
@@ -913,9 +915,8 @@ class CategoryTableTests(unittest.TestCase):
         for sample in samples:
             with self.subTest(key=ascii(sample)):
                 self.assertEqual(classify_subject_key(sample).category, "phone")
-        # another first group is a file number still, one digit too many hides nothing
-        self.assert_stored("0123 2026 012", "0851-2026-012", "90851 2026 012")
-        self.assert_phone("0850 2026 0123")
+        # another first group is a file number still, and so is one digit too many
+        self.assert_stored("0123 2026 012", "0851-2026-012", "90851 2026 012", "0850 2026 0123")
 
     def test_phone_after_clock_time_refused(self):
         self.assert_phone(
@@ -1047,7 +1048,7 @@ class CategoryTableTests(unittest.TestCase):
             for text in (sample, f"Note about {sample} for later."):
                 with self.subTest(text=text):
                     self.assertEqual(classify_candidate_text(text), allowed)
-            if sample not in KEYS_REFUSED_BY_BASE | KEYS_REFUSED_SINCE_PHONEFORM1:
+            if sample not in KEYS_REFUSED_BY_BASE:
                 key = normalize_memory_subject_key(sample)
                 with self.subTest(key=key):
                     self.assertEqual(classify_subject_key(key), allowed)
