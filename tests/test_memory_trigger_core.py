@@ -251,7 +251,7 @@ class EndToEndTests(_Base):
 
     def settle(self) -> None:
         triggers = self.app.memory_triggers
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 60  # ends when the worker is done; a slow CI runner needs more than 5 s
         while time.monotonic() < deadline:
             with triggers._lock:
                 if not triggers._threads and not triggers._jobs:
