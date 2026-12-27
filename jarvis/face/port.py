@@ -237,6 +237,7 @@ COMMANDS = {
     "brain_choice": ("family", "effort"),  # BRAINPICK3A: "" effort = the CLI's own default; this PC only, as above
     "alert_seen": ("alert_id",),  # E3PORT1: "Gördüm" for the alert the view shows; not in REMOTE_COMMANDS yet
 }
+OPTIONAL = {"send_text": ("send_id",)}  # NITROONCE1: may be left out (= "", as before); 32 lowercase hex when given
 _TOPIC_CHARS = _ID_CHARS | {":"}
 MAX_TOPIC_ID_CHARS = 64
 DROPPED = {"transcripts": 0}  # bad transcript entries present() dropped; the cap trim is not counted
@@ -360,11 +361,11 @@ class Command(_Record):
     __slots__ = ("name", "text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id", "topic_id",
                  "attachment_id", "job_id", "action", "slice", "n", "proposal_id", "item_id",
                  "index", "job",
-                 "family", "effort", "alert_id")
+                 "family", "effort", "alert_id", "send_id")
     _defaults = {**dict.fromkeys(("text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id")),
                  "topic_id": "", "attachment_id": "", "job_id": "", "action": "", "slice": "", "n": None, "proposal_id": "", "item_id": "",
                  "index": None, "job": "",
-                 "family": "", "effort": "", "alert_id": ""}
+                 "family": "", "effort": "", "alert_id": "", "send_id": ""}
 
 
 def clean(value, limit=MAX_TEXT_CHARS, newlines=True):
@@ -651,6 +652,17 @@ def is_workbook(name) -> bool:
     return type(name) is str and name.lower().endswith(".xlsx")
 
 
+def given_fields(name, given) -> tuple:
+    """NITROONCE1: the fields of one command: its fixed ones and the optional ones that are in `given`."""
+    return (*COMMANDS[name], *(f for f in OPTIONAL.get(name, ()) if f in given))
+
+
+def command_fields(command) -> dict:
+    """The fields a Command carries, an optional one only when it is set (so old bytes stay as they were)."""
+    given = [f for f in OPTIONAL.get(command.name, ()) if getattr(command, f) != Command._defaults[f]]
+    return {f: getattr(command, f) for f in given_fields(command.name, given)}
+
+
 def _command(command, view, origin):
     if not _plain(command):  # a subclass or an aliasing key could hide or forge fields
         return Refusal("command must be a mapping")
@@ -662,7 +674,7 @@ def _command(command, view, origin):
     if view is not None and name not in ("resize", "pair_code"):
         if type(view) is not ViewModel or not _known(view.link, ("ok",)):
             return Refusal("link")
-    fields = COMMANDS[name]
+    fields = given_fields(name, command)
     if set(command) != {"name", *fields}:
         return Refusal("unexpected or missing command fields")
     args = {f: command[f] for f in fields}
@@ -674,6 +686,8 @@ def _command(command, view, origin):
         return Refusal("conveyor control fields out of range")
     if name == "send_text" and not (args["text"].strip() and len(args["text"]) <= MAX_SEND_CHARS):
         return Refusal("text must be non-empty and within the cap")
+    if "send_id" in args and not _blob_id(args["send_id"]):
+        return Refusal("send id must be 32 lowercase hex chars")
     if name == "attach_file" and not (args["path"] and len(args["path"]) <= MAX_PATH_CHARS):
         return Refusal("path must be non-empty and within the cap")
     if name == "set_mode" and args["mode"] not in MODES:

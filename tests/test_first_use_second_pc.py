@@ -351,3 +351,53 @@ class SecondPcTests(SecondPcCase):
         self.assertEqual(here["job"], self.here_view().speech["job"])
         nitro.service.send({"name": "transcript_clear", "blob_id": blob})
         self.wait(lambda: not self.seen(nitro).transcripts)
+
+    # -- NITROONCE1: one message, one turn, although the answer to "Gönder" was lost
+
+    def asked(self, text):
+        """How often the question and its answer stand in the chat, once the answer is there and nothing waits."""
+        self.wait(lambda: "cevap " + text in self.texts(self.here_view()), text)
+        self.ask_here("sonra")  # turns run in order: a second one would have been answered before this
+        rows = self.texts(self.here_view())
+        return rows.count(text), rows.count("cevap " + text)
+
+    def test_a_lost_answer_and_a_second_press_ask_once(self):
+        nitro = self.open_nitro()
+        press = {"name": "send_text", "text": "kayıp", "send_id": "c" * 32}
+        nitro.line.lose_next_answer = True
+        with self.assertRaises(net_client.ServiceUnavailable):
+            nitro.service.send(press)
+        again = nitro.service.send(press)
+        self.assertIs(port.Command, type(again), again)
+        self.assertRegex(again.entry_id, r"^in:pc:")
+        self.assertEqual((1, 1), self.asked("kayıp"))
+        self.assertEqual("send_id_used", nitro.service.send({**press, "text": "başka"}).reason)
+
+    def test_the_predators_own_window_asks_once_too_and_shares_no_id_with_the_nitro(self):
+        nitro = self.open_nitro()
+        here = [self.here("send_text", text="yerel", send_id="d" * 32) for _ in range(2)]
+        self.assertEqual(here[0], here[1])
+        self.assertIs(port.Command, type(here[0]), here[0])
+        there = nitro.service.send({"name": "send_text", "text": "uzak", "send_id": "d" * 32})
+        self.assertIs(port.Command, type(there), there)
+        self.assertEqual((1, 1), self.asked("uzak"))
+        self.assertEqual(1, self.texts(self.here_view()).count("yerel"))
+
+    def test_an_old_service_still_takes_the_message(self):
+        class Old(Line):
+            refused = 0
+
+            def open(self, request, timeout=None):
+                if b"send_id" in (request.data or b""):  # it answers a field that it does not know with 400
+                    self.refused += 1
+                    return Answer(400, b"")
+                return super().open(request, timeout)
+
+        self.pair_nitro()
+        nitro = self.window(Old(self))
+        self.wait_view(nitro)
+        for text in ("eski", "yine"):
+            got = nitro.service.send({"name": "send_text", "text": text, "send_id": text[0].encode().hex() * 16})
+            self.assertIs(port.Command, type(got), got)
+            self.assertEqual((1, 1), self.asked(text))
+        self.assertEqual(1, nitro.line.refused)  # asked once with the field, then left out

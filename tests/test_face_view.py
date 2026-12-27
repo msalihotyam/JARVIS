@@ -2941,5 +2941,317 @@ class NitroWordTest(unittest.TestCase):  # NITROWORD1
                 shown.deleteLater()
 
 
+class OnceService:
+    """A service that takes send ids: `rows`/`newer` make the view, `answers` the next sends (default: accepted)."""
+
+    takes_send_id = True
+
+    def __init__(self, *rows):
+        self.rows, self.newer, self.answers, self.sent, self.asked = list(rows), 0, [], [], 0
+
+    def view(self):
+        return port.ViewModel(rows=tuple(self.rows), ring="idle", focus_label="", mode="yazili", window="normal",
+                              link="ok", newer=self.newer)
+
+    def send(self, d):
+        self.sent.append(d)
+        answer = self.answers.pop(0) if self.answers else port.validate(d, self.view())
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+class SendIdViewTest(unittest.TestCase):  # NITROONCE1: one id per draft; an arrived message clears its draft
+    LOST = net_client.ServiceUnavailable("unreachable")
+    OLD = row("in:pc:1", "Salih", "eski")
+
+    def face(self, *rows):
+        service = OnceService(*(rows or (self.OLD,)))
+        face = view.FaceView(service, Clock())
+        face.setConnection("remote", "10.0.0.2")
+        return face, service
+
+    def press(self, face, text=None):
+        if text is not None:
+            face.textEdited(text)
+        face.send()
+
+    def lost(self, text="bana hava durumunu söyle", *rows):
+        """(face, service) after a send whose answer never came."""
+        face, service = self.face(*rows)
+        service.answers = [self.LOST]
+        self.press(face, text)
+        self.assertEqual((face.link, face.lastRefusal, face.composer["text"]), ("unreachable", "service", text))
+        return face, service
+
+    def mine(self, text="bana hava durumunu söyle", eid="in:pc:2"):
+        return row(eid, "Salih", text)
+
+    def ids(self, service):
+        return [d["send_id"] for d in service.sent if d["name"] == "send_text"]
+
+    def test_a_second_press_after_a_lost_answer_sends_the_same_id(self):
+        face, service = self.lost()
+        face.refresh()
+        self.press(face)
+        first, second = self.ids(service)
+        self.assertRegex(first, r"\A[0-9a-f]{32}\Z")
+        self.assertEqual((second, face.composer["text"]), (first, ""))
+
+    def test_a_refused_send_keeps_the_id_too(self):
+        face, service = self.face()
+        service.answers = [port.Refusal("busy")]
+        self.press(face, "selam")
+        self.press(face)
+        self.assertEqual(len(set(self.ids(service))), 1)
+
+    def test_neg_a_changed_or_a_new_draft_gets_its_own_id(self):
+        face, service = self.lost("selam")
+        face.refresh()
+        self.press(face, "selam!")            # changed text
+        self.press(face, "selam!")            # the same words after an accepted send
+        service.answers = [self.LOST]
+        self.press(face, "tekrar")
+        face.refresh()
+        face.textEdited("")                   # he gave that draft up
+        self.press(face, "tekrar")
+        self.assertEqual((len(self.ids(service)), len(set(self.ids(service)))), (5, 5))
+
+    def test_neg_another_service_never_gets_the_old_id(self):
+        face, service = self.lost("selam")
+        face.setConnection("remote", "10.0.0.3")
+        face.refresh()
+        self.press(face)
+        self.assertEqual(len(set(self.ids(service))), 2)
+
+    def test_neg_a_service_that_takes_no_id_is_sent_none(self):
+        for takes in (False, None, 1, "yes"):
+            with self.subTest(takes=takes):
+                face, service = self.face()
+                service.takes_send_id = takes
+                self.press(face, "selam")
+                self.assertEqual(service.sent, [{"name": "send_text", "text": "selam"}])
+
+    def test_an_arrived_message_clears_its_draft_and_says_nothing(self):
+        face, service = self.lost()
+        note = row("note:in:pc:2", "JARVIS", "Düşünüyor")
+        service.rows += [self.mine("  bana hava durumunu söyle "), note]
+        spoken = dict(face.notices)
+        face.refresh()
+        self.assertEqual((face.composer["text"], face.composer["state"], face.lastRefusal, face.link),
+                         ("", "empty", "", "ok"))
+        self.assertNotIn("link", face.notices)
+        self.assertEqual((spoken, len(service.sent)), ({}, 1))  # nothing went out by itself
+
+    def test_the_first_message_of_an_empty_talk_clears_its_draft_too(self):
+        face, service = self.face()
+        service.rows = []
+        face.refresh()
+        service.answers = [self.LOST]
+        self.press(face, "selam")
+        service.rows = [self.mine("selam")]
+        face.refresh()
+        self.assertEqual(face.composer["text"], "")
+
+    def test_neg_the_draft_stays_in_doubt(self):
+        def rows(*new):
+            return lambda face, service: service.rows.extend(new)
+
+        def paged(face, service):
+            service.rows.append(self.mine())
+            service.newer = 2
+
+        def all_new(face, service):
+            service.rows = [self.mine()]
+
+        def older(face, service):
+            service.rows.insert(0, self.mine(eid="in:pc:0"))
+
+        def genuine(face, service):
+            service.rows.append(self.mine())
+
+        def edited(face, service):
+            face.textEdited("bana hava durumunu söyle lütfen")
+            service.rows.append(self.mine())
+
+        def dictating(face, service):
+            face._dict = SimpleNamespace(composer_state=lambda: "listening", pull=Mock(), notice=lambda: None)
+            service.rows.append(self.mine())
+
+        def held(act):
+            """(face, draft before) once the link is back, `act` ran and this view was looked at."""
+            face, service = self.lost()
+            face.refresh()
+            self.assertEqual((face.link, face._lost is None), ("ok", False))
+            act(face, service)
+            draft = face._c.text
+            face._arrived(service.view())
+            return face, draft
+
+        self.assertEqual(held(genuine)[0]._c.text, "")  # the same steps do clear it when nothing is in doubt
+        cases = {"no new row": lambda face, service: None,
+                 "another text": rows(self.mine("başka bir şey")),
+                 "the phone's row": rows(self.mine(eid="in:tg:2")),
+                 "JARVIS says it": rows(self.mine(eid="out:2")),
+                 "a paged view": paged, "none of the rows of then": all_new, "a row above": older,
+                 "a changed draft": edited, "a dictation runs": dictating}
+        for name, act in cases.items():
+            with self.subTest(name):
+                face, draft = held(act)
+                self.assertEqual((face._c.text, face._c.state), (draft, view.composer.TYPING))
+
+    def test_neg_the_same_words_said_before_are_no_arrival(self):
+        text = "bana hava durumunu söyle"
+        face, service = self.lost(text, self.mine(text, "in:pc:1"))
+        face.refresh()
+        self.assertEqual((face.link, face.composer["text"]), ("ok", text))
+
+    def test_neg_a_composer_that_may_not_send_keeps_draft_and_id(self):
+        face, service = self.lost()
+        service.rows.append(self.mine())
+        face._arrived(service.view())  # the link is still away: the composer refuses the step
+        self.assertEqual((face._c.text, face._lost is None), ("bana hava durumunu söyle", False))
+        service.rows.pop()
+        face.refresh()
+        self.press(face)
+        self.assertEqual(len(set(self.ids(service))), 1)
+
+    def test_two_equal_halves_of_a_long_draft_are_two_sends(self):
+        half = "kelime " * 380 + "son."
+        face, service = self.face()
+        self.press(face, half + " " + half)
+        self.press(face)
+        self.assertEqual([d["text"] for d in service.sent], [half, half])
+        self.assertEqual(len(set(self.ids(service))), 2)
+
+    def test_neg_a_refused_send_or_a_page_command_waits_for_no_row(self):
+        face, service = self.face()
+        service.answers = [port.Refusal("busy")]
+        self.press(face, "selam")
+        self.assertIsNone(face._lost)
+        for name in view.PAGE_COMMANDS:
+            with self.subTest(name):
+                face, service = self.lost()
+                face.refresh()
+                self.assertIsNotNone(face._lost)
+                service.answers = [port.Command(name)]
+                face._send({"name": name})
+                self.assertIsNone(face._lost)
+
+    def test_neg_a_send_from_a_paged_view_is_never_cleared(self):
+        face, service = self.face()
+        service.newer = 3
+        face.refresh()
+        service.answers = [self.LOST]
+        self.press(face, "selam")
+        service.rows.append(self.mine("selam"))
+        service.newer = 0
+        face.refresh()
+        self.assertEqual(face.composer["text"], "selam")
+
+    def test_an_arrived_part_of_a_long_draft_leaves_the_rest(self):
+        text = "kelime " * 900
+        face, service = self.lost(text)
+        head = service.sent[0]["text"]
+        self.assertLess(len(head), len(text))
+        service.rows.append(self.mine(head))
+        face.refresh()
+        rest = face.composer["text"]
+        self.assertTrue(rest and text.endswith(rest))
+        self.assertEqual("".join((head + rest).split()), "".join(text.split()))
+        self.press(face)
+        self.assertEqual((face.composer["text"], len(set(self.ids(service)))), ("", 2))
+
+
+class AskAgainViewTest(unittest.TestCase):  # NITROONCE1: "Yeniden dene" of a refused window
+    def refused(self, mode="remote", reason="unpaired", ask=True):
+        service = StatusService(lambda: port.Refusal(reason))
+        service.asked = []
+        if ask:
+            service.ask_again = lambda: service.asked.append(1)
+        face = view.FaceView(service, Clock())
+        face.setConnection(mode, "10.0.0.2")
+        return face, service
+
+    def test_one_press_is_one_ask_and_the_watch_pulls(self):
+        face, service = self.refused()
+        link = face.notices["link"]
+        self.assertEqual((link["actionLabel"], link["actionId"]), ("Yeniden dene", "retry:link"))
+        for n in (1, 2):
+            face.noticeAction(link["actionId"])
+            self.assertEqual((len(service.asked), face.notice_action_calls), (n, 0))
+        service.answer = lambda: ringed("idle")
+        face._watch()
+        self.assertEqual((face.link, face.status["word"], "link" in face.notices), ("ok", "Hazır", False))
+        face.noticeAction("retry:link")  # the link is back: nothing to ask
+        self.assertEqual(len(service.asked), 2)
+
+    def test_the_button_of_the_window_asks_and_goes_with_the_offer(self):
+        for ask, visible in ((True, True), (False, False)):
+            with self.subTest(ask=ask):
+                face, service = self.refused(ask=ask)
+                warnings = []
+                shown = QmlSmokeTest.shown(self, "Composer.qml", face, warnings)
+                button = shown.rootObject().findChild(QObject, "linkRetry")
+                self.assertIs(button.property("visible"), visible)
+                if ask:
+                    button.activated.emit()
+                    self.assertEqual(len(service.asked), 1)
+                    service.answer = lambda: ringed("idle")
+                    face._watch()
+                    self.assertIs(button.property("visible"), False)
+                self.assertEqual(warnings, [])
+                shown.close()
+                shown.deleteLater()
+
+    def test_neg_no_other_window_offers_or_makes_the_ask(self):
+        for name, kwargs in (("local", {"mode": "local"}), ("another reason", {"reason": "busy"}),
+                             ("an older service", {"ask": False})):
+            with self.subTest(name):
+                face, service = self.refused(**kwargs)
+                link = face.notices.get("link", {})
+                self.assertEqual((link.get("actionLabel", ""), link.get("actionId", "")), ("", ""))
+                face.noticeAction("retry:link")
+                self.assertEqual(service.asked, [])
+        face, service = self.refused()
+        for odd in ("retry:dict", "retry", "RETRY:LINK", None, 1, ["retry:link"]):
+            face.noticeAction(odd)
+        self.assertEqual(service.asked, [])
+
+    def test_try_again_asks_once_more_after_the_poll_has_stopped(self):
+        from tests import test_face_net_client as net  # here, not above: no TestCase rerun
+        case = net.ViewPollTests()
+        self.addCleanup(case.doCleanups)
+        fake, svc, _ = case.stopped()  # the real RemoteService after three refused keys
+        face = view.FaceView(svc, Clock())
+        face.setConnection("remote", "10.0.0.2")
+
+        def watched():
+            for _ in range(3):
+                face._watch()
+                if svc._thread is not None:
+                    svc._thread.join(30)
+            return len(fake.seen("/view"))
+        self.assertEqual((watched(), face.status["word"]), (3, "Eşleştirilmedi"))  # it does not ask by itself
+        face.noticeAction(face.notices["link"]["actionId"])
+        self.assertEqual((watched(), face.status["word"]), (4, "Eşleştirilmedi"))
+
+    def test_a_locked_address_is_told_the_minutes_in_the_form(self):
+        self.addCleanup(drain)
+        for reason, part in (("locked:7", "7 dakika bekle, sonra yeniden dene"), ("locked:x", "Eşleştirilemedi.")):
+            with self.subTest(reason):
+                face = view.FaceView(PairService(port.Refusal(reason)), Clock())
+                face.setConnection("remote", "100.64.0.5")
+                for key, text in FIELDS:
+                    face.pairEdit(key, text)
+                face.pairSubmit()
+                drain()
+                self.assertIn(part, face.pair["message"])
+
+
+
+
+
+
 if __name__ == "__main__":
     unittest.main()

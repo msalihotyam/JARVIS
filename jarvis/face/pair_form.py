@@ -60,6 +60,14 @@ _RESULT_MESSAGES = {
     "unreachable": "Predator'a ulaşılamıyor. Tailscale açık mı?",
     "wire_version": "Sürüm uyuşmuyor. Bu bilgisayardaki paketi güncelle.",
 }
+_LOCKED, _MAX_MINUTES = "locked:", 24 * 60  # NITROONCE1: "locked:<minutes>", this address has to wait
+
+
+def _result_message(outcome):
+    minutes = outcome[len(_LOCKED):] if outcome.startswith(_LOCKED) else ""
+    if minutes.isascii() and minutes.isdigit() and len(minutes) <= 4 and 1 <= int(minutes) <= _MAX_MINUTES:
+        return f"Çok fazla deneme oldu. {int(minutes)} dakika bekle, sonra yeniden dene."
+    return _RESULT_MESSAGES.get(outcome, "Eşleştirilemedi.")
 
 
 def _address(text):
@@ -146,6 +154,6 @@ def step(form: Form, event: object) -> tuple[Form, tuple[Pair, ...]]:
         outcome = getattr(event, "outcome", None)
         if type(outcome) is str:
             status = "done" if outcome == "ok" else "failed"
-            message = _RESULT_MESSAGES.get(outcome, "Eşleştirilemedi.")
+            message = _result_message(outcome)
             return replace(form, status=status, code="", message=message, can_submit=False), ()
     return form, ()

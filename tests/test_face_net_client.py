@@ -1532,3 +1532,127 @@ class BareUnavailableTests(unittest.TestCase):  # SPEAKPOL1: no except site read
         for exc, want in each:
             with self.subTest(args=exc.args):
                 self.assertEqual(net_client._why(exc), want)
+
+
+ONCE = {"name": "send_text", "text": "kay\u0131p", "send_id": "a" * 32}
+DONE = wire.encode_command_response(face_port.Command("send_text", text="x"), "remote", "send_text")
+
+
+class SendIdTests(_Base):  # NITROONCE1: the id goes out, and an older service that refuses it still gets the text
+    def ids(self, fake):
+        """The send_id of each /command that went out, or None where the field was left out."""
+        return [json.loads(seen["body"])["fields"].get("send_id") for seen in fake.seen("/command")]
+
+    def old(self, seen):
+        return (400, {}, b"") if b"send_id" in seen["body"] else (200, {}, DONE)
+
+    def test_the_id_goes_out_with_the_text(self):
+        fake = _Fake(self)
+        svc = self.service(fake)
+        fake.routes["/command"] = (200, {}, DONE)
+        svc.submit(ONCE), svc.submit(ONCE), svc.submit(TEXT)
+        self.assertEqual(self.ids(fake), ["a" * 32, "a" * 32, None])
+        self.assertIs(net_client.RemoteService.takes_send_id, True)
+
+    def test_an_older_service_gets_the_same_press_without_the_id_and_is_not_asked_with_it_again(self):
+        fake = _Fake(self)
+        svc = self.service(fake)
+        fake.routes["/command"] = self.old
+        for _ in range(2):
+            self.assertIs(type(svc.submit(ONCE)), face_port.Command)
+        self.assertEqual(self.ids(fake), ["a" * 32, None, None])
+
+    def test_neg_only_a_400_is_sent_again(self):
+        for status in (401, 404, 409, 429, 500, 503):  # it may have been taken, or it was not about the field
+            with self.subTest(status=status):
+                fake = _Fake(self)
+                svc = self.service(fake)
+                fake.routes["/command"] = (status, {}, b"")
+                try:
+                    self.assertRefusal(svc.submit(ONCE), "unpaired")
+                except Unavailable:
+                    self.assertNotEqual(status, 401)
+                self.assertEqual(self.ids(fake), ["a" * 32])
+
+    def test_neg_a_lost_answer_is_not_sent_again_by_itself(self):
+        def cut(seen):
+            raise OSError("reset")
+        fake = _Fake(self)
+        svc = self.service(fake)
+        fake.routes["/command"] = cut
+        self.assertRaises(Unavailable, svc.submit, ONCE)
+        self.assertEqual(self.ids(fake), ["a" * 32])
+
+    def test_neg_a_text_that_is_refused_both_ways_does_not_cost_the_id(self):
+        fake = _Fake(self)
+        svc = self.service(fake)
+        fake.routes["/command"] = (400, {}, b"")
+        self.assertRaises(Unavailable, svc.submit, ONCE)
+        fake.routes["/command"] = (200, {}, DONE)
+        svc.submit(ONCE)
+        self.assertEqual(self.ids(fake), ["a" * 32, None, "a" * 32])
+
+    def test_a_service_that_started_anew_is_asked_with_the_id_again(self):
+        fake = _Fake(self)
+        svc = self.service(fake)
+        fake.routes["/command"] = self.old
+        svc.submit(ONCE)
+        for boot, sent in (("b1", "a" * 32), ("b1", None), ("b2", "a" * 32)):
+            fake.routes["/view"] = (200, {}, wire.encode_view(boot, 1, VIEW))
+            svc._fetch(KEY)
+            before = len(self.ids(fake))
+            svc.submit(ONCE)
+            self.assertEqual(self.ids(fake)[before], sent)
+
+
+class LockedCodeTests(_Base):  # NITROONCE1: a locked address is told apart from a wrong code
+    def test_a_locked_address_is_told_the_minutes(self):
+        fake = _Fake(self)
+        svc = self.service(fake, key=None)
+        for minutes in (1, 5, wire.MAX_LOCK_MINUTES):
+            fake.routes["/pair"] = (429, {}, wire.encode_pair_locked(minutes))
+            self.assertRefusal(svc.pair(CODE, "Nitro"), "locked:%d" % minutes)
+        self.assertRefusal(svc.view(), "unpaired")
+
+    def test_neg_an_odd_answer_is_no_lock_and_no_wrong_code(self):
+        fake = _Fake(self)
+        svc = self.service(fake, key=None)
+        for status, body in ((429, b""), (429, b"{}"), (429, b'{"wire":1,"locked":0}'), (429, b'{"wire":1,"locked":true}'),
+                             (400, b""), (500, b""), (503, wire.encode_pair_locked(5))):
+            with self.subTest(status=status, body=body):
+                fake.routes["/pair"] = (status, {}, body)
+                with self.assertRaises(Unavailable) as caught:
+                    svc.pair(CODE, "Nitro")
+                self.assertEqual(str(caught.exception), "malformed" if status == 429 else "status")
+
+
+class LatePollTests(_Base):  # NITROONCE1: an answer to a poll that went out with the old key, after a new pairing
+    def state(self, svc):
+        return svc._key, svc._refused_key, svc._view, svc._boot, svc._version, svc._failed
+
+    def late(self, answer):
+        """The state right after the new pairing, and the state once the old key's answer came in."""
+        fake = _Fake(self)
+        svc = self.service(fake)
+        kept = {}
+
+        def pair_meanwhile(seen):
+            self.assertEqual(svc.pair(CODE, "Nitro"), ("dev1", KEY2))
+            kept["paired"] = self.state(svc)
+            return answer
+
+        def stop(seen):
+            kept["late"] = self.state(svc)
+            svc.close()
+            return 204, {}, b""
+        fake.routes = {"/view": answers(pair_meanwhile, stop), "/pair": (200, {}, wire.encode_pair_response("dev1", KEY2))}
+        svc._poll()
+        self.assertEqual([auth(seen) for seen in fake.seen("/view")], [["Bearer " + KEY], ["Bearer " + KEY2]])
+        return kept["paired"], kept["late"]
+
+    def test_neg_the_old_keys_answer_changes_nothing(self):
+        for status, body in ((200, wire.encode_view("old", 9, VIEW)), (401, b""), (500, b""), (200, b"?")):
+            with self.subTest(status=status, body=body[:1]):
+                paired, late = self.late((status, {}, body))
+                self.assertEqual(late, paired)
+                self.assertEqual(late[:2], (KEY2, None))

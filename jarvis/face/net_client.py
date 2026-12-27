@@ -41,6 +41,10 @@ class ServiceUnavailable(Exception):
     """Unreachable, timed out, 5xx, oversized, malformed or wrongly shaped answer (window shows "unreachable")."""
 
 
+class _NotTaken(ServiceUnavailable):
+    """A 400: the service refused the bytes, so it did nothing with them."""
+
+
 class RemoteRefused(ValueError):
     """Construction refused; .refusal is the typed port.Refusal."""
 
@@ -139,6 +143,8 @@ def _unknown_command(data):
 class RemoteService:
     """view() / submit(command) / pair(code, name) / upload(kind, name, data) against one paired server."""
 
+    takes_send_id = True  # NITROONCE1: the window may give a send_text its id; an older server never sees it twice
+
     def __init__(self, address, port, key=None, opener=None, clock=None, jitter=None):
         server = keystore._check_server(address, port)  # FACEKEY1 rule: canonical IPv4 loopback or Tailscale only
         if server is None:
@@ -163,6 +169,7 @@ class RemoteService:
         self._refused_key = None  # the key the server answered 401 to, taken out of _key: only the poll still sends it
         self._refusals = 0  # the 401s to that key since the server last took it; they outlive a poll thread
         self._again = False  # ask_again(): one more ask, not taken by the poll yet
+        self._plain = False  # NITROONCE1: this start of the service refused a send_text with an id
         self.pairing = None  # connect.choose: (address, port, code, name) -> a pairing that replaces the stored key
 
     def __repr__(self):
@@ -222,8 +229,26 @@ class RemoteService:
             return None
         if status == wire.STATUS_MALFORMED and route == "/command" and _unknown_command(data):
             raise ServiceUnavailable("wire_version", "")
+        if status == wire.STATUS_MALFORMED:
+            raise _NotTaken("status")
         if status != wire.STATUS_OK:
             raise ServiceUnavailable("status")
+        return data
+
+    def _post_once(self, command, key):
+        """_post of a send_text with its id. An older service answers the id 400 and takes nothing: the same press
+        then goes out without it, and so does every later one until that service starts anew."""
+        with self._lock:
+            plain = self._plain
+        if not plain:
+            try:
+                return self._post("/command", wire.encode_command(command), "application/json", key)
+            except _NotTaken:
+                pass
+        bare = {s: getattr(command, s) for s in face_port.Command.__slots__ if s != "send_id"}
+        data = self._post("/command", wire.encode_command(face_port.Command(**bare)), "application/json", key)
+        with self._lock:
+            self._plain = True  # only now: a 400 to both was about the text, not about the id
         return data
 
     # -- window service ----------------------------------------------------------------------------
@@ -257,7 +282,8 @@ class RemoteService:
             return face_port.Refusal("malformed")
         if checked.name == "pair_code":
             return self._pair_code(body, key)
-        data = self._post("/command", body, "application/json", key)
+        once = type(checked) is face_port.Command and checked.send_id != ""
+        data = self._post_once(checked, key) if once else self._post("/command", body, "application/json", key)
         if data is None:
             return self._unpair(key)
         refusal, result = _decoded(wire.decode_command_response, data,
@@ -357,13 +383,19 @@ class RemoteService:
             return face_port.Refusal("unreachable")
 
     def pair(self, code, name):
-        """(device_id, key) and the service is paired, Refusal("unpaired") on a refused code, or ServiceUnavailable."""
+        """(device_id, key) and the service is paired, Refusal("unpaired") on a refused code, Refusal("locked:<minutes>")
+        while the server takes no code from this address, or ServiceUnavailable."""
         try:
             body = wire.encode_pair_request(code, name)
         except wire.WireError:
             return face_port.Refusal("malformed")
-        data = self._post("/pair", body, "application/json", None)
-        if data is None:
+        status, data = self._call("POST", "/pair", body, {"Content-Type": "application/json"},
+                                  wire.MAX_COMMAND_BYTES, CALL_TIMEOUT, None)
+        if status == wire.STATUS_BUSY:  # NITROONCE1: this address is locked, the code was not looked at
+            return face_port.Refusal("locked:%d" % _decoded(wire.decode_pair_locked, data))
+        if status not in (wire.STATUS_OK, wire.STATUS_UNAUTHORIZED):
+            raise ServiceUnavailable("status")
+        if status == wire.STATUS_UNAUTHORIZED:
             return face_port.Refusal("unpaired")  # every pairing error is 401 with an empty body; pair_form keys on it
         device_id, key = _decoded(wire.decode_pair_response, data)
         if not keystore._valid_key(key):
@@ -418,7 +450,10 @@ class RemoteService:
         except Exception:  # WireError, or anything else a hostile body provokes
             raise ServiceUnavailable(*_other_version(data)) from None
         with self._lock:
-            self._boot, self._version, self._view = boot, version, view
+            if key in (self._key, self._refused_key):  # an answer to an older key changes nothing after a new pairing
+                if boot != self._boot:
+                    self._plain = False  # another start may be another version
+                self._boot, self._version, self._view = boot, version, view
         return True
 
     def _poll(self):
@@ -451,8 +486,12 @@ class RemoteService:
                 with self._lock:
                     if _why(exc) == "wire_version":  # a whole view of another version: the key was taken
                         self._accepted(key, refusals)
-                    self._failed = True
-                    self._failure = exc.args if _why(exc) == "wire_version" else ("unreachable",)
+                    if key in (self._key, self._refused_key):  # an older key's failure says nothing about the new one
+                        self._failed = True
+                        self._failure = exc.args if _why(exc) == "wire_version" else ("unreachable",)
+                    else:
+                        failures = 0
+                        continue
                 self._sleep(self._jitter(min(BACKOFF_MAX, 2 ** min(failures, 5))))
                 failures += 1
                 continue

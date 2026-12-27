@@ -198,3 +198,19 @@ class PairFormTests(unittest.TestCase):
         imports = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
         imports |= {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
         self.assertEqual(imports, {"ipaddress", "dataclasses", "jarvis.face.port"})
+
+    def test_a_locked_address_is_told_how_long_to_wait(self):
+        sending, _ = self.advance(self.filled(), Submit())
+        for minutes in (1, 5, 1440):
+            failed, effects = self.advance(sending, Result(f"locked:{minutes}"))
+            self.assertEqual(("failed", f"Çok fazla deneme oldu. {minutes} dakika bekle, sonra yeniden dene.", ()),
+                             (failed.status, failed.message, effects))
+            self.assertNotEqual(failed.message, self.advance(sending, Result("unpaired"))[0].message)
+
+    def test_neg_an_odd_lock_answer_names_no_minutes(self):
+        sending, _ = self.advance(self.filled(), Submit())
+        plain = self.advance(sending, Result("no such outcome"))[0].message
+        for bad in ("locked", "locked:", "locked:0", "locked:1441", "locked:-1", "locked:5 ", "locked:1.5", "locked:\u0663",
+                    "locked:\u00b2", "locked:00005", "locked:" + "9" * 5000, "Locked:5", " locked:5", "locked:x"):
+            with self.subTest(bad[:20]):
+                self.assertEqual(plain, self.advance(sending, Result(bad))[0].message)

@@ -452,11 +452,11 @@ class ContractTests(WireCase):
     def test_decoders_raise_only_wire_error(self) -> None:
         rng = random.Random(1)
         decoders = (wire.decode_view, wire.decode_command, wire.decode_command_response, wire.decode_blob_response,
-                    wire.decode_pair_request, wire.decode_pair_response)
+                    wire.decode_pair_request, wire.decode_pair_response, wire.decode_pair_locked)
         valid = [wire.encode_view("b", 1, VIEW), wire.encode_command(port.Command("send_text", text="a")),
                  b'{"ok":true,"wire":1}',
                  wire.encode_blob_response("x"), wire.encode_pair_request("12345678", "PC"),
-                 wire.encode_pair_response("d", "k")]
+                 wire.encode_pair_response("d", "k"), wire.encode_pair_locked(5)]
         for decode, good in zip(decoders, valid):
             self.assertEqual(json.loads(good)["wire"], 1)
             self.assertReason("wire_version", decode, good.replace(b'"wire":1', b'"wire":2'))
@@ -945,6 +945,60 @@ class WarmWireTests(WireCase):
                 out = wire.encode_view("b", 1, view)
                 self.assertEqual(warm, json.loads(out)["view"]["warm"])
                 self.assertEqual(("b", 1, view), wire.decode_view(out))
+
+
+
+class SendIdWireTests(WireCase):
+    """NITROONCE1: the id of a send on the wire; a send without one keeps its old bytes."""
+
+    ID = "0123456789abcdef" * 2
+
+    def test_a_send_with_an_id_round_trips(self) -> None:
+        command = port.Command("send_text", text="merhaba", send_id=self.ID)
+        out = wire.encode_command(command)
+        self.assertEqual({"text": "merhaba", "send_id": self.ID}, json.loads(out)["fields"])
+        self.assertEqual(command, wire.decode_command(out))
+        self.assertEqual(out, wire.encode_command(wire.decode_command(out)))
+
+    def test_neg_a_send_without_an_id_does_not_name_the_field(self) -> None:
+        out = wire.encode_command(port.Command("send_text", text="merhaba"))
+        self.assertEqual(b'{"fields":{"text":"merhaba"},"name":"send_text","wire":1}', out)
+        self.assertEqual("", wire.decode_command(out).send_id)
+
+    def test_neg_an_odd_id_or_one_on_another_command_never_decodes(self) -> None:
+        for bad in ("", self.ID[1:], self.ID + "0", self.ID.upper(), "g" * 32, "\u0661" * 32, 1, None, True, [], {}):
+            with self.subTest(repr(bad)):
+                self.assertReason("fields", wire.decode_command,
+                                  body(name="send_text", fields={"text": "a", "send_id": bad}))
+        self.assertReason("fields", wire.decode_command, body(name="send_text", fields={"send_id": self.ID}))
+        self.assertReason("fields", wire.decode_command, body(name="talk_start", fields={"send_id": self.ID}))
+        self.assertReason("fields", wire.encode_command, port.Command("send_text", text="a", send_id="x"))
+
+
+class PairLockedWireTests(WireCase):
+    """NITROONCE1: the 429 pair answer names whole minutes and nothing else."""
+
+    def test_the_minutes_round_trip(self) -> None:
+        self.assertEqual((429, 24 * 60), (wire.STATUS_BUSY, wire.MAX_LOCK_MINUTES))
+        for minutes in (1, 5, wire.MAX_LOCK_MINUTES):
+            self.assertEqual(minutes, wire.decode_pair_locked(wire.encode_pair_locked(minutes)))
+        self.assertEqual({"wire": wire.WIRE, "locked": 5}, json.loads(wire.encode_pair_locked(5)))
+
+    def test_neg_odd_minutes_never_pass(self) -> None:
+        for bad in (0, -1, wire.MAX_LOCK_MINUTES + 1, True, "5", None, [5]):
+            with self.subTest(repr(bad)):
+                self.assertReason("locked", wire.encode_pair_locked, bad)
+                self.assertReason("locked", wire.decode_pair_locked, body(locked=bad))
+        for bad in (2.0, 5e300):
+            self.assertReason("number", wire.encode_pair_locked, bad)
+            self.assertReason("number", wire.decode_pair_locked, body(locked=bad))
+        self.assertReason("shape", wire.decode_pair_locked, body(locked=5, code="12345678"))
+        for raw in (b"", b"{", b"[]", None, "x", b" " * (wire.MAX_COMMAND_BYTES + 1)):
+            self.assertOnlyWireError(wire.decode_pair_locked, raw)
+            with self.assertRaises(WireError):
+                wire.decode_pair_locked(raw)
+
+
 
 
 if __name__ == "__main__":

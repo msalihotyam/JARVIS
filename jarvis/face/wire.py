@@ -27,6 +27,7 @@ MAX_VIEW_BYTES = 2 * 1024 * 1024
 MAX_DEPTH = 16
 MAX_INT = 2**53
 MAX_NAME_CHARS = 120
+MAX_LOCK_MINUTES = 24 * 60
 BLOB_KINDS = ("audio", "file")
 VIEW_WAIT_SECONDS = 25
 STATUS_OK = 200
@@ -411,7 +412,8 @@ def decode_command(body):
     data = _message(body, MAX_COMMAND_BYTES, {"name", "fields"})
     name, fields = data["name"], data["fields"]
     _check(_one(name, tuple(port.COMMANDS)), "name")
-    _check(type(fields) is dict and set(fields) == set(port.COMMANDS[name]), "fields")
+    _check(type(fields) is dict and set(fields) == set(port.given_fields(name, fields)), "fields")
+    _check("send_id" not in fields or port._blob_id(fields["send_id"]), "fields")  # NITROONCE1: absent = no id
     _check(all(type(v) is str or (f in ("entry_id", "n") and type(v) is int) for f, v in fields.items() if f != "index"), "fields")
     _check("index" not in fields or type(fields["index"]) is int, "fields")  # CHATFILEGATE1: never a bool, never a string
     _check(name != "conveyor_control" or (type(fields["n"]) is int and 0 <= fields["n"] <= port.LANES_MAX and type(fields["slice"]) is str
@@ -426,7 +428,7 @@ def decode_command(body):
 def encode_command(command):
     """Canonical request bytes for one port Command (window side)."""
     _check(type(command) is port.Command and _one(command.name, tuple(port.COMMANDS)), "command")
-    fields = {f: getattr(command, f) for f in port.COMMANDS[command.name]}
+    fields = port.command_fields(command)
     out = _dumps({"wire": WIRE, "name": command.name, "fields": fields})
     _check(decode_command(out) == command, "command")
     return out
@@ -556,3 +558,19 @@ def encode_pair_response(device_id, key):
     """Pair response bytes (server side)."""
     _check(_id(device_id) and _id(key), "pair")
     return _dumps({"wire": WIRE, "device_id": device_id, "key": key})
+
+
+@_public
+def decode_pair_locked(body):
+    """NITROONCE1: whole minutes until this address may pair again, from a 429 pair response, or WireError."""
+    data = _message(body, MAX_COMMAND_BYTES, {"locked"})
+    _check(type(data["locked"]) is int and 1 <= data["locked"] <= MAX_LOCK_MINUTES, "locked")
+    return data["locked"]
+
+
+@_public
+def encode_pair_locked(minutes):
+    """429 pair response bytes (server side); it says nothing about the code that was sent."""
+    out = _dumps({"wire": WIRE, "locked": minutes})
+    decode_pair_locked(out)
+    return out

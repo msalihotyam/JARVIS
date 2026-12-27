@@ -114,8 +114,20 @@ def _speech_error(reason):
     return reason if ok else "engine_error"
 
 
+SEND_IDS = 64  # NITROONCE1: send ids remembered per device, the oldest answered one goes first
+SEND_WAIT = 2.0  # NITROONCE1: how long a second press waits for the answer of the first (the window gives up at 5)
 QUEUE_DEPTH = 3  # TURNQUEUE1R: typed turns that may wait behind the one being asked
 TURN_LANE = True  # TURNLANE1: brain asks run on a lane thread; False is the single-worker path (rollback)
+
+
+class _Claim:
+    """NITROONCE1: one send id a device claimed: its text and, once done is set, what the first send was answered
+    (None: it raised, so nobody knows)."""
+
+    __slots__ = ("text", "done", "answer")
+
+    def __init__(self, text):
+        self.text, self.done, self.answer = text, threading.Event(), None
 
 
 class Inbox:
@@ -579,6 +591,8 @@ def _entries(model, notes=None, codes=None):
 class LocalService:
     """view() / send(command) for the window; the core steps in one worker thread."""
 
+    takes_send_id = True  # NITROONCE1: the window gives its send_text an id only when the service says this
+
     def __init__(self, inbox, log, brain, clock, view=None, lock=None, boot=None, max_pc=10, budget=100,
                  feed=None, feed_clock=time.monotonic, focus=None, outbox=None, jobs=None,
                  speaker=None, said=None, speak_wait=0.2, requests=None, wall=None,
@@ -611,6 +625,7 @@ class LocalService:
         self._attention = attention  # E3SERVICE1: the host's alert ladder (shown(), seen(id)); None: no alert
         self._out_root = out_root  # CHATFILEWIRE1: the folder of the brain's files; None refuses "not_available"
         self._no_local = set()  # E1LOCALWIRE1: typed ids that go to the brain whatever they say, until acked
+        self._claim_lock, self._claims = threading.Lock(), {}  # NITROONCE1: device -> {send id: _Claim}, memory only
         self._private = {}  # VIEWDEV1: device -> {private field: value}; v1 opens the places, nothing fills them
         self._ends = {}  # FACECILA4C: device -> absolute entry end index of its paged window; absent = newest
         self._requests, self._wall = requests, wall  # FACECONVCTL1: the conveyor request writer, an injectable wall clock
@@ -761,6 +776,8 @@ class LocalService:
             return False
         with self._vlock:  # FACECILA4CFIX2 F3: _ends is read under _vlock; a re-paired device starts at the newest
             self._ends.pop(device, None)
+        with self._claim_lock:
+            self._claims.pop(device, None)
         with self._speak_lock:  # F7: both pops under the lock, so no request or pump makes the layer again
             self._speech.pop(device, None)
             return self._private.pop(device, None) is not None
@@ -797,8 +814,8 @@ class LocalService:
             return Refusal("gone")
 
     def devices(self):
-        """VIEWDEV1C: the device ids holding a private layer, so a prune needs no per-Server cache."""
-        return tuple(self._private.copy())  # copy() is one step; iterating the live dict could race a pop
+        """VIEWDEV1C: the device ids holding a private layer (NITROONCE1: or send ids), so a prune needs no per-Server cache."""
+        return (*self._private.copy(), *self._claims.copy())  # copy() is one step; iterating the live dict could race a pop
 
     def counters(self):
         """Counts and the last error class name; never message text."""
@@ -848,7 +865,7 @@ class LocalService:
         if result.name == "output_get":
             return self._output_get(result, LOCAL_DEVICE if device == "" or device is None else device, shown)
         if result.name == "send_text":
-            return self._send_text(result, LOCAL_DEVICE if device == "" or device is None else device)
+            return self._send_once(result, LOCAL_DEVICE if device == "" or device is None else device)
         if result.name in ("set_mode", "resize"):
             with self._vlock:
                 if result.name == "set_mode":
@@ -1600,6 +1617,45 @@ class LocalService:
         except Exception:  # noqa: BLE001 - a start object without answer, or a broken one, never blocks the chat
             return None
         return None if text is None else self._voice_say(command, text)
+
+    def _send_once(self, command, device):
+        """NITROONCE1: _send_text at most once per device and send id; a send without an id is handled as before.
+
+        The id is claimed before anything acts. A send that did not happen gives it back; one that raised, or whose
+        inbox raised, keeps it, because the turn may have begun. In memory only: the talk log's line has no place for it.
+        """
+        if command.send_id == "":
+            return self._send_text(command, device)
+        if not is_device(device):
+            return self._refuse(Refusal("bad_device"))
+        with self._claim_lock:
+            held = self._claims.setdefault(device, {})
+            claim = held.get(command.send_id)
+            first = claim is None
+            if first:
+                if len(held) >= SEND_IDS:
+                    old = next((i for i, c in held.items() if c.done.is_set()), None)
+                    if old is None:  # every one is still being answered: none of them may be forgotten
+                        return self._refuse(Refusal("busy"))
+                    del held[old]
+                claim = held[command.send_id] = _Claim(command.text)
+        if not first:
+            if claim.text != command.text:
+                return self._refuse(Refusal("send_id_used"))
+            if not claim.done.wait(SEND_WAIT):
+                return self._refuse(Refusal("busy"))
+            if claim.answer is None:
+                return self._refuse(Refusal("outcome_unknown"))
+            return self._refuse(claim.answer) if type(claim.answer) is Refusal else claim.answer
+        try:
+            claim.answer = self._send_text(command, device)
+            if type(claim.answer) is Refusal and claim.answer.reason != "inbox_unavailable":
+                with self._claim_lock:  # it did not happen: a later press may send it
+                    if held.get(command.send_id) is claim:
+                        del held[command.send_id]
+            return claim.answer
+        finally:
+            claim.done.set()
 
     def _send_text(self, command, device=LOCAL_DEVICE):
         try:

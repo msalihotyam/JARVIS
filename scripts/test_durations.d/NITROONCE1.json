@@ -1,0 +1,16 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_face_local_service.SendOnceTests": 0.3,
+  "tests.test_face_net_client.SendIdTests": 0.5,
+  "tests.test_face_net_client.LockedCodeTests": 0.3,
+  "tests.test_face_net_client.LatePollTests": 0.3,
+  "tests.test_face_net_server.PairLockTests": 0.2,
+  "tests.test_face_net_server.SendIdRouteTests": 0.1,
+  "tests.test_face_port.SendIdTests": 0.05,
+  "tests.test_face_wire.SendIdWireTests": 0.05,
+  "tests.test_face_wire.PairLockedWireTests": 0.05,
+  "tests.test_face_view.SendIdViewTest": 0.2,
+  "tests.test_face_view.AskAgainViewTest": 0.5
+ }
+}

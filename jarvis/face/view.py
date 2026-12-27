@@ -10,7 +10,7 @@ Qt: the link turns unreachable, the rows keep their last good content and Send i
 import math
 
 from PySide6.QtCore import (QAbstractListModel, QByteArray, QModelIndex, QObject, Property, QSize, Qt,
-                            QThreadPool, QTimer, QUrl, Signal, Slot)
+                            QThreadPool, QTimer, QUrl, QUuid, Signal, Slot)
 from PySide6.QtQml import qmlRegisterSingletonType
 
 from jarvis.face import (board_view, card_view, composer, md_blocks, notice_view, port, pair_form, pair_show,
@@ -43,6 +43,8 @@ SERVICE_FAIL = "servis başlamadı"  # LOCALOFF1: the starter gave no text of it
 # connect.UnpairedService.pair's Refusal reasons -> pair_form outcomes; any other reason or answer is "error"
 PAIR_OUTCOMES = {"unpaired": "unpaired", "failed": "unreachable", "unavailable": "unreachable",
                  "unreachable": "unreachable", "wire_version": "wire_version"}
+PAGE_COMMANDS = ("show_older", "show_newest", "topic_open", "transcript_clear")  # they change which rows are shown
+LINK_RETRY = "retry:link"  # NITROONCE1: the link notice's "Yeniden dene"
 WORDS_PER_MINUTE, READ_AFTER_WORDS = 200, 120
 # Sistem rows show as jarvis; the "system" role (also set for an unknown speaker) keeps them from being a reply
 WHO = {"Salih": "salih", "JARVIS": "jarvis", "Sistem": "jarvis"}
@@ -539,6 +541,8 @@ class FaceView(QObject):
         self._speech_ok = self._speaking = False  # FACESPEAKBIND1A2: speechAvailable / speaking
         self._speak_job, self._speak_fed = None, 0
         self._await_turn, self._answer_id, self._await_anchor = None, "", None  # FACECILA4D K74: the turn this device last sent, its reply row
+        self._sent = None  # NITROONCE1: (text, id) of the draft that was sent and is not answered yet
+        self._lost = None  # NITROONCE1: (sent text, whole draft, row ids shown then) of a send without an answer
         self._older_sent, self._auto_stale = False, None  # F6: _page_click; F4: _auto
         self._first = first  # FIRSTANSWIRE1: the shell's recorder of first text / first sound; None measures nothing
         self._first_key = self._first_at = None  # the talk key press; the press behind the send that runs now
@@ -672,6 +676,7 @@ class FaceView(QObject):
                 self._commit(composer.step(self._c, composer.event("mode_set", vm.mode))[0])
             self._reason = self._older = ""  # a readable view: the last failure is over
             self._set_link(vm.link if type(vm.link) is str and vm.link in port.LINK_STATES else "unknown")
+            self._arrived(vm)
             self._speech(vm)
         except Exception:
             self._set_link("unreachable")
@@ -817,8 +822,14 @@ class FaceView(QObject):
 
     @Slot("QVariant")
     def noticeAction(self, action_id):
-        """The dictation notice goes to DictBind first; otherwise never submits, counted only (like cardBasis)."""
+        """The dictation notice goes to DictBind first; otherwise never submits, counted only (like cardBasis).
+
+        NITROONCE1: "retry:link" of a refused window asks the Predator once more, one ask per press."""
         try:
+            if type(action_id) is str and action_id == LINK_RETRY and self._can_ask_again():
+                self._service.ask_again()
+                self._seen = _UNSEEN  # the next watch tick pulls, which starts a poll that has stopped
+                return
             name, _, notice_id = str(action_id).partition(":") if type(action_id) is str else ("", "", "")
             if self._dict is not None and self._dict.action(notice_id, name) is True:
                 self._dict_tick()
@@ -1143,7 +1154,9 @@ class FaceView(QObject):
             if type(answer) is str:
                 outcome = "ok"
             elif type(answer) is port.Refusal:
-                outcome = PAIR_OUTCOMES.get(answer.reason, "error")
+                reason = answer.reason
+                locked = type(reason) is str and reason.startswith("locked:")  # the form reads the minutes
+                outcome = reason if locked else PAIR_OUTCOMES.get(reason, "error")
             else:
                 outcome = "error"
         except Exception:
@@ -1296,6 +1309,7 @@ class FaceView(QObject):
         self._read_brain()
         self._seen = _UNSEEN  # the next watch tick pulls under the new mode
         self._speak_job, self._await_turn, self._await_anchor = None, None, None  # new link: no turn of the old link is awaited
+        self._sent = self._lost = None  # an id belongs to the service it was sent to
         for turn in self._first_wait:
             self._mark("cancel", turn)
         self._first_wait, self._first_next, self._first_job = [], None, None
@@ -1415,6 +1429,8 @@ class FaceView(QObject):
             self.composerChanged.emit()
 
     def _commit(self, c):
+        if getattr(c, "text", None) == "":  # NITROONCE1: that draft is over; the same words again are a new one
+            self._sent = self._lost = None
         if c != self._c:
             self._c = c
             self._notify_composer(changed=True)
@@ -1447,10 +1463,17 @@ class FaceView(QObject):
         if not late and type(answer) is port.Refusal and type(answer.reason) is str and answer.reason.strip():
             return self._refused(answer)
         if late or type(answer) is not port.Command:  # a raise, a wrong type or a blank refusal: not answering
+            if type(d) is dict and d.get("name") == "send_text":
+                newer = getattr(self._vm, "newer", None)  # a paged view does not show the newest rows
+                paged = type(newer) is not int or newer != 0
+                self._lost = None if paged else (d["text"], self._c.text, tuple(self._vm_ids(self._vm)))
             self._note(answer)
             self._set_link("unreachable")
             return self._refuse("service")
+        if type(d) is dict and d.get("name") in PAGE_COMMANDS:
+            self._lost = None  # other rows are shown now: none of them tells that the lost message arrived
         if type(d) is dict and d.get("name") == "send_text":  # FACECILA4D K74: await this turn's reply row only
+            self._sent = self._lost = None  # answered; a split draft's rest gets its own id
             turn = answer.entry_id if type(answer) is port.Command else None
             self._await_turn = turn if type(turn) is str and turn.startswith("in:pc:") and len(turn) > 6 else None
             self._speak_since = 0
@@ -1506,6 +1529,10 @@ class FaceView(QObject):
             if type(out) is composer.Refusal:
                 return self._refuse(out.reason)
             commands = [_command(e) for e in out]
+            if getattr(self._service, "takes_send_id", False) is True:  # else as before NITROONCE1
+                for d in commands:
+                    if d["name"] == "send_text":
+                        d["send_id"] = self._draft_id(d["text"])
             if commands and self._link != "ok":  # the last view, not a stale good one, decides
                 return self._refuse("link_unreachable")
             for d in commands:
@@ -1522,6 +1549,50 @@ class FaceView(QObject):
             return None
         except Exception:
             return self._refuse("internal")
+
+    def _draft_id(self, text):
+        """NITROONCE1: the id of this draft's send. A second press on the same text gives the same id."""
+        if self._sent is None or self._sent[0] != text:
+            self._sent = (text, QUuid.createUuid().toString(QUuid.StringFormat.Id128))
+        return self._sent[1]
+
+    def _arrived(self, vm):
+        """NITROONCE1: a send whose answer was lost shows as a new row of this view: its draft goes, silently.
+
+        In doubt the draft stays. A row does not name its device: the same words sent from the other PC in that
+        moment count as well."""
+        if self._lost is None or type(vm.newer) is not int or vm.newer != 0:
+            return
+        sent, draft, seen = self._lost
+        c = self._c
+        if c.state != composer.TYPING or c.text != draft:
+            return
+        if self._dict is not None and self._dict.composer_state() is not None:
+            return
+        ids = [r.entry_id if type(r) is port.Row and type(r.entry_id) is str else "" for r in vm.rows]
+        known = {i for i in seen if not i.startswith("note:")}  # a reply replaces its note row
+        last = max((n for n, i in enumerate(ids) if i in known), default=-1)
+        if known and last < 0:
+            return  # none of the rows of then is left: old and new cannot be told apart
+        if not any(i.startswith("in:pc:") and type(r.text) is str and r.text.strip() == sent.strip()
+                   for i, r in list(zip(ids, vm.rows))[last + 1:]):
+            return
+        s = self._cut()
+        after, out = composer.step(c if s is None else composer.replace(c, text=s.head), composer.event("send"))
+        if type(out) is composer.Refusal:
+            return
+        self._sent = self._lost = None
+        self._commit(after if s is None else self._rest(after, s.rest))
+        self._d3.cancel()
+        self._notify_composer()
+        if type(self.last_refusal) is port.Refusal and self.last_refusal.reason == "service":
+            self.last_refusal = None
+            self.lastRefusalChanged.emit()
+
+    def _rest(self, sent, rest):
+        """Only on success: the rest stays, nothing else goes out until the next Gönder."""
+        self._caret, self._cursor = 0, (0, 0)  # QML's sync() moves the caret unreported: the stored one must follow
+        return composer.replace(sent, state=composer.TYPING if rest else composer.EMPTY, text=rest)
 
     @Slot(str)
     def textEdited(self, text):
@@ -1546,10 +1617,7 @@ class FaceView(QObject):
         if s is None:
             r = self._step("send")
         else:
-            def rest(sent):  # only on success: the rest stays, nothing else goes out until the next Gönder
-                self._caret, self._cursor = 0, (0, 0)  # QML's sync() moves the caret unreported: the stored one must follow
-                return composer.replace(sent, state=composer.TYPING if s.rest else composer.EMPTY, text=s.rest)
-            r = self._step("send", start=composer.replace(self._c, text=s.head), then=rest)
+            r = self._step("send", start=composer.replace(self._c, text=s.head), then=lambda sent: self._rest(sent, s.rest))
         if r is None:
             self._d3.cancel()  # DICTATE3AFIX C3: only a send that took ends the key's review or edit
             self._notify_composer()
@@ -2226,6 +2294,11 @@ class FaceView(QObject):
 
     # --- properties --------------------------------------------------------------------------------------
 
+    def _can_ask_again(self):
+        """NITROONCE1: only a window whose key the Predator refused, over a service that can ask once more."""
+        return (type(self._reason) is str and self._reason == "unpaired" and type(self._mode) is str
+                and self._mode == "remote" and callable(getattr(self._service, "ask_again", None)))
+
     def _notice_map(self):
         """face.notices with the dictation notice first."""
         out = {}
@@ -2239,8 +2312,10 @@ class FaceView(QObject):
         except Exception:  # nosec B110 - the other notices still show
             pass
         if self._status_hint:  # NITROWORD1: why the Predator's answer is no use, instead of the network words
+            again = self._can_ask_again()
             out["link"] = {"id": "link", "kind": "info", "strong": "", "text": self._status_hint, "mono": "",
-                           "tail": "", "actions": [], "actionLabel": "", "actionId": ""}
+                           "tail": "", "actions": [], "actionLabel": "Yeniden dene" if again else "",
+                           "actionId": LINK_RETRY if again else ""}
         out.update({k: dict(v) for k, v in self._notices.items() if k not in out})
         return out
 

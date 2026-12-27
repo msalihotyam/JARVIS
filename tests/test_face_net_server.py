@@ -1446,3 +1446,108 @@ class StaticTests(unittest.TestCase):
         for word in ("subprocess", "os.system", "http.server", "SimpleHTTPRequestHandler", "open(", "environ",
                      "local_service", "local_pair", "talk_card", "def heartbeat", "project_folders"):
             self.assertNotIn(word, text, word)
+
+
+class PairLockTests(unittest.TestCase):
+    """NITROONCE1: a removed key must not lock the new code out, and a locked address is told how long it waits."""
+
+    def setUp(self):
+        self.h = Harness(self)
+        self.device, self.key = self.h.pair("Nitro")
+
+    def view(self, key, peer=TAIL):
+        return self.h.ask(req("GET", "/view?since=0", key=key), peer)
+
+    def code(self, code=None, peer=TAIL):
+        code = self.h.registry.issue_code(NOW) if code is None else code
+        return self.h.ask(req("POST", "/pair", wire.encode_pair_request(code, "Nitro")), peer)
+
+    def wrong(self, times):
+        for _ in range(times):
+            self.assertEqual((401, b""), self.view("0" * len(self.key)))
+
+    def test_a_removed_key_does_not_lock_the_new_code_out(self):
+        self.h.registry.revoke(self.device)
+        for _ in range(2 * net_server.MAX_FAILURES):  # a window opened again and again with the removed key
+            self.assertEqual((401, b""), self.view(self.key))
+            self.assertEqual((401, b""), self.h.ask(req("POST", "/command", cmd("send_text", text="hi"), key=self.key)))
+        self.assertEqual([net_server.AUTH_DELAY] * (4 * net_server.MAX_FAILURES), self.h.sleeps)  # each still waits
+        self.assertEqual(4 * net_server.MAX_FAILURES, self.h.server.counts["unauthorized"])
+        self.assertEqual([], self.h.service.commands)
+        status, body = self.code()
+        self.assertEqual(200, status)
+        self.assertEqual(200, self.view(wire.decode_pair_response(body)[1])[0])
+
+    def test_neg_a_removed_key_does_not_forget_the_guesses_beside_it(self):
+        self.h.registry.revoke(self.device)
+        self.wrong(net_server.MAX_FAILURES - 1)
+        self.assertEqual(401, self.view(self.key)[0])
+        self.wrong(1)
+        self.assertEqual(wire.STATUS_BUSY, self.code()[0])
+
+    def test_neg_wrong_keys_and_wrong_codes_lock_as_before(self):
+        real = self.h.registry.issue_code(NOW)
+        miss = "1" * len(real) if real != "1" * len(real) else "2" * len(real)
+        self.wrong(net_server.MAX_FAILURES - 1)
+        self.assertEqual((401, b""), self.code(miss))
+        self.assertEqual(wire.STATUS_BUSY, self.code(real)[0])
+        self.assertEqual(200, self.code(real, "100.64.0.8")[0])  # the code was not looked at and not burnt
+
+    def test_a_locked_address_is_told_the_minutes_left(self):
+        self.wrong(net_server.MAX_FAILURES)
+        self.h.sleeps.clear()
+        for gone, minutes in ((0, 5), (60, 4), (1, 4), (238, 1)):
+            self.h.mono[0] += gone
+            with mock.patch.object(self.h.server, "_tally"):  # a counted try may prolong the lock; not the point here
+                status, body = self.code()
+            self.assertEqual((wire.STATUS_BUSY, minutes), (status, wire.decode_pair_locked(body)))
+        self.assertEqual([net_server.AUTH_DELAY] * 4, self.h.sleeps)
+        self.h.mono[0] += 2
+        self.assertEqual(200, self.code()[0])
+
+    def test_neg_a_code_from_a_locked_address_is_counted_and_never_looked_at(self):
+        self.wrong(net_server.MAX_FAILURES)
+        before = self.h.server.counts["unauthorized"]
+        code = self.h.registry.issue_code(NOW)
+        with mock.patch.object(self.h.registry, "pair", side_effect=AssertionError("looked at")), \
+                mock.patch.object(self.h.server, "_tally", wraps=self.h.server._tally) as tally:
+            self.assertEqual(wire.STATUS_BUSY, self.code(code)[0])
+        tally.assert_called_once_with(TAIL)
+        self.assertEqual(before + 1, self.h.server.counts["unauthorized"])
+        self.assertEqual(1, len(self.h.registry.list()))
+
+    def test_an_accepted_answer_starts_the_count_anew(self):
+        got = []
+        for good in (False, False, True, False, False, False):
+            got.append(self.view(self.key if good else "0" * len(self.key))[0])
+        self.assertEqual([401, 401, 200, 401, 401, 401], got)
+        self.assertEqual(200, self.code()[0])  # five refusals in all, three since the accepted answer: no lock
+
+    def test_neg_the_count_goes_on_without_an_accepted_answer(self):
+        self.wrong(net_server.MAX_FAILURES)
+        self.assertEqual(wire.STATUS_BUSY, self.code()[0])
+
+
+class SendIdRouteTests(unittest.TestCase):
+    """NITROONCE1: the id of a send reaches the service with the device the key names."""
+
+    def test_the_id_reaches_the_service_with_the_device(self):
+        h = Harness(self)
+        device, key = h.pair("Nitro")
+        body = wire.encode_command(port.Command("send_text", text="hi", send_id="a" * 32))
+        self.assertEqual(200, h.ask(req("POST", "/command", body, key=key))[0])
+        self.assertEqual(200, h.ask(req("POST", "/command", cmd("send_text", text="hi"), key=key))[0])
+        self.assertEqual([("hi", "a" * 32), ("hi", "")], [(c.text, c.send_id) for c in h.service.commands])
+        self.assertEqual([device, device], h.service.devices)
+
+    def test_neg_an_odd_id_or_an_id_elsewhere_is_malformed(self):
+        h = Harness(self)
+        _device, key = h.pair("Nitro")
+        good = json.loads(wire.encode_command(port.Command("send_text", text="hi", send_id="a" * 32)))
+        for bad in ("", "a" * 31, "a" * 33, "A" * 32, "g" * 32, "\u0661" * 32, 1, None, True, ["a" * 32], {}):
+            with self.subTest(bad):
+                raw = json.dumps({**good, "fields": {"text": "hi", "send_id": bad}}).encode("utf-8")
+                self.assertEqual((400, b""), h.ask(req("POST", "/command", raw, key=key)))
+        raw = json.dumps({**good, "name": "wake_toggle", "fields": {"send_id": "a" * 32}}).encode("utf-8")
+        self.assertEqual((400, b""), h.ask(req("POST", "/command", raw, key=key)))
+        self.assertEqual(([], []), (h.service.commands, h.service.devices))

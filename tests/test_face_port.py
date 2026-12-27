@@ -1217,5 +1217,44 @@ class LaneCapTests(unittest.TestCase):
                 self.assertEqual(cap, value)
 
 
+
+class SendIdTests(unittest.TestCase):
+    """NITROONCE1: send_text may carry an id; no other command may, and an odd id is refused."""
+
+    ID = "0123456789abcdef" * 2
+
+    def test_the_id_is_optional_and_kept(self):
+        self.assertEqual({"send_text": ("send_id",)}, port.OPTIONAL)
+        self.assertEqual(("text",), port.COMMANDS["send_text"])  # an older window's proposal stays whole
+        plain = port.validate({"name": "send_text", "text": "hi"})
+        self.assertEqual(("hi", ""), (plain.text, plain.send_id))
+        self.assertEqual({"text": "hi"}, port.command_fields(plain))
+        named = port.validate({"name": "send_text", "text": "hi", "send_id": self.ID})
+        self.assertEqual(("hi", self.ID), (named.text, named.send_id))
+        self.assertEqual({"text": "hi", "send_id": self.ID}, port.command_fields(named))
+        self.assertNotEqual(plain, named)
+
+    def test_neg_an_odd_id_is_refused(self):
+        for bad in ("", self.ID[:-1], self.ID + "0", self.ID.upper(), "g" * 32, "\u0661" * 32, self.ID[:-1] + "\n",
+                    Liar(self.ID), self.ID.encode(), 0, 1.0, None, True, [self.ID], {"id": self.ID}):
+            with self.subTest(repr(bad)):
+                self.assertIsInstance(port.validate({"name": "send_text", "text": "hi", "send_id": bad}), port.Refusal)
+
+    def test_neg_no_other_command_takes_an_id(self):
+        vm = view([CARD])
+        for command in VALID:
+            if command["name"] != "send_text":
+                with self.subTest(command["name"]):
+                    self.assertIsInstance(port.validate({**command, "send_id": self.ID}, vm), port.Refusal)
+        self.assertIsInstance(port.validate({"name": "send_text", "send_id": self.ID}), port.Refusal)
+
+    def test_a_device_id_is_exact(self):
+        for good in ("0123456789abcdef", port.LOCAL_DEVICE):
+            self.assertTrue(port.is_device(good), good)
+        for bad in ("", "0123456789abcde", "0123456789ABCDEF", "0123456789abcdef0", "remote", Liar("local"), None, 1,
+                    ["local"], b"local"):
+            self.assertFalse(port.is_device(bad), repr(bad))
+
+
 if __name__ == "__main__":
     unittest.main()

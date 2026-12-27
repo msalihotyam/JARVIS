@@ -459,8 +459,17 @@ class Server:
         with self._lock:
             return self._peers.get(peer, _CLEAN)[1] > self._monotonic()
 
-    def _fail(self, peer):
-        """Count one failure for peer, lock it out past max_failures, wait the fixed delay, answer 401."""
+    def _fail(self, peer, counted=True):
+        """One 401 after the fixed delay; counted=False (a removed key) leaves the lock of peer as it was."""
+        if counted:
+            self._tally(peer)
+        with self._lock:
+            self.counts["unauthorized"] += 1
+        self._sleep(self._auth_delay)
+        raise _Bad(wire.STATUS_UNAUTHORIZED)
+
+    def _tally(self, peer):
+        """Count one failure for peer and lock it out past max_failures."""
         with self._lock:
             now = self._monotonic()
             if peer not in self._peers and len(self._peers) >= self._max_peers:
@@ -474,9 +483,17 @@ class Server:
             entry[0] += 1
             if entry[0] >= self._max_failures:
                 entry[:] = [0, now + self._lock_seconds]
+
+    def _pair_locked(self, peer):
+        """NITROONCE1: the answer to a code from a locked address: the minutes left. The code is never looked at,
+        and the try counts as before, so guessing costs what it cost."""
+        self._tally(peer)
+        with self._lock:
+            left = self._peers.get(peer, _CLEAN)[1] - self._monotonic()
             self.counts["unauthorized"] += 1
         self._sleep(self._auth_delay)
-        raise _Bad(wire.STATUS_UNAUTHORIZED)
+        minutes = min(max(int(-(-left // 60)), 1), wire.MAX_LOCK_MINUTES)
+        return wire.STATUS_BUSY, wire.encode_pair_locked(minutes), "-"
 
     def _auth(self, headers, peer):
         """The device id behind a valid bearer key, a 401 after the fixed delay, or a 503 while the registry is held."""
@@ -492,6 +509,7 @@ class Server:
             raise _Bad(_STATUS_RETRY)  # not judged: no failed login, and earlier failures stay counted
         if type(found) is devices.Refusal and found.reason == "revoked":
             self._prune()  # VIEWDEV1C: a revoke from another process; its device's own request forgets it
+            self._fail(peer, counted=False)  # NITROONCE1: a removed key is no guess; it must not lock the new code out
         if type(found) is not str or (self._local is not None and found == self._local and peer != LOOPBACK):
             self._fail(peer)  # the local window's key is only good from 127.0.0.1
         with self._lock:
@@ -500,9 +518,9 @@ class Server:
         return found
 
     def _pair(self, conn, deadline, headers, rest, peer):
+        body = self._body(conn, deadline, "/pair", headers, rest)  # read first: unread bytes could cost the answer
         if self._is_locked(peer):
-            self._fail(peer)
-        body = self._body(conn, deadline, "/pair", headers, rest)
+            return self._pair_locked(peer)
         try:
             code, name = wire.decode_pair_request(body)
             paired = self._registry.pair(code, name, self._clock())
@@ -618,7 +636,7 @@ class Server:
             raise _Bad(wire.STATUS_MALFORMED) from None
         self._prune(device)
         name, result = command.name, None
-        mapping = {"name": name, **{f: getattr(command, f) for f in port.COMMANDS[name]}}
+        mapping = {"name": name, **port.command_fields(command)}
         if origin != "local" and name not in REMOTE_COMMANDS:
             outcome = port.Refusal("local_only")  # no service call for a name a remote window may not send
         else:

@@ -3169,5 +3169,192 @@ class PageStepTests(Case):
                 self.assertEqual(svc._ends[LOCAL_DEVICE], end)  # its pages overlap: PAGE_ROWS back, then as before
 
 
+A_ID, B_ID = "a" * 32, "b" * 32
+
+
+def once(value, send_id=A_ID):
+    return {"name": "send_text", "text": value, "send_id": send_id}
+
+
+class GateInbox(Inbox):
+    """An inbox whose put waits for the gate, so that a second press can come between the claim and the act."""
+
+    def __init__(self, gate):
+        super().__init__()
+        self.gate, self.puts = gate, []
+
+    def put(self, item):
+        self.puts.append(item["text"])
+        self.gate.wait(30)
+        return super().put(item)
+
+
+class SendOnceTests(Case):
+    """NITROONCE1: one send id starts one turn per device; the memory of ids is bounded and in memory only."""
+
+    def press(self, svc, many, value="soru", device="0123456789abcdef"):
+        got, lock = [], threading.Lock()
+
+        def one():
+            result = svc.send(once(value), device=device)
+            with lock:
+                got.append(result)
+
+        threads = [threading.Thread(target=one, daemon=True) for _ in range(many)]
+        for thread in threads:
+            thread.start()
+        return threads, got
+
+    def test_neg_the_same_id_never_starts_a_second_turn(self):
+        for device in ("", LOCAL_DEVICE, "0123456789abcdef"):
+            with self.subTest(device=device):
+                brain = Brain()
+                svc = self.service(brain)
+                first = svc.send(once("soru"), device=device)
+                self.assertRegex(first.entry_id, r"^in:pc:[A-Za-z0-9_.-]+$")
+                self.assertTrue(until(lambda: "ok:soru" in self.texts(svc)))
+                for _ in range(3):
+                    self.assertEqual(svc.send(once("soru"), device=device), first)
+                self.assertIs(type(svc.send(once("son", B_ID), device=device)), Command)
+                self.assertTrue(until(lambda: "ok:son" in self.texts(svc)))
+                self.assertEqual(brain.asked, ["soru", "son"])
+
+    def test_neg_the_same_id_with_another_text_is_refused(self):
+        brain = Brain()
+        svc = self.service(brain)
+        first = svc.send(once("soru"))
+        for other in ("soru ", "Soru", "x"):
+            self.assertEqual(svc.send(once(other)), Refusal("send_id_used"))
+        self.assertEqual(svc.counters()["refusals"], 3)
+        self.assertEqual(svc.send(once("soru")), first)  # the refusals changed nothing about the claim
+        self.assertTrue(until(lambda: "ok:soru" in self.texts(svc)))
+        self.assertEqual(brain.asked, ["soru"])
+
+    def test_neg_two_presses_at_once_start_one_turn(self):
+        gate = threading.Event()
+        inbox, brain = GateInbox(gate), Brain()
+        svc = self.service(brain, inbox=inbox)
+        self.unblock(gate)
+        with mock.patch.object(ls, "SEND_WAIT", 30):
+            threads, got = self.press(svc, 6)
+            self.assertTrue(until(lambda: inbox.puts))  # one is in the act, the others are behind the claim
+            gate.set()
+            for thread in threads:
+                thread.join(30)
+        self.assertEqual(len(got), 6)
+        self.assertEqual({(type(r), r.entry_id) for r in got}, {(Command, got[0].entry_id)})
+        self.assertEqual(inbox.puts, ["soru"])
+        self.assertTrue(until(lambda: "ok:soru" in self.texts(svc)))
+        self.assertEqual(brain.asked, ["soru"])
+
+    def test_neg_a_press_while_the_first_is_still_acting_is_told_busy_and_starts_nothing(self):
+        gate = threading.Event()
+        inbox = GateInbox(gate)
+        svc = self.service(inbox=inbox)
+        self.unblock(gate)
+        with mock.patch.object(ls, "SEND_WAIT", 0):
+            threads, got = self.press(svc, 1)
+            self.assertTrue(until(lambda: inbox.puts))
+            self.assertEqual(svc.send(once("soru"), device="0123456789abcdef"), Refusal("busy"))
+            gate.set()
+            threads[0].join(30)
+        self.assertEqual(svc.send(once("soru"), device="0123456789abcdef"), got[0])
+        self.assertEqual(inbox.puts, ["soru"])
+
+    def test_neg_another_device_cannot_use_the_id(self):
+        brain = Brain()
+        svc = self.service(brain)
+        mine = svc.send(once("soru"), device="0123456789abcdef")
+        other = svc.send(once("soru"), device="fedcba9876543210")  # its own claim: never the other one's answer
+        here = svc.send(once("baska"), device=LOCAL_DEVICE)  # and no word that the id is in use elsewhere
+        self.assertEqual([type(r) for r in (mine, other, here)], [Command] * 3)
+        self.assertEqual(len({mine.entry_id, other.entry_id, here.entry_id}), 3)
+        self.assertEqual(svc.send(once("soru"), device="0123456789abcdef"), mine)
+        self.assertTrue(until(lambda: len(brain.asked) == 3))
+        for bad in ("dev-a", "0123456789ABCDEF", "x" * 16, 7, ["0123456789abcdef"]):
+            with self.subTest(bad=bad):
+                self.assertEqual(svc.send(once("soru"), device=bad), Refusal("bad_device"))
+        self.assertEqual(sorted(svc._claims), ["0123456789abcdef", "fedcba9876543210", LOCAL_DEVICE])
+        self.assertEqual(sorted(brain.asked), ["baska", "soru", "soru"])
+
+    def test_an_inbox_that_raises_after_it_took_the_text_keeps_the_claim(self):
+        class Late(Inbox):
+            puts = 0
+
+            def put(self, item):
+                self.puts += 1
+                super().put(item)
+                raise RuntimeError("secret port text")
+
+        inbox = Late()
+        svc = self.service(inbox=inbox)
+        for _ in range(3):
+            self.assertEqual(svc.send(once("soru")), Refusal("inbox_unavailable"))
+        self.assertEqual(inbox.puts, 1)
+
+    def test_an_act_that_raises_keeps_the_claim_and_the_second_press_is_told_so(self):
+        svc = self.service()
+        real, acts = svc._send_text, []
+
+        def act(command, device):
+            acts.append(command.text)
+            real(command, device)
+            raise RuntimeError("after the act")
+
+        svc._send_text = act
+        with self.assertRaises(RuntimeError):
+            svc.send(once("soru"))
+        with mock.patch.object(ls, "SEND_WAIT", 0):
+            self.assertEqual(svc.send(once("soru")), Refusal("outcome_unknown"))
+        self.assertEqual(acts, ["soru"])
+
+    def test_a_refused_send_gives_its_id_back(self):
+        svc = self.service()
+        real = svc._send_text
+        svc._send_text = lambda command, device: svc._refuse(Refusal("busy"))
+        self.assertEqual(svc.send(once("soru")), Refusal("busy"))
+        self.assertEqual(svc._claims, {LOCAL_DEVICE: {}})
+        svc._send_text = real
+        self.assertIs(type(svc.send(once("soru"))), Command)
+
+    def test_the_memory_of_ids_is_bounded_per_device_and_forgets_only_an_answered_one(self):
+        gate = threading.Event()
+        inbox = GateInbox(gate)
+        svc = self.service(inbox=inbox)
+        self.unblock(gate)
+        ids = ["%032x" % n for n in range(5)]
+        with mock.patch.object(ls, "SEND_IDS", 2), mock.patch.object(ls, "SEND_WAIT", 0):
+            svc._voice = lambda command, device: Command("send_text", text=command.text)  # answered at once
+            for one in ids[:3]:
+                self.assertIs(type(svc.send(once("x", one))), Command)
+            self.assertEqual(list(svc._claims[LOCAL_DEVICE]), ids[1:3])  # the oldest answered one went
+            self.assertIs(type(svc.send(once("x", ids[0]), device="0123456789abcdef")), Command)
+            self.assertEqual(len(svc._claims[LOCAL_DEVICE]), 2)  # another device takes no place here
+            for claim in svc._claims[LOCAL_DEVICE].values():
+                claim.done.clear()
+            self.assertEqual(svc.send(once("x", ids[3])), Refusal("busy"))  # none may be forgotten
+            self.assertEqual(list(svc._claims[LOCAL_DEVICE]), ids[1:3])
+            svc._claims[LOCAL_DEVICE][ids[2]].done.set()
+            self.assertIs(type(svc.send(once("x", ids[3]))), Command)
+            self.assertEqual(list(svc._claims[LOCAL_DEVICE]), [ids[1], ids[3]])  # the unanswered one stays
+        self.assertEqual(ls.SEND_IDS, 64)
+
+    def test_a_removed_device_takes_its_ids_with_it(self):
+        svc = self.service()
+        svc.send(once("soru"), device="0123456789abcdef")
+        self.assertIn("0123456789abcdef", svc.devices())
+        svc.forget("0123456789abcdef")
+        self.assertNotIn("0123456789abcdef", svc.devices())
+        self.assertEqual(svc._claims, {})
+
+    def test_a_send_without_an_id_is_handled_as_before(self):
+        brain = Brain()
+        svc = self.service(brain)
+        got = [svc.send(text("soru")) for _ in range(2)]
+        self.assertNotEqual(got[0].entry_id, got[1].entry_id)
+        self.assertTrue(until(lambda: len(brain.asked) == 2))
+        self.assertEqual(svc._claims, {})
+
+
 if __name__ == "__main__":
     unittest.main()

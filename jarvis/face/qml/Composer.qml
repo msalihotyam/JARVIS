@@ -43,6 +43,10 @@ Item {
         var n = face ? face.notices : null
         return n && typeof n === "object" && n["link"] && typeof n["link"].text === "string" ? n["link"].text : ""
     }
+    readonly property string linkRetry: {                           // NITROONCE1: what "Yeniden dene" sends, else ""
+        var n = face ? face.notices : null
+        return n && typeof n === "object" && n["link"] && typeof n["link"].actionId === "string" ? n["link"].actionId : ""
+    }
     // Vazgeç is on screen; the window reads it too (FaceWindow.held).
     readonly property bool cancelShown: bar.listening || bar.transcribing || bar.reviewing || bar.dictNote !== null
     // The attach menu is open; it can lie over the alert strip (FaceWindow, alertSeen.covered).
@@ -164,6 +168,16 @@ Item {
             textFormat: Text.PlainText
             color: bar.t.color_text2
             font.pixelSize: bar.t.type_small_size
+        }
+        TextButton {
+            objectName: "linkRetry"
+            visible: !!face && face.link === "unreachable" && bar.linkRetry !== ""
+            x: bar.t.space_2 * 2
+            label: "Yeniden dene"
+            keys: true
+            pad: bar.t.space_10
+            pill: bar.t.space_16 * 2
+            onActivated: face.noticeAction(bar.linkRetry)
         }
         Loader {                                                    // retry is the bar's action, cancel is cancelTalk
             objectName: "dictNotice"
