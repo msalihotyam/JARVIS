@@ -83,12 +83,14 @@ def _still(src, path):
         return False
 
 
-def _read(path, cap):
-    """The bytes of a regular file, None when there is none, Refused for everything else."""
+def _read(path, cap, seen=None):
+    """The bytes of a regular file, the one of the stat ``seen`` if given; None when there is none, else Refused."""
     try:
         if not stat.S_ISREG(os.stat(path).st_mode):
             return Refused("not a file")
         with open(path, "rb") as src:
+            if seen is not None and not os.path.samestat(os.fstat(src.fileno()), seen):
+                return Refused("file changed")
             raw = src.read(cap + 1)
             if not _still(src, path):  # a link that came and went, or another file put in its place
                 return Refused("file changed")
@@ -186,7 +188,14 @@ def copy_list(body: object, sha: str) -> tuple[int, dict[str, str]] | None:
     hashes = cast("dict[str, object]", files)
     if not all(type(one) is str and _HASH.fullmatch(one) for one in hashes.values()):
         return None
+    if not all(_inside(name) for name in hashes):
+        return None
     return order, cast("dict[str, str]", hashes)
+
+
+def _inside(name: str) -> bool:
+    """Whether name is a relative path with "/" that stays in its folder, as Windows reads it too."""
+    return not re.search(r"[\\:\0]", name) and all(part and part[-1] not in ". " for part in name.split("/"))
 
 
 def _stored(real):
@@ -202,7 +211,7 @@ def _stored(real):
         return Refused("no copy list")
     if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         return Refused("copy list linked")
-    raw = _read(path, LIST_CAP)
+    raw = _read(path, LIST_CAP, info)
     if type(raw) is not bytes:
         return raw or Refused("no copy list")
     try:
@@ -245,7 +254,7 @@ def _place(real):
     return path if os.path.normcase(os.path.realpath(path)) == os.path.normcase(path) else None
 
 
-def _pairs(pairs):
+def _pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     body = dict(pairs)
     if len(body) != len(pairs):
         raise ValueError("duplicate key")

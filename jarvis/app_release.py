@@ -3,7 +3,9 @@
 
 ``newest`` makes the copy of a commit when it is missing and makes it active, ``back`` returns to the
 version before, ``tidy`` deletes old copies. One lock file of the operating system in the store folder
-covers all three, so neither the copies nor the switch file change between a look and a step.
+covers all three, so neither the copies nor the switch file change between a look and a step. The
+lock belongs to the store, not to the switch file: give each store a switch file of its own. With one
+file for two stores, the other store can change it between the look of ``tidy`` and a deletion.
 
 A version is only handed out after its files were read and compared with their list. Start it with
 ``env`` set, because a copy that Python wrote bytecode into counts as damaged, and pass ``extra`` to

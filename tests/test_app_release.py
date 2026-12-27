@@ -309,7 +309,7 @@ class TidyTests(ReleaseCase):
 
     def test_a_deletion_that_is_cut_off_is_finished_by_the_next_call(self):
         self.put(3)
-        with patch.object(app_store.shutil, "rmtree", side_effect=OSError):
+        with patch.object(app_store, "_clear", side_effect=OSError):
             self.assertEqual(self.tidy(), self.tidied(leftovers_stuck=[0]))
         self.assertEqual(self.listed(), [3, 2, 1])
         self.assertEqual(self.tidy(), self.tidied(leftovers_removed=[0]))

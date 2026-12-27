@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -146,6 +147,9 @@ class PruneTests(StoreCase):
             "order text": {**good, "order": "1"}, "order zero": {**good, "order": 0},
             "files list": {**good, "files": []}, "hash number": {**good, "files": {name: 1}},
             "hash short": {**good, "files": {name: "ab"}},
+            "key twice": json.dumps(good)[:-1] + ', "order": 9}',
+            "file twice": json.dumps(good).replace('"files": {', '"files": {' + json.dumps(name) + ': "' + "0" * 64 + '", '),
+            "name outside": {**good, "files": {**good["files"], "../outside": "0" * 64}},
         }
         for case, value in bad.items():
             with self.subTest(case):
@@ -165,9 +169,21 @@ class PruneTests(StoreCase):
         with patch.object(app_store.json, "loads", side_effect=AssertionError("parsed")):
             self.refused("bad_list", check_copy(self.base, self.commits[0]))
         opened = mock_open(read_data=b"x")
-        with patch.object(app_store, "open", opened, create=True):
-            self.refused("bad_list", check_copy(self.base, self.commits[0]))
+        with open(self.manifest(0), "rb") as manifest:
+            opened().fileno.return_value = manifest.fileno()  # the file that was looked at
+            with patch.object(app_store, "open", opened, create=True):
+                self.refused("bad_list", check_copy(self.base, self.commits[0]))
         opened().read.assert_called_once_with(app_store._MAX_LIST + 1)  # never the whole file
+
+    def test_neg_manifest_exchanged_before_it_is_opened_is_not_ours(self):
+        other, real = self.tmp / "other.json", open
+        other.write_bytes(self.manifest(0).read_bytes())
+
+        def exchanged(path, *args, **kw):
+            return real(other if Path(path) == self.manifest(0) else path, *args, **kw)
+        with patch.object(app_store, "open", exchanged, create=True):
+            self.refused("bad_list", check_copy(self.base, self.commits[0]))
+        self.assertIsInstance(check_copy(self.base, self.commits[0]), AppCopy)
 
     def test_neg_foreign_folders_and_files_in_the_base_stay(self):
         shutil.copytree(self.base / self.commits[0], self.base / "my-backup")
@@ -226,13 +242,12 @@ class PruneTests(StoreCase):
         self.assertEqual(self.prune(3, 2, extra=("marker.json",)).removed, (self.commits[0],))
 
     def test_cut_off_deletion_is_not_listed_and_the_next_call_finishes_it(self):
-        for step in ("shutil.rmtree", "os.unlink", "os.rmdir"):
+        for step in ("_clear", "os.unlink", "os.rmdir"):
             with self.subTest(step):
                 # A new base per round: a removed folder can stay for a moment.
                 self.base = Path(tempfile.mkdtemp(dir=self.tmp)) / "base"  # covered by test_neg_cut_off_deletion_rounds_never_share_a_base
                 shutil.copytree(self.template, self.base)
-                with patch.object(app_store, step.split(".")[0], wraps=getattr(app_store, step.split(".")[0])) as module:
-                    getattr(module, step.split(".")[1]).side_effect = OSError("cut")
+                with patch(f"jarvis.app_store.{step}", side_effect=OSError("cut")):
                     self.assertEqual(self.prune(3, 2), Pruned((), (self.commits[0],)))
                 self.assertEqual(self.listed(), [3, 2, 1])
                 self.assertEqual(self.prune(3, 2), Pruned((self.commits[0],), ()))
@@ -304,6 +319,172 @@ class PruneTests(StoreCase):
         (half / "names.json").write_text(json.dumps([*names, "data/user.db"]), encoding="utf-8")
         self.kept(half)
 
+    def fresh(self):
+        self.base = Path(tempfile.mkdtemp(dir=self.tmp)) / "base"
+        shutil.copytree(self.template, self.base)
+
+    def meanwhile(self, change):
+        """Call ``change`` with the folder that a deletion has just renamed: after its check, before the first file goes."""
+        real = os.rename
+
+        def rename(old, new):
+            real(old, new)
+            change(Path(new))
+        return patch.object(app_store.os, "rename", rename)
+
+    def test_file_added_after_the_check_is_never_deleted(self):
+        for index, start in ((3, "half"), (3, "names"), (0, "copy")):
+            for place in ("app/mine.txt", "app/jarvis/mine.py", "app/new/deep/mine.txt", "mine.txt"):
+                with self.subTest(place, start=start):
+                    self.fresh()
+                    if start != "copy":
+                        self.half(index, start == "half")
+                    active, previous = (3, 2) if start == "copy" else (2, 1)
+                    if start != "copy":
+                        shutil.rmtree(self.base / self.commits[3])
+                    added = []
+
+                    def add(folder, place=place, added=added):
+                        added.append(folder / place)
+                        added[0].parent.mkdir(parents=True, exist_ok=True)
+                        added[0].write_bytes(b"operator")
+                    with self.meanwhile(add):
+                        self.assertEqual(self.prune(active, previous), Pruned((), (self.commits[index],)))
+                    self.assertEqual(added[0].read_bytes(), b"operator")
+                    self.assertEqual(self.prune(active, previous), Pruned((), (self.commits[index],)))
+                    self.assertEqual(added[0].read_bytes(), b"operator")
+                    added[0].unlink()  # without it the same rest goes
+                    self.assertEqual(self.prune(active, previous).stuck, ())
+                    self.assertEqual([one for one in os.listdir(self.base) if one.startswith(".")], [])
+
+    def test_neg_link_put_in_after_the_check_is_never_followed_or_deleted(self):
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "a.py").write_bytes(b"operator")
+
+        def hard_link(folder):
+            (folder / "app/jarvis/a.py").unlink()
+            os.link(outside / "a.py", folder / "app/jarvis/a.py")
+
+        def folder_link(folder):
+            os.rename(folder / "app/jarvis", self.base.parent / "jarvis")
+            self.junction(folder / "app/jarvis", outside)
+
+        def app_link(folder):
+            os.rename(folder / "app", self.base.parent / "app")
+            self.junction(folder / "app", outside)
+        for change in (hard_link, folder_link, app_link):
+            for half in (True, False):
+                with self.subTest(change.__name__, half=half):
+                    self.fresh()
+                    if half:
+                        self.half(3)
+                        shutil.rmtree(self.base / self.commits[3])
+                    done = []
+
+                    def once(folder, change=change, done=done):
+                        if not done:  # the renames of the change itself go through here too
+                            done.append(folder)
+                            change(folder)
+                    with self.meanwhile(once):
+                        result = self.prune(*((2, 1) if half else (3, 2)))
+                    self.assertEqual(result, Pruned((), (self.commits[3 if half else 0],)))
+                    self.assertEqual((outside / "a.py").read_bytes(), b"operator")
+                    self.assertTrue(os.path.lexists(done[0] / ("app" if change is app_link else "app/jarvis")))
+                    self.assertTrue((done[0] / "manifest.json").is_file())
+
+    def test_neg_symlink_put_in_after_the_check_is_never_deleted(self):
+        real = os.lstat
+
+        def linked(path):
+            info = real(path)
+            if Path(path).name != "a.py":
+                return info
+            return os.stat_result((0o120777, *info[1:]))  # a symlink needs a right that tests may lack
+        for half in (True, False):
+            with self.subTest(half=half):
+                self.fresh()
+                if half:
+                    self.half(3)
+                    shutil.rmtree(self.base / self.commits[3])
+                with patch.object(app_store.os, "lstat", linked):
+                    result = self.prune(*((2, 1) if half else (3, 2)))
+                self.assertEqual(result, Pruned((), (self.commits[3 if half else 0],)))
+                self.assertEqual(len(list(self.base.glob(".*/app/jarvis/a.py"))), 1)
+
+    def test_folders_nested_deeper_than_calls_can_go_are_deleted(self):
+        top, depth = self.base / "deep", 60  # short enough for a machine without long paths
+        inner = "d/" * depth
+        os.makedirs(top / inner)
+        (top / inner / "x.py").write_bytes(b"")
+        frame, used = sys._getframe(), 0
+        while frame:
+            frame, used = frame.f_back, used + 1
+        limit = sys.getrecursionlimit()
+        self.addCleanup(sys.setrecursionlimit, limit)
+        sys.setrecursionlimit(used + depth - 10)
+        app_store._remove(top, {inner + "x.py"})
+        sys.setrecursionlimit(limit)
+        self.assertFalse(top.exists())
+
+    def test_deletion_cut_off_at_any_step_is_finished_by_the_next_call(self):
+        for start in ("copy", "half"):
+            for step in ("unlink", "rmdir"):
+                cuts = 0
+                while True:
+                    self.fresh()
+                    if start == "half":
+                        self.half(3)
+                        shutil.rmtree(self.base / self.commits[3])
+                    active, previous = (3, 2) if start == "copy" else (2, 1)
+                    real, left = getattr(os, step), [cuts]
+
+                    def cut(path, real=real, left=left):
+                        if not left[0]:
+                            raise OSError("cut")
+                        left[0] -= 1
+                        real(path)
+                    with patch.object(app_store.os, step, cut):
+                        result = self.prune(active, previous)
+                    if not result.stuck:
+                        break
+                    with self.subTest(start=start, step=step, cuts=cuts):
+                        self.assertEqual(self.prune(active, previous).stuck, ())
+                        self.assertEqual([one for one in os.listdir(self.base) if one.startswith(".")], [])
+                    cuts += 1
+                self.assertGreater(cuts, 1)
+
+    def test_neg_list_of_names_with_an_entry_that_is_no_text_is_refused_whole(self):
+        half = self.half(3, whole=False)
+        names = json.loads((half / "names.json").read_bytes())
+        for odd in (None, 1, True, [], {}, ["crlf.txt"]):
+            for body in ([*names, odd], [odd, *names]):
+                with self.subTest(odd=odd):
+                    (half / "names.json").write_text(json.dumps(body), encoding="utf-8")
+                    self.kept(half)
+
+    def test_neg_list_of_names_longer_than_the_limit_is_refused_though_its_start_reads(self):
+        half = self.half(3, whole=False)
+        names = half / "names.json"
+        cap = 10 + max(path.stat().st_size for path in self.base.glob("*/manifest.json"))
+        good = names.read_bytes()
+        with patch.object(app_store, "_MAX_LIST", cap):
+            for tail in (b" ", b"x"):
+                names.write_bytes(good.ljust(cap) + tail)
+                self.kept(half)
+            names.write_bytes(good.ljust(cap))  # exactly the limit
+            self.assertEqual(self.prune(3, 2).stuck, ())
+
+    def test_neg_list_of_names_exchanged_before_it_is_opened_is_refused(self):
+        half = self.half(3, whole=False)
+        names, other, real = half / "names.json", self.tmp / "other.json", open
+        other.write_bytes(names.read_bytes())
+
+        def exchanged(path, *args, **kw):
+            return real(other if Path(path) == names else path, *args, **kw)
+        with patch.object(app_store, "open", exchanged, create=True):
+            self.kept(half)
+
     def test_rest_of_a_real_make_copy_goes_wherever_it_was_cut_off(self):
         real = app_store.export_commit
 
@@ -316,7 +497,7 @@ class PruneTests(StoreCase):
             with self.subTest(name):
                 self.base = Path(tempfile.mkdtemp(dir=self.tmp)) / "base"
                 shutil.copytree(self.template, self.base, ignore=shutil.ignore_patterns(self.commits[3]))
-                with patch.object(app_store.shutil, "rmtree"), patch(f"jarvis.app_store.{name}", side_effect=cut):
+                with patch.object(app_store, "_clear"), patch(f"jarvis.app_store.{name}", side_effect=cut):
                     self.assertEqual(make_copy(self.repo, self.commits[3], self.base), StoreRefused("copy_failed"))
                 (half,) = self.base.glob(".half-*")
                 self.assertTrue(any(path.is_file() for path in (half / "app").rglob("*")))
@@ -417,13 +598,13 @@ class PruneTests(StoreCase):
         self.assertEqual((half / "manifest.json/mine.txt").read_bytes(), b"operator")
 
     def test_neg_copy_that_ends_while_its_folder_goes_is_never_listed(self):
-        half, real = self.half(0), shutil.rmtree
+        half, real = self.half(0), app_store._clear
         shutil.rmtree(self.base / self.commits[0])
-        def maker_ends(folder):
+        def maker_ends(*args):
             with self.assertRaises(OSError):  # the last step of make_copy
                 os.rename(half, self.base / self.commits[0])
-            real(folder)
-        with patch.object(app_store.shutil, "rmtree", maker_ends):
+            real(*args)
+        with patch.object(app_store, "_clear", maker_ends):
             self.assertEqual(self.prune(3, 2), Pruned((), ()))
         self.assertEqual(self.listed(), [3, 2, 1])
 
@@ -603,10 +784,46 @@ class MakeTests(StoreCase):
             self.assertEqual(os.listdir(base), [], step)  # its own unfinished folder is gone
         self.assertEqual(seen, [(step, (), 2) for step in ("export_commit", "_sha256", "dump", "rename")])  # with its lock
         # A killed process cleans nothing up: the leftover is not listed and does not block the next call.
-        with patch.object(app_store.os, "rename", side_effect=OSError), patch.object(app_store.shutil, "rmtree"):
+        with patch.object(app_store.os, "rename", side_effect=OSError), patch.object(app_store, "_clear"):
             make_copy(self.repo, self.commits[0], base)
         self.assertEqual((list_copies(base), len(os.listdir(base))), ((), 1))
         self.assertIsInstance(make_copy(self.repo, self.commits[0], base), AppCopy)
+
+    def test_failed_copy_with_an_open_file_goes_once_the_file_is_released(self):
+        for whole in (False, True):
+            with self.subTest(whole=whole):
+                base = Path(tempfile.mkdtemp(dir=self.tmp))
+                held = []
+
+                def fails(*args, base=base, held=held, **kw):
+                    (half,) = (one for one in base.glob(".half-*") if one.is_dir())
+                    held.append(open(half / "app/jarvis/a.py", "rb"))
+                    raise OSError("cut")
+                owner, step = (app_store.os, "rename") if whole else (app_store, "_sha256")
+                try:
+                    with patch.object(owner, step, fails):
+                        self.refused("copy_failed", make_copy(self.repo, self.commits[0], base))
+                    (half,) = base.glob(".half-*")
+                    self.assertTrue((half / ("manifest.json" if whole else "names.json")).is_file())
+                    self.assertTrue((half / "app/jarvis/a.py").is_file())
+                finally:
+                    for one in held:
+                        one.close()
+                self.assertIsInstance(make_copy(self.repo, self.commits[1], base), AppCopy)
+                self.assertEqual(prune(base, active=self.commits[1], previous=None), Pruned((), ()))
+                self.assertEqual(os.listdir(base), [self.commits[1]])
+
+    def test_neg_failed_copy_keeps_a_file_that_somebody_added(self):
+        base = self.tmp / "new"
+        base.mkdir()
+
+        def fails(old, new):
+            (Path(old) / "app/jarvis/mine.txt").write_bytes(b"operator")
+            raise OSError("cut")
+        with patch.object(app_store.os, "rename", fails):
+            self.refused("copy_failed", make_copy(self.repo, self.commits[0], base))
+        (mine,) = base.rglob("mine.txt")
+        self.assertEqual(mine.read_bytes(), b"operator")
 
     def test_neg_data_talk_env_and_build_never_copied(self):
         repo, base = new_repo(self.tmp / "repo"), self.tmp / "new"

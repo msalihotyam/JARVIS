@@ -9,7 +9,9 @@ someone who can write to ``base``.
 
 ``prune`` deletes only what ``make_copy`` made. A copy that holds any other file (say, data that
 a program wrote there) stays and is reported. It renames to ``.old-`` first, which Windows refuses
-while a file in the copy is open, and the next ``prune`` finishes a deletion that was cut off.
+while a file in the copy is open, and the next ``prune`` finishes a deletion that was cut off. After
+the rename it unlinks one by one the files that belong to the copy, and removes only empty folders,
+the lists last: a file that somebody adds meanwhile stays, and so does its folder, which is reported.
 It also removes the ``.half-`` folder of a ``make_copy`` that was cut off. While that call is alive
 it holds a lock file beside the folder open, and ``prune`` leaves such a folder alone. Windows
 removes the lock file together with the handle, also when the process is killed. Such a folder says
@@ -26,15 +28,15 @@ import json
 import os
 import re
 import secrets
-import shutil
 import stat
 from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Set as AbstractSet
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from jarvis.app_version import copy_list
+from jarvis.app_version import _pairs, copy_list  # pyright: ignore[reportPrivateUsage]
 from jarvis.stage_git import _OID, StageGitError, _linked, export_commit, run  # pyright: ignore[reportPrivateUsage]
 
 __all__ = ["KEEP", "AppCopy", "Pruned", "StoreRefused", "check_copy", "list_copies", "make_copy", "prune"]
@@ -117,7 +119,8 @@ def make_copy(repo: str | Path, commit: str, base: str | Path) -> AppCopy | Stor
                 os.unlink(half / _NAMES)
                 os.rename(half, root / commit)  # on Windows this never replaces an existing target
             finally:
-                shutil.rmtree(half, ignore_errors=True)  # only this call's own unfinished folder
+                with suppress(_No, *_FAILURES):  # only this call's own unfinished folder, gone after the rename
+                    _clear(half, names, {_LIST, _NAMES})
         return AppCopy(commit, root / commit / _APP, order)
     except _No as no:
         return StoreRefused(str(no))
@@ -246,16 +249,37 @@ def _drop_half(root: Path, name: str, commit: str) -> None:
     # Renamed first, which Windows refuses while a file in it is open: it then stays whole.
     gone = root / f".half-{commit}-{secrets.token_hex(4)}"
     os.rename(folder, gone)
-    shutil.rmtree(gone)
+    _clear(gone, files, lists)
 
 
-def _names(folder: Path) -> set[object]:
+def _names(folder: Path) -> set[str]:
     """The files that ``make_copy`` was going to write into this unfinished folder."""
-    with open(folder / _NAMES, "rb") as handle:
-        names: object = json.loads(handle.read(_MAX_LIST).decode("utf-8"))  # cut short, it is no JSON
-    if type(names) is not list:
+    names = _load(folder / _NAMES)
+    if type(names) is not list or not all(type(name) is str for name in cast("list[object]", names)):
         raise _No("bad_list")
-    return {name for name in cast("list[object]", names) if type(name) is str}
+    return set(cast("list[str]", names))
+
+
+def _clear(folder: Path, files: AbstractSet[str], lists: AbstractSet[str]) -> None:
+    """Delete the app folder, and the lists only once it is gone: the next prune still needs them."""
+    if not _gone(folder / _APP):
+        _remove(folder / _APP, files)
+    _remove(folder, lists)
+
+
+def _remove(folder: Path, files: AbstractSet[str]) -> None:
+    """Delete these files below ``folder``, then the folders; rmdir refuses when anything else is in one."""
+    folders = [(folder, "")]
+    for place, prefix in folders:  # grows on the way: a loop, because a commit may nest deeper than calls can
+        _plain(place)
+        for name in os.listdir(place):
+            info = os.lstat(place / name)
+            if stat.S_ISDIR(info.st_mode):
+                folders.append((place / name, f"{prefix}{name}/"))
+            elif prefix + name in files and not _linked(info) and info.st_nlink == 1:
+                os.unlink(place / name)
+    for place, _ in reversed(folders):
+        os.rmdir(place)
 
 
 def _delete(root: Path, name: str, commit: str, allowed: frozenset[str]) -> None:
@@ -274,10 +298,7 @@ def _delete(root: Path, name: str, commit: str, allowed: frozenset[str]) -> None
     if name == commit:
         folder = root / f".old-{commit}-{secrets.token_hex(4)}"
         os.rename(root / name, folder)
-    if _APP in inside:
-        shutil.rmtree(folder / _APP)
-    os.unlink(folder / _LIST)
-    os.rmdir(folder)
+    _clear(folder, found, {_LIST})
 
 
 def _root(base: object) -> Path:
@@ -382,21 +403,27 @@ def _record(folder: Path, commit: str) -> _Record:
         _plain(folder)
     except FileNotFoundError:
         raise _No("no_copy") from None
-    path = folder / _LIST
+    found = copy_list(_load(folder / _LIST), commit)
+    if found is None:
+        raise _No("bad_list")
+    return _Record(*found)
+
+
+def _load(path: Path) -> object:
+    """The JSON in one of our two lists, read from the very file that was looked at."""
     try:
-        if _linked(os.lstat(path)):
+        info = os.lstat(path)
+        if _linked(info):
             raise _No("linked")
         with open(path, "rb") as handle:
+            if not os.path.samestat(os.fstat(handle.fileno()), info):  # another file, or a link, put in its place
+                raise _No("bad_list")
             raw = handle.read(_MAX_LIST + 1)
     except FileNotFoundError:
         raise _No("bad_list") from None
     if len(raw) > _MAX_LIST:
         raise _No("bad_list")
     try:
-        data: object = json.loads(raw.decode("utf-8"))
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs)
     except (ValueError, RecursionError):
         raise _No("bad_list") from None
-    found = copy_list(data, commit)
-    if found is None:
-        raise _No("bad_list")
-    return _Record(*found)

@@ -114,6 +114,31 @@ class ReadCommitTests(Base):
             with self.subTest(case):
                 self.unknown("copy list", self.stored(body=json.dumps(body).encode()))
 
+    def test_file_name_outside_the_copy_names_no_commit(self):
+        good = {"schema": 1, "commit": A, "order": 1}
+        for name in ("jarvis/a.py", ".github/x.yml", "docs/çalışma notu.md", "a..b/c...d"):
+            with self.subTest(name):
+                self.commit_is(A, self.stored(body=json.dumps({**good, "files": {name: "0" * 64}}).encode()))
+        for name in ("", ".", "..", "/", "../outside", "a/../b", "a/..", "./a", "/a", "a/", "a//b", "C:/a", "C:a", "a\\b",
+                     "..\\outside", "a.py:stream", "a\0b", "a. ", "a /b", "a./b", ".. /b"):
+            with self.subTest(name):
+                files = {"jarvis/a.py": "0" * 64, name: "0" * 64}
+                self.unknown("copy list", self.stored(body=json.dumps({**good, "files": files}).encode()))
+
+    def test_neg_manifest_exchanged_for_a_link_after_the_look_is_refused(self):
+        body = json.dumps({"schema": 1, "commit": A, "order": 1, "files": {}}).encode()
+        code, other = self.stored(body=body), os.path.dirname(self.stored(sha=B, body=body))
+        path, target, real = os.path.join(os.path.dirname(code), "manifest.json"), os.path.join(other, "manifest.json"), os.stat
+
+        def followed(name, *args, **kw):  # as if the path were a link to the other file from now on
+            return real(target if os.fspath(name) == path else name, *args, **kw)
+
+        def opened(name, *args, **kw):
+            return open(target if os.fspath(name) == path else name, *args, **kw)
+        with mock.patch.object(V.os, "stat", followed), mock.patch.object(V, "open", opened, create=True):
+            self.unknown("file changed", code)
+        self.commit_is(A, code)
+
     def test_linked_manifest_is_refused(self):
         code = self.stored(body=json.dumps({"schema": 1, "commit": A, "order": 1, "files": {}}).encode())
         self.commit_is(A, code)

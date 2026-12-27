@@ -23,12 +23,12 @@ BORN = 133_000_000_000_000_000  # a process creation time
 
 # argv: the step to die in, main checkout, base, state file, commit. The named call ends the process at once.
 CUT = """
-import os, shutil, sys
+import os, sys
 from pathlib import Path
 from jarvis import app_home, app_store, app_switch, app_version
 step, main, base, file, sha = sys.argv[1:]
 owner, name = {"copy": (os, "rename"), "marker": (os, "fsync"), "switch": (os, "replace"),
-               "record": (os, "replace"), "tidy": (shutil, "rmtree")}[step]
+               "record": (os, "replace"), "tidy": (app_store, "_clear")}[step]
 state, extra = app_switch.read(file), ("app_home.json",)
 setattr(owner, name, lambda *args, **kwargs: os._exit(9))
 if step == "copy":
