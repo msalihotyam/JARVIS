@@ -27,8 +27,10 @@ does not decide forbidden/card, it only keeps the run inside its limits:
     reason with its output kept;
   - each output stream is decoded on its own and as a whole: strict UTF-8, else
     the OEM code page of this computer (``dir``, ``net`` and ``ipconfig`` write
-    in it) if no letter in the stream is valid UTF-8 beyond ASCII, else UTF-8
-    with replacement marks; ``decoded_as`` says which. ``marked`` keeps the UTF-8
+    in it) if no letter in the stream is valid UTF-8 beyond ASCII and the page
+    gives only Turkish letters beyond ASCII (so an ANSI file, box lines or another
+    language are not read in it), else UTF-8 with replacement marks;
+    ``decoded_as`` says which. ``marked`` keeps the UTF-8
     reading with replacement marks of all the bytes where the text differs from
     it. Nothing here hides a secret. Each reading can miss one the other shows (an
     OEM letter glued to a key, a password word only the OEM page spells), so a
@@ -74,6 +76,8 @@ _RUNAS = re.compile(r"\brunas\b", re.IGNORECASE)
 # shortcut: English/Turkish wording plus the .NET name only; another locale still has exit 5/740, extend when seen.
 _DENIED = re.compile(r"UnauthorizedAccessException|requires elevation|Access is denied|Erişim engellendi",
                      re.IGNORECASE)
+#: The only characters beyond ASCII an OEM reading may hold to be shown.
+_TURKISH = frozenset("çğıöşüÇĞİÖŞÜ")
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,11 +195,18 @@ def _oem_code_page() -> int:
     return ctypes.WinDLL("kernel32").GetOEMCP()
 
 
+def _oem(data: bytes) -> str:
+    """``data`` in the OEM code page, a byte the page does not define marked; "" when there is no such page."""
+    with contextlib.suppress(Exception):  # page unknown to Python, or no Windows API
+        return data.decode(f"cp{_oem_code_page()}", "replace")
+    return ""
+
+
 def _decode(data: bytes, cut: bool) -> tuple[str, str]:
     """The text of one whole stream and the way it was read; never raises.
 
     ``cut``: the stream may end inside a letter, so a tail (at most 3 bytes) that more bytes could still
-    complete is dropped. Any other broken byte is marked or read in the OEM page, never dropped.
+    complete is dropped if the rest is UTF-8. Any other broken byte is marked or read in the OEM page.
     """
     # An OEM page gives a letter to nearly every byte: binary or UTF-16 output would pass as text.
     binary = b"\x00" in data or data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
@@ -207,8 +218,10 @@ def _decode(data: bytes, cut: bool) -> tuple[str, str]:
     # One valid UTF-8 letter beyond ASCII makes it a UTF-8 stream with a broken byte: the OEM page would
     # misread every such letter, and a word the redactor or _DENIED looks for would no longer match.
     if not binary and data.decode("utf-8", "ignore").isascii():
-        with contextlib.suppress(Exception):  # unreadable in the page, page unknown to Python, or no Windows API
-            return data.decode(f"cp{_oem_code_page()}"), "oem"
+        # A stream written in another page would show a secret in letters no redactor knows: closed list.
+        oem = _oem(data)
+        if oem and all(char.isascii() or char in _TURKISH for char in set(oem)):
+            return oem, "oem"
     return data.decode("utf-8", "replace"), "replaced"
 
 
@@ -362,9 +375,10 @@ def _run(command_text: Any, shell_kind: Any, workdir: Any, timeout_s: Any, max_t
     out_data, err_data = bytes(out.data), bytes(err.data)  # one copy for both readings: a live reader may still add
     stdout, out_way = _decode(out_data, out.cut or out.killed)
     stderr, err_way = _decode(err_data, err.cut or err.killed)
-    # A double-byte OEM page can take the first letter of the phrase into a broken byte: look in the UTF-8 reading too.
+    # Whatever is shown, look for the phrase in both readings: a double-byte OEM page can take its first letter into
+    # a broken byte, and the Turkish wording beside a box line is spelled only in the OEM reading.
     marked = _marked(out_data, stdout), _marked(err_data, stderr)
-    said = stderr + "\n" + marked[1]
+    said = "\n".join((stderr, marked[1], "" if err_way == "utf-8" else _oem(err_data)))
     denied = not timed_out and exit_code != 0 and (exit_code in _ADMIN_EXITS or bool(_DENIED.search(said)))
     return Result(exit_code, stdout, stderr, out.cut or err.cut, timed_out,
                   "needs_admin" if denied else None, (out_way, err_way), marked)
