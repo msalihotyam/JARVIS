@@ -262,7 +262,9 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
                 link_rescan: Callable[[Stage], Iterable[str]],
                 run_check: Callable[..., CheckResult] = _run_check,
                 binary_targets: Iterable[str] = (),
-                lease_dir: object = None, held_lease: object = None) -> types.SimpleNamespace:
+                lease_dir: object = None, held_lease: object = None,
+                wrap_checks: Callable[..., Callable[..., Any]] | None = None,
+                wrap_regress: Callable[..., Callable[..., Any]] | None = None) -> types.SimpleNamespace:
     """Return the ports object jarvis.work_driver.drive expects.
 
     lease_target is the literal relative name the lease is held under, or a
@@ -273,7 +275,11 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
     and renew it, but never take a new one and never release it.
     review(stage, diff) returns a work_review.GateDecision; fixture_hash(dir)
     hashes the fixtures of a git-free export of the judged commit.
+    wrap_checks and wrap_regress (AC2LIVEWIRE1) get the finished check port and give the one to use
+    instead: work_live_review.LiveReview holds there what the reviewer has to see. Both or neither.
     """
+    if (wrap_checks is None) is not (wrap_regress is None):
+        raise StageError("wrap_checks and wrap_regress belong together")
     # run_id reaches ref names and update-ref's stdin, so a newline would inject transaction lines.
     if (type(run_id) is not str or not re.fullmatch(_ID, run_id)
             or run_id.casefold() in _RESERVED):
@@ -653,7 +659,9 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
     unfenced: dict[str, Any] = dict(
         worker=worker, task=task, budget_exhausted=budget_exhausted, verify_cwd=verify_cwd,
         needs_input=needs_input, link_rescan=link_rescan, scope_check=scope_check,
-        run_checks=run_checks, regress=regress, review=review_port, tree_hash=tree_hash)
+        run_checks=run_checks if wrap_checks is None else wrap_checks(run_checks),
+        regress=regress if wrap_regress is None else wrap_regress(regress),
+        review=review_port, tree_hash=tree_hash)
     if driver is not None:
         # F1: the non-write ports (and every call on the worker they hand out) renew the lease
         # before and after; the fenced writes and the lease ports are never wrapped (one lock).

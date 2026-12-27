@@ -1111,6 +1111,150 @@ class WorkDetailTest(Base):
         self.assertEqual(self.record(one).state, "running")
 
 
+class TrialMarkTest(Base):
+    """AC2LIVEWIRE1: the trial mark, the reason in the row and the three folder roots of the child."""
+
+    BOOT, RUN, OTHER, HASH = "0123456789abcdef", "item-" + "1" * 16, "item-" + "2" * 16, "a" * 64
+
+    def setUp(self):
+        super().setUp()
+        self.state, self.children, self.sent = self.dir / "state", [], []
+        self.mark = self.state / src.TRIAL_FILE
+        self.addCleanup(join_watchers)  # once, so it runs after every close_all
+
+    def write(self, run=RUN, boot=BOOT, plan_hash=HASH, size="small"):
+        return src.write_trial(self.state, boot, run, plan_hash, size)
+
+    def runs(self, **more):
+        def launch(argv):
+            self.sent.append(list(argv))
+            self.children.append(Child())
+            return self.children[-1]
+        args = {"launch": launch, "available": lambda: True, "poll": 0.01, "redact": talk_redact.redact, **more}
+        runs = src.WorkRuns(self.sources, self.dir, self.state, self.BOOT, **args)
+        self.addCleanup(runs.close_all)
+        return runs
+
+    def ended(self, runs, end, reason=None, run=RUN, title="Tarif defteri"):
+        """Start run, let its child write this report and end; the row afterwards."""
+        job_id = runs.start(run, title)
+        self.assertIs(type(job_id), str, job_id)
+        body = {"end": end, "runs": [run]} | ({} if reason is None else {"reason": reason})
+        (self.state / "work_runs" / f"{job_id}.json").write_text(json.dumps(body), encoding="utf-8")
+        self.children[-1].live = False
+        join_watchers()
+        return self.record(job_id)
+
+    def test_the_mark_is_read_back_by_its_own_run_and_boot_only(self):
+        self.assertIsNone(src.read_trial(self.state, self.BOOT, self.RUN))
+        self.assertIsNone(self.write())
+        self.assertEqual(src.read_trial(self.state, self.BOOT, self.RUN),
+                         {"boot": self.BOOT, "run": self.RUN, "plan_hash": self.HASH, "size": "small"})
+        self.assertIsNone(src.read_trial(self.state, "f" * 16, self.RUN))
+        self.assertIsNone(src.read_trial(self.state, self.BOOT, self.OTHER))
+        self.assertEqual([p.name for p in self.state.iterdir()], [src.TRIAL_FILE])  # no part file stays
+
+    def test_neg_the_trial_mark_serves_one_job_only(self):
+        self.assertIsNone(self.write())
+        self.assertEqual(self.write(self.OTHER), src.Refused("trial_taken"))
+        self.assertIsNotNone(src.read_trial(self.state, self.BOOT, self.RUN))
+        self.assertIsNone(src.read_trial(self.state, self.BOOT, self.OTHER))
+        self.assertIsNone(self.write())  # the same job may say it again
+        runs = self.runs()
+        self.ended(runs, "failed", "live: closed", run=self.OTHER)
+        self.assertTrue(self.mark.exists())  # the end of another job leaves it
+        self.ended(runs, "done")
+        self.assertFalse(self.mark.exists())  # its own job ended
+        self.assertIsNone(self.write(self.OTHER))
+
+    def test_a_mark_of_an_older_boot_is_replaced(self):
+        self.assertIsNone(self.write(self.OTHER, boot="f" * 16))
+        self.assertIsNone(self.write())
+        self.assertIsNotNone(src.read_trial(self.state, self.BOOT, self.RUN))
+
+    def test_a_wrong_mark_is_never_written_and_never_read(self):
+        for bad in ({"run": "item-1"}, {"run": "../x"}, {"run": self.RUN + "\n"}, {"boot": "x"}, {"plan_hash": "A" * 64},
+                    {"size": "tiny"}, {"size": None}, {"run": 7}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.write(**bad), src.Refused("bad_argument"))
+        self.assertEqual(src.write_trial(None, self.BOOT, self.RUN, self.HASH, "small"), src.Refused("bad_argument"))
+        self.assertFalse(self.state.exists())
+        self.assertIsNone(self.write())
+        good = json.loads(self.mark.read_text(encoding="utf-8"))
+        for bad in ({**good, "size": "tiny"}, {**good, "more": 1}, {k: v for k, v in good.items() if k != "size"},
+                    [good], None, 7):
+            with self.subTest(file=bad):
+                self.mark.write_text(json.dumps(bad), encoding="utf-8")
+                self.assertIsNone(src.read_trial(self.state, self.BOOT, self.RUN))
+                self.assertTrue(src.end_trial(self.state, self.RUN))
+        self.mark.write_bytes(b"\xff{")
+        self.assertIsNone(src.read_trial(self.state, self.BOOT, self.RUN))
+        self.assertIsNone(self.write())  # a file that is no mark does not block the next one
+        self.assertIsNone(src.read_trial(None, self.BOOT, self.RUN))
+
+    def test_a_mark_that_cannot_be_read_is_neither_replaced_nor_called_gone(self):
+        self.mark.mkdir(parents=True)  # opens with an error that is not "missing"
+        self.assertEqual(self.write(), src.Refused("io"))
+        self.assertIsNone(src.read_trial(self.state, self.BOOT, self.RUN))
+        self.assertIs(src.end_trial(self.state, self.RUN), False)
+
+    def test_the_mark_goes_when_the_child_dies_or_never_starts(self):
+        def boom(_argv):
+            raise OSError("no")
+        self.assertIsNone(self.write())
+        self.assertIs(type(self.runs(launch=boom).start(self.RUN)), src.Refused)
+        self.assertFalse(self.mark.exists())
+        self.assertIsNone(self.write())
+        with mock.patch.object(src.threading, "Thread", side_effect=RuntimeError("no thread")):
+            self.assertEqual(self.runs().start(self.RUN), src.Refused("spawn_failed"))
+        self.assertFalse(self.mark.exists())
+        self.assertIsNone(self.write())
+        self.assertIs(type(self.runs().start(self.RUN)), str)
+        self.children[-1].live = False  # no report at all
+        join_watchers()
+        self.assertFalse(self.mark.exists())
+
+    def test_reason_of_refusal_reaches_the_row(self):
+        runs = self.runs()
+        for reason, shown in (("live: closed", "Gerçek çalıştırma henüz kapalı"),
+                              ("live: other_slice_running", "Önceki iş yarım kaldı"),
+                              ("live: too_large", "Şimdilik yalnız küçük işler gerçekten çalışır"),
+                              ("live: some_new_word", src.LIVE_OTHER),
+                              (f"live: delivery_unknown: adder-teslim-{self.RUN}",
+                               f"Teslim belirsiz: adder-teslim-{self.RUN}")):
+            with self.subTest(reason=reason):
+                row = self.ended(runs, "failed", reason)
+                self.assertEqual((row.state, row.title), ("failed", f"Tarif defteri · {shown}"))
+        row = self.ended(runs, "failed", "live: closed", title="x" * 500)
+        self.assertEqual(len(row.title), jr.TITLE_CAP)
+        self.assertTrue(row.title.endswith(" · Gerçek çalıştırma henüz kapalı"))
+        for end, reason in (("failed", None), ("failed", "no_finish"), ("done", "live: closed")):
+            with self.subTest(end=end, reason=reason):
+                self.assertEqual(self.ended(runs, end, reason).title, "Tarif defteri")
+
+    def test_every_reason_fits_a_title_and_a_folder_name_is_never_a_path(self):
+        for text in (*src.LIVE_WHY.values(), src.LIVE_OTHER, src.LIVE_UNKNOWN):
+            self.assertTrue(jr._title_ok(text), text)
+            self.assertLess(len(text), jr.TITLE_CAP // 2)
+        tail = f"-teslim-{self.RUN}"
+        self.assertEqual(src.live_why("live: delivery_unknown: " + "x" * 90 + tail),
+                         "Teslim belirsiz: " + "x" * 39 + src.ELLIPSIS + tail)
+        for more in ("", "C:\\Users\\x" + tail, "a/b" + tail, "x" * 121 + tail, "a\nb" + tail, "adder", "a\u202eb" + tail):
+            self.assertEqual(src.live_why("live: delivery_unknown: " + more), src.LIVE_UNKNOWN, more)
+        for reason in (None, 7, "", "closed", "Live: closed"):
+            self.assertIsNone(src.live_why(reason))
+
+    def test_a_run_gets_the_three_roots_and_none_without_them(self):
+        want = [part for flag, name in zip(src.LIVE_FLAGS, "swd") for part in (flag, str(self.dir / name))]
+        self.assertIs(type(self.runs(live=tuple(self.dir / name for name in "swd")).start(self.RUN)), str)
+        self.assertEqual(self.sent[-1][-6:], want)
+        self.assertIs(type(self.runs().start(self.OTHER)), str)
+        self.assertFalse(set(src.LIVE_FLAGS) & set(self.sent[-1]))
+        for bad in ((self.dir,), (self.dir,) * 4, (None,) * 3, 7):
+            with self.subTest(live=bad):
+                self.assertEqual(self.runs(live=bad).start(self.RUN), src.Refused("bad argument"))
+
+
 TR = timezone(timedelta(hours=3))
 
 

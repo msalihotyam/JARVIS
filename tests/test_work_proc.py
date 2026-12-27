@@ -17,8 +17,10 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from jarvis import (job_registry as jr, job_sources, n6_lease, owned_process, work_card, work_finish, work_inbox,
-                    work_ports, work_proc, work_provider)
+from jarvis import (job_registry as jr, job_sources, n6_lease, owned_process, work_card, work_deliver, work_finish,
+                    work_inbox, work_live_boot, work_ports, work_proc, work_provider)
+from jarvis.clarify import MAX_EXAMPLES, AcceptanceExample
+from jarvis.contracts import MAX_JOB_LEASE
 from jarvis.core import AgentCore
 from jarvis.face import net_server, port, service_config, service_host, wire
 from jarvis.job_status import SECRET_LINE
@@ -27,8 +29,8 @@ from jarvis.registry import ToolRegistry
 from jarvis.talk_redact import redact as real_redact
 from jarvis.work_ledger import EventKind, RunSize, RunState, StepState, WorkEvent, WorkStep, event_payload_json, step_key
 from jarvis.work_plan import Plan, PlanBudget, PlanCheck, PlanSlice, Refusal
-from tests import (test_face_host_feed as tfhf, test_face_service_host as tfsh, test_work_driver as twd,
-                   test_work_finish as twf, test_work_preview as twp)
+from tests import (test_face_host_feed as tfhf, test_face_service_host as tfsh, test_live_chain as tlc,
+                   test_work_driver as twd, test_work_finish as twf, test_work_preview as twp)
 from tests.adversarial import each
 from tests.test_face_host_parity import Transcriber
 from tests.test_face_local_service import until
@@ -1807,6 +1809,316 @@ class CorrectionTest(Tmp):
                 code, seen = self.in_child(lambda *_a, a=answer: a, lambda got: got)
                 self.assertEqual(code, 0)
                 self.assertIs(seen[0], answer)
+
+class LiveChildTest(tlc.Chain):
+    """A whole child with its production parts, small fake programs in place of claude and codex."""
+
+    def setUp(self):
+        for name, still in (("datetime", mock.Mock(wraps=datetime, **{"now.return_value": tlc.NOW})),
+                            ("time", mock.Mock(wraps=time, **{"time.return_value": tlc.NOW.timestamp()}))):
+            clock = mock.patch.object(work_proc, name, still)  # the child reads the one fixed time of the chain
+            clock.start()
+            self.addCleanup(clock.stop)
+        super().setUp()
+        self.open(BOOT)
+        self.state, self.db, self.report = self.root / "briefs", self.root / "ledger.db", self.root / "rep.json"
+        self.usage = write_usage(self.root, tlc.NOW.timestamp())
+        self.world = {
+            "writer_runner": self.claude, "writer_environ": {"PATH": ""},
+            "writer_command": str(self.root / "claude-not-run.exe"), "reviewer_runner": self.codex,
+            "reviewer_environ": {"PATH": ""}, "reviewer_exe": str(self.root / "codex-not-run.exe"),
+            "home": self.root / "home", "jarvis_repo": self.root / "jarvis", "clock": lambda: self.seconds,
+            "sleep": self.sleep}
+        patcher = mock.patch.object(work_proc, "_live_world", side_effect=lambda: self.world)
+        self.asked = patcher.start()
+        self.addCleanup(patcher.stop)
+        self.roots = {"--stage-root": self.root / "stages", "--work-root": self.root / "work",
+                      "--delivery-root": self.out}
+
+    def argv(self, run=None, boot=BOOT, roots=None):
+        roots, folder = self.roots if roots is None else roots, self.state / "work_runs"
+        return ["--mode", "run", "--db", str(self.db), "--state", str(self.state), "--inbox", str(folder),
+                "--snapshot", str(folder / "work_run-1.snap.json"), "--lease-dir",
+                str(self.root / "leases"), "--boot", boot, "--report", str(self.report), "--run", run or tlc.RUN,
+                "--job", "work_run-1", "--usage-status", str(self.usage[0]), "--usage-ledger", str(self.usage[1]),
+                *(str(part) for pair in roots.items() for part in pair)]
+
+    def child(self, change=None, **kw):
+        """The report of one whole child."""
+        argv = self.argv(**kw)
+        parts = work_proc._production(argv)
+        if change is not None:
+            change(parts)
+        code = work_proc.main(argv, **parts)
+        got = job_sources.read_work_report(self.report)
+        self.assertEqual(code == 0, got["end"] == "done")
+        return got
+
+    def mark(self, run=None, plan=None, size="small", boot=BOOT):
+        return job_sources.write_trial(self.state, boot, run or tlc.RUN, (plan or self.plan).plan_hash, size)
+
+    def ready(self, **kw):
+        self.approve()
+        self.assertIsNone(self.mark(**kw))
+
+    def assert_untouched(self, got, reason):
+        """The child failed with this word, and nothing of a live run was started or made."""
+        self.assertEqual(("failed", reason), (got["end"], got.get("reason")))
+        self.assertEqual([], self.claude.started + self.codex.started)
+        self.assertEqual([], list((self.root / "projects").iterdir()))
+        self.assertFalse((self.root / "stages").exists())
+        self.assertEqual([], self.gates())
+        self.assert_none_out()
+
+    def assert_none_out(self):
+        self.assertEqual([], list(self.out.iterdir()))
+
+    def test_ports_without_finish_refused(self):
+        self.ready()
+        got = self.child(lambda parts: parts.pop("finish"))
+        self.assert_untouched(got, "live: no_finish")
+        self.asked.assert_not_called()
+
+    def test_missing_root_flag_keeps_live_off(self):
+        self.ready()
+        for flag in self.roots:
+            with self.subTest(flag):
+                got = self.child(roots={k: v for k, v in self.roots.items() if k != flag})
+                self.assert_untouched(got, "live: closed")
+        self.asked.assert_not_called()
+
+    def test_relative_root_refused(self):
+        self.approve()  # no mark: the same child with absolute roots is taken, and ends closed
+        self.assertEqual("live: closed", self.child()["reason"])
+        for flag in self.roots:
+            with self.subTest(flag):
+                got = self.child(roots={**self.roots, flag: "somewhere"})
+                self.assertEqual("bad_args", got["end"])
+        self.asked.assert_not_called()
+        self.assertEqual([], self.claude.started)
+
+    def test_default_start_never_opens_a_live_program(self):
+        self.ready()
+        parts = work_proc._production(self.argv(roots={}))
+        self.assertNotIn("finish", parts)
+        self.assert_untouched(self.child(roots={}), "live: closed")
+        self.asked.assert_not_called()
+
+    def test_neg_without_the_trial_mark_no_live_program_starts(self):
+        self.approve()
+        self.assert_untouched(self.child(), "live: closed")
+        self.asked.assert_not_called()
+
+    def test_a_mark_of_another_plan_or_boot_is_no_mark(self):
+        self.approve()
+        other = dataclasses.replace(self.plan, goal="another goal")
+        for name, kw in {"plan": {"plan": other}, "boot": {"boot": BOOT_B}}.items():
+            with self.subTest(name):
+                self.assertIsNone(self.mark(**kw))
+                self.assert_untouched(self.child(), "live: closed")
+                (self.state / job_sources.TRIAL_FILE).unlink()
+        self.asked.assert_not_called()
+
+    def test_neg_checks_never_run_worker_code_without_the_trial_mark(self):
+        """The mark goes away after the ports were made: the step gets none, so nothing of a worker runs."""
+        self.ready()
+        gone = lambda: (self.state / job_sources.TRIAL_FILE).unlink(missing_ok=True)  # noqa: E731
+        with self.subTest("before the step"):
+            with mock.patch.object(work_proc._Live, "_prepare", autospec=True,
+                                   side_effect=lambda live, run, real=work_proc._Live._prepare: (real(live, run), gone())):
+                got = self.child()
+            self.assertEqual(("failed", "live: closed"), (got["end"], got["reason"]))
+            self.assertEqual([], self.claude.started)
+        self.assert_none_out()
+
+    def test_neg_the_finish_runs_no_check_without_the_mark(self):
+        self.ready()
+        with mock.patch.object(work_proc._Live, "release", side_effect=lambda: None), \
+                mock.patch("jarvis.work_live_finish.finish") as finish:
+            real = work_proc._Live.finish
+
+            def without(live, *args, **kw):
+                (self.state / job_sources.TRIAL_FILE).unlink(missing_ok=True)
+                return real(live, *args, **kw)
+
+            with mock.patch.object(work_proc._Live, "finish", without):
+                got = self.child()
+        finish.assert_not_called()
+        self.assertEqual(("failed", "live: closed"), (got["end"], got["reason"]))
+        self.assert_none_out()
+
+    def test_small_job_ends_done_after_delivery(self):
+        self.ready()
+        self.assertEqual({"end": "done", "runs": []}, {**self.child(), "runs": []})
+        self.assert_delivered()
+        self.assertEqual((1, 1), (len(self.claude.started), len(self.codex.started)))
+        text = (self.out / f"adder-teslim-{tlc.RUN}" / work_deliver.PAGE).read_text("utf-8-sig")
+        self.assertIn("Örnek 1: python -m unittest tests.test_adder", text)
+
+    def test_stop_reaches_live_worker(self):
+        self.ready()
+        self.scenario(hang=True)
+
+        def stop():
+            if self.starts("claude"):
+                self.on_sleep = lambda: None
+                self.assertIsNone(jr.FileStopMarkStore(self.state).append("work_run-1"))
+
+        self.on_sleep = stop
+        got = self.child()
+        self.assertEqual("interrupted", got["end"])
+        self.assertEqual(1, len(self.claude.started))
+        self.assertNotIn(self.claude.started[0].poll(), (None, 0))  # killed, not at its own end
+        self.assertEqual([], self.codex.started)
+        self.assert_none_out()
+
+    def second(self):
+        """A second approved job with its own item, folder and plan. Its names replace those of the first."""
+        folder = self.root / "projects" / "adder2"
+        for patcher in (mock.patch.object(tlc, "ITEM", "00000000000000b2"),
+                        mock.patch.object(tlc, "RUN", "item-00000000000000b2")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.folder = folder
+        self.brief = dataclasses.replace(self.brief, target_location=str(folder))
+        self.plan = dataclasses.replace(self.plan, project_root=str(folder))
+        self.approve()
+
+    def during_the_first(self, act):
+        """The report of the first child; ``act`` ran once while its claude was at work."""
+        first, self.seen = tlc.RUN, []
+        self.ready()
+        self.second()
+
+        def once():
+            if self.starts("claude"):
+                self.on_sleep = lambda: None
+                self.seen.append(act(first))
+
+        self.on_sleep = once
+        got = self.child(run=first)
+        self.assertEqual(1, len(self.seen))
+        return first, got
+
+    def test_a_second_approved_job_starts_after_the_first_one_ended(self):
+        def act(_first):
+            taken = self.mark()
+            return taken, self.child(run=tlc.RUN), len(self.claude.started)
+
+        first, got = self.during_the_first(act)
+        self.assertEqual("done", got["end"])
+        taken, waiting, started = self.seen[0]
+        self.assertEqual("trial_taken", taken.reason)
+        self.assertEqual(("failed", "live: closed", 1), (waiting["end"], waiting["reason"], started))
+        self.assertEqual([f"adder-teslim-{first}"], [p.name for p in self.out.iterdir()])
+        self.assertTrue(job_sources.end_trial(self.state, first))
+        self.assertIsNone(self.mark())
+        self.assertEqual("done", self.child(run=tlc.RUN)["end"])
+        self.assertEqual({f"adder-teslim-{first}", f"adder2-teslim-{tlc.RUN}"}, {p.name for p in self.out.iterdir()})
+        self.assertEqual(2, len(self.claude.started))
+
+    def test_a_slice_that_still_runs_is_told_by_name(self):
+        def act(first):
+            job_sources.end_trial(self.state, first)
+            self.assertIsNone(self.mark())
+            return self.child(run=tlc.RUN), len(self.claude.started)
+
+        _first, got = self.during_the_first(act)
+        waiting, started = self.seen[0]
+        self.assertEqual(("failed", "live: other_slice_running", 1), (waiting["end"], waiting["reason"], started))
+        self.assertEqual(("failed", "live: closed"), (got["end"], got["reason"]))  # its own mark was gone
+        self.assert_none_out()
+
+    def test_each_misfit_before_the_first_program_has_its_word(self):
+        self.approve()
+        roots = dict(self.roots)
+        cases = {
+            "live: too_large": {"size": "medium"},
+            "live: root_invalid: delivery_root": {"roots": {**roots, "--delivery-root": self.root / "none"}},
+            "live: root_invalid: stage_root_in_home": {
+                "roots": {**roots, "--stage-root": self.root / "home" / "stages"}},
+            "live: root_invalid: work_root_invalid": {"roots": {**roots, "--work-root": self.root / "none"}},
+            "live: no_program": {"world": {"writer_command": None}},
+            "live: no_reviewer": {"world": {"reviewer_exe": None}}}
+        world = dict(self.world)
+        for reason, case in cases.items():
+            with self.subTest(reason):
+                self.assertIsNone(self.mark(size=case.get("size", "small")))
+                self.world = {**world, **case.get("world", {})}
+                self.assert_untouched(self.child(roots=case.get("roots", roots)), reason)
+                self.assertTrue(job_sources.end_trial(self.state, tlc.RUN))
+
+    def test_a_plan_that_is_not_small_is_refused_with_a_small_mark(self):
+        self.ready()
+        with mock.patch.object(work_live_boot, "small_job_budget", return_value=Refusal("too_large", "x")):
+            self.assert_untouched(self.child(), "live: too_large")
+        self.asked.assert_not_called()
+
+    def test_a_brief_that_is_not_there_is_an_ending_with_a_word(self):
+        self.ready()
+        (self.state / "work_briefs" / f"{tlc.ITEM}.json").unlink()
+        self.assert_untouched(self.child(), "live: ports_failed: ValueError")
+
+    def test_a_refused_or_broken_boot_port_starts_no_program(self):
+        self.ready()
+        cases = {"live: boot: bad_boot": {"return_value": work_live_boot.BootRefused("bad_boot")},
+                 "live: ports_failed: OSError": {"side_effect": OSError("disk")}}
+        for reason, how in cases.items():
+            with self.subTest(reason), mock.patch.object(work_live_boot, "boot_ports", **how):
+                got = self.child()
+                self.assertEqual(("failed", reason), (got["end"], got["reason"]))
+                self.assertEqual([], self.claude.started)
+        self.assert_none_out()
+
+    def test_the_place_of_the_run_is_given_back_at_every_end(self):
+        self.ready()
+        with mock.patch("jarvis.work_live_ports.LivePorts.release", side_effect=OSError("disk")) as release:
+            self.assertEqual("done", self.child()["end"])
+        release.assert_called_once()
+
+    def test_a_refusal_of_core_never_ends_as_a_stop(self):
+        self.approve()
+        self.mark()
+        with mock.patch.object(work_proc, "ROW_LEASE_S", 1800.0):  # refused by the ledger after the run was moved
+            got = self.child()
+        self.assertEqual("failed", got["end"])
+        self.assertTrue(got["reason"].startswith("live: unfinished"), got)
+        # The core itself left the run there, and no stop mark names the job: so the word is not "interrupted".
+        self.assertIs(RunState.INTERRUPTED, self.core.memory.latest_work_run(tlc.RUN).state)
+
+    def test_the_end_word_is_done_only_with_the_ledger(self):
+        live = work_proc._Live({flag: "x" for flag in work_proc._LIVE}, {})
+        cases = (("done", "done", None, None, "done", None),
+                 ("done", "accepting", None, None, "failed", "live: needs_input"),
+                 ("done", "paused", None, None, "failed", "live: paused"),
+                 ("done", "", None, None, "failed", "live: unfinished"),
+                 ("failed", "building", "closed", None, "failed", "live: closed"),
+                 ("failed", "", None, "live: no_finish", "failed", "live: no_finish"),
+                 ("failed", "", None, "slices", "failed", "live: unfinished: slices"),
+                 ("interrupted", "building", "closed", None, "interrupted", None))
+        for end, state, said, old, want, reason in cases:
+            with self.subTest(end=end, state=state, said=said, old=old):
+                live._reason, notes = None, {} if old is None else {"reason": old}
+                if said:
+                    live._say(said)
+                    live._say("later")  # the first one is the cause
+                with mock.patch.object(live, "_state", return_value=state):
+                    self.assertEqual((want, reason), (live.end(end, notes), notes.get("reason")))
+        with mock.patch.object(work_proc, "_latest", side_effect=OSError("disk")):
+            self.assertEqual("", work_proc._Live({"--db": str(self.root), "--run": "r"}, {})._state())
+
+    def test_an_example_without_a_command_is_looked_at_by_hand(self):
+        lines = work_proc._how_to_run(self.plan, self.brief)
+        self.assertEqual(("Örnek 1: python -m unittest tests.test_adder",), lines)
+        many = dataclasses.replace(self.brief, acceptance_examples=tuple(
+            AcceptanceExample(f"example {n}", check="unit test" if n == 1 else "manual")
+            for n in range(1, MAX_EXAMPLES + 1)))
+        lines = work_proc._how_to_run(self.plan, many)
+        self.assertEqual((MAX_EXAMPLES - 1, "Örnek 2: elle bakılacak"), (len(lines), lines[1]))
+
+    def test_the_two_sides_agree_on_flags_and_the_row_lease_fits(self):
+        self.assertEqual(tuple(work_proc._LIVE), job_sources.LIVE_FLAGS)
+        self.assertEqual(timedelta(seconds=work_proc.ROW_LEASE_S), MAX_JOB_LEASE)
 
 
 class SnapshotTest(Tmp):

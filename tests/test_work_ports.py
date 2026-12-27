@@ -547,6 +547,22 @@ class WiringTests(Base):
             with self.subTest(over=over), self.assertRaisesRegex(StageError, "held_lease"):
                 self.lend(self.clock, **over)
 
+    # AC2LIVEWIRE1: what the reviewer has to see is held around the two check ports.
+    def test_the_wraps_get_the_finished_check_ports_and_replace_them(self):
+        got = []
+
+        def wrap(port):
+            got.append(port)
+            return lambda *args: ("wrapped", args)
+        ports = self.lend(self.clock, lease_dir=None, wrap_checks=wrap, wrap_regress=wrap)
+        self.assertEqual([port.__name__ for port in got], ["run_checks", "regress"])
+        self.assertEqual((ports.run_checks(1), ports.regress(2)), (("wrapped", (1,)), ("wrapped", (2,))))
+
+    def test_one_wrap_alone_is_refused(self):
+        for name in ("wrap_checks", "wrap_regress"):
+            with self.subTest(name=name), self.assertRaisesRegex(StageError, "belong together"):
+                self.lend(self.clock, **{name: lambda port: port})
+
     def test_apply_intent_reports_key_and_receipt(self):
         self.assertIsNone(self.ports.apply_intent(self.step))
         self.ports.append_event(EventKind.PROGRESS, self.step.key,

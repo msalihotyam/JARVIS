@@ -336,8 +336,9 @@ class Sources:
             self._prune()
             return sum(job_id in self._jobs for job_id in ids)
 
-    def end(self, job_id, ok):
-        """The job ended on its own: done/failed, or stopped when a stop reached it."""
+    def end(self, job_id, ok, why=None):
+        """The job ended on its own: done/failed, or stopped when a stop reached it. why: a short reason behind the
+        title of a failed job; the caller has made it fit for a window (a fixed sentence, never text of a child)."""
         now = self._now()
         with self._lock:
             job = self._jobs.get(job_id) if type(job_id) is str else None
@@ -345,7 +346,11 @@ class Sources:
                 return Refused("unknown job")
             if job.state not in jr.ENDED_STATES:
                 stopped = job_id in self._cancelled or self._engine.states().get(job_id) in (js.PENDING, js.CONFIRMED)
-                self._set(job, "stopped" if stopped or job.state == "stopping" else ("done" if ok is True else "failed"), now)
+                state = "stopped" if stopped or job.state == "stopping" else ("done" if ok is True else "failed")
+                if type(why) is str and state == "failed":  # the reason always fits; the title gives way
+                    job = dataclasses.replace(
+                        job, title=f"{title(job.title, 'job')[:max(1, jr.TITLE_CAP - len(why) - 3)]} · {why}")
+                self._set(job, state, now)
             self._engine.finish(job_id)
             self._prune()
         return None
@@ -750,6 +755,7 @@ CARD_TEXT_CAP = 64 * 1024  # bytes; JSON writes one letter as up to six
 _INTAKE_FACTS = {"run": re.compile(r"item-[0-9a-f]{16}(-([2-9]|[1-9][0-9]))?"), "plan_hash": re.compile(r"[0-9a-f]{64}"),
                  "plan_size": re.compile(r"small|medium|large"), "session": re.compile(r"[A-Za-z0-9_-]{1,64}")}
 WORK_WAIT = 60.0
+LIVE_FLAGS = ("--stage-root", "--work-root", "--delivery-root")  # == work_proc._LIVE
 _REFUSAL = re.compile(r"[a-z][a-z_]{0,39}")  # a closed code of the planner, never free text
 REFUSALS_CAP = 5  # == work_intake.MAX_CODES
 REPORT_CAP = 4096
@@ -795,6 +801,109 @@ def read_work_report(path):
     if type(runs) is not list or len(runs) > RUNS_CAP or not all(type(r) is str and _RUN_ID.fullmatch(r) for r in runs):
         return None
     return got
+
+
+# AC2LIVEWIRE1: live work is on for ONE job, by a mark that Salih's own word made in this run of the service.
+TRIAL_FILE = "work_trial.json"
+_TRIAL_FACTS = {"boot": _BOOT, "run": _INTAKE_FACTS["run"], "plan_hash": _INTAKE_FACTS["plan_hash"],
+                "size": _INTAKE_FACTS["plan_size"]}  # size: what the intake read, before the project folder was there
+
+
+def _trial_ok(mark):
+    return type(mark) is dict and set(mark) == set(_TRIAL_FACTS) and all(
+        type(mark[k]) is str and rule.fullmatch(mark[k]) is not None for k, rule in _TRIAL_FACTS.items())
+
+
+def _trial(state):
+    """The mark in the state folder; None when there is none or the file is no mark. OSError: it is there, unread."""
+    path = Path(state) / TRIAL_FILE
+    try:
+        with open(path, "rb"):
+            pass
+    except FileNotFoundError:
+        return None
+    got = _report_json(path)
+    return got if _trial_ok(got) else None
+
+
+def read_trial(state, boot, run_id):
+    """The trial mark of run_id made in this run (boot) of the service; None for every other file, run or boot."""
+    try:
+        got = _trial(state)
+    except (OSError, TypeError, ValueError):
+        return None
+    return got if got is not None and got["boot"] == boot and got["run"] == run_id else None
+
+
+def write_trial(state, boot, run_id, plan_hash, size):
+    """Make the mark for this one job: None, or a typed refusal. A mark of another job of this boot is never replaced."""
+    mark = {"boot": boot, "run": run_id, "plan_hash": plan_hash, "size": size}
+    if not _trial_ok(mark):
+        return Refused("bad_argument")
+    try:
+        path = Path(state) / TRIAL_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        now = _trial(state)
+        if now is not None and now["boot"] == boot and now["run"] != run_id:
+            return Refused("trial_taken")
+        part = path.with_name(f"{TRIAL_FILE}.{secrets.token_hex(4)}.part")
+        try:
+            part.write_text(json.dumps(mark), encoding="utf-8")
+            os.replace(part, path)
+        finally:
+            part.unlink(missing_ok=True)
+    except (TypeError, ValueError):
+        return Refused("bad_argument")
+    except OSError:
+        return Refused("io")
+    return None
+
+
+def end_trial(state, run_id):
+    """Take the mark away when it is the one of run_id: True when that run has none afterwards."""
+    try:
+        got = _trial(state)
+        if got is not None and got["run"] == run_id:
+            (Path(state) / TRIAL_FILE).unlink(missing_ok=True)
+    except (OSError, TypeError, ValueError):
+        return False
+    return True
+
+
+LIVE = "live: "  # before the word with which the child ends a run it did not do; work_proc writes it
+LIVE_WHY = {
+    "closed": "Gerçek çalıştırma henüz kapalı",
+    "root_invalid": "Gerçek çalıştırmanın klasörleri geçersiz",
+    "no_finish": "Teslim adımı yok, iş başlatılmadı",
+    "too_large": "Şimdilik yalnız küçük işler gerçekten çalışır",
+    "other_slice_running": "Önceki iş yarım kaldı",
+    "project_folder_taken": "Proje klasörü zaten var",
+    "no_checks": "Planda çalıştırılacak kontrol yok",
+    "no_program": "Claude bu bilgisayarda bulunamadı",
+    "no_reviewer": "Codex bu bilgisayarda bulunamadı",
+    "boot": "Önceki çalışmanın kaydı okunamadı",
+    "needs_input": "Senin kararını bekliyor",
+    "paused": "İş duraklatıldı",
+    "run_failed": "İş yapılamadı",
+    "unfinished": "İş yarım kaldı",
+}
+LIVE_OTHER = "Gerçek çalıştırma tamamlanamadı"
+LIVE_UNKNOWN = "Teslim belirsiz"
+DELIVERY = "-teslim-"
+_DELIVERY = re.compile(r'[^\\/:*?"<>|]{1,120}' + DELIVERY + _INTAKE_FACTS["run"].pattern)
+
+
+def live_why(reason):
+    """The short Turkish sentence for a reason of the live chain; None for every other reason (the row stays plain)."""
+    if type(reason) is not str or not reason.startswith(LIVE):
+        return None
+    word, _, more = reason[len(LIVE):].partition(": ")
+    if word == "delivery_unknown":  # the one word that names a folder; nothing is tried again by itself
+        if not _DELIVERY.fullmatch(more) or not more.isprintable():
+            return LIVE_UNKNOWN
+        name, _, run = more.rpartition(DELIVERY)
+        return f"{LIVE_UNKNOWN}: {name if len(name) <= 40 else name[:39] + ELLIPSIS}{DELIVERY}{run}"
+    return LIVE_WHY.get(word, LIVE_OTHER)
 
 
 def read_card_text(path):
@@ -902,7 +1011,7 @@ class WorkRuns:
 
     def __init__(self, sources, root, state, boot, *, code=WORK_CODE, launch=None, available=None,
                  clock=time.monotonic, wait=WORK_WAIT, poll=0.05, redact=None, now=_utcnow,
-                 detail_age=DETAIL_AGE, usage=None):
+                 detail_age=DETAIL_AGE, usage=None, live=None):
         # AC2WIRE2: the queue's own (status file, ledger file); a child without them never has quota
         self._usage = () if usage is None else ("--usage-status", str(usage[0]), "--usage-ledger", str(usage[1]))
         self._redact, self._now, self._detail_age = redact, now, detail_age
@@ -916,7 +1025,10 @@ class WorkRuns:
             self._db, self._leases = Path(root).joinpath(*WORK_DB), Path(root) / "build" / "work_leases"
             self._state = Path(state)
             self._reports = self._state / "work_runs"
-        except TypeError:
+            # AC2LIVEWIRE1: (stage, work, delivery) roots; without them no child ever opens a live program
+            roots = () if live is None else tuple(zip(LIVE_FLAGS, map(os.fspath, live), strict=True))
+            self._roots = tuple(itertools.chain.from_iterable(roots))
+        except (TypeError, ValueError):
             self._bad = "bad argument"
         if self._bad is None and (type(boot) is not str or not _BOOT.fullmatch(boot) or type(code) is not str
                                   or not callable(clock)):
@@ -983,8 +1095,10 @@ class WorkRuns:
             report = self._reports / f"{job_id}.json"
             # the folder correct() writes to and the file detail() reads; work_proc refuses any other pair
             proc = self._spawn("run", report, ("--run", run_id, "--job", job_id, "--inbox", str(self._reports),
-                                               "--snapshot", str(snapshot_path(self._reports, job_id)), *self._usage))
+                                               "--snapshot", str(snapshot_path(self._reports, job_id)), *self._usage,
+                                               *self._roots))
             if type(proc) is Refused:
+                end_trial(self._state, run_id)
                 self._sources.end(job_id, False)
                 return proc
             self._live[run_id] = (job_id, proc)
@@ -995,6 +1109,7 @@ class WorkRuns:
             except Exception:  # noqa: BLE001
                 self._shut(proc)
                 self._live.pop(run_id, None)
+                end_trial(self._state, run_id)
                 self._sources.end(job_id, False)
                 return Refused("spawn_failed")
         return job_id
@@ -1007,13 +1122,15 @@ class WorkRuns:
             pass
         self._shut(proc)
         got = _take(report)
+        end_trial(self._state, run_id)  # the mark ends with its job, also when the child died
         try:
             snapshot_path(self._reports, job_id).unlink(missing_ok=True)
         except OSError:
             pass
         with self._lock:  # the run is busy until its end is recorded: a new start is then always the later job
+            why = None if got is None else live_why(got.get("reason"))
             try:
-                self._sources.end(job_id, got is not None and got["end"] == "done")
+                self._sources.end(job_id, got is not None and got["end"] == "done", *(() if why is None else (why,)))
             finally:
                 self._live.pop(run_id, None)
 

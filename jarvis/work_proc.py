@@ -14,12 +14,15 @@ does not start without them. The redactor is chosen here; no flag names one.
 
 AC2CHILD1: run as a program it passes the work_provider drive and steps. AC2WIRE2: the grant of a slice is
 what run_grant reads in the ledger of the run, and the quota comes from the two files of --usage-status and
---usage-ledger; a run without them has no known quota. No live worker, reviewer or stage manager reaches a
-child yet, so core still refuses a granted slice for its missing ports.
+--usage-ledger; a run without them has no known quota.
 
 AC7CHILD1, off unless the caller passes ``finish``: the finish step, after the last slice. The end word
 then comes from the stored state of the run, and the report may also hold a reason and a count of lost
 notices.
+
+AC2LIVEWIRE1, off unless --stage-root, --work-root and --delivery-root are all given: the live ports and the
+finish step, always together. Also then nothing live is built or started without the trial mark of this one run
+(job_sources.read_trial), so an approved plan without it ends "failed" with a ``live: `` reason, never "done".
 """
 from __future__ import annotations
 
@@ -30,8 +33,10 @@ import re
 import sys
 import time
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 from jarvis import job_registry as jr
 from jarvis import n6_lease
@@ -39,28 +44,37 @@ from jarvis import n6_lease
 ENDS = ("done", "interrupted", "busy", "failed", "unknown_run", "no_db", "bad_args", "no_drive")
 WAITS = "waits"  # internal, never an end word: a stop that only the finish step may settle
 DRIVER_TTL_S = 1800.0  # the work_ports driver lease TTL: one lease file, one driver per run
+ROW_LEASE_S = 900.0  # the ledger lease of a target: contracts.MAX_JOB_LEASE, a longer one is refused
 RUNS_CAP = 64
 REPORT_CAP = 4096  # == job_sources.REPORT_CAP: the reader drops a longer report whole
 REASON_CAP = 200  # characters; escaped they stay far below REPORT_CAP
 LOST_CAP = 99
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", re.ASCII)
 _BOOT = re.compile(r"[0-9a-f]{16}", re.ASCII)
+_ITEM_RUN = re.compile(r"item-([0-9a-f]{16})(?:-[0-9]+)?", re.ASCII)  # the run ids of the intake
+LIVE_USD = 5.0  # the claude budget of one writer session
+LIVE_SESSION_S = 1800.0  # the longest writer session
+LIVE_OUTPUT_CAP = 8 * 1024 * 1024
+BY_HAND = "elle bakılacak"  # an example without a command
+_RUN_WORDS = {"needs_input": "needs_input", "paused": "paused", "blocked:budget": "paused", "failed": "run_failed"}
 _COMMON = ("--mode", "--db", "--state", "--lease-dir", "--boot", "--report")
 _PARTS = frozenset(("--inbox", "--snapshot"))
 _USAGE = frozenset(("--usage-status", "--usage-ledger"))  # optional: without them the quota is unknown
-_FLAGS = {"recover": frozenset(_COMMON), "run": frozenset(_COMMON + ("--run", "--job")) | _PARTS | _USAGE}
+_LIVE = ("--stage-root", "--work-root", "--delivery-root")  # == job_sources.LIVE_FLAGS; one missing: live is off
+_FLAGS = {"recover": frozenset(_COMMON), "run": frozenset(_COMMON + ("--run", "--job")) | _PARTS | _USAGE
+          | frozenset(_LIVE)}
 
 
 def _pairs(argv):
     """{flag: value} when argv is exactly one known flag set with non-empty values, else None.
 
     A run that lacks one of _PARTS still parses, so that _values_ok can refuse it in the report. One that
-    lacks _USAGE is whole: its quota is unknown."""
+    lacks _USAGE is whole: its quota is unknown. One that lacks a root of _LIVE is whole too: live is off."""
     if type(argv) is not list or len(argv) % 2 or not all(type(a) is str for a in argv):
         return None
     pairs = dict(zip(argv[0::2], argv[1::2]))
     flags = _FLAGS.get(pairs.get("--mode"))
-    if flags is None or len(pairs) * 2 != len(argv) or set(pairs) | (flags & (_PARTS | _USAGE)) != flags:
+    if flags is None or len(pairs) * 2 != len(argv) or set(pairs) | (flags & (_PARTS | _USAGE | set(_LIVE))) != flags:
         return None
     if any(not v or "\x00" in v for v in pairs.values()) or not pairs["--report"].endswith(".json"):
         return None
@@ -70,6 +84,8 @@ def _pairs(argv):
 def _values_ok(pairs):
     if not _BOOT.fullmatch(pairs["--boot"]):
         return False
+    if any(flag in pairs and not Path(pairs[flag]).is_absolute() for flag in _LIVE):
+        return False  # the child has no working folder that means anything
     return pairs["--mode"] == "recover" or (_RUN_ID.fullmatch(pairs["--run"]) is not None
                                             and jr._id_ok(pairs["--job"]) and _parts_ok(pairs))
 
@@ -135,7 +151,7 @@ def _report(path, end, runs, notes=None):
 
 
 def main(argv, *, drive=None, steps=None, inbox=None, snapshot=None, redact=None, git=None, held=None,
-         finish=None, answer=None):
+         finish=None, answer=None, live=None):
     """0 when the end is "done", 1 for any other end, 2 when argv has no trusted report path.
     The end goes to the report file. Never raises.
 
@@ -158,16 +174,20 @@ def main(argv, *, drive=None, steps=None, inbox=None, snapshot=None, redact=None
     ``finish`` is None, such a run stays as it is and the child ends "failed" with the reason "no_finish".
 
     ``answer()`` gives the operator's answer from the accept card, or None while there is none. It is asked,
-    and passed to ``finish`` as ``answer=``, only while the run is ACCEPTING."""
+    and passed to ``finish`` as ``answer=``, only while the run is ACCEPTING.
+
+    ``live`` is the _Live of a real child: it says why a live run did not start or was not done."""
     pairs = _pairs(argv)
     if pairs is None:
         return 2
     notes = {}
     try:
-        extras = (inbox, snapshot, redact, git, held, finish, answer, notes)
+        extras = (inbox, snapshot, redact, git, held, finish, answer, notes, live)
         end, runs = _work(pairs, drive, steps, *extras) if _values_ok(pairs) else ("bad_args", [])
     except Exception:  # noqa: BLE001 - the child never raises; the report says how it ended
         end, runs = "failed", []
+    if live is not None:
+        end = live.end(end, notes)
     _report(pairs["--report"], end, runs, notes)
     return 0 if end == "done" else 1
 
@@ -242,7 +262,7 @@ def _row(memory, run_id, job_id, redact, git):
 
 
 def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None, held=None, finish=None,
-          answer=None, notes=None):
+          answer=None, notes=None, live=None):
     notes = {} if notes is None else notes  # what the report says besides the end word
     db = Path(pairs["--db"])
     if not db.is_file():
@@ -251,6 +271,9 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
                                      or not (finish is None or callable(finish))
                                      or not (answer is None or callable(answer))):
         return "no_drive", []  # before the store opens; only __main__ brings the production pair
+    if live is not None and live.on and pairs["--mode"] == "run" and finish is None:
+        notes["reason"] = "live: no_finish"  # ports alone would write a program that nobody gets
+        return "failed", []
     from jarvis.core import AgentCore
     from jarvis.memory import SQLiteMemoryStore
     from jarvis.registry import ToolRegistry
@@ -421,7 +444,18 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
                 continue
             if end is not None:
                 return end, []
-            end = step()
+            try:
+                end = step()
+            except Exception:
+                # A stop that reached the live worker ends its slice as not accepted: then the stop is the end word.
+                # Only the mark says so: a run that the core left interrupted by a refusal was not stopped by anyone.
+                marks = stops.load() if live is not None and live.on else None
+                if type(marks) is not set or job_id not in marks:
+                    raise
+                end = stopped()
+                if end in (None, WAITS):
+                    raise
+                return end, []
             if step is finishing:
                 return end, []
         if state() in (RunState.ACCEPTING, RunState.INTEGRATING):  # only without a finish step: nothing was delivered
@@ -429,6 +463,8 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
             return "failed", []
         return "done", []
     finally:
+        if live is not None:
+            live.release()
         if lease is not None:
             snap()
             n6_lease.release(path, lease, time.time())
@@ -501,10 +537,244 @@ def run_usage(db, run_id):
         return None
 
 
+def _how_to_run(plan, brief):
+    """One line per automated example: its own command, as the plan (the text on the plan card) holds it.
+
+    One below MAX_EXAMPLES, because the finish adds the run line itself. No text of a worker gets in here."""
+    from jarvis import work_contract, work_deliver
+    from jarvis.clarify import MAX_EXAMPLES
+
+    lines, commands = [], work_contract._commands(plan)
+    for item in work_contract.contract(brief).items[:MAX_EXAMPLES - 1]:
+        try:
+            line = f"Örnek {item.number}: {work_deliver._command(tuple(commands[item.check_id]))}"
+            lines.append(work_deliver._line(line, "bad_how_to_run"))
+        except (KeyError, work_deliver.DeliverRefused):  # a hand check, or a command that is no single line
+            lines.append(f"Örnek {item.number}: {BY_HAND}")
+    return tuple(lines)
+
+
+def _live_word(word):
+    """A refusal word of live_ports as the row knows it: trouble with a folder is one word, its own is the detail."""
+    folder = (word.startswith(("stage_root", "work_root", "project_parent", "jarvis_repo", "home_"))
+              or word == "folders_overlap" or word.endswith(("_in_home", "_in_jarvis_repo")))
+    return f"root_invalid: {word}" if folder else word
+
+
+def _live_world():
+    """The programs and clocks of a live run. Built only behind the trial mark; tests put their own here."""
+    from jarvis import brain_runtime, codex
+    from jarvis.work_intake import _Runner
+
+    # Both workers scrub the environment themselves before they start a program.
+    return {"writer_runner": _Runner(LIVE_OUTPUT_CAP), "writer_environ": dict(os.environ),
+            "writer_command": getattr(brain_runtime.production_config({}, Path.cwd()), "command", None),
+            "reviewer_runner": _Runner(LIVE_OUTPUT_CAP), "reviewer_environ": dict(os.environ),
+            "reviewer_exe": codex.codex_executable(), "home": Path.home(),
+            "jarvis_repo": Path(__file__).resolve().parents[1], "clock": time.monotonic, "sleep": time.sleep}
+
+
+class _Live:
+    """The live side of the one run of this child: its trial mark, its ports, its finish and the word of a refusal.
+
+    ``on`` needs all three root flags. Even then nothing is built, and no program starts, without the trial mark
+    of this run, boot and plan. One LivePorts per run and process: the running place in it belongs to the run."""
+
+    def __init__(self, pairs, held):
+        self.on = all(flag in pairs for flag in _LIVE)
+        self.budget = None
+        self._pairs, self._held = pairs, held
+        self._reason = self._ports = self._kept = self._job = None
+        self._tried = False
+
+    def _say(self, word):
+        self._reason = self._reason or "live: " + word  # the first refusal is the cause of the later ones
+
+    def _store(self):
+        if self._kept is None:
+            from jarvis.memory import SQLiteMemoryStore
+
+            self._kept = SQLiteMemoryStore(Path(self._pairs["--db"]))
+        return self._kept
+
+    def _mark(self, run_id):
+        """The trial mark of this run and of the plan that is bound to it now, else None. Read again at every use."""
+        from jarvis import job_sources
+
+        mark = job_sources.read_trial(Path(self._pairs["--state"]), self._pairs["--boot"], run_id)
+        bound = _latest(SimpleNamespace(memory=self._store()), run_id, "plan")
+        return mark if mark is not None and mark["plan_hash"] == bound["plan_hash"] else None
+
+    def _load(self, run_id):
+        """(plan, brief, project folder) of the run. Raises when the brief is not there whole."""
+        from jarvis import work_brief_store, work_intake
+        from jarvis.work_plan import Plan
+
+        if self._job is None:
+            state, item = Path(self._pairs["--state"]), _ITEM_RUN.fullmatch(run_id).group(1)
+            if work_brief_store.read_brief_state(state, item) != "ready":
+                raise ValueError("the brief is not ready")
+            brief = work_intake._read_brief(state / work_brief_store.DIR_NAME / f"{item}.json")
+            brief = replace(brief, target_location=work_intake._real_target(brief.target_location))
+            bound = _latest(SimpleNamespace(memory=self._store()), run_id, "plan")
+            self._job = Plan.from_dict(bound["plan"]), brief, Path(bound["project_root"])
+        return self._job
+
+    def prepare(self, run_id):
+        """Builds the ports of the run, once. A misfit leaves its word and no ports, so core refuses the slice."""
+        if self._tried:
+            return
+        self._tried = True
+        try:
+            self._prepare(run_id)
+        except Exception as exc:  # noqa: BLE001 - a torn brief or ledger is an ending with a reason, not a crash
+            self._say(f"ports_failed: {type(exc).__name__}")
+
+    def _prepare(self, run_id):
+        mark = self._mark(run_id) if self.on else None
+        if mark is None:
+            return self._say("closed")
+        if mark["size"] != "small":
+            return self._say("too_large")
+        if not Path(self._pairs["--delivery-root"]).is_dir():
+            return self._say("root_invalid: delivery_root")
+        from jarvis import work_live_boot, work_live_ports, work_planner
+        from jarvis.clarify import render_readback
+        from jarvis.work_plan import Refusal
+
+        plan, brief, root = self._load(run_id)
+        known = work_planner.brief_facts(brief, large_forced=False)[1]
+        # The mark keeps the size that the intake read before the project folder was made. The folder is there from
+        # the first start on, and would make a small job medium. live_ports refuses a folder that is not the run's.
+        budget = work_live_boot.small_job_budget(plan, {**known, "existing_repo": False})
+        if isinstance(budget, Refusal):
+            return self._say(budget.code)
+        world = _live_world()
+        if not world["writer_command"]:
+            return self._say("no_program")
+        if not world["reviewer_exe"]:
+            return self._say("no_reviewer")
+        db, job = self._pairs["--db"], self._pairs["--job"]
+        lease, stops = self._lease(run_id), jr.FileStopMarkStore(Path(self._pairs["--state"]))
+
+        def stop_requested():
+            marks = stops.load()
+            return type(marks) is jr.Refused or job in marks  # a file that cannot be read stops, as in _work
+
+        def renew_lease():
+            return n6_lease.renew(lease, self._held["held_lease"], DRIVER_TTL_S, time.time()) is not None
+
+        got = work_live_ports.live_ports(
+            run_id=run_id, plan=plan, brief=render_readback(brief), project_parent=root.parent,
+            project_name=root.name, stage_root=Path(self._pairs["--stage-root"]),
+            work_root=Path(self._pairs["--work-root"]), store=self._store(), usage=lambda run: run_usage(db, run),
+            fixtures={}, max_budget_usd=LIVE_USD, time_limit_s=LIVE_SESSION_S, stop_requested=stop_requested,
+            renew_lease=renew_lease, now=_utc_now, **world)
+        if isinstance(got, work_live_ports.Refused):
+            return self._say(_live_word(got.reason))
+        self._ports, self.budget = got, budget
+        return None
+
+    def _lease(self, run_id):
+        return Path(self._pairs["--lease-dir"]) / f"{run_id}.json"
+
+    def deps(self, run_id, step):
+        """The ports of one slice for project_drive, or {}: core refuses a slice without its ports."""
+        if self._ports is None:
+            return {}
+        try:
+            from jarvis import work_live_boot, work_live_ports
+
+            if self._mark(run_id) is None:
+                self._say("closed")
+                return {}
+            got = self._ports(run_id, step)
+            if isinstance(got, work_live_ports.Refused):
+                self._say(_live_word(got.reason))
+                return {}
+            review = self._ports.review_of(step)
+            boot = work_live_boot.boot_ports(self._store(), run_id, boot_id=self._pairs["--boot"],
+                                             lease_path=self._lease(run_id), clock=_utc_now)
+            if isinstance(boot, work_live_boot.BootRefused):
+                self._say(f"boot: {boot.code}")
+                return {}
+            return {**got, **boot, "wrap_checks": review.wrap_checks, "wrap_regress": review.wrap_regress}
+        except Exception as exc:  # noqa: BLE001 - as in prepare
+            self._say(f"ports_failed: {type(exc).__name__}")
+            return {}
+
+    def finish(self, core, run_id, halt=None, answer=None):
+        """The finish step of main. It runs the checks of the written program again, so it needs the mark too."""
+        from jarvis import work_live_finish
+        from jarvis.notify import NotificationCore
+        from jarvis.work_plan import Refusal
+
+        self._reason = None  # the finish is asked twice when it is busy: the last word counts
+        if self._mark(run_id) is None:
+            self._say("closed")
+            return Refusal("closed", "no trial mark of this run")
+        store = self._store()
+        notifier = NotificationCore(write=store.append_work_event, events=store.work_events)
+
+        def notify(point, dedupe_key, step_key, seq=None):
+            free = max((event.seq for event in store.work_events(run_id)), default=0) + 1
+            return notifier.notify(run_id, point, dedupe_key, seq=free if seq is None else seq, at=_utc_now(),
+                                   step_key=step_key)
+
+        plan, brief, root = self._load(run_id)
+        state = Path(self._pairs["--state"])
+        got = work_live_finish.finish(
+            core, run_id, briefs=state, deliveries=Path(self._pairs["--delivery-root"]),
+            scratch=Path(self._pairs["--work-root"]), boot_id=self._pairs["--boot"], clock=_utc_now, notify=notify,
+            how_to_run=_how_to_run(plan, brief), answer=answer, halt=halt)
+        if isinstance(got, Refusal):
+            folder = f": {root.name}-teslim-{run_id}" if got.code == "delivery_unknown" else ""
+            self._say(got.code + folder)
+        return got
+
+    def release(self):
+        """Gives the running place back after the last step. LivePorts keeps it while a session of the run lives."""
+        if self._ports is not None:
+            try:
+                self._ports.release()
+            except Exception:  # noqa: BLE001 - the place stays taken, which only refuses; the end word stands
+                pass
+
+    def end(self, end, notes):
+        """The end word of the child: a live run is done only when the ledger says so, and fails with a word."""
+        if end not in ("done", "failed"):
+            return end
+        if not self.on:
+            if end == "failed" and self._reason is not None:
+                notes["reason"] = self._reason
+            return end
+        state = self._state()
+        if end == "done" and state == "done":
+            return end
+        old = notes.get("reason")
+        if end == "failed" and self._reason is not None:
+            notes["reason"] = self._reason
+        elif end == "done" or type(old) is not str or not old.startswith("live: "):
+            word = "needs_input" if end == "done" and state == "accepting" else _RUN_WORDS.get(state, "unfinished")
+            notes["reason"] = f"live: {word}: {old}" if old else f"live: {word}"
+        return "failed"
+
+    def _state(self):
+        try:
+            return self._store().latest_work_run(self._pairs["--run"]).state.value
+        except Exception:  # noqa: BLE001 - a run that cannot be read is not known to be done
+            return ""
+
+
+def _utc_now():
+    return datetime.now(timezone.utc)
+
+
 def _production(argv):
     """The keyword arguments of main for a real child. Each part is built only when the run asks for it,
     so a run that is unknown, busy or stopped builds nothing. main checks the two paths before it uses them."""
     held, pairs = {}, _pairs(argv) or {}
+    live = _Live(pairs, held)
 
     def quota():
         return quota_known(pairs.get("--usage-status"), pairs.get("--usage-ledger"), time.time())
@@ -512,13 +782,15 @@ def _production(argv):
     def drive(run_id, step):
         from jarvis import work_provider
 
-        # shortcut: no source for the live ports exists yet, so core refuses the slice; pass them in deps.
+        targets = run_grant(pairs["--db"], run_id, datetime.now(timezone.utc))
+        if targets:
+            live.prepare(run_id)
         made = work_provider.project_drive(
             boot_id=pairs["--boot"], clock=lambda: datetime.now(timezone.utc),
-            lease=timedelta(seconds=DRIVER_TTL_S),
-            granted_targets=run_grant(pairs["--db"], run_id, datetime.now(timezone.utc)),
+            lease=timedelta(seconds=ROW_LEASE_S),
+            granted_targets=targets,
             usage=lambda run: run_usage(pairs["--db"], run) if quota() else None,
-            quota_available=quota, deps=lambda _run, _step: {}, held=held)
+            quota_available=quota, deps=live.deps, held=held, large_budget=live.budget)
         return made(run_id, step) if callable(made) else made
 
     def steps(core, run_id):
@@ -532,8 +804,11 @@ def _production(argv):
         return talk_tg_wire.speech_redactor()(text)  # the redactor of the PC speech path
 
     # shortcut: no git runner reaches a child yet, so the preview in the snapshot is empty.
-    return {"drive": drive, "steps": steps, "held": held, "redact": redact,
+    made = {"drive": drive, "steps": steps, "held": held, "redact": redact, "live": live,
             "inbox": pairs.get("--inbox"), "snapshot": pairs.get("--snapshot")}
+    if live.on:
+        made["finish"] = live.finish  # together with the ports, never alone
+    return made
 
 
 if __name__ == "__main__":
