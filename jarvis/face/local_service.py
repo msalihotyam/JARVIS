@@ -101,6 +101,12 @@ def default_feed(root, clock, focus=None):
         return None
 
 
+def _readable(text):
+    """The text as a window shows it whole: an odd space is a space, an emoji's joiner is not drawn. Any other hidden
+    character stays, so such a text never equals the shown one."""
+    return "".join(" " if c.isspace() and c not in "\n\t" else c for c in text if c not in "\u200d\ufe0e\ufe0f")
+
+
 def _speech_error(reason):
     """A speech error the view shape accepts (a clean str of 1..40 chars), else engine_error."""
     ok = type(reason) is str and 0 < len(reason) <= 40 and reason.isascii() and reason.isprintable()
@@ -639,7 +645,7 @@ class LocalService:
             self._fixer = threading.Thread(target=self._run_fixes, name="face-work-runs", daemon=True)
             self._fixer.start()
         if self._starts is not None:
-            self._starts.bind(self._say_row, self._show_card, self._starts_changed)
+            self._starts.bind(self._say_row, self._show_card, self._starts_changed, self._row_text)
 
     @classmethod
     def default(cls, root, brain, clock=time.monotonic, view=None, feed=None, focus=None, files=None,
@@ -1203,6 +1209,10 @@ class LocalService:
         if speaking:  # TTSBARGE1 first: while a reading runs, any text is the barge-in, never a command
             return None
         said = _voice_words(command.text)
+        if pending is None:  # AC7WIRE1: before the router, which reads "iptal" as a word about the running job
+            done = self._start_answer(command, key, True)
+            if done is not None:
+                return done
         kind = _VOICE_CONFIRMS.get(said.lstrip(" .!?"))
         if kind is None and _VOICE_CONFIRMS.get(_voice_words(command.text.replace(",", " ")).lstrip(" .!?")) == "fix":
             kind = "fix"  # VOICEUSE1: dictation writes "Evet, düzelt."; the other confirms keep their exact form
@@ -1260,6 +1270,8 @@ class LocalService:
             return self._voice_say(command, action.text)
         if type(action) is voice_cmd.DaySummary and self._day_text is not None:
             return self._voice_say(command, self._day_answer())
+        if action is None and pending is None:
+            return self._start_answer(command, key, False)
         if action is None and pending is not None:  # a command word is never the answer to these questions
             if pending[0] == "start_text":
                 return self._start_ask(command, key)
@@ -1459,6 +1471,19 @@ class LocalService:
         self._say_row(_START_TEXTS.get(reason, _START_TEXTS["not_available"]))
         return self._refuse(Refusal(reason))
 
+    def _shown_work(self, item_id):
+        """The text of a Kalanlar row in the pane, or None; under _vlock."""
+        shown = (self._pane or {}).get("remaining") or {}
+        rows = zip(shown.get("ids") or (), shown.get("rows") or ())  # the feed rides the row ids inside the document
+        return next((r["work"] for shown_id, r in rows if shown_id == item_id), None)
+
+    def _row_text(self, item_id):
+        """The text a Kalanlar row has now, read from its file again; None when it is gone or cannot be read."""
+        if self._feed is None or not self._remaining_redraw(self._feed):
+            return None
+        with self._vlock:
+            return self._shown_work(item_id)
+
     def _start_or_tap(self, command):
         """AC2WIRE1: Başlat of a Kalanlar row or a tap on an open plan card; the work goes on in the start object's threads."""
         try:
@@ -1466,11 +1491,11 @@ class LocalService:
                 got = self._starts.tap(command.card_id, command.choice)
             else:
                 with self._vlock:
-                    shown = (self._pane or {}).get("remaining") or {}
-                    rows = zip(shown.get("ids") or (), shown.get("rows") or ())  # the feed rides the row ids inside the document
-                    work = next((r["work"] for item_id, r in rows if item_id == command.item_id), None)
+                    work = self._shown_work(command.item_id)
                 if work is None:
                     return self._refuse_start("unknown_item")
+                if not self._screened(work):  # the row's text is the first message of a dialog: it goes to a model
+                    return self._refuse_start("screened")
                 got = self._starts.start(command.item_id, work)
         except Exception:  # noqa: BLE001 - a broken start object is a refusal, never a dead window
             return self._refuse_start("not_available")
@@ -1518,15 +1543,32 @@ class LocalService:
         return {"id": key, "kind": "text", "after": self._newest(), "who": "system", "text": _CARD_LINE}
 
     def _say_row(self, text, pending=None, key=None):
+        """AC7WIRE1: True only when the view this window draws now holds the new row with its whole text."""
         with self._vlock:
             if pending is not None:
                 self._voice_pending[key] = pending
             self._voice_n += 1
-            self._voice_rows = (self._voice_rows + [{"id": f"voice:{self._voice_n}", "kind": "text",
+            row_id = f"voice:{self._voice_n}"
+            self._voice_rows = (self._voice_rows + [{"id": row_id, "kind": "text",
                                                       "after": self._newest(),
                                                       "who": "system", "text": text}])[-_VOICE_ROWS:]
             vm = self._rebuild()
-        self._draw(vm)
+        if not self._draw(vm) or self._stop.is_set():
+            return False
+        seen, whole = self.view(LOCAL_DEVICE), _readable(text)
+        return type(seen) is ViewModel and any(r.entry_id == row_id and r.text == whole for r in seen.rows)
+
+    def _start_answer(self, command, key, word):
+        """AC7WIRE1: a message typed here may answer the open dialog of a Kalanlar row; None: it is not for the dialog."""
+        take = getattr(self._starts, "answer", None)
+        if key != _voice_key(LOCAL_DEVICE):
+            return None
+        try:
+            got = take(command.text, word, self._screened)
+            text = {"taken": _ANSWER_TAKEN, "wait": _ANSWER_WAIT, "screened": DORA_NOTE}.get(got)
+        except Exception:  # noqa: BLE001 - a start object without answer, or a broken one, never blocks the chat
+            return None
+        return None if text is None else self._voice_say(command, text)
 
     def _send_text(self, command, device=LOCAL_DEVICE):
         try:
@@ -1768,8 +1810,10 @@ class LocalService:
                     self._pane = snap
                     vm = self._rebuild()
                 self._draw(vm)
+                return True
         except Exception:
             pass  # the next feed poll redraws the pane
+        return False
 
     def _count(self, name, exc=None):
         with self._count_lock:  # senders and the worker both count
@@ -1994,6 +2038,8 @@ class LocalService:
                 self._show.show(vm)
             except Exception as exc:  # a window that cannot draw never fails a turn
                 self._count("errors", exc)
+                return False
+        return True
 
 
 # VOICECMD3: fixed reply lines; the confirm words; pane label -> registry state for voice_cmd
@@ -2011,7 +2057,11 @@ _START_TEXTS = {"unknown_item": "Bu iş Kalanlar listesinde artık yok; başlat�
                 "no_brief": "Bu işin proje özeti yok; başlatılamadı.", "closed": "Servis kapanıyor; işlem yapılmadı.",
                 "busy": "Bu iş için önceki istek sürüyor ya da kartı yanıt bekliyor.",
                 "full": "Aynı anda en fazla üç iş hazırlanır; biri bitince yeniden dene.",
+                "dialog": "Önce açık olan proje sorusunu yanıtla ya da “iptal” yaz.",
+                "screened": "Bu satırın metni bir modele gönderilemez; iş başlatılmadı.",
                 "bad_tap": "Kart yanıtı geçersiz; işlem yapılmadı.", "unknown card": "Bu kart artık açık değil; işlem yapılmadı."}
+_ANSWER_TAKEN = "Yanıtın alındı."
+_ANSWER_WAIT = "Bir proje sorusu hazırlanıyor; mesajın alınmadı. Soru ekrana gelince yeniden yaz."
 _VOICE_ROWS = 6  # shortcut: memory-only, last 6 replies; persist them if a restart must keep them
 _VOICE_ASK_STOP = "Çalışan işi durdurayım mı? Onay için: evet durdur"
 _VOICE_ASK_RESUME = "Konveyöre devam edeyim mi? Onay için: evet devam"

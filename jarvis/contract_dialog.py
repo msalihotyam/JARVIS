@@ -2,7 +2,8 @@
 
 ``ContractDialog`` (parent side) starts one owned child per turn and gets back an ``Answer`` or a typed
 ``Refusal``; it never opens the ledger. ``main`` (child side) opens the ledger it is given and calls
-``core.clarify_turn`` unchanged. The brief lives in the ledger, so a crashed child loses one turn, not
+``core.clarify_turn`` unchanged, on the core that its caller opens (``open_core(db)``): the window's
+service imports this module and must not reach the core through it. The brief lives in the ledger, so a crashed child loses one turn, not
 the brief. What the core keeps in memory only (an idea not yet confirmed) and what the ledger cannot
 know (which read-back was really shown) is kept by the parent and sent along with each turn. The
 window says what it displayed with ``ContractDialog.shown``: a read-back that was only returned is
@@ -10,8 +11,8 @@ not shown yet, and a "evet" then brings it again. A turn reads its run once and 
 ledger still stands there: when another writer comes between, the turn fails and nothing is approved.
 
 A typed "evet" stays the read-back approval. For small and medium jobs it comes before the plan
-exists: it approves the example texts, not the check commands. Nothing is wired yet: the caller
-supplies the command that runs ``main`` with the real models.
+exists: it approves the example texts, not the check commands. The caller supplies the
+command that runs ``main`` with the real models (``jarvis/start_dialog.py``).
 """
 from __future__ import annotations
 
@@ -143,20 +144,21 @@ def _write_report(path, end, answer):
         return False
 
 
-def main(argv, *, propose=None, plan_model=None, now=lambda: datetime.now(timezone.utc)):
+def main(argv, *, open_core=None, propose=None, plan_model=None, now=lambda: datetime.now(timezone.utc), keep=None):
     """One turn: 0 when it was answered and reported, 1 for any other end, 2 when argv has no
-    trusted report path. The end goes to the report file. Never raises."""
+    trusted report path. The end goes to the report file. Never raises. keep(request, at) runs after the
+    turn and before the report; when it raises, the turn has failed."""
     pairs = _pairs(argv)
     if pairs is None:
         return 2
     try:
-        end, answer = _work(pairs, propose, plan_model, now)
+        end, answer = _work(pairs, open_core, propose, plan_model, now, keep)
     except Exception:  # noqa: BLE001 - the child never raises; the report says how it ended
         end, answer = "failed", Answer(None)
     return 0 if _write_report(pairs["--report"], end, answer) and end == "answered" else 1
 
 
-def _work(pairs, propose, plan_model, now):
+def _work(pairs, open_core, propose, plan_model, now, keep):
     request = _read_json(pairs["--request"], REQUEST_CAP)
     if not _request_ok(request):
         return "bad_request", Answer(None)
@@ -166,15 +168,13 @@ def _work(pairs, propose, plan_model, now):
     db = Path(pairs["--db"])
     if not db.is_file():
         return "no_db", Answer(None)  # never create a ledger
-    from jarvis.core import AgentCore
-    from jarvis.memory import SQLiteMemoryStore
-    from jarvis.registry import ToolRegistry
-
     with open(db, "rb") as held:  # on Windows nobody can remove or rename the ledger while it is open
         if not os.fstat(held.fileno()).st_size:
             return "no_db", Answer(None)
-        core = AgentCore(ToolRegistry(), SQLiteMemoryStore(db))
-        return "answered", _turn(core, request, propose, plan_model, now())
+        answer = _turn(open_core(db), request, propose, plan_model, now())
+        if keep is not None:
+            keep(request, now())
+        return "answered", answer
 
 
 def _pin(core, request):

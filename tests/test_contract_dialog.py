@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from jarvis import clarify, contract_dialog as cd, conversation, owned_process
+from jarvis import clarify, contract_dialog as cd, conversation, owned_process, start_dialog
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.work_ledger import EventKind, RunState, advance_run
 from tests.test_work_clarify_dialog import CONV, IDEA, REST, ROUND1, T0
@@ -80,10 +80,15 @@ class Models:
                            "operation_classes": []})
 
 
+def run_main(argv, **parts):
+    """The entry as the child process calls it: with the opener of the real child."""
+    return cd.main(argv, open_core=start_dialog.open_core, **parts)
+
+
 def child_main(argv):
     """The real test child: main with the fake models; "çök" ends the process in the middle of a turn."""
     models = Models(argv[0], die=lambda: os._exit(9))
-    return cd.main(argv[1:], propose=models.propose, plan_model=models.plan, now=lambda: T0)
+    return run_main(argv[1:], propose=models.propose, plan_model=models.plan, now=lambda: T0)
 
 
 class Proc:
@@ -119,7 +124,7 @@ class Case(unittest.TestCase):
         """The child in this process; with lose set it dies after the turn, before its report."""
         self.argvs.append(argv)
         try:
-            cd.main(argv[1:], propose=self.models.propose, plan_model=self.models.plan, now=lambda: T0)
+            run_main(argv[1:], propose=self.models.propose, plan_model=self.models.plan, now=lambda: T0)
         except Died:
             pass
         if self.lose:
@@ -491,7 +496,7 @@ class ShownTests(Case):
                            "pending": None, "seen": None})
         for raw, end in ((good, "answered"), (good.replace('"turn": 1', '"turn": 2, "turn": 1'), "bad_request")):
             ask.write_text(raw, "ascii")
-            cd.main(["--db", str(self.db), "--request", str(ask), "--report", str(out)],
+            run_main(["--db", str(self.db), "--request", str(ask), "--report", str(out)],
                     propose=self.models.propose, plan_model=self.models.plan, now=lambda: T0)
             self.assertEqual(json.loads(out.read_bytes())["end"], end)
             out.unlink()
@@ -662,11 +667,27 @@ class ChildTests(Case):
     def end(self, request=None, *, argv=None, propose=lambda *_: None, plan_model=lambda _c: None):
         raw = request if type(request) is bytes else json.dumps(request or self.good).encode()
         self.ask.write_bytes(raw)
-        code = cd.main(argv or self.argv(), propose=propose, plan_model=plan_model, now=lambda: T0)
+        code = run_main(argv or self.argv(), propose=propose, plan_model=plan_model, now=lambda: T0)
         end = json.loads(self.out.read_bytes())["end"]
         self.assertEqual(code, 0 if end == "answered" else 1)
         self.out.unlink()
         return end
+
+    def test_neg_the_report_of_success_is_written_after_keep(self):
+        self.ask.write_bytes(json.dumps(self.good).encode())
+        calls = []
+
+        def keep(request, at):
+            calls.append((request, at, self.out.exists()))
+        def full(request, at):
+            raise OSError("disk full")
+        for step, code, end in ((keep, 0, "answered"), (full, 1, "failed")):
+            with self.subTest(end=end):
+                self.assertEqual(run_main(self.argv(), propose=lambda *_: None, plan_model=lambda _c: None,
+                                          now=lambda: T0, keep=step), code)
+                self.assertEqual(json.loads(self.out.read_bytes())["end"], end)
+                self.out.unlink()
+        self.assertEqual(calls, [(self.good, T0, False)])
 
     def test_odd_argv_writes_nothing(self):
         self.ask.write_bytes(json.dumps(self.good).encode())
@@ -683,7 +704,7 @@ class ChildTests(Case):
                          r"\\localhost\share.json", "//localhost/share.json",
                          r"\\?\UNC\localhost\share.json"))):
             with self.subTest(argv=argv):
-                self.assertEqual(cd.main(argv, propose=lambda *_: None, plan_model=lambda _c: None), 2)
+                self.assertEqual(run_main(argv, propose=lambda *_: None, plan_model=lambda _c: None), 2)
         self.assertEqual((sorted(p.name for p in self.dir.iterdir()), self.db.read_bytes()), before)
 
     def test_a_bad_request_is_refused(self):
@@ -697,7 +718,7 @@ class ChildTests(Case):
             with self.subTest(str(request)[:80]):
                 self.assertEqual(self.end(request), "bad_request")
         self.ask.unlink()
-        self.assertEqual(cd.main(self.argv(), propose=print, plan_model=print), 1)
+        self.assertEqual(run_main(self.argv(), propose=print, plan_model=print), 1)
         self.assertEqual(json.loads(self.out.read_bytes())["end"], "bad_request")
 
     def test_a_missing_model_ends_before_the_ledger_opens(self):
@@ -727,7 +748,7 @@ class ChildTests(Case):
                     if asked:
                         self.ask.write_bytes(json.dumps(self.good).encode())
                     argv = self.argv(**{"--db": f"{self.dir}/{name}"})
-                    self.assertEqual(cd.main(argv, propose=print, plan_model=print), 0 if asked else 1)
+                    self.assertEqual(run_main(argv, propose=print, plan_model=print), 0 if asked else 1)
                     self.assertEqual(json.loads(self.out.read_bytes())["end"], "answered" if asked else "bad_request")
                     self.assertEqual(db.read_bytes(), before)
                     self.assertEqual(list(self.dir.glob("report-*")), [])
@@ -768,7 +789,7 @@ class ChildTests(Case):
                             with (self.subTest(flag, name=name, request=request, on=paths["--report"] == alias,
                                                refuses=refuses),
                                   mock.patch.object(cd, "_RENAME_REFUSES", refuses)):
-                                code = cd.main(self.argv(**paths), propose=print, plan_model=print)
+                                code = run_main(self.argv(**paths), propose=print, plan_model=print)
                                 self.assertIn(code, (1, 2))
                                 self.assertTrue(self.files() == before, "a file was changed, added or removed")
                 (self.dir / "hard.json").unlink()
@@ -780,7 +801,7 @@ class ChildTests(Case):
                 with (self.subTest(flag, refuses=refuses), mock.patch.object(cd, "_RENAME_REFUSES", refuses)):
                     self.assertEqual(self.end(argv=self.argv(**changes)), "answered")
                     self.ask.unlink()
-                    self.assertEqual(cd.main(self.argv(**changes), propose=print, plan_model=print), 1)
+                    self.assertEqual(run_main(self.argv(**changes), propose=print, plan_model=print), 1)
                     self.assertEqual(json.loads(self.out.read_bytes())["end"], "bad_request")
                     self.out.unlink()
                     self.assertEqual(list(self.dir.glob("report-*")), [])
@@ -796,14 +817,14 @@ class ChildTests(Case):
         for refuses in {cd._RENAME_REFUSES, False}:
             with (self.subTest(refuses=refuses), mock.patch.object(cd, "_RENAME_REFUSES", refuses),
                   mock.patch.object(cd, "_publish", late)):
-                self.assertEqual(cd.main(self.argv(), propose=print, plan_model=print), 1)
+                self.assertEqual(run_main(self.argv(), propose=print, plan_model=print), 1)
                 self.assertEqual((self.out.read_bytes(), list(self.dir.glob("report-*"))), (b"theirs", []))
             self.out.unlink()
 
     def test_a_failed_report_leaves_no_temp_file(self):
         self.ask.write_bytes(json.dumps(self.good).encode())
         self.out.mkdir()  # cannot be replaced by a file
-        self.assertEqual(cd.main(self.argv(), propose=print, plan_model=print), 1)
+        self.assertEqual(run_main(self.argv(), propose=print, plan_model=print), 1)
         self.assertEqual(list(self.dir.glob("report-*")), [])
 
     @unittest.skipUnless(os.name == "nt", "an open file blocks its removal on Windows only")
@@ -821,10 +842,15 @@ class ChildTests(Case):
         with mock.patch("jarvis.memory.SQLiteMemoryStore", side_effect=RuntimeError("C:/secret")):
             self.assertEqual(self.end(), "failed")
 
+    def test_neg_without_an_opener_the_turn_ends_failed(self):
+        self.ask.write_bytes(json.dumps(self.good).encode())
+        self.assertEqual(cd.main(self.argv(), propose=print, plan_model=print), 1)
+        self.assertEqual(json.loads(self.out.read_bytes())["end"], "failed")
+
     def test_an_unwritable_report_is_no_success(self):
         self.ask.write_bytes(json.dumps(self.good).encode())
         argv = self.argv(**{"--report": self.dir / "missing" / "report.json"})
-        self.assertEqual(cd.main(argv, propose=print, plan_model=print), 1)
+        self.assertEqual(run_main(argv, propose=print, plan_model=print), 1)
 
 
 if __name__ == "__main__":

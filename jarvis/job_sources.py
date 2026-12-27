@@ -31,7 +31,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-from jarvis import app_home, brain_out, brain_port, job_day, owned_process
+from jarvis import app_home, brain_out, brain_port, clarify, contract_dialog, job_day, owned_process
 from jarvis import job_registry as jr
 from jarvis import job_stop as js
 from jarvis import turn_jobs, work_card, work_inbox
@@ -745,6 +745,8 @@ INTAKE_KEYS = {"awaiting_approval": {"run", "plan_hash", "plan_size"}, "building
 INTAKE_ENDS = ("awaiting_approval", "building", "rejected", "approved", "still_waiting", "bad_args", "no_model", "no_db", "already_taken", "bad_brief",
                "no_target", "plan_failed", "ledger_refused", "unknown_run", "approval_refused",
                "tasks_incomplete", "not_known", "failed")  # == work_intake.ENDS
+DIALOG_CODE = INTAKE_CODE.replace(repr(INTAKE_MODULE), repr("jarvis.start_dialog"))  # a row's dialog and its card text
+CARD_TEXT_CAP = 64 * 1024  # bytes; JSON writes one letter as up to six
 _INTAKE_FACTS = {"run": re.compile(r"item-[0-9a-f]{16}(-([2-9]|[1-9][0-9]))?"), "plan_hash": re.compile(r"[0-9a-f]{64}"),
                  "plan_size": re.compile(r"small|medium|large"), "session": re.compile(r"[A-Za-z0-9_-]{1,64}")}
 WORK_WAIT = 60.0
@@ -760,18 +762,21 @@ _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _BOOT = re.compile(r"[0-9a-f]{16}")
 
 
-def _report_json(path):
+def _report_json(path, cap=REPORT_CAP):
     """The JSON value of a report file; None when it cannot be read, is too long or repeats a key."""
     if not isinstance(path, (str, os.PathLike)):  # open() takes a number as a file descriptor and closes it
         return None
     try:
         with open(path, "rb") as f:
-            raw = f.read(REPORT_CAP + 1)
-        if len(raw) > REPORT_CAP:
+            raw = f.read(cap + 1)
+        if len(raw) > cap:
             return None
         return json.loads(raw.decode("utf-8"), object_pairs_hook=jr._no_dupes)
     except (OSError, TypeError, ValueError, RecursionError):
         return None
+
+
+BRIEF_CAP = 64 * 1024  # bytes; as in the intake
 
 
 def read_work_report(path):
@@ -790,6 +795,43 @@ def read_work_report(path):
     if type(runs) is not list or len(runs) > RUNS_CAP or not all(type(r) is str and _RUN_ID.fullmatch(r) for r in runs):
         return None
     return got
+
+
+def read_card_text(path):
+    """The contract text for a plan card as {"end", "run", "plan_hash", "text"}, checked at byte level; else None."""
+    got = _report_json(path, CARD_TEXT_CAP)
+    if type(got) is not dict or set(got) != {"end", "run", "plan_hash", "text"} or got["end"] != "text":
+        return None
+    if any(type(got[k]) is not str or not _INTAKE_FACTS[k].fullmatch(got[k]) for k in ("run", "plan_hash")):
+        return None
+    return got if type(got["text"]) is str and got["text"].strip() else None
+
+
+def row_dialog(db, folder, item_id, boot, start_child, wait_s):
+    """The dialog of one Kalanlar row, each turn in a child of start_child; None when its work folder cannot be made."""
+    try:
+        work = Path(folder) / "work_dialog"
+        work.mkdir(parents=True, exist_ok=True)
+        command = [sys.executable, "-I", "-c", DIALOG_CODE, "--item", item_id, "--folder", str(folder)]
+        return contract_dialog.ContractDialog(db, work, boot, command, timeout_s=wait_s, launch=start_child)
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def saved_brief_hash(path):
+    """The hash of the brief in a saved file, checked at byte level (a child wrote it); None when it holds no brief."""
+    got = _report_json(path, BRIEF_CAP)
+    try:
+        return clarify.brief_hash(clarify.fill_brief(clarify.ProjectBrief(), got)) if type(got) is dict else None
+    except (TypeError, ValueError):
+        return None
+
+
+def start_mark(item_id, work, brief_hash):
+    """What one "evet" belongs to: the row, its text and the brief that was shown; None when one of them is missing."""
+    if any(type(part) is not str for part in (item_id, work, brief_hash)):
+        return None
+    return item_id, hashlib.sha256(work.encode("utf-8", "surrogatepass")).hexdigest(), brief_hash
 
 
 def read_intake_report(path):

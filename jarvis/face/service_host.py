@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from jarvis import (app_version, attn_events, attn_focus, attn_ledger, attn_plan, attn_run, attn_service, attn_tiers, brain_choice, brain_menu, brain_runtime, brain_standby, card_flow, conv_job_source, conv_request, day_summary, dora_screen, job_sources, n6_sensors, run_registry, talk_attach_index, talk_boundary,
+from jarvis import (app_version, attn_events, attn_focus, attn_ledger, attn_plan, attn_run, attn_service, attn_tiers, brain_choice, brain_menu, brain_runtime, brain_standby, card_flow, clarify, contract_dialog, conv_job_source, conv_request, day_summary, dora_screen, job_sources, n6_sensors, run_registry, talk_attach_index, talk_boundary,
                     talk_card, talk_card_source, talk_card_store, talk_tg_in, talk_tg_out, talk_tg_wire, talk_topics, talk_tts, tts_engine, ui_input, voice_decode, work_queue, work_supervisor, work_usage)
 from jarvis.face import board, devices, dictation, file_blobs, keystore, local_pair, local_service, net_server, service_config
 
@@ -193,6 +193,15 @@ _WHY = {word: text for text, words in {  # every reason word a start or its plan
     "planın adımları eksik kaydedildi": ("tasks_incomplete",), "plan hâlâ onay bekliyor": ("awaiting_approval", "still_waiting"),
     "iş zaten onaylanmış": ("building", "approved"), "plan reddedilmiş": ("rejected",),
     "onayın alınıp alınmadığı bilinmiyor": ("not_known",),
+    # the dialog of a row without a brief
+    "soru zamanında hazırlanamadı": ("dialog_timeout",), "soru gösterilemedi": ("not_said", "not_offered"),
+    "soru yanıtlanmadı": ("no_answer",), "sorunun sonucu okunamadı": ("child_failed", "bad_report"),
+    "soru isteği geçersiz": ("bad_request", "bad_command", "bad_timeout"),
+    "bu satır bir proje isteği olarak anlaşılmadı": ("not_project",), "soru için klasör açılamadı": ("no_work_dir",),
+    "metin tek satıra sığmıyor; amacı, sınırları ya da teslimi kısaltıp yeniden başlat": ("too_long",),
+    "özette görünmeyen ya da özel bir karakter var; onu çıkarıp yeniden başlat": ("hidden_char",),
+    "satırın metni bu arada değişti; yeniden başlat": ("row_changed",),
+    "onaylanan özet kaydedilemedi (hedef klasör bu bilgisayarda bulunan tam bir yol olmalı)": ("not_saved",),
     # the queue and the runner
     "iş bulunamadı": ("unknown_run", "bad run id"), "işlem başlatılamadı": ("spawn_failed", "start_failed", "start_error", "failed"),
     "sıra dolu": ("queue_full",), "iş zaten sırada": ("waiting",), "iş zaten başlamış": ("started",), "iş zaten sürüyor": ("busy",),
@@ -200,7 +209,8 @@ _WHY = {word: text for text, words in {  # every reason word a start or its plan
     "iş listesine eklenemedi": ("no_jobs",), "istek geçersiz": ("bad argument", "bad_args"),
     # the plan card
     "kart bulunamadı": ("unknown card",), "kart zaten yanıtlanmış": ("already resolved",), "kartın süresi doldu": ("card expired",),
-    "kart gösterilemedi": ("card not shown",), "bu kart yalnız bilgisayardan yanıtlanır": ("security card needs the pc",),
+    "kart gösterilemedi": ("card not shown",), "plan metni okunamadı": ("no_text",),
+    "plan metni karta sığmıyor": ("text too long to show",), "bu kart yalnız bilgisayardan yanıtlanır": ("security card needs the pc",),
     "çok fazla açık kart var": ("store_full",), "kart kaydı bozuk": ("corrupt log", "corrupt_log", "corrupt_file", "malformed card state"),
     "kart kaydı okunamadı ya da yazılamadı": ("bad_path", "not_plain_file", "unreadable", "too_large", "file_changed", "write_failed"),
     "kart işlenirken hata oldu": ("internal error", "internal_error"),
@@ -208,6 +218,18 @@ _WHY = {word: text for text, words in {  # every reason word a start or its plan
                        "invalid time", "tap before creation", "card mismatch", "view does not match source", "extra arguments refused",
                        "invalid card class", "tap cannot carry a class or override"),
 }.items() for word in words}
+
+
+_FIRST = "Bunu proje olarak başlat: "  # before the row's text: the first message of its dialog
+ANSWER_WAIT_S = 1800  # an open question ends then: a message much later is no answer to it
+
+
+class _Talk:
+    """The state of one open dialog, under the lock of WorkStarts. stage None: a turn runs and nothing is taken."""
+
+    def __init__(self):
+        self.stage, self.said, self.approves, self.ends, self.ready = None, None, False, False, threading.Event()
+        self.mark = None  # job_sources.start_mark of the read-back on screen: the one thing an "evet" approves
 
 
 _LOST = ("timeout", "no_report", "tasks_incomplete", "failed")  # an approve child may end so after it wrote the yes
@@ -251,29 +273,31 @@ class WorkStarts:
         self._wall, self._clock, self._redact, self._sense, self._every = wall, clock, redact, sense, every
         self._spawn_child = spawn
         self._lock, self._shown_lock, self._halt = threading.Lock(), threading.Lock(), threading.Event()
+        self._talker = None  # the child of the dialog's last turn
         self._closed, self._busy, self._tapping, self._open, self._seq = False, set(), set(), set(), 0
         self._procs, self._threads, self._titles, self._since, self._shown = [], [], {}, {}, ()
         self._asked = {}  # card id -> (run, plan hash, wall time its card ends): what a rejection is recorded for
         self._kept = {}  # row id -> its approved run that did not start: the next "Başlat" queues that run, with no new plan or card
         self._unsure = {}  # row id -> (run, plan hash) whose yes may stand in the ledger though no answer said so: asked again
+        self._talk = None  # the one open dialog of a row without a brief
         self._texts = {}  # run -> the text of its plan card, for a fresh card of the same plan
         self._ok_since, self._held = None, False  # only _memory uses them, under the queue's lock
-        self._ui = None  # (say, show_card, changed) of the service
+        self._ui = None  # (say, show_card, changed, row_text) of the service
         store, card_api, check_tap = cards
         self._flow = card_flow.CardFlow(store=store, card_api=card_api, check_tap=check_tap, write_row=self._show,
                                         actions={"plan": self._approve}, clock=wall, random_bytes=_random_bytes, ttl=CARD_TTL_S)
         self._queue = one_queue(runs, self._gate, self._memory, self._titles)  # neither callback touches the queue
         self.can_start = type(self._queue) is work_queue.WorkQueue
 
-    def bind(self, say, show_card, changed):
-        self._ui = (say, show_card, changed)
+    def bind(self, say, show_card, changed, row_text):
+        self._ui = (say, show_card, changed, row_text)
         if self._spawn(self._pumps) is not None:
             self.can_start = False  # without the pump a queued run would wait for ever
 
     # -- called by the service; none of these waits for a child ------------------------------------------------
 
     def start(self, item_id, title):
-        """None when an intake began for this Kalanlar row, or its approved run goes to the queue again, or the
+        """None when an intake or the dialog of a row without a brief began for this Kalanlar row, or its approved run goes to the queue again, or the
         ledger is asked whether its yes was taken; else Refused."""
         if not self.can_start:
             return job_sources.Refused("not_available")
@@ -281,13 +305,16 @@ class WorkStarts:
             return job_sources.Refused("bad_item")
         brief = self._folder / "work_briefs" / f"{item_id}.json"
         try:
-            if item_id not in self._kept and item_id not in self._unsure and not brief.is_file():
+            ask = item_id not in self._kept and item_id not in self._unsure and not brief.is_file()
+            if ask and (brief.exists() or brief.is_symlink()):  # something that is no file has its name: no brief could go there
                 return job_sources.Refused("no_brief")
         except (OSError, ValueError):
             return job_sources.Refused("no_brief")
         with self._lock:
             if self._closed:
                 return job_sources.Refused("closed")
+            if ask and self._talk is not None:
+                return job_sources.Refused("dialog")  # two open questions: nobody could say which one "evet" answers
             if item_id in self._busy or self._still_asked(f"item-{item_id}"):
                 return job_sources.Refused("busy")
             if len(self._busy) >= MAX_INTAKES:
@@ -295,7 +322,10 @@ class WorkStarts:
             self._busy.add(item_id)
             self._titles[f"item-{item_id}"] = " ".join(title.split())[:80] or "İş"
             kept, unsure = self._kept.pop(item_id, None), self._unsure.get(item_id)
-        if kept is not None:
+            talk = self._talk = _Talk() if ask else self._talk
+        if ask:
+            no = self._spawn(self._dialog, item_id, brief, talk, title)
+        elif kept is not None:
             no = self._spawn(self._again, item_id, kept)
         elif unsure is not None:
             no = self._spawn(self._check, item_id, str(brief), *unsure)
@@ -304,9 +334,38 @@ class WorkStarts:
         if no is not None:  # no thread runs: the row is as it was before the press
             with self._lock:
                 self._busy.discard(item_id)
+                if ask:
+                    self._talk = None
                 if kept is not None:
                     self._kept[item_id] = kept
         return no
+
+    def answer(self, text, word, screen):
+        """What the open dialog does with a message typed at this computer: None (not for it), "taken", "wait" (a turn runs:
+        its question was not seen yet) or "screened" (never sent to a model). word: only a yes, a no or a cancel is offered."""
+        if type(text) is not str or not callable(screen):
+            return None
+        yes, stop = clarify.parse_yes_no(text), clarify.parse_cancel(text)
+        with self._lock:
+            talk = self._talk
+            if talk is None or self._closed or (word and yes is None and not stop):
+                return None
+            if talk.stage is None:
+                return "wait"
+            if talk.stage == "ask" and yes is None and not stop:  # another subject: it goes to the chat and starts nothing
+                self._talk = talk.stage = None
+                talk.ready.set()
+                return None
+            if screen(text) is not True:
+                if talk.stage == "readback":  # it was meant to change the shown brief: a later "evet" must not approve that one
+                    self._talk = talk.stage = talk.mark = None
+                    talk.ready.set()
+                return "screened"
+            talk.approves = talk.stage == "readback" and yes == "yes" and talk.mark is not None
+            talk.ends = bool(stop) or (talk.stage == "ask" and yes == "no")
+            talk.stage, talk.said = None, text
+            talk.ready.set()
+            return "taken"
 
     def tap(self, card_id, choice):
         """None when the tap of an open card is being handled, else Refused. The service takes taps from this PC only."""
@@ -379,11 +438,109 @@ class WorkStarts:
         except Exception:  # noqa: BLE001
             return None
 
+    def _dialog(self, item_id, brief, talk, work):
+        """The dialog of a row without a brief, then its intake. This thread is the only writer of the conversation."""
+        why = "failed"
+        try:
+            why = self._turns(item_id, brief, talk, work)
+        finally:
+            with self._lock:
+                if self._talk is talk:
+                    self._talk = None
+                if why is not None:
+                    self._busy.discard(item_id)
+            if why:
+                self._tell(0, f"“{self._titles[f'item-{item_id}']}” başlatılamadı: {_why(why)}.")
+        self._intake(item_id, str(brief)) if why is None else None
+
+    def _turns(self, item_id, brief, talk, work):
+        """None: the approved brief is in its file. "": it ended and that was said. Else the reason it ended."""
+        box = job_sources.row_dialog(self._db, self._folder, item_id, self._boot, self._dialog_child, INTAKE_WAIT_S)
+        name, text, turn = f"start-{item_id}-{_random_bytes(8).hex()}", _FIRST + work, 0
+        while box is not None:
+            turn += 1
+            if talk.approves and self._mark(item_id, talk.mark[2]) != talk.mark:
+                return "" if self._halt.is_set() else "row_changed"
+            got = box.turn(name, text, turn)
+            if self._halt.is_set():
+                return ""
+            if type(got) is not contract_dialog.Answer:
+                return "dialog_timeout" if got.code == "timeout" else got.code
+            if talk.approves and job_sources.saved_brief_hash(brief) == talk.mark[2]:  # not just any brief file
+                return None if self._mark(item_id, talk.mark[2]) == talk.mark else "row_changed"
+            if talk.approves and got.brief_hash is None:
+                return "not_saved"
+            if got.reply is None:
+                return "not_project"
+            left_out = [e.check.strip() for e in got.examples if e.manual and e.check.strip()]  # saved, yet not in the reply
+            asked = "\n- Elle kontrol notu: ".join([got.reply, *left_out])
+            row = f"“{self._titles[f'item-{item_id}']}”\n{asked}"
+            if got.brief_hash is not None and len(row) > net_server.port.MAX_TEXT_CHARS:
+                return "too_long"  # the window would cut it: never ask for an "evet" to a part of the text
+            if got.brief_hash is not None and net_server.port.clean(asked) != asked:
+                return "hidden_char"  # the window would show another text than the one that is saved
+            if not self._said(row):
+                return "not_said"  # a question nobody saw is never answered
+            if talk.ends:
+                return ""
+            if got.brief_hash is not None and box.shown(name, got.brief_hash) is not True:
+                return "not_offered"
+            talk.mark = job_sources.start_mark(item_id, work, got.brief_hash)  # None unless this is a read-back
+            stage = "readback" if got.brief_hash else "ask" if got.reply == clarify.CONFIRM_PROMPT else "questions"
+            text = self._answered(talk, stage)
+            if text is None:
+                return "no_answer"
+        return "no_work_dir"
+
+    def _answered(self, talk, stage):
+        """The next message for the open question; None when it was closed or nobody answered in time."""
+        with self._lock:
+            talk.ready.clear()
+            talk.said, talk.stage = None, stage
+        began = self._clock()
+        while not talk.ready.wait(0.1):
+            with self._lock:  # an answer and the end of the time cannot both win
+                if talk.stage is not None and (self._halt.is_set() or self._clock() - began > ANSWER_WAIT_S):
+                    self._talk = talk.stage = None
+                    return None
+        return talk.said
+
+    def _mark(self, item_id, brief_hash):
+        """The mark of a brief with the text the row has now; None when the row is gone."""
+        return job_sources.start_mark(item_id, self._tell(3, item_id), brief_hash)
+
+    def _said(self, text):
+        """True only when the window shows the text."""
+        try:
+            return self._ui is not None and not self._halt.is_set() and self._ui[0](text) is True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _dialog_child(self, argv):
+        with self._lock:  # close() cannot miss a child that is being started
+            if self._closed:
+                raise OSError("closed")
+            proc = self._spawn_child(argv)
+            if not callable(proc.alive) or not callable(proc.close):
+                raise OSError("no child")
+            self._procs = [p for p in self._procs if p is not self._talker] + [proc]  # the turn before has ended
+            self._talker = proc
+            return proc
+
     def _child(self, mode, *extra):
         """The facts of one intake child's report, or a reason string."""
+        return self._report(mode, job_sources.read_intake_report, job_sources.INTAKE_CODE, "--mode", mode, "--db", self._db,
+                            "--boot", self._boot, *extra)
+
+    def _contract(self, run, plan_hash, brief):
+        """The contract text of the plan for its card, or None: then no card is shown."""
+        got = self._report("text", job_sources.read_card_text, job_sources.DIALOG_CODE, "--text-of", run, "--plan-hash", plan_hash,
+                           "--db", self._db, "--brief", brief)
+        return got["text"] if type(got) is dict and (got["run"], got["plan_hash"]) == (run, plan_hash) else None
+
+    def _report(self, mode, read, code, *extra):
         report = self._folder / "work_intake" / f"{mode}-{_random_bytes(8).hex()}.json"
-        argv = [sys.executable, "-I", "-c", job_sources.INTAKE_CODE, "--mode", mode, "--db", self._db, "--boot", self._boot,
-                "--report", str(report), *extra]
+        argv = [sys.executable, "-I", "-c", code, *extra, "--report", str(report)]
         proc = None
         with self._lock:  # close() cannot miss a child that is being started
             if self._closed:
@@ -403,7 +560,7 @@ class WorkStarts:
                     return "timeout"
                 if self._halt.wait(0.1):
                     return "closed"
-            return job_sources.read_intake_report(report) or "no_report"
+            return read(report) or "no_report"
         except Exception:  # noqa: BLE001
             return "no_report"
         finally:
@@ -424,10 +581,15 @@ class WorkStarts:
                 why = "no_report"
                 if got["run"] == run or got["run"].startswith(run + "-"):  # a run of this row, never another's
                     title = self._titles[got["run"]] = self._titles[run]
-                    self._texts[got["run"]] = f"{title}\nİş boyu: {_SIZE[got['plan_size']]}"
-                    if self._card(got["run"], got["plan_hash"]):
-                        return
-                    why = "not_shown"
+                    text = self._contract(got["run"], got["plan_hash"], brief)
+                    if text is None:
+                        why = "no_text"
+                    else:
+                        self._texts[got["run"]] = f"{title}\nİş boyu: {_SIZE[got['plan_size']]}\n\n{text}"
+                        made = self._flow.create("plan", self._texts[got["run"]], got["run"], got["plan_hash"])
+                        if made.verdict == "created":
+                            return
+                        why = "text too long to show" if made.reason == "text too long to show" else "not_shown"
             self._tell(0, f"“{self._titles[run]}” başlatılamadı: {_why(why)}.")
         finally:
             with self._lock:

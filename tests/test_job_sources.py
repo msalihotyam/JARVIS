@@ -13,7 +13,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-from jarvis import day_summary, dora_screen, job_day
+from jarvis import clarify, day_summary, dora_screen, job_day
 from jarvis import job_registry as jr
 from jarvis import job_sources as src
 from jarvis import turn_jobs as tj
@@ -640,11 +640,16 @@ class WorkReportTest(unittest.TestCase):
                 self.assertIsNone(self.read({"end": "failed", "runs": [], **extra}))
 
 
+TEXT_REPORT = {"end": "text", "run": "item-" + "0a" * 8, "plan_hash": "b" * 64, "text": "Amaç: tarif"}
+
+
 class ReportFileTest(unittest.TestCase):
     """PK3JOBSRC1: what both report readers refuse before they look at the fields."""
 
     GOOD = ((src.read_work_report, b'{"end": "failed", "runs": []}', b'{"end": "done", "end": "failed", "runs": []}'),
-            (src.read_intake_report, b'{"end": "no_model"}', b'{"end": "building", "end": "no_model"}'))
+            (src.read_intake_report, b'{"end": "no_model"}', b'{"end": "building", "end": "no_model"}'),
+            (src.read_card_text, json.dumps(TEXT_REPORT).encode("utf-8"),
+             b'{"end": "failed", ' + json.dumps(TEXT_REPORT).encode("utf-8")[1:]))
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -668,6 +673,97 @@ class ReportFileTest(unittest.TestCase):
             self.path.write_bytes(twice)
             with self.subTest(read=read.__name__):
                 self.assertIsNone(read(self.path))
+
+
+class CardTextTest(unittest.TestCase):
+    """AC7WIRE1: the report with the contract text of a plan card."""
+
+    GOOD = TEXT_REPORT
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+
+    def read(self, value):
+        path = self.root / "text.json"
+        path.write_bytes(value if isinstance(value, bytes) else json.dumps(value).encode("utf-8"))
+        return src.read_card_text(path)
+
+    def test_a_good_text_is_read_as_written(self):
+        for value in (self.GOOD, {**self.GOOD, "run": self.GOOD["run"] + "-2"}):
+            self.assertEqual(self.read(value), value)
+
+    def test_neg_a_report_of_another_form_is_refused(self):
+        for more in ({"end": "failed"}, {"more": 1}, {"run": "item-1"}, {"run": 3}, {"run": self.GOOD["run"] + "\n"},
+                     {"plan_hash": "B" * 64}, {"plan_hash": None}, {"text": ""}, {"text": " \n\t"}, {"text": 3}, {"text": ["x"]}):
+            with self.subTest(more=more):
+                self.assertIsNone(self.read({**self.GOOD, **more}))
+        for gone in self.GOOD:
+            with self.subTest(gone=gone):
+                self.assertIsNone(self.read({k: v for k, v in self.GOOD.items() if k != gone}))
+        each(self, HOSTILE_JSON, lambda value: self.assertIsNone(self.read(
+            value if isinstance(value, bytes) else str(value).encode("utf-8", "replace"))))
+
+    def test_neg_a_text_over_the_cap_is_refused_before_it_is_parsed(self):
+        good = json.dumps(self.GOOD).encode("utf-8")
+        pad = b" " * (src.CARD_TEXT_CAP - len(good))
+        self.assertEqual(self.read(good + pad), self.GOOD)
+        self.assertIsNone(self.read(good + pad + b" "))
+
+
+class RowDialogTest(unittest.TestCase):
+    """AC7WIRE1: the dialog of one row; nothing is started here."""
+
+    ITEM = "0a" * 8
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+
+    def test_the_child_code_names_the_dialog_module_only(self):
+        self.assertIn("'jarvis.start_dialog'", src.DIALOG_CODE)
+        self.assertNotIn(src.INTAKE_MODULE, src.DIALOG_CODE)
+
+    def test_a_turn_starts_the_child_of_its_row(self):
+        seen = []
+        def start(argv):
+            seen.append(argv)
+            raise OSError("no child here")
+        box = src.row_dialog(str(self.root / "work.db"), self.root, self.ITEM, "0123456789abcdef", start, 1.0)
+        self.assertEqual(box.turn("start-1", "Bunu proje olarak başlat: x", 1).code, "spawn_failed")
+        self.assertEqual(seen[0][1:8], ["-I", "-c", src.DIALOG_CODE, "--item", self.ITEM, "--folder", str(self.root)])
+        self.assertTrue((self.root / "work_dialog").is_dir())
+
+    def test_neg_only_a_saved_brief_has_a_hash(self):
+        path, values = self.root / "b.json", {"goal": "tarif", "constraints": "yok"}
+        path.write_text(json.dumps(values), encoding="utf-8")
+        self.assertEqual(src.saved_brief_hash(path),
+                         clarify.brief_hash(clarify.fill_brief(clarify.ProjectBrief(), values)))
+        for raw in (b"", b"{", b"[]", b"3", b"null", b"\xff\xfe", b'{"goal": "a", "goal": "b"}', b'{"other": "x"}', b'{"goal": 3}',
+                    json.dumps({**values, "users": "x"}).encode() + b" " * src.BRIEF_CAP):
+            with self.subTest(raw=raw[:30]):
+                path.write_bytes(raw)
+                self.assertIsNone(src.saved_brief_hash(path))
+        path.unlink()
+        for gone in (path, self.root, None):
+            self.assertIsNone(src.saved_brief_hash(gone))
+
+    def test_neg_a_mark_differs_with_each_part_and_needs_all(self):
+        mark = src.start_mark("a", "iş", "7" * 64)
+        self.assertEqual(mark, src.start_mark("a", "iş", "7" * 64))
+        for other in (("b", "iş", "7" * 64), ("a", "iş ", "7" * 64), ("a", "iş", "8" * 64)):
+            self.assertNotEqual(src.start_mark(*other), mark)
+        for odd in ((None, "iş", "7"), ("a", None, "7"), ("a", "iş", None), ("a", b"x", "7")):
+            self.assertIsNone(src.start_mark(*odd))
+        self.assertIsNotNone(src.start_mark("a", "\ud800", "7"))
+
+    def test_neg_a_folder_that_cannot_be_made_is_none(self):
+        (self.root / "file").write_text("x", encoding="utf-8")
+        for folder in (self.root / "file", None, 3, "a\0b"):
+            with self.subTest(folder=folder):
+                self.assertIsNone(src.row_dialog("x.db", folder, self.ITEM, "0123456789abcdef", print, 1.0))
 
 
 class IntakeReportTest(unittest.TestCase):

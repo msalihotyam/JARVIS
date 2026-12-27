@@ -67,9 +67,11 @@ class RunChild(Child):
 
 
 def intake(argv):
-    """The intake and the approve child: each writes its report and is gone."""
+    """The intake, the card text and the approve child: each writes its report and is gone."""
     args = dict(zip(argv[4::2], argv[5::2]))
-    if args["--mode"] == "intake":
+    if argv[3] == job_sources.DIALOG_CODE:  # the plan card shows the text of the plan it asks for
+        report = {"end": "text", "run": args["--text-of"], "plan_hash": args["--plan-hash"], "text": "PLAN"}
+    elif args["--mode"] == "intake":
         report = {"end": "awaiting_approval", "run": run_of(args["--item"]), "plan_hash": "5" * 64, "plan_size": "small"}
     else:
         report = {"end": "building", "run": args["--run"], "plan_hash": args["--plan-hash"], "session": "s1"}
@@ -113,7 +115,8 @@ class FirstUseTest(unittest.TestCase):
             self.runs, self.state, self.db, boot, (self.root / "status.json", self.root / "slices.jsonl"),
             wall=lambda: WALL, clock=lambda: float(next(ticks)), redact=lambda text: SimpleNamespace(text=text, flagged=False),
             cards=service_host._card_pieces(self.state / "plan_cards.jsonl"), spawn=self.intake, sense=room, every=0.01)
-        self.starts.bind(self.said.append, lambda row: self.rows.append(row) or True, lambda: None)
+        self.starts.bind(self.said.append, lambda row: self.rows.append(row) or True, lambda: None,
+                         lambda item_id: None)
         self.addCleanup(self.shut, self.starts, self.runs, before)
         self.assertEqual(found, self.recovered)
 
@@ -196,7 +199,7 @@ class FirstUseTest(unittest.TestCase):
     def test_an_approved_job_runs_and_ends_as_done(self):
         child = self.begin(A, "Rapor yaz")
         self.assertEqual(self.starts.waiting(), ())
-        self.assertEqual(self.dbs, [str(self.db)] * 3)  # intake, approve and run read one ledger
+        self.assertEqual(self.dbs, [str(self.db)] * 4)  # intake, card text, approve and run read one ledger
         child.finish("done")
         self.until("the job is done", lambda: self.state_of(A) == "bitti")
         self.assertEqual(self.pane()["running"], [])

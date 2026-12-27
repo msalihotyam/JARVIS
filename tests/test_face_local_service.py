@@ -16,7 +16,7 @@ from unittest import mock
 
 from jarvis import dora_screen, talk_topics
 from jarvis.brain_port import BrainPort, Counters, Failure, Reply
-from jarvis.face import pane_feed, pane_values, wire
+from jarvis.face import pane_feed, pane_values, port, wire
 from jarvis import conv_request
 from jarvis.face import local_service as ls
 from jarvis.face import voice_cmd as vc
@@ -1953,8 +1953,8 @@ class StartFake:
     def __init__(self, answer=None, can_start=True):
         self.answer, self.can_start, self.rows, self.calls = answer, can_start, (), []
 
-    def bind(self, say, show_card, changed):
-        self.say, self.show_card, self.changed = say, show_card, changed
+    def bind(self, say, show_card, changed, row_text):
+        self.say, self.show_card, self.changed, self.row_text = say, show_card, changed, row_text
 
     def _got(self, *call):
         self.calls.append(call)
@@ -2013,6 +2013,93 @@ class StartCommandTests(Case):
     def refused(self, got, reason):
         self.assertIsInstance(got, Refusal)
         self.assertEqual(got.reason, reason)
+
+    # -- AC7WIRE1: a typed message may answer the open dialog of a row -------------------------------------------
+
+    def answering(self, got):
+        """(svc, calls): a start object whose dialog gives got to every message."""
+        svc, fake = self.started()
+        calls = []
+        def answer(text, word, screen):
+            calls.append((text, word, screen))
+            if isinstance(got, Exception):
+                raise got
+            return got
+        fake.answer = answer
+        return svc, calls
+
+    def test_an_answer_of_the_dialog_is_said_and_reaches_no_chat(self):
+        for got, text in (("taken", ls._ANSWER_TAKEN), ("wait", ls._ANSWER_WAIT), ("screened", ls.DORA_NOTE)):
+            with self.subTest(got=got):
+                svc, calls = self.answering(got)
+                self.assertEqual(self.say(svc, "evet"), text)
+                self.assertEqual((calls[0][0], calls[0][1], len(calls)), ("evet", True, 1))
+                self.assertIs(calls[0][2]("merhaba"), svc._screened("merhaba"))
+
+    def test_neg_a_message_that_is_not_for_the_dialog_goes_on(self):
+        command = SimpleNamespace(text="Windows")
+        for got in (None, "other", True, [], {}, RuntimeError("x")):
+            with self.subTest(got=got):
+                svc, calls = self.answering(got)
+                self.assertIsNone(svc._start_answer(command, ls._voice_key(ls.LOCAL_DEVICE), False))
+                self.assertEqual(len(calls), 1)
+
+    def test_neg_a_message_of_another_device_never_answers(self):
+        svc, calls = self.answering("taken")
+        self.assertIsNone(svc._start_answer(SimpleNamespace(text="evet"), ls._voice_key(VOICE_REMOTE), True))
+        self.assertEqual(calls, [])
+
+    def test_neg_a_start_object_without_an_answer_blocks_no_message(self):
+        svc, fake = self.started()
+        for answer in (None, 3, "taken"):
+            fake.answer = answer
+            self.assertIsNone(svc._start_answer(SimpleNamespace(text="evet"), ls._voice_key(ls.LOCAL_DEVICE), True))
+
+    def test_neg_a_row_text_the_screen_holds_starts_nothing(self):
+        svc, fake = self.started()
+        with mock.patch.object(svc, "_screened", return_value=False) as screen:
+            self.refused(svc.send({"name": "remaining_start", "item_id": START_ID}), "screened")
+        self.assertEqual((fake.calls, screen.call_args.args), ([], ("Tarif defteri",)))
+
+    def test_neg_a_said_row_counts_as_shown_only_when_it_was_drawn(self):
+        svc, fake = self.started()
+        self.assertIs(fake.say("Soru"), True)
+        with mock.patch.object(svc, "_draw", return_value=False):
+            self.assertIs(fake.say("Soru"), False)
+        svc._stop.set()
+        self.assertIs(fake.say("Soru"), False)
+
+    def test_neg_a_row_counts_as_shown_only_with_its_whole_text(self):
+        svc, fake = self.started()
+        for whole in ("x" * port.MAX_TEXT_CHARS, "a\n\tb", "a\u00a0b", "\U0001f468\u200d\U0001f469 \u2764\ufe0f"):
+            with self.subTest(whole=whole[:9]):
+                self.assertIs(fake.say(whole), True)
+        for cut in ("x" * (port.MAX_TEXT_CHARS + 1), "a\u202eb", "a\u200bb", "a\x00b"):
+            with self.subTest(cut=cut[:9]):
+                self.assertIs(fake.say(cut), False)
+
+    def test_neg_a_row_that_the_window_does_not_hold_was_not_shown(self):
+        svc, fake = self.started()
+        with mock.patch.object(svc, "view", return_value=Refusal("bad_device")):
+            self.assertIs(fake.say("Soru"), False)
+        old = svc.view()
+        with mock.patch.object(svc, "view", return_value=old):  # a window held at older rows
+            self.assertIs(fake.say("Soru"), False)
+        svc.send({"name": "resize", "size": "ring"})
+        self.assertIs(fake.say("Soru"), False)
+        svc.send({"name": "resize", "size": "small"})
+        self.assertIs(fake.say("Soru"), True)
+
+    def test_neg_the_row_text_is_read_again_and_none_when_it_is_gone(self):
+        svc, fake = self.started()
+        svc._feed.reload_remaining = mock.Mock()
+        self.assertEqual(fake.row_text(START_ID), "Tarif defteri")
+        svc._feed.reload_remaining.assert_called_once_with()
+        self.assertIsNone(fake.row_text("f" * 16))
+        with mock.patch.object(svc, "_remaining_redraw", return_value=False):  # an unreadable file: no old text
+            self.assertIsNone(fake.row_text(START_ID))
+        svc._feed = None
+        self.assertIsNone(fake.row_text(START_ID))
 
     def test_another_device_starts_and_taps_nothing(self):
         svc, fake = self.started()

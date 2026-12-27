@@ -6,8 +6,10 @@ import json
 import os
 import socket
 import sys
+import re
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,7 +17,7 @@ from types import SimpleNamespace as NS
 
 from unittest import mock
 
-from jarvis import (brain_choice, brain_menu, brain_port, brain_standby, card_flow, day_summary, job_day, job_sources, phone_card_source, run_registry,
+from jarvis import (brain_choice, brain_menu, brain_port, brain_standby, card_flow, clarify, contract_dialog, day_summary, job_day, job_sources, phone_card_source, run_registry, start_dialog,
                     talk_card, talk_card_source, talk_card_store, talk_redact, talk_tg_wire, talk_tts, tts_engine,
                     work_intake, work_queue)
 from jarvis.core import AgentCore
@@ -26,6 +28,7 @@ from jarvis.registry import ToolRegistry
 from jarvis.work_ledger import RunState
 from jarvis.face import devices
 from jarvis.face.keystore import DeviceKey
+from jarvis.work_plan import Refusal
 from tests import test_jarvis_ctl as ctl
 from tests.adversarial import each, narrow_stdout
 from tests.test_brain_menu import ROWS, catalog_file
@@ -1769,9 +1772,19 @@ class IntakeLaunch:
 
     def __init__(self, change=lambda mode, facts: facts, live=False):
         self.change, self.live, self.calls, self.children = change, live, [], []
+        self.turns, self.texts, self.contract = [], [], "PLAN METNİ"  # AC7WIRE1: the dialog's turns, the card texts asked for, the answer
 
     def __call__(self, argv):
         args = dict(zip(argv[4::2], argv[5::2]))
+        if argv[3] == job_sources.DIALOG_CODE:
+            if "--text-of" not in args:
+                self.turns.append(args)  # it answers nothing: the dialog ends and says so
+                return OwnedChild()
+            self.texts.append(args)
+            text = {"end": "text", "run": args["--text-of"], "plan_hash": args["--plan-hash"], "text": self.contract}
+            text = text if type(self.contract) is str else self.contract
+            Path(args["--report"]).write_text(json.dumps(text), encoding="utf-8")
+            return OwnedChild()
         self.calls.append(args)
         if args["--mode"] in ("intake", "show"):
             facts = {"end": "awaiting_approval", "run": "item-" + args["--item"], "plan_hash": HASH, "plan_size": "small"}
@@ -1892,7 +1905,7 @@ class StartCase(unittest.TestCase):
         made = service_host.WorkStarts(self.runs, self.folder, self.folder / "work.db", "0123456789abcdef", usage,
                                        cards=card_pieces(self.folder / "plan_cards.jsonl"), **options)
         self.addCleanup(made.close)
-        made.bind(self.said.append, self.show, lambda: self.changes.append(1))
+        made.bind(self.said.append, self.show, lambda: self.changes.append(1), lambda item_id: "Tarif defteri")
         return made
 
     def refused(self, got, reason):
@@ -1909,6 +1922,372 @@ class StartCase(unittest.TestCase):
     def approved(self, starts, item_id=ITEM):
         self.assertIsNone(starts.tap(self.card(starts, item_id), "approve"))
         self.assertTrue(until(lambda: self.runs.started or starts.waiting() or self.said), "nothing happened")
+
+
+NO_BRIEF = "f" * 16
+READBACK = ("Özet", "7" * 64)
+
+
+class DialogBox:
+    """A row's dialog without its child: answers one queued result per turn and records what it was asked."""
+
+    def __init__(self, *results, shown=True):
+        self.results, self.shows, self.texts, self.shown_hashes = list(results), shown, [], []
+        self.gate = threading.Event()
+        self.gate.set()
+
+    def turn(self, name, text, turn):
+        self.texts.append((text, turn))
+        self.gate.wait(20)
+        got = self.results.pop(0)
+        return got() if callable(got) else got
+
+    def shown(self, name, brief_hash):
+        self.shown_hashes.append(brief_hash)
+        return self.shows
+
+
+def brief_of(values):
+    return clarify.brief_hash(clarify.fill_brief(clarify.ProjectBrief(), values))
+
+
+def said_by_dialog(reply, brief_hash=None):
+    return contract_dialog.Answer(reply, (), brief_hash)
+
+
+class StartDialogTest(StartCase):
+    """AC7WIRE1: each guard of the dialog of a row without a brief. tests/test_start_chain.py has the whole way."""
+
+    def open(self, *results, say=None, **kw):
+        """(starts, box) after "Başlat" on a row without a brief; the window shows every text unless say says otherwise."""
+        box = kw.pop("box", None) or DialogBox(*results)
+        self.brief = self.folder / "work_briefs" / f"{NO_BRIEF}.json"
+        patched = mock.patch.object(job_sources, "row_dialog", return_value=box if kw.pop("has_box", True) else None)
+        patched.start()
+        self.addCleanup(patched.stop)
+        starts = self.make(**kw)
+        self.work = "Tarif defteri"
+        starts.bind(say or self.keep, self.show, lambda: None, lambda item_id: self.work if item_id == NO_BRIEF else None)
+        self.assertIsNone(starts.start(NO_BRIEF, "Tarif defteri"))
+        return starts, box
+
+    def keep(self, text):
+        self.said.append(text)
+        return True
+
+    def asked(self, starts, stage):
+        self.assertTrue(until(lambda: starts._talk is not None and starts._talk.stage == stage), self.said)
+
+    def ended(self, starts, why):
+        """The dialog is over with this reason, the row is free and nothing else ran."""
+        self.assertTrue(until(lambda: starts._talk is None and NO_BRIEF not in starts._busy), self.said)
+        want = [f"“Tarif defteri” başlatılamadı: {why}."] if why else []
+        self.assertTrue(until(lambda: [t for t in self.said if "başlatılamadı" in t] == want), self.said)
+        self.assertEqual((self.rows, self.brief.exists()), ([], False))
+
+    def say(self, starts, text, word=False, screen=lambda text: True):
+        return starts.answer(text, word, screen)
+
+    # -- the press -------------------------------------------------------------------------------------------------
+
+    def test_neg_a_thing_that_is_no_file_at_the_place_of_the_brief_is_refused(self):
+        starts = self.make()
+        (self.folder / "work_briefs" / f"{NO_BRIEF}.json").mkdir()
+        with mock.patch.object(job_sources, "row_dialog") as made:
+            self.refused(starts.start(NO_BRIEF, "İş"), "no_brief")
+            with mock.patch.object(Path, "is_symlink", return_value=True):  # a link that leads nowhere
+                self.refused(starts.start("e" * 16, "İş"), "no_brief")
+            with mock.patch.object(Path, "is_file", side_effect=OSError("no")):
+                self.refused(starts.start("e" * 16, "İş"), "no_brief")
+        self.assertEqual((made.call_count, starts._talk, starts._busy), (0, None, set()))
+
+    def test_neg_a_second_dialog_is_refused_while_one_is_open(self):
+        starts, _box = self.open(said_by_dialog("Hangi platform?"))
+        self.asked(starts, "questions")
+        self.refused(starts.start("e" * 16, "Başka iş"), "dialog")
+        self.assertNotIn("e" * 16, starts._busy)
+        self.assertEqual(starts._talk.stage, "questions")
+
+    def test_neg_a_dialog_without_a_thread_leaves_the_row_free(self):
+        starts = self.make()
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("no")):
+            self.refused(starts.start(NO_BRIEF, "İş"), "not_available")
+        self.assertEqual((starts._talk, starts._busy), (None, set()))
+
+    # -- the answers -----------------------------------------------------------------------------------------------
+
+    def test_neg_an_answer_of_another_type_is_not_taken(self):
+        starts, _box = self.open(said_by_dialog("Hangi platform?"))
+        self.asked(starts, "questions")
+        each(self, (None, 3, b"evet", [], {}), lambda value: self.assertIsNone(self.say(starts, value)))
+        self.assertIsNone(starts.answer("Windows", False, None))
+        self.assertEqual(starts._talk.stage, "questions")
+
+    def test_neg_without_a_dialog_or_after_the_end_no_answer_is_taken(self):
+        self.assertIsNone(self.say(self.make(), "evet"))
+        starts, _box = self.open(said_by_dialog("Hangi platform?"))
+        self.asked(starts, "questions")
+        starts._closed = True
+        self.assertIsNone(self.say(starts, "Windows"))
+        starts._closed = False
+
+    def test_neg_only_a_yes_a_no_or_a_cancel_is_taken_before_the_router(self):
+        starts, _box = self.open(said_by_dialog("Hangi platform?"))
+        self.asked(starts, "questions")
+        self.assertIsNone(self.say(starts, "Windows", word=True))
+        self.assertEqual(starts._talk.stage, "questions")
+
+    def test_neg_a_message_during_a_turn_waits(self):
+        box = DialogBox(said_by_dialog(*READBACK), said_by_dialog("Hangi platform?"))
+        box.gate.clear()
+        starts, _box = self.open(box=box)
+        self.assertTrue(until(lambda: box.texts))
+        for text in ("evet", "Windows"):
+            self.assertEqual(self.say(starts, text), "wait")
+        box.gate.set()
+        self.asked(starts, "readback")
+        self.assertFalse(starts._talk.approves)
+
+    def test_neg_a_screened_answer_reaches_no_turn(self):
+        starts, box = self.open(said_by_dialog("Hangi platform?"))
+        self.asked(starts, "questions")
+        for screened in (False, None, 1, "x"):
+            with self.subTest(screened=screened):
+                self.assertEqual(self.say(starts, "Windows", screen=lambda text, got=screened: got), "screened")
+        self.assertEqual((starts._talk.stage, len(box.texts)), ("questions", 1))
+
+    def test_neg_another_subject_closes_the_first_question(self):
+        starts, box = self.open(said_by_dialog(clarify.CONFIRM_PROMPT))
+        self.asked(starts, "ask")
+        self.assertIsNone(self.say(starts, "bugün hava nasıl"))
+        self.ended(starts, "soru yanıtlanmadı")
+        self.assertEqual(len(box.texts), 1)
+
+    def test_neg_a_no_or_a_cancel_ends_the_dialog(self):
+        for first, stage, text in ((clarify.CONFIRM_PROMPT, "ask", "hayır"), (clarify.CONFIRM_PROMPT, "ask", "vazgeç"),
+                                   ("Hangi platform?", "questions", "vazgeç")):
+            with self.subTest(stage=stage, text=text):
+                self.said.clear()
+                starts, box = self.open(said_by_dialog(first), said_by_dialog("Tamam, vazgeçtim."))
+                self.asked(starts, stage)
+                self.assertEqual(self.say(starts, text), "taken")
+                self.ended(starts, None)
+                self.assertEqual([t for t, _n in box.texts][1:], [text])
+
+    def test_a_no_to_the_readback_goes_on(self):
+        starts, box = self.open(said_by_dialog(*READBACK), said_by_dialog("Ne değişsin?"))
+        self.asked(starts, "readback")
+        self.assertEqual(self.say(starts, "hayır"), "taken")
+        self.asked(starts, "questions")
+        self.assertEqual((starts._talk.approves, len(box.texts)), (False, 2))
+
+    # -- how a dialog ends -----------------------------------------------------------------------------------------
+
+    def test_neg_each_end_says_its_reason(self):
+        for got, why in ((Refusal("timeout", "x"), "soru zamanında hazırlanamadı"),
+                         (Refusal("child_failed", "x"), "sorunun sonucu okunamadı"),
+                         (said_by_dialog(None), "bu satır bir proje isteği olarak anlaşılmadı")):
+            with self.subTest(why=why):
+                self.said.clear()
+                starts, _box = self.open(got)
+                self.ended(starts, why)
+
+    def test_neg_a_dialog_without_its_folder_says_so(self):
+        starts, _box = self.open(has_box=False)
+        self.ended(starts, "soru için klasör açılamadı")
+
+    def test_neg_an_approval_without_its_file_is_said_and_starts_nothing(self):
+        starts, _box = self.open(said_by_dialog(*READBACK), said_by_dialog("Kaydedildi."))
+        self.asked(starts, "readback")
+        self.assertEqual(self.say(starts, "evet"), "taken")
+        self.ended(starts, "onaylanan özet kaydedilemedi (hedef klasör bu bilgisayarda bulunan tam bir yol olmalı)")
+        self.assertEqual(self.intake.calls, [])
+
+    def test_neg_a_file_without_the_approval_starts_nothing(self):
+        def appears():
+            self.brief.write_text("{}", encoding="utf-8")
+            return said_by_dialog("Hangi platform?")
+        starts, _box = self.open(appears)
+        self.asked(starts, "questions")
+        self.assertEqual(self.rows, [])
+
+    def test_neg_a_question_counts_as_shown_only_with_a_true(self):
+        def broken(text):
+            raise RuntimeError("window")
+        for say in (lambda text: 1, lambda text: None, lambda text: False, broken):
+            box = DialogBox(said_by_dialog(*READBACK))
+            starts, _box = self.open(box=box, say=say)
+            self.assertTrue(until(lambda: starts._talk is None and NO_BRIEF not in starts._busy))
+            self.assertEqual(box.shown_hashes, [])  # never offered for a yes
+
+    def test_neg_a_readback_the_dialog_did_not_take_as_shown_takes_no_yes(self):
+        for got in (Refusal("not_offered", "x"), None, 1):
+            with self.subTest(got=got):
+                self.said.clear()
+                starts, _box = self.open(box=DialogBox(said_by_dialog(*READBACK), shown=got))
+                self.ended(starts, "soru gösterilemedi")
+
+    def test_neg_an_open_question_ends_after_its_time(self):
+        now = [0.0]
+        starts, _box = self.open(said_by_dialog(*READBACK), clock=lambda: now[0])
+        self.asked(starts, "readback")
+        now[0] = service_host.ANSWER_WAIT_S
+        time.sleep(0.3)  # the limit itself is still in time
+        self.assertEqual(starts._talk.stage, "readback")
+        now[0] += 1
+        self.ended(starts, "soru yanıtlanmadı")
+        self.assertIsNone(self.say(starts, "evet"))
+
+    def test_neg_after_close_no_turn_goes_on(self):
+        box = DialogBox(said_by_dialog("Hangi platform?"), said_by_dialog("Kaydedildi."))
+        box.gate.clear()
+        starts, _box = self.open(box=box)
+        self.assertTrue(until(lambda: box.texts))
+        starts._halt.set()
+        box.gate.set()
+        self.assertTrue(until(lambda: NO_BRIEF not in starts._busy))
+        self.assertEqual(self.said, [])
+
+        def saved():  # approved and saved while the service closes: no intake follows
+            self.save({"goal": "tarif"})
+            starts._halt.set()
+            return said_by_dialog("Kaydedildi.")
+        starts._halt.clear()
+        talk = NS(approves=True, ends=False, mark=job_sources.start_mark(NO_BRIEF, self.work, brief_of({"goal": "tarif"})))
+        with mock.patch.object(job_sources, "row_dialog", return_value=DialogBox(saved)):
+            self.assertEqual(starts._turns(NO_BRIEF, self.brief, talk, self.work), "")
+
+    # -- AC7WIRE1FIX: the mark of a shown read-back ----------------------------------------------------------------
+
+    def save(self, brief):
+        self.brief.parent.mkdir(parents=True, exist_ok=True)
+        self.brief.write_text(json.dumps(brief), encoding="utf-8")
+
+    def at_readback(self, then, brief_hash=None):
+        starts, box = self.open(said_by_dialog("Özet", brief_hash or brief_of({"goal": "tarif"})), then)
+        self.asked(starts, "readback")
+        return starts, box
+
+    def over(self, starts, why):
+        self.assertTrue(until(lambda: starts._talk is None and NO_BRIEF not in starts._busy), self.said)
+        self.assertTrue(until(lambda: any(why in t for t in self.said)), self.said)
+        self.assertEqual((self.rows, self.intake.calls), ([], []))
+
+    def test_neg_a_saved_brief_that_is_not_the_shown_one_starts_nothing(self):
+        for saved in ({"goal": "başka"}, {}, [], "x"):
+            with self.subTest(saved=saved):
+                self.said.clear()
+                starts, _box = self.at_readback(lambda: self.save(saved) or said_by_dialog("Kaydedildi."))
+                self.say(starts, "evet")
+                self.over(starts, "onaylanan özet kaydedilemedi")
+                self.brief.unlink()
+
+    def test_neg_a_row_that_changed_or_left_before_the_yes_reaches_no_turn(self):
+        for work in ("Başka iş", None):
+            with self.subTest(work=work):
+                self.said.clear()
+                starts, box = self.at_readback(said_by_dialog("Kaydedildi."))
+                self.work = work
+                self.say(starts, "evet")
+                self.ended(starts, "satırın metni bu arada değişti; yeniden başlat")
+                self.assertEqual(len(box.texts), 1)
+
+    def test_neg_a_row_that_changes_during_the_approving_turn_starts_nothing(self):
+        def turn():
+            self.save({"goal": "tarif"})
+            self.work = "Başka iş"
+            return said_by_dialog("Kaydedildi.")
+        starts, _box = self.at_readback(turn)
+        self.say(starts, "evet")
+        self.over(starts, "satırın metni bu arada değişti")
+
+    def test_neg_a_screened_text_ends_the_readback(self):
+        starts, box = self.at_readback(said_by_dialog("Kaydedildi."))
+        self.assertEqual(self.say(starts, "gizli", screen=lambda text: False), "screened")
+        self.assertIsNone(self.say(starts, "evet"))
+        self.ended(starts, "soru yanıtlanmadı")
+        self.assertEqual(len(box.texts), 1)
+
+    def test_neg_a_readback_is_asked_up_to_the_row_limit_only(self):
+        room = net_server.port.MAX_TEXT_CHARS - len("“Tarif defteri”\n")
+        starts, _box = self.open(said_by_dialog("x" * room, "7" * 64))
+        self.asked(starts, "readback")
+        starts._halt.set()
+        self.said.clear()
+        starts, box = self.open(said_by_dialog("x" * (room + 1), "7" * 64))
+        self.ended(starts, "metin tek satıra sığmıyor; amacı, sınırları ya da teslimi kısaltıp yeniden başlat")
+        self.assertEqual(box.shown_hashes, [])
+
+    def test_neg_a_readback_with_a_sign_the_window_changes_is_not_asked(self):
+        for sign in ("\u200d", "\ufe0f", "\u00a0", "\u2028", "\u202e", "\r"):
+            with self.subTest(sign=ascii(sign)):
+                self.said.clear()
+                starts, box = self.open(said_by_dialog(f"Hedef: not{sign}lar", "7" * 64))
+                self.ended(starts, "özette görünmeyen ya da özel bir karakter var; onu çıkarıp yeniden başlat")
+                self.assertEqual(box.shown_hashes, [])
+        self.said.clear()
+        starts, _box = self.open(said_by_dialog("Hedef:\n\tnotlar \U0001f600", "7" * 64))
+        self.asked(starts, "readback")
+
+    def test_neg_a_check_text_the_readback_leaves_out_is_shown_too(self):
+        def got(check, manual=True):
+            return contract_dialog.Answer("Özet", (clarify.AcceptanceExample("liste açılır", check, manual),), "7" * 64)
+        starts, _box = self.open(got("gizli kontrol metni"))
+        self.asked(starts, "readback")
+        self.assertIn("“Tarif defteri”\nÖzet\n- Elle kontrol notu: gizli kontrol metni", self.said)
+        for answer in (got(" "), got("test_add", False)):  # nothing left out: nothing is added
+            self.said.clear()
+            starts, _box = self.open(answer)
+            self.asked(starts, "readback")
+            self.assertIn("“Tarif defteri”\nÖzet", self.said)
+        for check, why in (("k" * port.MAX_TEXT_CHARS, "metin tek satıra sığmıyor"), ("a\u202eb", "özette görünmeyen")):
+            with self.subTest(why=why):
+                self.said.clear()
+                starts, box = self.open(got(check))
+                self.over(starts, why)
+                self.assertEqual(box.shown_hashes, [])
+
+    def test_neg_after_a_new_question_the_old_readback_takes_no_yes(self):
+        starts, _box = self.at_readback(said_by_dialog("Hangi platform?"))
+        self.say(starts, "platform yanlış")
+        self.asked(starts, "questions")
+        self.assertIsNone(starts._talk.mark)
+
+    # -- the children ----------------------------------------------------------------------------------------------
+
+    def test_neg_a_dialog_child_that_cannot_be_owned_is_an_os_error(self):
+        for child in (None, NS(alive=print), NS(close=print), NS(alive=1, close=print)):
+            with self.subTest(child=child):
+                starts = self.make(spawn=lambda argv, got=child: got)
+                with self.assertRaises((OSError, AttributeError)):
+                    starts._dialog_child(["x"])
+                self.assertEqual(starts._procs, [])
+
+    def test_neg_no_dialog_child_starts_after_close(self):
+        made = []
+        starts = self.make(spawn=lambda argv: made.append(argv) or OwnedChild())
+        starts.close()
+        with self.assertRaises(OSError):
+            starts._dialog_child(["x"])
+        self.assertEqual(made, [])
+
+    def test_the_next_dialog_child_takes_the_place_of_the_one_before(self):
+        starts = self.make(spawn=lambda argv: OwnedChild())
+        other = OwnedChild()
+        starts._procs = [other]
+        starts._dialog_child(["x"])
+        second = starts._dialog_child(["y"])
+        self.assertEqual(starts._procs, [other, second])
+
+    def test_neg_the_text_of_another_plan_is_not_taken(self):
+        run = f"item-{ITEM}"
+        starts = self.make()
+        good = {"end": "text", "run": run, "plan_hash": HASH, "text": "Sözleşme"}
+        for more, want in (({}, "Sözleşme"), ({"run": run + "-2"}, None), ({"plan_hash": "6" * 64}, None)):
+            with self.subTest(more=more), mock.patch.object(starts, "_report", return_value={**good, **more}):
+                self.assertEqual(starts._contract(run, HASH, "b.json"), want)
+        with mock.patch.object(starts, "_report", return_value="no_report"):
+            self.assertIsNone(starts._contract(run, HASH, "b.json"))
 
 
 class WorkStartsTest(StartCase):
@@ -1995,7 +2374,11 @@ class WorkStartsTest(StartCase):
 
     def test_an_item_without_a_brief_is_refused(self):
         starts = self.make()
-        self.refused(starts.start("f" * 16, "İş"), "no_brief")
+        self.assertIsNone(starts.start("f" * 16, "İş"))  # AC7WIRE1: no intake, its dialog opens
+        self.assertTrue(until(lambda: self.said))
+        self.assertEqual([t["--item"] for t in self.intake.turns], ["f" * 16])
+        self.assertIn("başlatılamadı", self.said[0])
+        self.assertFalse((self.folder / "work_briefs" / ("f" * 16 + ".json")).exists())
         (self.folder / "work_briefs" / ("e" * 16 + ".json")).mkdir()
         self.refused(starts.start("e" * 16, "İş"), "no_brief")
         with mock.patch.object(Path, "is_file", side_effect=PermissionError("no")):  # a folder this user may not read
@@ -2594,7 +2977,10 @@ class StartHostTest(unittest.TestCase):
         self.assertTrue(until(lambda: memory.latest_work_run(run).state is RunState.BUILDING), [r.text for r in self.view().rows])
 
     def real_intake(self, argv, later=timedelta(0)):
-        """The real intake code in this process, with a planner that calls no model."""
+        """The real intake code in this process, with a planner that calls no model; the card text is read by its own child."""
+        if argv[3] == job_sources.DIALOG_CODE:
+            start_dialog.main(argv[4:])
+            return OwnedChild()
         work_intake.main(argv[4:], plan_model=FakePlanner(self.plan), clock=lambda: datetime.fromtimestamp(START_NOW, timezone.utc) + later)
         return OwnedChild()
 
@@ -2748,6 +3134,8 @@ class StartHostTest(unittest.TestCase):
         self.argvs = []
 
         def launch(argv):
+            if argv[3] == job_sources.DIALOG_CODE:  # AC7WIRE1: the text of the plan card; it is no way of these tests
+                return self.real_intake(argv)
             args = dict(zip(argv[4::2], argv[5::2]))
             self.argvs.append(argv)
             way = ways[args["--mode"]].pop(0) if ways.get(args["--mode"]) else "answer"
@@ -3010,17 +3398,18 @@ class StartHostTest(unittest.TestCase):
                             found |= said(node.args[0])
                         elif isinstance(node, ast.Assign) and {getattr(t, "attr", getattr(t, "id", "")) for t in node.targets} & set(names):
                             found |= said(node.value)
-                        elif names and isinstance(node, ast.Return) and getattr(part, "name", "") == "_child" and node.value:
+                        elif names and isinstance(node, ast.Return) and getattr(part, "name", "") in ("_child", "_report", "_turns") and node.value:
                             found |= said(node.value)
             self.assertTrue(found, module)
             return found
         pressed = words(service_host, only="WorkStarts") | {"unknown_item"}
         # Left out: a run's own later answers, and what only making a card can answer (said as "not_shown").
         later = ("correct", "recover", "detail")
-        told = (words(service_host, "_line", only="WorkStarts", names=("why",)) - pressed) | {"closed"}
+        told = (words(service_host, "_line", only="WorkStarts", names=("why",)) - pressed - {""}) | {"closed"}  # "": already said
         told |= set(work_intake.ENDS) - {"done", "approved"}
         told |= words(job_sources, *later, only="WorkRuns", names=("_bad",)) | words(work_queue, "cancel") | words(talk_card_source)
         told |= words(card_flow, "_create") | words(talk_card, "create") | words(talk_card_store)
+        told |= set(re.findall(r'Refusal\("(\w+)"', Path(contract_dialog.__file__).read_text(encoding="utf-8"))) | {"dialog_timeout"}
         for known in ("started", "waiting", "busy", "closed", "no_jobs", "start_error", "start_failed", "not_available", "timeout", "no_report"):
             self.assertIn(known, told)
         self.assertEqual(told - set(service_host._WHY), set())
@@ -3052,7 +3441,7 @@ class StaticTest(unittest.TestCase):
         self.assertEqual(set(used), {"__future__", "argparse", "secrets", "signal", "sys", "threading", "time", "weakref",
                                      "dataclasses", "pathlib", "jarvis", "jarvis.face",
                                      "datetime"})  # E3SERVICE1: the aware now of board.read
-        self.assertEqual(used["jarvis"], {"app_version", "brain_choice", "brain_menu", "brain_runtime", "brain_standby", "card_flow", "conv_job_source", "conv_request", "day_summary", "dora_screen", "job_sources",
+        self.assertEqual(used["jarvis"], {"app_version", "brain_choice", "brain_menu", "brain_runtime", "brain_standby", "card_flow", "clarify", "contract_dialog", "conv_job_source", "conv_request", "day_summary", "dora_screen", "job_sources",
                                           "n6_sensors", "run_registry", "talk_card", "talk_card_source", "talk_card_store",
                                           "talk_attach_index", "talk_boundary", "talk_tg_in", "talk_tg_out", "talk_tg_wire", "talk_topics", "talk_tts", "tts_engine",
                                           "voice_decode", "work_queue", "work_supervisor", "work_usage",
