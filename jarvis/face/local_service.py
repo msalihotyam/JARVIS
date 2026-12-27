@@ -1060,20 +1060,41 @@ class LocalService:
         self._fed_at = _NEVER_FED  # the next worker wake re-reads the pane from the store
         return vm
 
-    def _topic_unlisted(self, command, kind):
-        """VOICEWIRE1: the answer names no listed topic. "yeni konu" opens it, "konu değiştir" never does;
+    def _topics_named(self, text):
+        """The listed topics whose title is these words."""
+        with self._vlock:
+            items = (self._view.topics or {}).get("topics") or []
+        said = talk_topics_src.said_key(text)
+        return [t for t in items if type(t) is dict and type(t.get("title")) is str
+                and talk_topics_src.said_key(t["title"]) == said]
+
+    def _topic_said(self, command, text, pending, key):
+        """The title an open topic question got, or the one said with the command (VOICEUSE1)."""
+        hits = self._topics_named(text)
+        if not hits:
+            return self._topic_unlisted(command, text, pending[0])
+        if len(hits) > 1 or not talk_topics_src.said_key(text):  # equal in that form, or marks only: exact spelling
+            hits = [t for t in hits if t["title"].strip() == text.strip()]
+            if len(hits) != 1:
+                ask = voice_cmd.ASK_TOPIC if pending == ("topic",) else voice_cmd.ASK_CHANGE
+                return self._voice_say(command, ask.text, pending, key)
+        done = self._topic_open(Command("topic_open", topic_id=hits[0].get("id")))
+        return self._voice_say(command, _VOICE_FAILED if type(done) is Refusal else _VOICE_TOPIC)
+
+    def _topic_unlisted(self, command, text, kind):
+        """VOICEWIRE1: the title names no listed topic. "yeni konu" opens it, "konu değiştir" never does;
         None -> chat: a store that opens no topics, only marks, or a command word."""
         opener = getattr(self._focus, "open", None)
-        if not callable(opener) or not _voice_words(command.text) or _is_command(command.text):
+        if not callable(opener) or not talk_topics_src.said_key(text) or _is_command(text):
             return None
         if kind == "change":
             return self._voice_say(command, _VOICE_NO_TOPIC)
-        title = talk_topics_src._text(command.text.strip())  # as the store writes it; it refuses an empty one itself
+        title = talk_topics_src._text(text.strip())  # as the store writes it; it refuses an empty one itself
         if title and not self._screened(title):
             return self._voice_say(command, DORA_NOTE)
         with self._vlock:
             try:
-                opened = type(getattr(opener(command.text.strip()), "topic", None)) is str  # a Refused has none
+                opened = type(getattr(opener(text.strip()), "topic", None)) is str  # a Refused has none
             except Exception:  # noqa: BLE001
                 opened = False
             vm = self._topic_moved(None) if opened else None
@@ -1153,9 +1174,20 @@ class LocalService:
 
         One pending confirm per device; any later message clears it (the pop also makes a confirm run once).
         VOICECMD3RBFIX: one command at a time, judged on the jobs of now. None -> the text goes to the inbox.
+        VOICEUSE1: a waiting correction outlives such a text: its confirm is asked once more, and the question
+        which job it means stays open.
         """
+        key = _voice_key(device)
         with self._voice_lock:
-            return self._voice_act(command, _voice_key(device))
+            asked = self._voice_pending.get(key)
+            done = self._voice_act(command, key)
+            if done is None and asked is not None and key not in self._voice_pending:
+                if asked[0] == "fix" and asked[2] is not None:
+                    self._say_row(asked[2], ("fix", asked[1], None, asked[3]), key)
+                elif asked[0] in _WHICH:
+                    with self._vlock:
+                        self._voice_pending[key] = asked
+            return done
 
     def _voice_act(self, command, key):
         """Under _voice_lock: the answered receipt, or None."""
@@ -1172,7 +1204,9 @@ class LocalService:
             return None
         said = _voice_words(command.text)
         kind = _VOICE_CONFIRMS.get(said.lstrip(" .!?"))
-        if kind is not None:
+        if kind is None and _VOICE_CONFIRMS.get(_voice_words(command.text.replace(",", " ")).lstrip(" .!?")) == "fix":
+            kind = "fix"  # VOICEUSE1: dictation writes "Evet, düzelt."; the other confirms keep their exact form
+        if kind is not None and (pending is None or pending[0] not in _WHICH):  # there it is an answer like any other
             if pending is None:
                 return None  # nothing asked: plain words for the inbox
             if pending[0] != kind:
@@ -1194,22 +1228,13 @@ class LocalService:
                 return self._voice_say(command, _VOICE_GONE if kind == "cancel" else _FIX_LOST)
             done = self._stop_job(Command("stop_job", job_id=pending[1]), {"running": [item]})  # the row judged above
             if kind == "fix":
-                return self._voice_say(command, self._fix_stopped(done, *pending[1:]))
+                return self._voice_say(command, self._fix_stopped(done, pending[1], pending[3]))
             return self._voice_say(command, _VOICE_FAILED if type(done) is Refusal else _VOICE_STOPPED)
-        if pending in (("topic",), ("change",)):
-            with self._vlock:
-                items = (self._view.topics or {}).get("topics") or []
-            hits = [t for t in items if type(t) is dict and type(t.get("title")) is str
-                    and _voice_words(t["title"]) == said]
-            if not hits:
-                return self._topic_unlisted(command, pending[0])
-            if len(hits) > 1 or not said:  # equal in that form, or marks only: the exact spelling decides
-                hits = [t for t in hits if t["title"].strip() == command.text.strip()]
-                if len(hits) != 1:
-                    ask = voice_cmd.ASK_TOPIC if pending == ("topic",) else voice_cmd.ASK_CHANGE
-                    return self._voice_say(command, ask.text, pending, key)
-            done = self._topic_open(Command("topic_open", topic_id=hits[0].get("id")))
-            return self._voice_say(command, _VOICE_FAILED if type(done) is Refusal else _VOICE_TOPIC)
+        title = _titled_topic(command.text)
+        if pending in (("topic",), ("change",)) and (title is None or self._topics_named(command.text)):
+            return self._topic_said(command, command.text, pending, key)
+        if title is not None:
+            return self._topic_said(command, title, ("topic",), key)
         try:
             pane = self._voice_jobs()
             shown = pane or ({"skipped": 0} if self._jobs is None else {})  # no source: surely no job
@@ -1241,10 +1266,8 @@ class LocalService:
             if pending[0] == "fix_text":
                 done = self._fix_target(command, _FIX_PREFIX + command.text, key, "fix_which", self._fix_ask)
                 return self._voice_say(command, _FIX_NO_JOB) if done is None else done
-            if pending[0] == "fix_which":
-                hits = [job for title, job in pending[2] if title == said]
-                if len(hits) == 1:
-                    return self._fix_ask(command, hits[0], pending[1], key)
+            if pending[0] in _WHICH:
+                return self._which_said(command, pending, key)
         return None  # TopicOpen (no title here), chat, DaySummary without a source: the inbox as today
 
     def _day_answer(self):
@@ -1278,7 +1301,8 @@ class LocalService:
         if type(row) is not voice_job.Proposal:
             return self._voice_say(command, _VOICE_BAD_TEXT)
         name = _clean_text(job.title, MAX_LABEL_CHARS, newlines=False)
-        return self._voice_say(command, _FIX_CONFIRM.format(name, row.text), ("fix", got.job_id, row.text), key)
+        asked = _FIX_CONFIRM.format(name, row.text)
+        return self._voice_say(command, asked, ("fix", got.job_id, asked, row.text), key)
 
     def _fix_stopped(self, done, job_id, text):
         """After the confirmed stop: write the correction only when the job of now is stopping or stopped."""
@@ -1304,9 +1328,9 @@ class LocalService:
         nothing. It is only queued here: correct() may wait for the inbox lock, and a send never does.
         """
         if pending is not None and pending[0] == "correct":
-            hits = [job for title, job in pending[2] if title == _voice_words(command.text)]
+            hits = _jobs_said(command.text, pending[2])
             if len(hits) == 1:
-                return self._queue_fix(command, hits[0], pending[1])
+                return self._queue_fix(command, hits[0][1], pending[1])
         return self._fix_target(command, command.text, key, "correct", self._queue_fix)
 
     def _fix_target(self, command, text, key, which, one):
@@ -1327,9 +1351,23 @@ class LocalService:
             return self._voice_say(command, DORA_NOTE)
         if got.action is correction_target.Action.ATTACH:
             return one(command, got.jobs[0], got.text, key)
-        names = [_clean_text(job.title, MAX_LABEL_CHARS, newlines=False) for job in got.jobs]
-        asked = tuple((_voice_words(name), job) for name, job in zip(names, got.jobs))
-        return self._voice_say(command, _FIX_ASK.format(", ".join(names)), (which, got.text, asked), key)
+        asked = tuple((_clean_text(job.title, MAX_LABEL_CHARS, newlines=False), job) for job in got.jobs)
+        return self._which_ask(command, (which, got.text, asked, _WHICH_REPEATS), key)
+
+    def _which_ask(self, command, pending, key):
+        """The question which job the correction means, with the names to answer with."""
+        names = ", ".join(f"{name} ({word})" if word else name for name, word, _job in _ordered(pending[2]))
+        return self._voice_say(command, _FIX_ASK.format(names), pending, key)
+
+    def _which_said(self, command, pending, key):
+        """VOICEUSE1: the answer to it. One job is taken; else the text is kept and the question asked again."""
+        which, text, asked, left = pending
+        hits = _jobs_said(command.text, asked)
+        if len(hits) == 1:  # only "fix_which": _correction has already taken the one job of a "correct"
+            return self._fix_ask(command, hits[0][1], text, key)
+        if left < 1:
+            return self._voice_say(command, _FIX_NO_MATCH)
+        return self._which_ask(command, (which, text, hits or asked, left - 1), key)
 
     def _screened(self, text):
         """The brain's own check of a typed turn (a brain without one: True); a raising check is False."""
@@ -2002,6 +2040,10 @@ _FIX_GONE = "O iş artık düzeltme almıyor; düzeltme iletilmedi."
 _FIX_FULL = "İşin düzeltme kutusu dolu; düzeltme iletilmedi."
 _FIX_UNSURE = "Düzeltmenin işe ulaştığı doğrulanamadı."
 _FIX_ASK = "Birden çok iş çalışıyor: {}. Düzeltme hangisi için? İşin adını yaz."
+_FIX_NO_MATCH = "Düzeltmenin hangi iş için olduğu anlaşılmadı; hiçbir şey değiştirilmedi."  # VOICEUSE1
+_WHICH = ("fix_which", "correct")  # the pending kinds of _FIX_ASK
+_WHICH_REPEATS = 2
+_ORDER = ("ilki", "ikincisi")  # shortcut: two jobs of one name; a third one has no word and cannot be named
 _STOPPABLE = ("sürüyor", "durdurulamadı")  # the JOBVIEW1 states that draw Durdur (FACEJOBS1)
 _REASONS_CAP = 256
 
@@ -2014,6 +2056,35 @@ def _voice_key(device):
 def _voice_words(text):
     """What was said or a listed topic title, in the one form both are compared in."""
     return " ".join(text.casefold().split()).rstrip(" .!?")
+
+
+def _ordered(asked):
+    """(name, order word or "", job) of each asked (name, job): only jobs that share a name have a word."""
+    keys = [talk_topics_src.said_key(name) for name, _job in asked]
+    return [(name, "".join(_ORDER[keys[:n].count(key):][:1]) if keys.count(key) > 1 else "", job)
+            for n, (key, (name, job)) in enumerate(zip(keys, asked))]
+
+
+def _jobs_said(text, asked):
+    """The asked (name, job) pairs an answer names: by the name, else by the order word, alone or after the name."""
+    said, form = talk_topics_src.said_key(text), talk_topics_src.said_key
+    return (tuple((name, job) for name, job in asked if said and form(name) == said)
+            or tuple((name, job) for name, word, job in _ordered(asked)
+                     if word and said in (word, form(f"{name} {word}"), form(f"{name} ({word})"))))
+
+
+def _titled_topic(text):
+    """VOICEUSE1: the title in "Yeni konu, tatil planı." without its full stop; None when the text does not begin
+    with that command and a comma or a colon, or is the command alone."""
+    head = text.replace(":", ",").partition(",")[0]
+    try:
+        if voice_cmd.decide(router_tr.route(head), {}) != voice_cmd.ASK_TOPIC:
+            return None
+        if voice_cmd.decide(router_tr.route(text), {}) == voice_cmd.ASK_TOPIC:  # "Yeni konu, lütfen."
+            return None
+    except Exception:  # noqa: BLE001 - as in _is_command: what cannot be judged opens nothing
+        return None
+    return text[len(head) + 1:].strip().rstrip(" .")
 
 
 def _is_command(text):

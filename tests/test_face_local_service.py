@@ -986,6 +986,15 @@ class VoiceCmdTests(Case):
         self.assertEqual(svc._voice_n, rows, words)
         self.assertTrue(until(lambda: self.brain.asked.count(words) == asked + 1), words)
 
+    def chat_asked(self, svc, words, question, device=None):
+        """The words reach the brain as one turn and the open question is asked once more (VOICEUSE1)."""
+        rows, asked = svc._voice_n, self.brain.asked.count(words)
+        self.assertRegex(svc.send(text(words), device=device).entry_id, r"^in:pc:", words)
+        self.assertEqual(svc._voice_n, rows + 1, words)
+        said = [r for r in svc.view(device or LOCAL_DEVICE).rows if str(r.entry_id).startswith("voice:")]
+        self.assertEqual(max(said, key=lambda r: int(r.entry_id.partition(":")[2])).text, question)
+        self.assertTrue(until(lambda: self.brain.asked.count(words) == asked + 1), words)
+
     def reading(self, device):
         """A service with one spoken row, one running job and device's cancel waiting for its yes."""
         from tests import test_face_speak_port as speak_port, test_tts_barge as barge  # they import this module
@@ -1678,14 +1687,18 @@ class CorrectionTests(Case):
         svc, jobs = self.wired(runs, *TWO)
         ask = ls._FIX_ASK.format("Rapor, Tablo")
         self.assertEqual(self.say(svc, "düzelt: başlık"), ask)
-        self.assertRegex(svc.send(text("ikisi de")).entry_id, r"^in:pc:")  # the question is dropped
+        for answer in (ask, ask, ls._FIX_NO_MATCH):  # VOICEUSE1: asked again twice, then dropped aloud
+            self.assertEqual(self.say(svc, "ikisi de"), answer)
         self.assertRegex(svc.send(text("Tablo")).entry_id, r"^in:pc:")
+        self.assertEqual((runs.calls, svc._voice_pending), ([], {}))
         self.assertEqual(self.say(svc, "düzelt: başlık"), ask)
-        self.assertEqual(self.say(svc, "Tablo"), ls._FIX_SENDING)
+        self.assertEqual(self.say(svc, "ikisi de"), ask)
+        self.assertEqual(self.say(svc, "Tablo"), ls._FIX_SENDING)  # with the words said before the wrong answer
         self.assertTrue(until(lambda: runs.calls))
         jobs.rows[1] = ("j2", "Rapor", "running", True)
-        self.say(svc, "düzelt: başlık")
-        self.assertRegex(svc.send(text("Rapor")).entry_id, r"^in:pc:")  # two jobs of that name: none is picked
+        ask = ls._FIX_ASK.format("Rapor (ilki), Rapor (ikincisi)")
+        self.assertEqual(self.say(svc, "düzelt: başlık"), ask)
+        self.assertEqual(self.say(svc, "Rapor"), ask)  # two jobs of that name: none is picked
         svc.stop()
         self.assertEqual(self.calls(runs), [("j2", "başlık")])
 
@@ -2247,7 +2260,7 @@ UNSEEN = ("\u200b", "\u202e", "\u2066\u200d", "\u3164\u00a0")  # a body of invis
 class VoiceWireTests(Case):
     """VOICEWIRE1: a spoken start, correction and topic; nothing is written or stopped before its own yes."""
 
-    say, chat = VoiceCmdTests.say, VoiceCmdTests.chat
+    say, chat, chat_asked = VoiceCmdTests.say, VoiceCmdTests.chat, VoiceCmdTests.chat_asked
 
     def wired(self, *rows, after="stopped", kind="work_run", feed=None, screen=None, **kw):
         self.brain, self.jobs = Brain(), StopJobs(*rows, after=after, kind=kind)
@@ -2359,7 +2372,10 @@ class VoiceWireTests(Case):
     def test_correct_without_confirm_neither_stops_nor_adds(self):
         svc = self.wired(ONE)
         self.asked_fix(svc)
-        self.chat(svc, "evet")
+        self.chat_asked(svc, "evet", ls._FIX_CONFIRM.format("Rapor", "Düzeltme (j1): başlığı kısalt"))
+        self.assertEqual((self.jobs.stops, self.feed.listed()), ([], []))
+        self.chat(svc, "evet")  # asked once more only: the second one drops the correction
+        self.nothing_done(svc)
         self.chat(svc, "evet düzelt")
         for other in ("evet durdur", "evet devam", "evet yaz"):
             self.asked_fix(svc)
@@ -2444,10 +2460,13 @@ class VoiceWireTests(Case):
         ask = ls._FIX_ASK.format("Rapor, Tablo")
         self.say(svc, "işi düzelt")
         self.assertEqual(self.say(svc, "kısalt"), ask)
-        self.chat(svc, "ikisi de")  # no job has that name
+        for answer in (ask, ask, ls._FIX_NO_MATCH):  # no job has that name
+            self.assertEqual(self.say(svc, "ikisi de"), answer)
         self.nothing_done(svc)
         self.say(svc, "işi düzelt")
         self.assertEqual(self.say(svc, "kısalt"), ask)
+        self.assertEqual(self.say(svc, "ikisi de"), ask)
+        self.assertEqual((self.jobs.stops, self.feed.listed(), self.brain.asked), ([], [], []))
         self.assertEqual(self.say(svc, "Tablo"), ls._FIX_CONFIRM.format("Tablo", "Düzeltme (j2): kısalt"))
         self.assertEqual(self.say(svc, "evet düzelt"), ls._FIX_LISTED)
         self.assertEqual((self.jobs.stops, self.feed.listed()), (["j2"], ["Düzeltme (j2): kısalt"]))
@@ -2455,8 +2474,11 @@ class VoiceWireTests(Case):
     def test_two_jobs_with_one_name_are_never_guessed(self):
         svc = self.wired(ONE, ("j2", "Rapor", "running", True))
         self.say(svc, "işi düzelt")
-        self.say(svc, "kısalt")
-        self.chat(svc, "Rapor")
+        ask = ls._FIX_ASK.format("Rapor (ilki), Rapor (ikincisi)")
+        self.assertEqual(self.say(svc, "kısalt"), ask)
+        for answer in (ask, ask, ls._FIX_NO_MATCH):
+            self.assertEqual(self.say(svc, "Rapor"), answer)
+            self.assertEqual((self.jobs.stops, self.feed.listed()), ([], []))
         self.nothing_done(svc)
 
     def test_a_job_that_is_gone_or_repeated_at_the_yes_is_not_stopped(self):

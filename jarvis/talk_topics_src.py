@@ -16,6 +16,7 @@ from jarvis import talk_label
 
 MAX_TOPICS = 64
 TITLE_MAX = 400
+_MARKS = " .!?"  # the marks dictation puts at the end of a name
 _ID = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 
 
@@ -34,6 +35,12 @@ def _text(value):
         return ""
     # _clean normalizes before dropping, so a mark after a dropped char needs this pass.
     return unicodedata.normalize("NFC", cleaned)
+
+
+def said_key(text):
+    """VOICEUSE1: the one form a said name and a listed one (a topic, a job) are compared in: talk_label's
+    folding, single spaces, no end marks. "" for marks only."""
+    return " ".join(talk_label._key(text).split()).rstrip(_MARKS)
 
 
 def _field(focus, name):

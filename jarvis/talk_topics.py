@@ -39,7 +39,6 @@ from jarvis.talk_tg_media_queue import _lock_writer, _unlock_writer
 GENEL = "Genel"
 MAX_TOPICS = talk_topics_src.MAX_TOPICS
 TITLE_MAX = talk_topics_src.TITLE_MAX
-_MARKS = " .!?"  # the marks the window service drops from the end of a spoken answer
 # shortcut: a store this full refuses new turns until prune drops those the log no longer holds; raise it
 # (with MAX_BYTES) when the log itself keeps more than 16384 bound turns
 MAX_BOUND = 16384
@@ -238,8 +237,8 @@ def _opened(state, title, project):
     keys = [talk_label._key(t) for t in topics]
     key = talk_label._key(title)
     if key not in keys:  # speech writes one spoken title with and without a full stop: still one topic
-        bare = key.rstrip(_MARKS)
-        key = next((k for k in keys if bare and k.rstrip(_MARKS) == bare), key)
+        bare = talk_topics_src.said_key(title)
+        key = next((k for t, k in zip(topics, keys) if bare and talk_topics_src.said_key(t) == bare), key)
     if key not in keys:
         if len(topics) >= MAX_TOPICS:
             return Refused("too_many_topics")

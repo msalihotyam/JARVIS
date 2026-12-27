@@ -73,7 +73,8 @@ _L0_ACTION = {"iptal": "cancel", "iptal et": "cancel", "vazgec": "cancel",
               "yeni konu": "new_topic", "yeni konu ac": "new_topic",
               # ROUTEVOICE1: switch topic is not open topic; start and correct carry no content,
               # JARVIS asks for it in the next message (VOICEWIRE1).
-              "konu degistir": "change_topic", "yeni is baslat": "start", "isi duzelt": "correct",
+              "konu degistir": "change_topic", "konuyu degistir": "change_topic",
+              "yeni is baslat": "start", "isi duzelt": "correct",
               # DAYASK1 (V2 AC9): the day-summary question, exact forms only.
               "bugun ne yaptin": "day_summary", "bugun neler yaptin": "day_summary",
               "gunun ozeti": "day_summary"}

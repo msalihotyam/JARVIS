@@ -6,6 +6,7 @@ the job rows. Every file lives in a TemporaryDirectory.
 """
 
 import itertools
+import unittest
 from unittest import mock
 
 from jarvis import talk_stt, talk_topics, talk_topics_src
@@ -13,6 +14,7 @@ from jarvis.face import dictation, draft_insert, pane_values
 from jarvis.face import local_service as ls
 from jarvis.face import voice_cmd as vc
 from tests import test_face_local_service as fls
+from tests import test_face_net_server as net
 from tests.test_talk_stt import wav
 
 
@@ -29,6 +31,7 @@ class Journey(fls.Case):
     """One user, one window: speak() is everything between the microphone and the sent message."""
 
     voice_say, voice_chat = fls.VoiceCmdTests.say, fls.VoiceCmdTests.chat
+    voice_chat_asked = fls.VoiceCmdTests.chat_asked
 
     def setUp(self):
         self.root = self.tmp().resolve()
@@ -88,6 +91,66 @@ class SpokenTopicTests(Journey):
         self.assertEqual(self.say(svc, "Genel."), ls._VOICE_TOPIC)
         self.assertEqual(self.listed(svc)[0], "Genel")
 
+    def test_konuyu_degistir_is_the_command(self):
+        svc = self.boot()
+        for words in ("Konuyu değiştir.", "konuyu değiştir", "KONUYU DEĞİŞTİR!"):
+            self.assertEqual(self.say(svc, words), vc.ASK_CHANGE.text, words)
+            self.assertEqual(self.say(svc, "Genel."), ls._VOICE_TOPIC, words)
+        self.chat(svc, "Bu konuyu değiştirmek istemiyorum.")
+
+    def test_new_topic_with_its_title_in_one_sentence(self):
+        svc = self.boot()
+        for words, title in (("Yeni konu, tatil planı.", "tatil planı"), ("Yeni konu: İzmir, Çeşme", "İzmir, Çeşme"),
+                             ("YENİ KONU AÇ, bütçe 1.5", "bütçe 1.5")):
+            self.assertEqual(self.say(svc, words), ls._VOICE_TOPIC, words)
+            self.assertEqual((svc._voice_pending, self.listed(svc)[0]), ({}, title))
+        count = len(self.listed(svc))
+        self.assertEqual(self.say(svc, "Yeni konu, Tatil Planı!"), ls._VOICE_TOPIC)  # a listed one is opened again
+        self.assertEqual((len(self.listed(svc)), self.listed(svc)[0]), (count, "tatil planı"))
+        for words in ("Yeni konu", "Yeni konu.", "Yeni konu,", "Yeni konu, .", "Yeni konu, lütfen."):
+            self.assertEqual(self.say(svc, words), vc.ASK_TOPIC.text, words)  # the command alone asks as before
+            self.assertEqual(self.say(svc, "Yeni konu, mutfak"), ls._VOICE_TOPIC)  # and its question may be open
+            self.assertEqual((svc._voice_pending, self.listed(svc)[0]), ({}, "mutfak"))
+        self.assertEqual(self.brain.asked, [])
+
+    def test_a_listed_title_that_looks_like_the_command_answers_the_question(self):
+        svc = self.boot()
+        self.say(svc, "yeni konu")
+        self.store.open("Yeni konu, tatil")
+        self.say(svc, "Genel")
+        self.say(svc, "Konu değiştir.")
+        before = self.listed(svc)
+        self.assertEqual(self.say(svc, "Yeni konu, tatil."), ls._VOICE_TOPIC)
+        self.assertEqual(sorted(self.listed(svc)), sorted(before))
+
+    def test_neg_a_sentence_that_only_starts_like_the_command_is_chat(self):
+        svc = self.boot()
+        for words in ("Yeni konu bulmamız lazım.", "Yeni konu bulmamız lazım, yarın konuşalım.",
+                      "Yeni konular, eski konular.", "Bana yeni konu, yeni fikir lazım.", "Merhaba, yeni konu: tatil",
+                      "Yeni konu, iptal.", "Yeni konu; tatil"):
+            self.chat(svc, words)
+            self.assertEqual((svc._voice_pending, self.listed(svc)), ({}, ["Genel"]), words)
+
+    def test_a_refused_title_in_one_sentence_opens_nothing(self):
+        svc = self.boot()
+        with mock.patch.object(self.brain, "screen", lambda words: "gizli" not in words, create=True):
+            self.assertEqual(self.say(svc, "Yeni konu, gizli rapor."), ls.DORA_NOTE)
+        self.assertEqual((svc._voice_pending, self.listed(svc)), ({}, ["Genel"]))
+
+    def test_dotted_and_dotless_i_name_the_same_topic(self):
+        svc = self.boot()
+        for title, others in (("Işık listesi", ("IŞIK LİSTESİ", "ışık listesi.", "İşik lıstesi!")),
+                              ("İstanbul gezisi", ("ISTANBUL GEZISI", "istanbul  gezisi", "İSTANBUL GEZİSİ?"))):
+            self.say(svc, "yeni konu")
+            self.say(svc, title)
+            count = len(self.listed(svc))
+            for other in others:
+                for ask, answer in (("Konuyu değiştir.", other), ("Yeni konu.", other), (None, "Yeni konu, " + other)):
+                    self.assertEqual(self.say(svc, "yeni konu, genel"), ls._VOICE_TOPIC)
+                    if ask:
+                        self.say(svc, ask)
+                    self.assertEqual(self.say(svc, answer), ls._VOICE_TOPIC, (ask, answer))
+                    self.assertEqual((len(self.listed(svc)), self.listed(svc)[0]), (count, title), (ask, answer))
 
     def test_a_title_said_again_without_capital_and_full_stop_opens_the_same_topic(self):
         svc = self.boot()
@@ -127,6 +190,184 @@ class SpokenCorrectionTests(Journey):
         self.assertEqual(self.say(svc, "Tablo."), ls._FIX_SENDING)
         self.assertTrue(fls.until(lambda: runs.calls))
         self.assertEqual([(job, words) for job, _id, words in runs.calls], [("j2", "on beşinci satırı sil.")])
+
+    def fix_asked(self, svc, words="Başlığı kısalt.", name="Rapor", job="j1"):
+        """The open question of a correction; nothing is done yet."""
+        self.assertEqual(self.say(svc, "İşi düzelt."), vc.ASK_CORRECT.text)
+        ask = ls._FIX_CONFIRM.format(name, f"Düzeltme ({job}): {words}")
+        self.assertEqual(self.say(svc, words), ask)
+        return ask
+
+    def nothing_done(self):
+        self.assertEqual((self.jobs.stops, self.feed.listed()), ([], []))
+
+    def test_evet_comma_duzelt_confirms(self):
+        for words in ("Evet, düzelt.", "evet, düzelt", "EVET, DÜZELT!", "Evet , düzelt."):
+            self.root = self.tmp().resolve()
+            svc = self.boot(fls.ONE)
+            self.fix_asked(svc)
+            self.assertEqual(self.say(svc, words), ls._FIX_LISTED, words)
+            self.assertEqual((self.jobs.stops, self.feed.listed()), (["j1"], ["Düzeltme (j1): Başlığı kısalt."]))
+            self.chat(svc, words)  # one yes, one correction
+            self.assertEqual((self.jobs.stops, len(self.feed.listed())), (["j1"], 1))
+
+    def test_neg_evet_inside_a_longer_sentence_never_confirms(self):
+        svc = self.boot(fls.ONE)
+        for words in ("Evet.", "Evet, düzelt onu.", "Evet, düzelt ama yarın.", "Bence evet, düzelt.", "Düzelt, evet.",
+                      "Evet; düzelt.", "Evet: düzelt.", "Hayır, evet, düzelt.", "Evet, düzeltme.", "Düzelt."):
+            ask = self.fix_asked(svc)
+            self.voice_chat_asked(svc, self.speak(words), ask)  # it is chat, and the question is asked once more
+            self.nothing_done()
+            self.chat(svc, words)  # once only
+            self.assertEqual(svc._voice_pending, {}, words)
+            self.chat(svc, "Evet, düzelt.")
+            self.nothing_done()
+
+    def test_the_question_asked_once_more_still_takes_its_yes(self):
+        svc = self.boot(fls.ONE)
+        ask = self.fix_asked(svc)
+        self.voice_chat_asked(svc, self.speak("Bir dakika, bakıyorum."), ask)
+        self.assertEqual(self.say(svc, "Evet, düzelt."), ls._FIX_LISTED)
+        self.assertEqual((self.jobs.stops, self.feed.listed()), (["j1"], ["Düzeltme (j1): Başlığı kısalt."]))
+
+    def test_neg_a_comma_confirms_no_start_and_no_stop(self):
+        svc = self.boot(fls.ONE)
+        for asks, yes in ((("Yeni iş başlat.", "Raporu yaz"), "Evet, yaz."), (("iptal",), "Evet, durdur."),
+                          (("duraklat",), "Evet, devam.")):
+            for words in asks:
+                self.say(svc, words)
+            self.chat(svc, yes)
+            self.nothing_done()
+
+    def test_an_answer_that_fits_no_job_keeps_the_correction(self):
+        svc = self.boot(*fls.TWO)
+        which = ls._FIX_ASK.format("Rapor, Tablo")
+        for wrong in ((), ("Sunum.",), ("Sunum.", "Öbürü, ikincisi."), ("...", "Evet, düzelt.")):
+            self.say(svc, "İşi düzelt.")
+            self.assertEqual(self.say(svc, "Başlığı kısalt."), which)
+            for words in wrong:
+                self.assertEqual(self.say(svc, words), which, words)
+            self.assertEqual(self.say(svc, "Tablo."),
+                             ls._FIX_CONFIRM.format("Tablo", "Düzeltme (j2): Başlığı kısalt."), wrong)
+            self.nothing_done()
+        self.say(svc, "İşi düzelt.")
+        self.say(svc, "Başlığı kısalt.")
+        for answer in (which, which, ls._FIX_NO_MATCH):  # twice more, then it says that nothing was changed
+            self.assertEqual(self.say(svc, "Sunum."), answer)
+        self.assertEqual((svc._voice_pending, self.brain.asked), ({}, []))
+        self.chat(svc, "Tablo.")
+        self.nothing_done()
+
+    def test_an_answer_that_fits_no_job_keeps_a_correction_said_in_one_sentence(self):
+        runs = fls.Runs()
+        svc = self.boot(*fls.TWO, runs=runs)
+        which = ls._FIX_ASK.format("Rapor, Tablo")
+        self.say(svc, "Düzelt: başlığı kısalt.")
+        for answer in (which, which, ls._FIX_NO_MATCH):
+            self.assertEqual(self.say(svc, "Sunum."), answer)
+        self.assertEqual((runs.calls, svc._voice_pending), ([], {}))
+        self.say(svc, "Düzelt: başlığı kısalt.")
+        self.say(svc, "Sunum.")
+        self.assertEqual(self.say(svc, "TABLO!"), ls._FIX_SENDING)
+        self.assertTrue(fls.until(lambda: runs.calls))
+        self.assertEqual([(job, words) for job, _id, words in runs.calls], [("j2", "başlığı kısalt.")])
+
+    def test_two_jobs_of_one_name_are_told_apart_by_their_order(self):
+        rows = (("j1", "Işık", "running", True), ("j2", "Tablo", "running", True), ("j3", "ışık", "running", True))
+        svc = self.boot(*rows)
+        all_, both = (ls._FIX_ASK.format(names) for names in ("Işık (ilki), Tablo, ışık (ikincisi)",
+                                                              "Işık (ilki), ışık (ikincisi)"))
+        for answers, name, job in ((("İlki.",), "Işık", "j1"), (("IKINCISI",), "ışık", "j3"),
+                                   (("Işık ilki",), "Işık", "j1"), (("Işık (ikincisi).",), "ışık", "j3"),
+                                   (("IŞIK.", "İkincisi."), "ışık", "j3"), (("Tablo",), "Tablo", "j2")):
+            self.say(svc, "İşi düzelt.")
+            self.assertEqual(self.say(svc, "Kısalt."), all_)
+            for words in answers[:-1]:
+                self.assertEqual(self.say(svc, words), both, words)
+            self.assertEqual(self.say(svc, answers[-1]), ls._FIX_CONFIRM.format(name, f"Düzeltme ({job}): Kısalt."))
+        self.nothing_done()
+
+    def test_an_order_word_is_no_answer_for_jobs_of_two_names(self):
+        svc = self.boot(*fls.TWO)
+        self.say(svc, "İşi düzelt.")
+        self.say(svc, "Kısalt.")
+        self.assertEqual(self.say(svc, "İkincisi."), ls._FIX_ASK.format("Rapor, Tablo"))
+
+    def test_neg_bare_marks_name_no_job(self):
+        svc = self.boot(("j1", "?!", "running", True), ("j2", "Tablo", "running", True))
+        self.say(svc, "İşi düzelt.")
+        which = self.say(svc, "Kısalt.")
+        self.assertEqual(self.say(svc, "..."), which)
+        self.nothing_done()
+
+    def test_words_during_a_reading_do_not_lose_the_question_which_job(self):
+        svc = self.boot(*fls.TWO)
+        self.say(svc, "İşi düzelt.")
+        self.say(svc, "Kısalt.")
+        with mock.patch.dict(svc._speech, {"phone": "s1"}):  # while a reading runs, any text is only the barge-in
+            self.chat(svc, "Dur biraz.")
+        self.assertEqual(self.say(svc, "Rapor"), ls._FIX_CONFIRM.format("Rapor", "Düzeltme (j1): Kısalt."))
+
+
+class BuiltVoiceTests(unittest.TestCase):
+    """The same sentences on the service service_host.build makes: a phone and Nitro over the wire, the local window."""
+
+    setUp = net.VoiceWireBuiltTests.setUp
+    built, newest = net.VoiceWireBuiltTests.built, net.VoiceWireBuiltTests.newest
+    say, say_local = net.VoiceWireBuiltTests.say, net.VoiceWireBuiltTests.say_local
+    chat, chat_local = net.VoiceWireBuiltTests.chat, net.VoiceWireBuiltTests.chat_local
+    chat_remote = net.VoiceWireBuiltTests.chat_remote
+    rows, added, job = net.VoiceWireBuiltTests.rows, net.VoiceWireBuiltTests.added, net.VoiceWireBuiltTests.job
+    topics, lands_on = net.VoiceWireBuiltTests.topics, net.VoiceWireBuiltTests.lands_on
+    at_once = net.VoiceWireBuiltTests.at_once
+
+    def test_every_side_names_and_changes_its_topic_in_plain_sentences(self):
+        for side, say in self.sides.items():
+            title = side + " ışığı"
+            self.assertEqual(say(f"Yeni konu, {title}."), ls._VOICE_TOPIC, side)
+            self.lands_on(title, side)
+            self.assertEqual(say("Konuyu değiştir."), vc.ASK_CHANGE.text, side)
+            self.assertEqual(say("GENEL."), ls._VOICE_TOPIC, side)
+            self.lands_on("Genel", side)
+            self.assertEqual(say("yeni konu"), vc.ASK_TOPIC.text, side)
+            self.assertEqual(say(side + " IŞIĞI!"), ls._VOICE_TOPIC, side)
+            self.lands_on(title, side)
+        self.assertEqual(len(self.topics()), 1 + len(self.sides))
+
+    def test_every_side_keeps_its_correction_until_its_own_yes(self):
+        want = []
+        for side, say in self.sides.items():
+            ids = {name: net.live_run(self.run_, name) for name in (f"{side}-a", f"{side}-b")}
+            say("İşi düzelt.")
+            asked = say("Başlığı kısalt.")
+            self.assertTrue(all(name in asked for name in ids), asked)
+            self.assertEqual(say("Sunum."), asked, side)
+            row = f"Düzeltme ({ids[side + '-b']}): Başlığı kısalt."
+            self.assertEqual(say(f"{side}-B."), ls._FIX_CONFIRM.format(side + "-b", row))
+            self.assertEqual((self.job(ids[side + "-b"]), self.added()), (["sürüyor"], want), side)
+            self.assertEqual(say("Evet, düzelt."), ls._FIX_LISTED, side)
+            want.append(row)
+            self.assertEqual((self.added(), self.job(ids[side + "-a"])), (want, ["sürüyor"]), side)
+            self.assertNotEqual(self.job(ids[side + "-b"]), ["sürüyor"], side)
+
+    def test_every_side_says_the_comma_yes_at_once_and_one_correction_is_written(self):
+        job_id = net.live_run(self.run_, "r1")
+        for side, say in self.sides.items():
+            say("İşi düzelt.")
+            say(side + " başlık")
+        self.at_once("Evet, düzelt.")
+        self.assertEqual(len([row for row in self.added() if row.startswith(f"Düzeltme ({job_id}): ")]), 1)
+        self.assertEqual(len(self.added()), 1)
+        self.assertNotEqual(self.job(job_id), ["sürüyor"])
+
+    def test_a_yes_from_a_side_that_was_asked_nothing_confirms_nothing(self):
+        job_id = net.live_run(self.run_, "r1")
+        self.sides["phone"]("İşi düzelt.")
+        self.sides["phone"]("Başlığı kısalt.")
+        self.chat_remote(self.run_, self.h, self.nitro, "Evet, düzelt.")
+        self.chat_local(self.run_, "Evet, düzelt.")
+        self.assertEqual((self.job(job_id), self.added()), (["sürüyor"], []))
+        self.assertEqual(self.sides["phone"]("Evet, düzelt."), ls._FIX_LISTED)
 
 
 class RestartTests(Journey):

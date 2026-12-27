@@ -383,6 +383,7 @@ class VoiceControlTests(unittest.TestCase):
 
     def test_change_topic_phrases_l0(self):
         self.assertControl(("konu değiştir", "KONU DEĞİŞTİR!", "konu degistir",
+                            "konuyu değiştir", "Konuyu değiştir.", "KONUYU DEĞİŞTİR!", "konuyu degistir",
                             "Jarvis, konu değiştir lütfen."), "change_topic")
 
     def test_devam_edelim_still_proposal(self):
@@ -400,7 +401,8 @@ class VoiceControlTests(unittest.TestCase):
     def test_near_miss_not_control(self):
         for text in ("iptal etme", "iptal et şu maili", "devam ettik", "durumu anlat",
                      "duraklatma", "devam etme", "durum nasıl ne", "yeni konular",
-                     "konu değiştirme", "hayır devam"):
+                     "konu değiştirme", "konuyu değiştirme", "konuyu değiştirelim",
+                     "bu konuyu değiştir", "hayır devam"):
             with self.subTest(text=text):
                 got = route(text)
                 self.assertFalse(got.lane == "L0" and got.intent in self._CONTROL, got)
