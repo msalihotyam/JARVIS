@@ -109,6 +109,7 @@ class CardStore:
                                 for record in (*closings, out.record))
                 # shortcut: no rotation, new records are refused at MAX_BYTES; rotate when cards outgrow it
                 if end + len(data) + (end < size) > MAX_BYTES:  # save() needs one byte more in the place of a tail
+                    self._cards = cards
                     return _refused("store_full")
                 failed = self._file.save(data, size, end)
                 if failed is not None:
@@ -187,7 +188,7 @@ class _CardFile:
                 if (seen is not None and not _same(seen, now)) or now.st_size != expected_size:
                     return Refused("file_changed")
                 if torn:
-                    _replace_tail(fh, data, expected_size, end)
+                    _replace_tail(fh, data, end)
                     return None
                 fh.write(data)
                 fh.flush()
@@ -197,23 +198,30 @@ class _CardFile:
         return None
 
 
-def _replace_tail(fh, data, size, end):
-    """Put data in the place of the tail from end to size; raises OSError.
+def _replace_tail(fh, data, end):
+    """Put data in the place of the tail that starts at end; raises OSError.
 
-    A file that lost its tail but not yet got every closing would show cards as open again. So the tail is first made
-    longer than data, and goes only once data is on the disk: wherever this stops, a tail is left and closes them again.
+    A file that lost its tail but not yet got every closing would show cards as open again, and a line that landed in
+    part would damage the whole file. So the text goes in first without its line ends and one byte longer: whichever
+    part of it lands, all of it is still a tail. Then each line end goes in, the next only once this one is on the disk,
+    and the rest of the tail goes last: wherever this stops, whole lines and a tail are left, and it closes them again.
     """
-    fh.seek(size)
-    fh.write(b" " * (end + len(data) + 1 - size))  # nothing when the tail is longer already
-    fh.flush()
-    os.fsync(fh.fileno())
-    fh.seek(end)
-    fh.write(data)
-    fh.flush()
-    os.fsync(fh.fileno())
+    _put(fh, end, data.replace(b"\n", b" ") + b" ")
+    at = end
+    for line in data.split(b"\n")[:-1]:
+        at += len(line) + 1
+        _put(fh, at - 1, b"\n")
     fh.truncate(end + len(data))
     os.fsync(fh.fileno())
     _log.warning("card store: yarım kalan kayıt atıldı")
+
+
+def _put(fh, at, data):
+    """data at that place of the file, on the disk; raises OSError."""
+    fh.seek(at)
+    fh.write(data)
+    fh.flush()
+    os.fsync(fh.fileno())
 
 
 def _refused(reason):

@@ -398,6 +398,67 @@ class GuardTests(Base):
                     self.assertEqual((self.dir / TODAY).stat().st_size, jr.FILE_CAP)
                     self.assertEqual(len(job_day.load(self.dir, NOON)), 2)
 
+    def test_short_read_loses_no_job(self):
+        """The system may hand over a part of what was asked for: no job is left out, no whole line is cut off."""
+        self.put(*(job(f"j{n}", "done", f"iş {n}") for n in range(30)))
+        data, real = (self.dir / TODAY).read_bytes(), os.read
+        whole = job_day.load(self.dir, NOON)
+        end = data.index(b"\n") + 1
+        for part in (7, end, len(data) - 1):  # inside a line, at a line end, one byte short
+            with self.subTest(part), mock.patch.object(job_day.os, "read", lambda fd, n, part=part: real(fd, min(n, part))):
+                self.assertEqual(job_day.load(self.dir, NOON), whole)
+                self.put(job("j0", "done", "iş 0"))
+            self.assertEqual((self.dir / TODAY).read_bytes(), data + data[:end])
+            self.raw(data)
+        self.assertEqual(len(whole), 30)
+
+    def test_neg_a_read_that_ends_before_the_file_is_refused(self):
+        self.put(job(), job("b"))
+        data, real = (self.dir / TODAY).read_bytes(), os.read
+        for cut in (0, data.index(b"\n") + 1):
+            left = [cut]
+
+            def dry(fd, n, left=left):
+                got = real(fd, min(n, left[0]))
+                left[0] -= len(got)
+                return got
+
+            for call in (lambda: job_day.load(self.dir, NOON), lambda: job_day.append(self.dir, job("c"), NOON)):
+                left[0] = cut
+                with self.subTest(cut), mock.patch.object(job_day.os, "read", dry):
+                    self.refused(call(), "io")
+                self.assertEqual((self.dir / TODAY).read_bytes(), data)
+
+    def test_cut_tail_does_not_count_for_the_cap(self):
+        self.put(job("b"))
+        line = (self.dir / TODAY).read_bytes()
+        good = (json.dumps(GOOD).encode() + b"\n").rjust(jr.FILE_CAP - len(line))  # json allows leading spaces
+        for tail in (b"x", line[:-1], b"\0" * len(line)):  # the last one ends exactly at the cap
+            with self.subTest(len(tail)):
+                self.raw(good + tail)
+                self.put(job("b"))
+                self.assertEqual((self.dir / TODAY).stat().st_size, jr.FILE_CAP)
+                self.assertEqual(len(job_day.load(self.dir, NOON)), 2)
+
+    def test_neg_a_tail_is_not_cut_when_the_line_is_refused(self):
+        self.put(job("b"))
+        line = (self.dir / TODAY).read_bytes()
+        data = (json.dumps(GOOD).encode() + b"\n").rjust(jr.FILE_CAP - len(line) + 1) + b"half"
+        self.raw(data)
+        self.refused(job_day.append(self.dir, job("b"), NOON), "too large")
+        self.assertEqual((self.dir / TODAY).read_bytes() == data, True)
+
+    def test_merge_never_ends_before_start(self):
+        """The clock is set back between two lines of a job: the run told last keeps its own start."""
+        early = ((NOON - 60) * 1000, (NOON - 60) * 1000 + 5)
+        for wall, state in ((NOON, "done"), (NOON, "unknown_outcome"), (NOON - DAY, "unknown_outcome")):
+            with self.subTest(wall=wall, state=state):  # in one file, then over two
+                self.put(job(start=NOON), wall=wall)
+                self.put(job(state=state, start=NOON - 60))
+                self.assertEqual(job_day.load(self.dir, NOON), [("kahve listesi", state, *early)])
+            for name in (TODAY, YESTERDAY):
+                (self.dir / name).unlink(missing_ok=True)
+
     def test_neg_not_a_plain_file(self):
         self.put(job())
         os.link(self.dir / TODAY, self.dir / "second")

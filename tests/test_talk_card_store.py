@@ -131,6 +131,16 @@ class StoreTest(_Base):
         self.assertEqual(self.data(), before)
         self.assertEqual(store.cards, {card.card_id: card})
 
+    def test_store_full_leaves_memory_equal_to_file(self):
+        store, other = self.open(), self.open()
+        card = self.make(other)
+        self.assertTrue(other.resolve(tap(card.card_id)).approved)
+        with mock.patch.object(cs, "MAX_BYTES", len(self.data())):
+            out = store.create(TEXT, ACTION, CITED, 1000.0, 60.0, rng(9))
+        self.assertEqual((out.verdict, out.reason), (talk_card.REFUSED, "store_full"))
+        self.assertEqual(self.open().cards[card.card_id].status, talk_card.APPROVED)
+        self.assertEqual(store.cards, self.open().cards)
+
     def test_write_failure_is_a_refusal(self):
         store = self.open(os.path.join(self.dir, "missing", "cards.jsonl"))
         out = store.create(TEXT, ACTION, CITED, 1000.0, 60.0, rng())
@@ -756,17 +766,32 @@ class TornTailTest(_Base):
                 with self.subTest(tail=len(tail), lines=lines):
                     self.write(b"")
                     old = self.torn(tail, cards=2)
-                    self.assertTrue(self.stopped(3, lines))  # 1 and 2: the room for it, and its sync
+                    self.assertTrue(self.stopped(1 + 2 * lines, lines))  # 1 and 2: the text and its sync, then each line end
                     self.assertEqual(self.data().count(b"\n"), 2 + lines)
                     now = self.open()
                     self.assertNotIn(talk_card.PENDING, [card.status for card in now.cards.values()])
                     for card in old:
                         self.closed(now, card)
 
-    def stopped(self, step, lines=0):
+    def test_second_power_cut_keeps_every_card(self):
+        for tail in (b"{", CUT * 60):
+            for step in range(1, 12):
+                with self.subTest(tail=len(tail), step=step):
+                    self.write(b"")
+                    old = self.torn(tail, cards=2)
+                    if not self.stopped(step, late=True):
+                        break
+                    now = self.open()  # a whole line that landed in part would refuse them all
+                    self.assertLessEqual({card.card_id for card in old}, set(now.cards))
+                    for card in old:
+                        self.closed(now, card)
+                    self.make(now, start=300)
+            self.assertEqual(step, 11)  # the text, three line ends and the cut, each with its sync
+
+    def stopped(self, step, lines=0, late=False):
         """create() dies at the given write, sync or cut of the file; False: it got through.
 
-        A write lands two thirds, or that many whole lines."""
+        A write lands two thirds, or that many whole lines; late: only its last third, as a disk may do it."""
         left, real = [step], cs._replace_tail
 
         def due():
@@ -779,6 +804,10 @@ class TornTailTest(_Base):
 
             def write(self, data):
                 if due():
+                    if late:
+                        self.fh.seek(len(data) * 2 // 3, 1)
+                        self.fh.write(data[len(data) * 2 // 3:])
+                        raise OSError("power")
                     whole = b"".join(data.splitlines(True)[:lines])
                     self.fh.write(whole or data[: len(data) * 2 // 3])
                     raise OSError("power")
