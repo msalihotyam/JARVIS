@@ -929,12 +929,17 @@ class TrainPoolTests(unittest.TestCase):
 
 class _ChildClock:
     """TESTLIMIT1: the time of a real child's run, moved only by the child: its line ``clock +N`` on stderr is N
-    seconds. After each such line the runner has looked at its limits before the next line is read, so the load of
-    the machine decides nothing."""
+    seconds. The runner has looked at its limits before and after each move and the child goes on only then, so
+    the load of the machine decides nothing."""
 
-    def __init__(self):
-        self.now, self.looks, self.cut, self.longest = 100.0, 0, False, 0
+    def __init__(self, folder):
+        self.now, self.looks, self.cut, self.longest, self.moves = 100.0, 0, False, 0, 0
         clock = self
+
+        def looked():
+            looks = clock.looks
+            while clock.looks < looks + 2 and not clock.cut:
+                tp.time.sleep(0.001)
 
         class Reader(tp._Reader):
             def join(self, timeout=None):
@@ -947,10 +952,11 @@ class _ChildClock:
             def scan(self, chunk):
                 for piece in chunk.splitlines(keepends=True):
                     if move := re.fullmatch(rb"clock \+(\d+)\r?\n", piece):
+                        looked()
                         clock.now += int(move[1])
-                        looks = clock.looks
-                        while clock.looks < looks + 2 and not clock.cut:
-                            tp.time.sleep(0.001)
+                        looked()
+                        clock.moves += 1
+                        Path(folder, f"moved{clock.moves}").touch()
                     super().scan(piece)
                     clock.longest = max(clock.longest, len(self.line))
         self.reader = Reader
@@ -959,17 +965,22 @@ class _ChildClock:
 class UnitLimitTests(unittest.TestCase):
     """TESTLIMIT1: the limit of a unit counts from its last finished test, and a hard cap stands above it."""
     LIMIT = 100.0
-    CHILD = ("import sys, time, unittest\n"
+    CHILD = ("import os, sys, time, unittest\n"
+             "moves = []\n"
              "def clock(seconds):\n"
+             "    moves.append(seconds)\n"
              "    sys.stderr.write(f'\\nclock +{seconds}\\n')\n"
              "    sys.stderr.flush()\n"
+             "    while not os.path.exists(f'moved{len(moves)}'):\n"
+             "        time.sleep(0.002)\n"
              "class T(unittest.TestCase):\n")
 
     def run_child(self, *bodies):
         """run_unit() over a real child whose test_a, test_b, ... have these bodies: (result, stdout, clock)."""
-        clock, out = _ChildClock(), io.StringIO()
+        out = io.StringIO()
         names = [f"test_{chr(97 + i)}" for i in range(len(bodies))]
         with tempfile.TemporaryDirectory(prefix="TESTLIMIT1-") as folder:
+            clock = _ChildClock(folder)
             tests = Path(folder, "tests")
             tests.mkdir()
             (tests / "__init__.py").write_text("", encoding="utf-8")
@@ -1001,6 +1012,34 @@ class UnitLimitTests(unittest.TestCase):
         self.assert_cut(result, printed, r"TIMEOUT: tests\.test_limit after 100s; .*; "
                                          r"silence limit met: 120s without a finished test, 120s in all")
         self.assertIn("working 2", result.output)
+
+    def test_ok_on_stderr_is_no_result(self):
+        say = "print('ok', file=sys.stderr)"
+        with self.subTest("a hung test that writes ok"):
+            result, printed, _ = self.run_child(f"clock(60); {say}; clock(60)")
+            self.assert_cut(result, printed, r"TIMEOUT: tests\.test_limit after 100s; .*; "
+                                             r"silence limit met: 120s without a finished test, 120s in all")
+        for name, body in (("an early ok does not use up the test's end", f"{say}; clock(60)"),
+                           ("text without a line end hides no end", "clock(60); sys.stderr.write('working')")):
+            with self.subTest(name):
+                result, printed, _ = self.run_child(body, "clock(60)")
+                self.assertTrue(result.ok, result.output[-300:])
+                self.assertEqual((result.timed_out, result.ran, result.wall), (False, 2, 120.0))
+                self.assertNotIn("TIMEOUT", printed)
+
+    def test_the_finished_file_is_looked_at_every_second(self):
+        now = [0.0]
+        with tempfile.TemporaryDirectory(prefix="PK4TOOLS1-") as folder:
+            finished = Path(folder, "finished")
+
+            def join(timeout):
+                now[0] += timeout
+                if now[0] >= 50 and not finished.exists():
+                    finished.write_bytes(b".")
+            reader = mock.Mock(is_alive=lambda: True, join=join, progress=0.0)
+            with mock.patch.object(tp.time, "monotonic", lambda: now[0]):
+                met = tp._limit_met(mock.Mock(), reader, reader, 0.0, 100.0, finished)
+        self.assertEqual(met, (100.0, "silence limit met: 100s without a finished test, 150s in all"))
 
     def test_neg_the_hard_cap_cuts_an_endless_unit(self):
         result, printed, _ = self.run_child(*["clock(90)"] * 7, "time.sleep(30)")

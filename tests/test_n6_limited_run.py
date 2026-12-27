@@ -1336,6 +1336,50 @@ class StopSource(unittest.TestCase):
                 self.assertIsNone(lr._starts(path))
             self.assertEqual(grown.tell(), 10 * len(line) + 1)
 
+    def test_blank_lane_is_refused(self):
+        self.row(AFTER, defects=1, sid="CLREV-Z-9")
+        for lane in (b'null', b'""', b'" "', b'"Z-9 "', b'["Z-9"]', b'7'):
+            for name, raw in {"n6": b'"lane": ' + lane + b', "n6": true', "n6 null": b'"lane": ' + lane + b', "n6": null',
+                              "after a lane": b'"lane": "Z-8", "n6": true, "lane": ' + lane,
+                              "before a lane": b'"lane": ' + lane + b', "n6": true, "lane": "Z-8"',
+                              "no n6": b'"lane": "Z-8", "lane": ' + lane}.items():
+                with self.subTest(name, lane=lane):
+                    self.log(self.OTHER, raw=b'{"event": "dispatch", ' + raw + b"}\r\n")
+                    self.assertEqual(self.check(), self.STOPS)
+
+    def fill(self, *events, tail=b""):
+        """Z-9 has a whole line of the conveyor; the NUL fill after it may stand where an N6 dispatch was."""
+        whole = b'{"ts": "2026-11-01T00:00:00", "event": "dispatch", "lane": "Z-9"}\r\n'
+        self.log(raw=whole + b"\0" * 359 + b"\r\n".join(json.dumps(ev).encode() for ev in events) + tail)
+        return self.check()
+
+    def test_log_with_lost_lines_never_continues(self):
+        write_signed(self.n6)  # LIMITED opened on 2 Dec: the cut
+        self.row(AFTER, defects=1)
+        push = {"ts": "2026-12-05T00:00:00", "event": "push"}
+        old = {**push, "ts": "2026-11-19T22:34:21"}  # the live log's own fill, older than the cut
+        self.assertEqual(self.fill(old, push, tail=b"\r\n"), self.GOES)
+        for name, events, tail in (("a new fill", (push, old), b"\r\n"), ("the fill is the end", (), b""),
+                                   ("the fill is the last line", (), b"\r\n"),
+                                   ("a blank line after it", (), b"\r\n\r\n" + json.dumps(push).encode() + b"\r\n"),
+                                   ("the last line has no end", (old,), b""),
+                                   ("two times after it", (), b'{"ts": "2026-12-05T00:00:00", "event": "push", '
+                                                              b'"ts": "2026-11-19T00:00:00"}\r\n')):
+            with self.subTest(name):
+                self.assertEqual(self.fill(*events, tail=tail), self.STOPS)
+        for name, raw in {"all nul": b"\0" * 4096, "empty": b"", "blank only": b"\r\n \r\n",
+                          "a cut line": b'{"event": "dispatch", "lane": "Z-9"}',
+                          "a cut line of another": b'{"event": "dispatch", "lane": "Z-9"}\r\n{"event": "push"}'}.items():
+            with self.subTest(name):
+                self.log(raw=raw)
+                self.assertEqual(self.check(), self.STOPS)
+
+    def test_neg_a_later_old_fill_does_not_hide_a_new_one(self):
+        write_signed(self.n6)
+        self.row(AFTER, defects=1)
+        new, old = ({"ts": f"2026-{day}T00:00:00", "event": "push"} for day in ("12-05", "11-19"))
+        self.assertEqual(self.fill(new, tail=b"\r\n" + b"\0" * 9 + json.dumps(old).encode() + b"\r\n"), self.STOPS)
+
     def test_quota_share_still_counts_every_row(self):
         self.log(self.OTHER)
         StopGate.kpi(self, "CLREV-Z-9", "n6", 30, at=AFTER)

@@ -276,11 +276,19 @@ def _withheld(text: str, deny: Deny) -> bool:
     return not ok
 
 
+def _utf8(text: str) -> bytes:
+    """The bytes that are hashed; a lone surrogate (JSON may hold one) refuses as every other bad input does."""
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise PackError("refused: an input holds a character that cannot be written as UTF-8") from error
+
+
 def _shown(value: object, deny: Deny) -> str:
     """One data value as a code span, or its hash when the deny screen withholds it."""
     text = str(value)
     if _withheld(text, deny):
-        return f"withheld sha256 (x before every 3 digits) {_hash_cell(text.encode('utf-8'))}"
+        return f"withheld sha256 (x before every 3 digits) {_hash_cell(_utf8(text))}"
     return _v(text)
 
 
@@ -288,7 +296,7 @@ def _listed(entries: list[str], deny: Deny, beside: dict[str, str] | None = None
     """The entries that pass the screen alone, then the count and one hash that cover every entry.
     ``beside`` holds the words printed after an entry; the count and the hash are over the entries only."""
     kept = [entry + (beside or {}).get(entry, "") for entry in entries if not _withheld(entry, deny)]
-    digest = _hash_cell("\n".join(sorted(entries)).encode("utf-8"))
+    digest = _hash_cell(_utf8("\n".join(sorted(entries))))
     return (f"{' '.join(kept) or 'none'}; entries {len(entries)}, sha256 over the full sorted list"
             f" (x before every 3 digits) {digest}, withheld by the deny screen: {len(entries) - len(kept)}")
 
@@ -321,7 +329,7 @@ def _m6_sha(doc: dict[str, object]) -> str:
     """Canonical JSON sha256 without the sha256 key, as scripts/n6_m6_run.canonical_sha."""
     body = {k: v for k, v in doc.items() if k != "sha256"}
     text = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return hashlib.sha256(_utf8(text)).hexdigest()
 
 
 def _no_constant(name: str) -> object:
@@ -362,9 +370,10 @@ def _m6(scenarios: list[dict[str, str]], by: dict[tuple[str, str], KpiRow], ran:
              " then what the run did; no verdict of this packet."]
     for s in scenarios:
         sid = s["id"]
-        lines.append(f"SCENARIO {_v(sid)} title={_v(s['title'])} expect={_v(s['expect'])}")
+        name = _shown(sid, deny)
+        lines.append(f"SCENARIO {name} title={_shown(s['title'], deny)} expect={_shown(s['expect'], deny)}")
         said = ran.get(sid, "evidence missing")
-        lines.append(f"RUN SCORE {_v(sid)}: {'withheld' if _withheld(said, deny) else said}")
+        lines.append(f"RUN SCORE {name}: {'withheld' if _withheld(said, deny) else said}")
         found = [(src, by[(sid, src)]) for src in SOURCES if (sid, src) in by]
         lines += [f"  {src}: " + " ".join(_m6_cell(f, getattr(row, f)) for f in (*M6_CELLS, "origin"))
                   for src, row in found] or ["  observed: unknown (no KPI row)"]

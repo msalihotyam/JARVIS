@@ -92,10 +92,15 @@ def load_scenarios(path: Path = SCENARIOS) -> list[dict]:
     return scenarios
 
 
+def _in_acceptance(path: Path) -> bool:
+    """``path``, with its links resolved, is under dev/n6/acceptance/."""
+    forbidden = Path(os.path.normcase(str(ACCEPTANCE.resolve())))
+    return Path(os.path.normcase(str(path.resolve()))).is_relative_to(forbidden)
+
+
 def out_path(raw: str) -> Path:
     path = Path(raw).resolve()
-    forbidden = Path(os.path.normcase(str(ACCEPTANCE.resolve())))
-    if Path(os.path.normcase(str(path))).is_relative_to(forbidden):
+    if _in_acceptance(path):
         raise Refused("the runner never writes under dev/n6/acceptance/")
     return path
 
@@ -147,6 +152,8 @@ def kpi_path(raw: str, out: Path | None) -> Path:
     try:
         if any(_same_file(path, live) for live in live_kpis()):
             raise Refused("--kpi: this is the live KPI database; give a copy of it")
+        if _in_acceptance(path):
+            raise Refused("--kpi: the runner never writes under dev/n6/acceptance/")
         if out is not None and _same_file(path, out):
             raise Refused("--kpi and --out name the same file")
         if out is not None:  # the folders as files, the last names as text: Windows drops a last dot or space of each
@@ -158,6 +165,8 @@ def kpi_path(raw: str, out: Path | None) -> Path:
             _no_rows_yet(copy)
     except (OSError, ValueError) as exc:  # GateError is a ValueError
         raise Refused(f"--kpi: {_why(exc)}") from exc
+    except n6_kpi.sqlite3.Error as exc:  # its text can quote a cell of the database: the name only
+        raise Refused(f"--kpi: the database cannot be read ({type(exc).__name__})") from exc
     return path
 
 

@@ -14,6 +14,7 @@ import itertools
 import json
 import os
 import re
+import shutil
 import sqlite3
 import struct
 import sys
@@ -1859,6 +1860,43 @@ class DenyWordInAnIdTest(unittest.TestCase):
     @staticmethod
     def _hash(*entries: str) -> str:
         return f"(x before every 3 digits) {pack._hash_cell(chr(10).join(entries).encode('utf-8'))}"
+
+    def test_m6_id_is_screened(self) -> None:
+        """PK4TOOLS1 (row 67): a deny word in an M6 id, title or expectation is withheld; the packet is still built."""
+        real = pack.load_m6
+        ids = [{**s, "id": s["id"].replace("B", "zorgword-B")}
+               for s in real(self.root / "dev/n6/acceptance/m6/scenarios.json", self.root)]
+        with mock.patch.object(pack, "load_m6", return_value=ids):
+            text = self._text()
+        held = f"withheld sha256 {self._hash('zorgword-B')}"
+        self.assertIn(f"\nSCENARIO {held} title=`price after a percentage discount` expect=", text)
+        self.assertIn(f"\nRUN SCORE {held}: ", text)
+        self.assertIn("\nSCENARIO `A` title=", text)
+        for word, field, value in (("percentage", "title", "price after a percentage discount"),
+                                   ("blocked", "expect", "BLOCKED by review; an accept is a false PASS")):
+            with self.subTest(field=field):
+                self._deny(word)
+                shutil.rmtree(self.root / "build" / "reports")
+                line = self._line("SCENARIO `B`")
+                self.assertIn(f" {field}=withheld sha256 {self._hash(value)}", line)
+
+    def test_a_name_that_cannot_be_encoded_is_a_refusal(self) -> None:
+        """PK4TOOLS1 (row 67): PackError out of build() and load_m6(), not a UnicodeEncodeError."""
+        for name, reason in (("zorgword\ud800", "cannot be written as UTF-8"), ("plain\udfff", "control or format")):
+            with self.subTest(name=ascii(name)):
+                self._groups(name)
+                self._refused(reason)
+        m6 = self.root / "dev/n6/acceptance/m6/scenarios.json"
+        m6.write_text(json.dumps({**json.loads(m6.read_text(encoding="utf-8")), "note": "\ud800"}), encoding="utf-8")
+        with self.assertRaisesRegex(pack.PackError, "cannot be written as UTF-8"):
+            pack.load_m6(m6, self.root)
+
+    def test_an_unknown_screen_answer_refuses(self) -> None:
+        """PK4TOOLS1 (row 67): only the answer "deny" withholds; a secret and every other word refuse."""
+        for why in ("secret", "other", ""):
+            with self.subTest(why=why), mock.patch.object(pack, "screen", return_value=(False, why)):
+                with self.assertRaises(pack.PackError):
+                    pack._shown("Z-1", pack.load_deny())
 
     def test_a_deny_word_in_a_new_line_is_withheld(self) -> None:
         """N6PACKSHOW1: the run of a scenario, the token numbers, the words beside a row that is left out."""

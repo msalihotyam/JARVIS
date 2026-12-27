@@ -363,6 +363,37 @@ class M6KpiTests(unittest.TestCase):
                 self.refused(folder / "kpi.db", "live KPI database")
                 hard.unlink()
 
+    def test_kpi_under_acceptance_is_refused(self):
+        folder = self.work / "dev" / "n6" / "acceptance"
+        (folder / "m6").mkdir(parents=True)
+        self.patch(m6, "ACCEPTANCE", folder)
+        copy, link = folder / "m6" / "copy.db", self.packet / "link"
+        n6_kpi.record(copy, self.row("CASEA1"))
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(folder), str(link))
+        else:
+            link.symlink_to(folder, target_is_directory=True)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(folder.parent)
+        names = [copy, Path("acceptance") / "m6" / "copy.db", self.packet / ".." / copy.relative_to(self.tmp),
+                 link / "m6" / "copy.db", folder / "absent.db", folder]
+        if os.name == "nt":
+            names += [str(copy).upper(), f"{folder}.\\m6\\copy.db"]
+        for name in names:
+            with self.subTest(name=name):
+                self.refused(name, "--kpi: the runner never writes under dev/n6/acceptance/")
+        self.passing()
+        beside = folder.parent / "acceptance2"  # only a name that starts alike
+        beside.mkdir()
+        n6_kpi.record(beside / "copy.db", self.row("CASEA1"))
+        self.assertEqual(_main("--kpi", str(beside / "copy.db"))[0], 0)
+
+    def test_sqlite_error_is_a_refusal(self):
+        for error in (sqlite3.DatabaseError, sqlite3.OperationalError, sqlite3.InterfaceError):
+            with self.subTest(error=error), mock.patch.object(m6.n6_kpi, "rows", side_effect=error("cell zorgword")):
+                self.refused(self.db, rf"--kpi: the database cannot be read \({error.__name__}\)$")
+
     def test_neg_main_checkout_unknown(self):
         git = self.work / ".git"
         good = git.read_bytes()

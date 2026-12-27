@@ -18,10 +18,11 @@ What the caller injects into ``act``:
   or the path as text, ``None`` for a remote that is neither (``push_main`` refuses it).
   ``claims.remote_of(sha)`` gives that text back, ``None`` when the claim names none.
   ``claims.release(sha)`` drops the claim this process owns.
-- ``claims.adopt(sha)``: one atomic step on a held claim. ``True`` = this process owns
-  it now, because its owner is proven to have ended or already was this process. Any
-  other answer = another process may still work on it, or the claim is not held any
-  more; the owner stays as it was.
+- ``claims.adopt(sha, remote)``: one atomic step on a held claim. ``True`` = this process
+  owns it now, because the claim was made for ``remote`` (compared as text in the same
+  step) and its owner is proven to have ended or already was this process. Any other
+  answer = another process may still work on it, or the claim is not held any more or is
+  one for another remote; the owner stays as it was.
 - ``claims.settle(sha)`` records durably that the sha stands on the claim's remote, and
   raises when it cannot; the claim stays held for good. ``claims.settled(sha)`` is
   exactly ``True`` after that, in every process, and exactly ``False`` before.
@@ -44,9 +45,9 @@ try again; not readable, or no exact ``refs/heads/main`` there (or another
 ref with that ending), the claim stays. Only the remote the claim was made for can
 settle it: a question with another remote, or a claim that names none (written before
 the remote was recorded), is refused without a git call and the claim stays. Such a
-question, and one with no absolute local paths, is refused before ``adopt``, so the
-claim stays free for the process that asks right; whether the paths can be read shows
-only after it. The text is compared as it is, so another spelling of one path is another
+question, and one whose local paths are not two whole repositories that can be read, is
+refused before ``adopt``, so the claim stays free for the process that asks right; only
+what git itself says shows after it. The text is compared as it is, so another spelling of one path is another
 remote, and a new repository at the same path is not told apart. A claim made for the
 pinned address is never read or freed here: it stays for a person.
 """
@@ -478,7 +479,7 @@ def _remote_why(made_for: object, asked: str | None) -> str:
     return ""
 
 
-def _adoption_refusal(sha: str, repo: object, asked: str | None, adopt: Callable[[str], object],
+def _adoption_refusal(sha: str, repo: object, asked: str | None, adopt: Callable[[str, str], object],
                       settled: Callable[[str], object], remote_of: Callable[[str], object]) -> str:
     """Take over the open claim on ``sha``; "" only when this process owns it now and may read the remote.
 
@@ -488,10 +489,12 @@ def _adoption_refusal(sha: str, repo: object, asked: str | None, adopt: Callable
     if why:
         return why
     try:
-        _local_paths(repo, asked)
+        source, remote = _local_paths(repo, asked)
+        for place in (source, Path(remote)):  # each its own root: the runner's root is not known here
+            _git_dir(_plain(place), place, source=place is source)
     except Exception as exc:  # noqa: BLE001 - the answer a failed read gives, only earlier
         return _unreadable(exc)
-    adopted = adopt(sha)
+    adopted = adopt(sha, remote)  # by name: the claim read above may be gone and another one held
     why = _settled_why(settled(sha))  # again: the owner may settle until adopt answers
     if why:
         return why

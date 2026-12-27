@@ -53,6 +53,7 @@ class Claims:
         self.released: list[str] = []
         self.alive: set[str] = set()
         self.done: set[str] = set()
+        self.adopted: list[tuple[str, str]] = []
 
     def claim(self, sha: str, remote: object = None) -> object:
         with self.lock:
@@ -72,9 +73,12 @@ class Claims:
             self.held.remove(sha)
             self.remotes.pop(sha, None)
 
-    def adopt(self, sha: str) -> object:
+    def adopt(self, sha: str, remote: str) -> object:
         with self.lock:
-            return sha in self.held and sha not in self.alive
+            if sha not in self.held or sha in self.alive or self.remotes.get(sha) != remote:
+                return False
+            self.adopted.append((sha, remote))
+            return True
 
     def settle(self, sha: str) -> None:
         with self.lock:
@@ -1677,7 +1681,7 @@ class RestartTests(RepoCase):
 
     def test_neg_a_refused_open_claim_is_never_marked(self) -> None:  # CDX-N6PUSHFIT1 F1
         """No refusal before or at the adoption touches the marks; each one is made under one hold of the lock."""
-        def gone(sha: str) -> bool:
+        def gone(sha: str, remote: str) -> bool:
             self.claims.held.clear()
             self.claims.remotes.clear()
             return False
@@ -1730,6 +1734,52 @@ class RestartTests(RepoCase):
                 self.assertRegex(self.act().reason, r"\Aalready_settled: ")
             adopt.assert_not_called()
 
+    def test_adopt_names_the_repo(self) -> None:  # PK4TOOLS1 row 69 (L1004 F1)
+        """The owner may let go after the look at the remote, and another process claim the sha for another one."""
+        other = str(self.root / "other.git")
+        self.open_claim()
+        look = self.claims.remote_of
+
+        def swapped(sha: str) -> object:
+            seen = look(sha)
+            self.claims.remotes[sha] = other  # that claim's process has ended too
+            return seen
+
+        with mock.patch.object(self.claims, "remote_of", swapped):
+            self.assertRegex(self.act().reason, r"\Aclaim_open_owner: ")
+        self.assertEqual((self.claims.adopted, self.claims.held, self.claims.released, self.rec.calls, m._OURS),
+                         ([], {self.sha}, [], [], set()))
+        with self.subTest("the claim that was asked for"):
+            self.open_claim()
+            self.act()
+            self.assertEqual(self.claims.adopted, [(self.sha, str(self.remote))])
+
+    def test_neg_paths_that_cannot_be_read_take_nothing_over(self) -> None:  # PK4TOOLS1 row 69 (L1004 F2)
+        """Else a process with a usable clone could not adopt the claim while this one lives."""
+        file, gone, empty = self.root / "a file", self.root / "gone", self.root / "empty"
+        file.write_bytes(b"")
+        empty.mkdir()
+        looked, scan = [], os.scandir
+
+        def watched(place: Any) -> Any:
+            looked.append(str(place))
+            return scan(place)
+
+        for name, repo, remote in (("no such repo", gone, self.remote), ("no such remote", self.work, gone),
+                                   ("a file as repo", file, self.remote), ("a file as remote", self.work, file),
+                                   ("no repository", empty, self.remote), ("no repository there", self.work, empty),
+                                   ("a network repo", Path("//host/share/r"), self.remote)):
+            with self.subTest(name):
+                self.open_claim()
+                self.claims.remotes[self.sha] = str(remote)
+                looked.clear()
+                with mock.patch.object(m.os, "scandir", watched):
+                    got = self.act(repo=repo, remote=remote)
+                self.assertRegex(got.reason, r"\Aclaim_open: remote main unreadable: \w+\Z")
+                self.assertEqual((self.claims.adopted, self.claims.held, self.rec.calls, m._OURS),
+                                 ([], {self.sha}, [], set()))
+                self.assertFalse([place for place in looked if "host" in place])
+
     def test_neg_remote_main_is_never_asked_without_local_paths(self) -> None:
         """The reader holds this rule by itself, not only through its caller."""
         here = str(self.remote)
@@ -1747,7 +1797,7 @@ class RestartTests(RepoCase):
             with self.subTest(after=after):
                 self.open_claim()
 
-                def adopt(sha: str, after: object = after) -> bool:
+                def adopt(sha: str, remote: str, after: object = after) -> bool:
                     self.claims.remotes[sha] = after
                     return True
 
@@ -1913,7 +1963,7 @@ class RestartTests(RepoCase):
         with self.subTest("the owner records its push just before it lets go"):
             self.open_claim()
 
-            def adopt(sha: str) -> bool:
+            def adopt(sha: str, remote: str) -> bool:
                 self.claims.settle(sha)
                 return False
 

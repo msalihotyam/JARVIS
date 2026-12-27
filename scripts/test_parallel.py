@@ -1145,15 +1145,25 @@ class _Reader(threading.Thread):
                 self.progress = time.monotonic()
 
 
-def _limit_met(proc, out: _Reader, err: _Reader, started: float, limit: float) -> tuple[float, str] | None:
+#: The longest wait between two looks at the file of finished tests.
+_LOOK_SECONDS = 1.0
+
+
+def _limit_met(proc, out: _Reader, err: _Reader, started: float, limit: float,
+               finished: Path | None = None) -> tuple[float, str] | None:
     """Waits for the unit: None when it ended, else the limit it met in seconds and the words for its TIMEOUT line.
-    Only stderr counts as progress: unittest writes its lines there."""
-    cap = hard_cap(limit)
+    PK4TOOLS1: progress is the growth of ``finished``, where _CHILD adds one byte per finished test; only its size
+    is read. A test can write any text to stderr, so stderr counts only when there is no such file."""
+    cap, progress, size = hard_cap(limit), started, 0
     while True:
         reading = [reader for reader in (out, err) if reader.is_alive()]
         if not reading and proc.poll() is not None:  # before the clock: a unit that ended is never cut
             return None
-        progress, now = err.progress, time.monotonic()
+        now = time.monotonic()
+        if finished is None:
+            progress = err.progress
+        elif (grown := _size(finished)) > size:
+            size, progress = grown, now
         silent, ran = now - progress, now - started
         said = f"{silent:.0f}s without a finished test, {ran:.0f}s in all"
         if silent >= limit:
@@ -1161,6 +1171,8 @@ def _limit_met(proc, out: _Reader, err: _Reader, started: float, limit: float) -
         if ran >= cap:
             return cap, f"hard cap met: {said}"
         left = min(limit - silent, cap - ran)
+        if finished is not None:
+            left = min(left, _LOOK_SECONDS)
         if reading:
             reading[0].join(left)
         else:
@@ -1168,12 +1180,23 @@ def _limit_met(proc, out: _Reader, err: _Reader, started: float, limit: float) -
                 proc.wait(timeout=left)
 
 
+def _size(path: Path) -> int:
+    """The file's size through a handle of its own (a directory entry can lag behind); 0 when it cannot be read."""
+    try:
+        with open(path, "rb") as file:
+            return file.seek(0, os.SEEK_END)
+    except OSError:
+        return 0
+
+
 #: XFAIL1FIX: ``python -m unittest`` that also writes [test id, reason] of every skip, expected failure and
 #: unexpected success from unittest's own result to the file named first: a test can write any text to the
 #: output, also a line that looks like an outcome. A skip in setUpClass or setUpModule is its class's or module's.
+#: PK4TOOLS1: for the same reason it adds one byte per finished test to the file named second.
 _CHILD = """
 import json, os, re, sys, unittest
 record = sys.argv.pop(1)
+finished, write = os.open(sys.argv.pop(1), os.O_WRONLY | os.O_CREAT | os.O_APPEND), os.write
 sys.argv[0] = 'python -m unittest'
 if sys.path[:1] == ['']:
     sys.path[0] = os.getcwd()
@@ -1181,7 +1204,12 @@ def row(test, reason):
     name = (test.test_case if isinstance(test, unittest.case._SubTest) else test).id()
     hook = re.fullmatch(r'(?:setUp|tearDown)(?:Class|Module) \\((.+)\\)', name)
     return [str(text).encode('utf-8', 'replace').decode() for text in (hook[1] if hook else name, reason)]
+class Result(unittest.TextTestResult):
+    def stopTest(self, test):
+        super().stopTest(test)
+        write(finished, b'.')
 class Runner(unittest.TextTestRunner):
+    resultclass = Result
     def run(self, test):
         result = super().run(test)
         rows = [row(t, reason) for t, reason in result.skipped]
@@ -1224,13 +1252,14 @@ def _run_unit(python: str, unit: Unit, env: dict[str, str], durations: int | Non
     if durations is not None:
         command[4:4] = ["--durations", str(durations)]
     started = time.monotonic()
-    proc = subprocess.Popen([python, "-c", _CHILD, str(record), *command[3:]], cwd=ROOT, env=env,
+    finished = record.with_name("finished")
+    proc = subprocess.Popen([python, "-c", _CHILD, str(record), str(finished), *command[3:]], cwd=ROOT, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             start_new_session=os.name != "nt", creationflags=child_flags())
     out, err = _Reader(proc.stdout, started), _Reader(proc.stderr, started)
     out.start()
     err.start()
-    met = _limit_met(proc, out, err, started, unit_timeout(unit))
+    met = _limit_met(proc, out, err, started, unit_timeout(unit), finished)
     timed_out = met is not None
     if met:
         # The whole tree: a hung UI test's helper processes would otherwise keep the pipes open.

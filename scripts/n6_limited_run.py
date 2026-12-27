@@ -778,13 +778,15 @@ def _log_start(ts: object) -> datetime | None:
         return None
 
 
-def _starts(path: Path) -> tuple[set[str], set[str], datetime | None] | None:
+def _starts(path: Path, cut: datetime | None = None) -> tuple[set[str], set[str], datetime | None] | None:
     """Who started each slice, from the dispatch lines of events.jsonl: (slices with a whole line
     that is not N6's, slices with a line that is N6's or that nobody can tell, time of the first
     event). A slice in neither set has no dispatch line. None = no slice can be told: the file is
-    missing, unreadable or over the cap, one line is damaged or odd, or a line that may be N6's
-    names no slice. Only the NUL fill a crashed append leaves in front of a whole line is dropped,
-    as n6_shadow_run does; in front of the first line it may hide an older event, so no first time."""
+    missing, unreadable or over the cap, one line is damaged, odd or cut, or a line that may be
+    N6's names a lane that is no slice. Only the NUL fill a crashed append leaves in front of a
+    whole line is dropped, as n6_shadow_run does; in front of the first line it may hide an older
+    event, so no first time. The fill stands where lines were lost: at the end of the log, or when
+    the event after it is not proved to be from before ``cut``, no slice can be told."""
     plain: set[str] = set()
     judged: set[str] = set()
     first: datetime | None = None
@@ -794,14 +796,15 @@ def _starts(path: Path) -> tuple[set[str], set[str], datetime | None] | None:
         objects.append(pairs)
         return dict(pairs)
 
-    left, start = _EVENTS_MAX, True
+    left, start, lost = _EVENTS_MAX, True, False
     try:
         with open(path, "rb") as f:
             while raw := f.readline(left + 1):  # the bytes read are capped: the log may grow meanwhile
                 left -= len(raw)
-                if left < 0:
+                if left < 0 or raw[-1:] != b"\n":  # no line end: the log was cut here
                     return None
                 at_start, start = start, False
+                lost = lost or raw[:1] == b"\0"
                 line = raw.lstrip(b"\0").strip()
                 if not line:
                     continue
@@ -810,6 +813,11 @@ def _starts(path: Path) -> tuple[set[str], set[str], datetime | None] | None:
                 if type(ev) is not dict or type(ev.get("event")) is not str:
                     return None
                 twice = any(len(dict(pairs)) < len(pairs) for pairs in objects)
+                if lost and cut is not None:
+                    after = None if twice else _log_start(ev.get("ts"))
+                    if after is None or after > cut:
+                        return None
+                lost = False
                 if at_start and raw[:1] == b"{" and not twice:
                     first = _log_start(ev.get("ts"))
                 top = objects[-1]  # the hook sees the outermost object last
@@ -818,17 +826,18 @@ def _starts(path: Path) -> tuple[set[str], set[str], datetime | None] | None:
                 n6 = ev.get("n6", False)
                 if n6 is not None and type(n6) is not bool:
                     return None
-                lanes = {v for k, v in top if k == "lane" and type(v) is str
+                named = [v for k, v in top if k == "lane"]
+                lanes = {v for v in named if type(v) is str
                          and n6_kpi._SLICE_ID.fullmatch(v)}  # pyright: ignore[reportPrivateUsage]
                 if n6 is False and not twice:
                     plain |= lanes
-                elif lanes:
+                elif named and all(type(v) is str and v in lanes for v in named):
                     judged |= lanes
                 else:
                     return None
     except (OSError, ValueError, RecursionError):  # ValueError: bad JSON or UTF-8
         return None
-    return plain, judged, first
+    return None if lost else (plain, judged, first)
 
 
 def _stop_inputs(root: Path | str = ROOT) -> dict[str, object]:
@@ -849,12 +858,6 @@ def _stop_inputs(root: Path | str = ROOT) -> dict[str, object]:
     # gate counts those. A limited event is a second proof that N6 ran the slice. N6STOPSRC2: a slice
     # is left out only on proof; without a dispatch line only if its row is older than the log
     # (a row is written after its slice ended, so the slice ended before the log began).
-    starts = _starts(root / "build" / "conveyor" / "events.jsonl")
-    if starts is not None:
-        plain, judged, first = starts
-        judged |= {e.slice_id for e in done}
-        rows = [r for r in rows if r.source != "n6" or r.slice_id in judged or r.security_incidents > 0
-                or not (r.slice_id in plain or (first is not None and r.recorded_at < first))]
     # A cleared stop (gate passed) only re-judges evidence newer than it; else an old row re-STOPs forever.
     # K225-1: nor is evidence from before LIMITED opened judged (stop 717c5443 fired on shadow rows).
     rec = _read_json(n6 / "stop.json")
@@ -863,8 +866,14 @@ def _stop_inputs(root: Path | str = ROOT) -> dict[str, object]:
     opened = _opened_at(root)
     if opened is not None:
         cuts.append(opened)
-    if cuts:
-        cut = max(cuts)
+    cut = max(cuts, default=None)
+    starts = _starts(root / "build" / "conveyor" / "events.jsonl", cut)
+    if starts is not None:
+        plain, judged, first = starts
+        judged |= {e.slice_id for e in done}
+        rows = [r for r in rows if r.source != "n6" or r.slice_id in judged or r.security_incidents > 0
+                or not (r.slice_id in plain or (first is not None and r.recorded_at < first))]
+    if cut is not None:
         rows = [r for r in rows if r.recorded_at > cut]
         done = [e for e in done if e.ended_at > cut]
     events = [n6_stop.Event("pass" if e.verdict in GOOD else "blocked", "n6")
