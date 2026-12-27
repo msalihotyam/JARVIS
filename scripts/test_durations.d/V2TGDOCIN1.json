@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_tg_doc_in.UnsupportedTypeTest": 1.0, "tests.test_tg_doc_in.DocumentTurnTest": 3.0, "tests.test_tg_doc_in.WireNameTest": 0.2, "tests.test_tg_doc_in.DocRaceTest": 2.0}}

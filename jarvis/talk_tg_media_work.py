@@ -8,7 +8,10 @@ A photo or document is stored under a sanitized name in data/tg_media/ and is ne
 the label line plus the caption, and the stored path appears in no item, log or view. TGMEDIAINDEX1: a
 stored photo whose bytes read_header calls an image (within PHOTO_MAX) is also added to the handed-in
 attachment index (K33: never built here) as device "telegram" and bound at once to its own turn's log key
-"in:pc:tg.<update_id>", so only that turn's brain manifest holds it; documents are never indexed. Every failure (over the K31 caps, a download error, no
+"in:pc:tg.<update_id>", so only that turn's brain manifest holds it. V2TGDOCIN1: a stored document whose
+bytes fit the type its plan allowed (within INDEX_MAX) is added and bound the same way under the sender's
+own file name, which is display only and never names the stored file; a type the plan does not accept
+gets its own phone line (TYPE_LINE) and no turn. Every failure (over the K31 caps, a download error, no
 engine, a timeout, an empty transcript) is one failure item plus one phone line through the injected
 send. The line follows only a successful move to failed, which is terminal; the move and the stop check
 share stop()'s lock, so no failed move starts once stop is set. An empty pending-notice mark
@@ -41,6 +44,7 @@ VOICE_SECONDS = 30 * 60
 WAIT_SECONDS = 30 * 60  # the longest a voice message waits for the engine to take it
 PHOTO_MAX = 10 * 1024 * 1024
 FILE_MAX = 20 * 1024 * 1024
+INDEX_MAX = 16 * 1024 * 1024  # the attachment index's own file cap: a larger document is stored, not indexed
 MAX_TEXT = 4000  # the queue's done-text cap
 _CUT = " … [kesildi]"  # ends a text that did not fit: a cut one must not read as the whole
 MEDIA_DIR = ("data", "tg_media")
@@ -49,9 +53,12 @@ NOTICE_DIR = ("talk", "state", "tg_media_notice")  # one empty file per failed e
 SIZE_LINE = "Çok büyük, PC'den ekle"
 VOICE_LINE = "Sesli not şimdilik çevrilemiyor, yazıyla gönder"
 FILE_LINE = "Dosya alınamadı, PC'den ekle"
+TYPE_LINE = "Bu tür desteklenmiyor, PC'den ekle"
 VOICE_FAIL = "[sesli not çevrilemedi]"
 FILE_FAIL = "[dosya alınamadı]"
 SIZE_REASONS = frozenset(("size_over_cap", "duration_over_cap", "too_large"))
+TYPE_REASONS = frozenset(("mime_not_allowed", "mime_name_mismatch"))  # the plan's two type refusals
+_IMAGE = {"png": "png", "jpeg": "jpg", "webp": "webp"}  # read_header's kind -> the index's
 COUNT_KEYS = ("done", "failed", "lines", "line_errors", "move_refused", "errors")
 _REASON_RE = re.compile(r"[a-z0-9_]{1,40}")
 _EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}")
@@ -146,7 +153,41 @@ def _remove(path):
 
 
 def _line(kind, reason):
-    return SIZE_LINE if reason in SIZE_REASONS else VOICE_LINE if kind == "voice" else FILE_LINE
+    if reason in SIZE_REASONS:
+        return SIZE_LINE
+    if kind == "voice":
+        return VOICE_LINE
+    return TYPE_LINE if reason in TYPE_REASONS else FILE_LINE
+
+
+def _untyped(entry):
+    """True for a failed photo or document whose type the plan refused: it gets TYPE_LINE and no turn."""
+    return entry.state == "failed" and entry.kind != "voice" and entry.reason in TYPE_REASONS
+
+
+def _fits(kind, data):
+    """True when the bytes of a document are what its allowed kind says, so the index is asked only then."""
+    if kind == "pdf":
+        return data.startswith(b"%PDF-")
+    if kind in ("xlsx", "docx", "pptx"):
+        return data.startswith(b"PK\x03\x04")
+    if kind in ("txt", "md", "csv", "json"):
+        if b"\x00" in data:
+            return False
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        return True
+    head = image_header.read_header(data)
+    return type(head) is image_header.ImageHeader and _IMAGE.get(head.kind) == kind
+
+
+def _own(hint, stored, ext):
+    """The sender's own file name ending in the plan's extension, or the stored name when there is none."""
+    if type(hint) is not str or not hint:
+        return stored
+    return hint if hint.lower().endswith(ext) else hint + ext
 
 
 def _plan(entry, plan_download):
@@ -164,6 +205,9 @@ def _plan(entry, plan_download):
     cap = PHOTO_MAX if kind == "photo" else FILE_MAX
     desc["file_size"] = cap if size is None else size
     desc["mime_type"] = "image/jpeg" if kind == "photo" else getattr(rec, "mime_type", None)
+    own = getattr(rec, "file_name", None)
+    if kind == "document" and type(own) is str:
+        desc["file_name"] = own  # the plan checks it against the type and keeps it as a display hint only
     return plan_download(desc, max_bytes=cap)
 
 
@@ -257,7 +301,7 @@ class Worker:
                  timeout=150.0, poll=0.5, attach=None, jobs=None):
         # is_ok(result), plan(desc, ...) and is_plan(p) come from the wire, the only module that may name the client
         self._q, self._client, self._send, self._stt, self._is_ok = queue, client, send, transcriber, is_ok
-        self._attach = attach  # the one AttachIndex of the process (K33), or None: no photo is indexed
+        self._attach = attach  # the one AttachIndex of the process (K33), or None: nothing is indexed
         self._plan_download, self._is_plan = plan, is_plan
         self._root = Path(root)
         self._rroot = os.path.realpath(self._root)
@@ -450,33 +494,43 @@ class Worker:
         except OSError:
             _remove(part)  # the queue never names the .part
             return self._fail(entry, "store")
-        if entry.kind == "photo" and self._attach is not None:
-            self._index(final, name, uid)
-        label = "[%s: %s, %s]" % ("fotoğraf" if entry.kind == "photo" else "dosya", name, _size(size))
+        own = name if entry.kind == "photo" else _own(plan.name_hint, name, plan.extension)
+        if self._attach is not None:
+            self._index(final, name, uid, None if entry.kind == "photo" else (own, plan.kind))
+        label = "[%s: %s, %s]" % ("fotoğraf" if entry.kind == "photo" else "dosya", name, _size(size))  # the line names the stored file
         return self._done(entry, _with_caption(label, entry))
 
-    def _index(self, path, name, uid):
+    def _index(self, path, name, uid, doc=None):
         """Add the stored photo to the index and bind it to "in:pc:tg.<uid>"; the index counts its own refusals.
-        Never raises: on any refusal the photo item still goes out, unindexed."""
+        doc is None for a photo, else (own name, allowed kind) of a document. Never raises: on any refusal
+        the item still goes out, unindexed."""
         try:
             if not _plain(path):
                 return
+            cap = PHOTO_MAX if doc is None else INDEX_MAX
             with open(path, "rb") as f:
                 if not (_same(f.fileno(), path) and self._inside(f.fileno(), path)):
                     return  # a .part swapped for a link before the rename is never read
-                data = f.read(PHOTO_MAX + 1)
-            head = image_header.read_header(data) if len(data) <= PHOTO_MAX else None
-            if type(head) is not image_header.ImageHeader:
+                data = f.read(cap + 1)
+            if len(data) > cap:
                 return
+            if doc is None:
+                head = image_header.read_header(data)
+                if type(head) is not image_header.ImageHeader:
+                    return
+                shown = name.rsplit(".", 1)[0] + "." + _IMAGE[head.kind]  # the index matches name to bytes
+            else:
+                shown, kind = doc
+                if not _fits(kind, data):
+                    return
             ix = self._attach
             for stale in ix.pending(TG_DEVICE):  # a crash between add and bind must not ride into this turn
                 if hasattr(ix.remove(TG_DEVICE, stale.attachment_id), "reason"):
                     return  # refused, so still pending: bind would give it to this turn too
             turn, bound = TG_ENTRY % uid, getattr(ix, "for_entry", None)
             if bound is not None and bound(turn):
-                return  # a crash between bind and the done move: this turn already has its photo
-            ext = {"png": "png", "jpeg": "jpg", "webp": "webp"}[head.kind]  # the index matches name to bytes
-            rec = ix.add(data, name.rsplit(".", 1)[0] + "." + ext, TG_DEVICE, TG_DEVICE)
+                return  # a crash between bind and the done move: this turn already has its file
+            rec = ix.add(data, shown, TG_DEVICE, TG_DEVICE)
             if type(getattr(rec, "attachment_id", None)) is str and type(ix.bind(TG_DEVICE, turn)) is not tuple:
                 ix.remove(TG_DEVICE, rec.attachment_id)
         except Exception:  # noqa: BLE001
@@ -823,6 +877,10 @@ class MediaSource:
                             continue
                         if entry.state == "failed" and self._was_stopped(entry.update_id):
                             self._acked.add(entry.update_id)  # a stopped item says nothing anywhere
+                            skipped = True
+                            continue
+                        if _untyped(entry):
+                            self._acked.add(entry.update_id)  # TYPE_LINE said it: no turn for a file never read
                             skipped = True
                             continue
                         if entry.state == "done":

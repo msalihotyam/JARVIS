@@ -54,6 +54,7 @@ class Document(InboundRecord):
     file_size: int | None
     mime_type: str | None
     caption: str | None
+    file_name: str | None = None  # the sender's own name: display only, never a path
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,7 +135,7 @@ def _parse_message(message: dict, envelope: tuple[int, int, int]) -> InboundReco
     document = _object(message["document"])
     return Document(
         *envelope, _string(document.get("file_id")), _file_size(document),
-        _optional_string(document, "mime_type"), caption,
+        _optional_string(document, "mime_type"), caption, _optional_string(document, "file_name"),
     )
 
 
