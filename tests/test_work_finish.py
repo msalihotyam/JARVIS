@@ -1049,6 +1049,16 @@ class DeliveryTests(FinishCase):
         self.assert_refused("delivery_unknown", got, RunState.INTEGRATING)
         self.assertEqual(["claimed"], [each["delivery"] for each in self.payloads() if "delivery" in each])
 
+    def test_refusal_with_a_place_that_cannot_be_read_keeps_the_claim(self):
+        self.ready()
+        self.outcome = Refusal("full", "no space")
+        got = self.finish(delivered=mock.Mock(return_value=work_finish.UNREADABLE))
+        self.assert_refused("delivery_unknown", got, RunState.INTEGRATING)
+        self.assertIn("no space", got.detail)
+        got = self.finish(delivered=mock.Mock(return_value=work_finish.UNREADABLE))  # now an open claim
+        self.assert_refused("delivery_unknown", got, RunState.INTEGRATING)
+        self.assertEqual(["claimed"], [each["delivery"] for each in self.payloads() if "delivery" in each])
+
     def test_refusal_with_a_receipt_of_another_commit_gives_the_claim_back(self):
         self.ready()
         self.outcome = Refusal("full", "no space")

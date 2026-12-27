@@ -23,6 +23,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 from typing import Any
 
@@ -30,7 +31,7 @@ from jarvis import n6_lease, stage_git, work_brief_store, work_deliver, work_int
 from jarvis.clarify import ProjectBrief
 from jarvis.work_checks import CheckRefused, run_check
 from jarvis.work_contract import contract
-from jarvis.work_finish import ABSENT, Answer, Delivered, Finished, _Call, _claims, _ended, _version
+from jarvis.work_finish import ABSENT, UNREADABLE, Answer, Delivered, Finished, _Call, _claims, _ended, _version
 from jarvis.work_ledger import RunState, WorkRun
 from jarvis.work_plan import Plan, Refusal
 
@@ -280,7 +281,8 @@ class _Live:
         if type(got) is work_deliver.DeliverRefused:
             self.refused = True
             return Refusal(got.code, f"{got.code}: {got}")
-        return Delivered(got.commit, str(got.page)) if _names(got.page, run_id, commit) else None
+        page = work_deliver._read_page(got)  # an error keeps the claim, as None does
+        return Delivered(got.commit, str(got.page)) if _names(page, run_id, commit) else None
 
     def _check_again(self, commit: str, root: str) -> tuple | Refusal:
         """The checks of the page, run on a fresh export of exactly this commit.
@@ -314,7 +316,10 @@ class _Live:
         return self.halt is not None and self.halt(seconds) is not None
 
     def _delivered(self, run_id: str, commit: str, root: str) -> Delivered | str | None:
-        """What this run delivered before its receipt was lost, or ABSENT; starts no delivery.
+        """What this run delivered before its receipt was lost; starts no delivery.
+
+        ABSENT: nothing is there. None: what is there is not from this run. UNREADABLE: nobody can
+        say, and a link counts as that too; finish_run then keeps the claim.
 
         Accepted: when the program died between the rename and the receipt and a person moved the
         finished folder away before the next call, the same result of the same commit is written once
@@ -329,14 +334,18 @@ class _Live:
                 # publish renames once and the lock is ours, so nothing at the place is no delivery.
                 # Only a listing says so, and only one of the folder that this call began with.
                 if place.name.casefold() in _listed(self.deliveries) or self._home_id() != self.home:
-                    return None
+                    return UNREADABLE
                 return ABSENT
-            if not work_deliver._is_delivery(done):
+            if not stat.S_ISDIR(os.lstat(place).st_mode):
                 return None
-            found = _names(done.page, run_id, commit)
+            try:
+                page = work_deliver._read_page(done)
+            except FileNotFoundError:  # only a listing says that a part is missing
+                parts = {work_deliver.PAGE.casefold(), work_deliver.RESULT.casefold()}
+                return UNREADABLE if parts <= _listed(place) else None
         except (work_deliver.DeliverRefused, OSError):  # a link or an unreadable folder proves nothing
-            return None
-        return Delivered(commit, str(done.page)) if found else None
+            return UNREADABLE
+        return Delivered(commit, str(done.page)) if _names(page, run_id, commit) else None
 
 
 @dataclass(slots=True)
@@ -383,14 +392,11 @@ class _LiveCall(_Call):
         return self._moved(run) if refused is None else Refusal("not_delivered", refused.detail)
 
 
-def _names(page: Path, run_id: str, commit: str) -> bool:
-    """Whether one and the same page names this commit first and this run last; unreadable raises."""
+def _names(page: bytes | None, run_id: str, commit: str) -> bool:
+    """Whether one and the same page names this commit first and this run last."""
     head = f"{work_deliver._HEADER}{commit}\n".encode()
     last = f"\n  {_PAGE_RUN}{run_id}\n".encode()
-    with open(page, "rb") as file:
-        named = file.read(len(head)) == head
-        file.seek(max(0, file.seek(0, os.SEEK_END) - len(last)))
-        return named and file.read() == last
+    return page is not None and page.startswith(head) and page.endswith(last)
 
 
 _TAKEN = Refusal("destination_exists", "destination_exists: this run did not write that folder")

@@ -31,6 +31,8 @@ __all__ = ["Delivered", "DeliverRefused", "PAGE", "RESULT", "Prepared", "deliver
 
 PAGE = "OZET.txt"
 RESULT = "sonuc"
+#: The page is kept in memory and compared whole. A longer one is refused before anything is made.
+MAX_PAGE = 64 * 1024
 _HEADER = "JARVIS TESLİM ÖZETİ, commit "
 #: unittest and pytest: a skipped or expected-to-fail test did not show that the example works.
 #: pytest's "deselected" is accepted: those tests were never part of the requested run.
@@ -58,6 +60,8 @@ class Prepared:
     done: Delivered
     #: The parents of the place that ``prepare`` had to make, the deepest one last.
     made: tuple[Path, ...]
+    #: The bytes of the page: an equal delivery at the place is told by them and by nothing else.
+    page: bytes = b""
 
 
 def deliver(repo: str | Path, commit: str, dest: str | Path, *, brief: ProjectBrief,
@@ -154,6 +158,9 @@ def _build(repo: Path, done: Delivered, text: str) -> Prepared:
     work = done.folder.parent / f".teslim-{secrets.token_hex(4)}"
     made: list[Path] = []
     try:
+        page = text.encode("utf-8")
+        if len(page) > MAX_PAGE:
+            raise DeliverRefused("page_too_long", "the summary page is over the cap")
         if Path(os.path.realpath(done.folder)).is_relative_to(os.path.realpath(repo)):
             raise DeliverRefused("inside_repo", "the destination lies in the repository")
         tree_of(repo, done.commit)  # a bad commit is refused before anything is made
@@ -161,14 +168,14 @@ def _build(repo: Path, done: Delivered, text: str) -> Prepared:
         try:
             _make(work, made)
             export_commit(repo, done.commit, work / RESULT)
-            with open(work / PAGE, "x", encoding="utf-8", newline="\n") as page:
-                page.write(text)
+            with open(work / PAGE, "xb") as file:
+                file.write(page)
         except BaseException:
             _clear(work, tuple(made))
             raise
     except (StageGitError, ValueError, OSError, RecursionError) as exc:  # _make recurses per parent
         raise DeliverRefused("delivery_failed", f"{type(exc).__name__}: {exc}") from exc
-    return Prepared(work, done, tuple(made))
+    return Prepared(work, done, tuple(made), page)
 
 
 def _rename(prepared: Prepared) -> Delivered:
@@ -183,18 +190,37 @@ def _rename(prepared: Prepared) -> Delivered:
 
 def _is_there(prepared: Prepared) -> bool:
     """Whether the place holds an equal delivery: this commit and the same page."""
-    done = prepared.done
     try:
-        if not _exists_unlinked(done.folder) or not _is_delivery(done):
-            return False
-        try:
-            page = (prepared.work / PAGE).read_bytes()
-        except FileNotFoundError:  # the rename took it to the place
-            return True
-        with open(done.page, "rb") as file:
-            return file.read(len(page) + 1) == page
-    except (DeliverRefused, OSError):  # a link or an unreadable place proves nothing
+        page = _read_page(prepared.done)
+    except (DeliverRefused, OSError):  # a missing, linked or unreadable page proves nothing
         return False
+    return bool(page) and page == prepared.page
+
+
+def _read_page(done: Delivered) -> bytes | None:
+    """The page of the delivery at the place, checked and read through one open file.
+
+    None: what stands there is no delivery. A DeliverRefused (a link, a second name of the file)
+    or an OSError: nobody can say, and a missing part is a FileNotFoundError.
+    """
+    before = os.lstat(done.page)  # a link is not even opened
+    if _linked(before):
+        raise DeliverRefused("linked_path", str(done.page))
+    if not stat.S_ISREG(before.st_mode):
+        return None
+    with open(done.page, "rb") as file:
+        # Windows renames no folder with an open file in it, so what is checked now is what is read.
+        _exists_unlinked(done.folder)  # raises for a link in the way
+        result = os.lstat(done.folder / RESULT)
+        if _linked(result):
+            raise DeliverRefused("linked_path", str(done.folder / RESULT))
+        if not stat.S_ISDIR(result.st_mode):
+            return None
+        info = os.fstat(file.fileno())
+        if info.st_nlink != 1 or not os.path.samestat(info, os.lstat(done.page)):
+            raise DeliverRefused("linked_path", "the page is not one plain file")
+        page = file.read(MAX_PAGE + 1)
+    return page if len(page) <= MAX_PAGE else None
 
 
 def _clear(work: Path, made: tuple[Path, ...]) -> None:
@@ -254,17 +280,11 @@ def _exists_unlinked(folder: Path) -> bool:
 
 
 def _is_delivery(done: Delivered) -> bool:
-    head = f"{_HEADER}{done.commit}\n".encode()
     try:
-        page, result = os.lstat(done.page), os.lstat(done.folder / RESULT)
-        if _linked(page):
-            return False
-        if _linked(result) or not stat.S_ISDIR(result.st_mode):
-            return False
-        with open(done.page, "rb") as file:
-            return file.read(len(head)) == head
-    except OSError:
+        page = _read_page(done)
+    except (DeliverRefused, OSError):
         return False
+    return page is not None and page.startswith(f"{_HEADER}{done.commit}\n".encode())
 
 
 def _line(value: object, code: str) -> str:

@@ -713,15 +713,14 @@ class DeliveryTests(LiveCase):
     def test_recovery_reads_commit_and_run_from_one_page(self):
         self.live(to=RunState.INTEGRATING)
         self.die_after_delivery()
-        page, real = self.dest / work_deliver.PAGE, work_deliver._is_delivery
+        page = self.dest / work_deliver.PAGE
         whole = page.read_bytes()
 
-        def swap(done):
-            found = real(done)
+        def swap(path, *args, **given):  # after every check that comes before the page is opened
             page.write_bytes(whole.replace(self.commit.encode(), b"0" * 40))
-            return found
+            return open(path, *args, **given)
 
-        with mock.patch.object(work_deliver, "_is_delivery", swap):
+        with mock.patch.object(work_deliver, "open", swap, create=True):
             self.assertEqual("delivery_unknown", getattr(self.go(), "code", "done"))
         page.write_bytes(whole)
         opened = []
@@ -730,9 +729,143 @@ class DeliveryTests(LiveCase):
             opened.append(Path(path))
             return open(path, *args, **given)
 
-        with mock.patch.object(work_live_finish, "open", note, create=True):
+        with mock.patch.object(work_deliver, "open", note, create=True), \
+                mock.patch.object(work_live_finish, "open", note, create=True):
             self.done(self.go())
         self.assertEqual([page], opened)  # commit and run come from one handle
+
+    def marks(self):
+        return [each["delivery"] for each in self.payloads() if "delivery" in each]
+
+    def stands(self, code, got):
+        """A refusal at a place where something stands; the run waits in INTEGRATING."""
+        self.assertIs(Refusal, type(got), got)
+        self.assertEqual(code, got.code, got)
+        self.assertIs(RunState.INTEGRATING, self.state())
+        self.assertEqual([self.dest], list(self.out.iterdir()))
+
+    def settles(self):
+        """The next call finds the delivery that is there and makes no second one."""
+        with mock.patch.object(work_deliver, "publish") as publish:
+            self.done(self.go())
+        publish.assert_not_called()
+        self.assertEqual(["claimed"], self.marks())
+
+    def test_refusal_that_hides_this_runs_delivery_keeps_the_claim(self):
+        self.live()
+        real = work_deliver.publish
+
+        def publish(prepared):
+            real(prepared)
+            return work_deliver.DeliverRefused("delivery_failed", "OSError: the drive is gone")
+
+        with mock.patch.object(work_deliver, "publish", publish):
+            got = self.go()
+        self.stands("delivery_unknown", got)
+        self.settles()
+
+    def test_neg_refusal_at_a_place_that_cannot_be_read_keeps_the_claim(self):
+        page, result = work_deliver.PAGE, work_deliver.RESULT
+        for name, owner, call, part, error in (
+                ("page held", work_deliver, "open", page, PermissionError),
+                ("page", os, "lstat", page, PermissionError),
+                ("result", os, "lstat", result, PermissionError),
+                ("place", os, "lstat", "", PermissionError),
+                ("page said to be missing", os, "lstat", page, FileNotFoundError),
+                ("result said to be missing", os, "lstat", result, FileNotFoundError),
+                ("place said to be missing", os, "lstat", "", FileNotFoundError)):
+            with self.subTest(name):
+                self.setUp()
+                self.live()
+                at = self.dest / part
+                moved, rename, read = [], os.rename, getattr(owner, call, open)
+
+                def late(source, target, *args, **given):
+                    rename(source, target, *args, **given)
+                    if Path(target) == self.dest:
+                        moved.append(True)
+                        raise OSError("the drive is gone")
+
+                def broken(path, *args, **given):
+                    if moved and at in (Path(path), *Path(path).parents):
+                        raise error("no answer")
+                    return read(path, *args, **given)
+
+                with mock.patch.object(os, "rename", late), \
+                        mock.patch.object(owner, call, broken, create=True):
+                    got = self.go()
+                    again = self.go()  # the claim is open now, and still nobody can say
+                self.assertEqual([True], moved)
+                self.stands("delivery_unknown", got)
+                self.stands("delivery_unknown", again)
+                self.settles()
+
+    def test_neg_what_no_delivery_can_be_gives_the_claim_back(self):
+        def oversize():
+            self.plant(self.dest, self.own_line())  # this run's own words, one byte over the cap
+            page = self.dest / work_deliver.PAGE
+            whole = page.read_bytes()
+            fill = b"x" * (work_deliver.MAX_PAGE + 1 - len(whole))
+            page.write_bytes(whole.replace(b"\n\n", b"\n" + fill + b"\n"))
+            self.assertEqual(work_deliver.MAX_PAGE + 1, page.stat().st_size)
+
+        def folder_as_page():
+            (self.dest / work_deliver.PAGE).mkdir(parents=True)
+            (self.dest / work_deliver.RESULT).mkdir()
+
+        def file_as_result():
+            self.plant(self.dest, self.own_line(), result=False)
+            (self.dest / work_deliver.RESULT).write_text("x", encoding="utf-8")
+
+        for name, plant in (("file", lambda: self.dest.write_text("x", encoding="utf-8")),
+                            ("no result", lambda: self.plant(self.dest, self.own_line(), result=False)),
+                            ("oversize", oversize), ("folder as page", folder_as_page),
+                            ("file as result", file_as_result)):
+            with self.subTest(name):
+                self.setUp()
+                self.live()
+                real = work_deliver.publish
+
+                def publish(prepared, plant=plant, real=real):
+                    plant()
+                    return real(prepared)
+
+                with mock.patch.object(work_deliver, "publish", publish):
+                    got = self.go()
+                self.stands("not_delivered", got)
+                self.assertEqual(["claimed", "not_delivered"], self.marks())
+                os.unlink(self.dest) if self.dest.is_file() else shutil.rmtree(self.dest)
+                self.done(self.go())
+
+    def test_neg_link_at_the_place_keeps_the_claim_until_it_is_gone(self):
+        def place(there):
+            _winapi.CreateJunction(str(there), str(self.dest))
+
+        def page(there):
+            self.plant(self.dest, self.own_line())
+            os.remove(self.dest / work_deliver.PAGE)
+            _winapi.CreateJunction(str(there), str(self.dest / work_deliver.PAGE))
+
+        for name, plant, part in (("place", place, ""), ("page", page, work_deliver.PAGE)):
+            with self.subTest(name):
+                self.setUp()
+                self.live()
+                real, there = work_deliver.publish, self.scratch / "there"
+                self.plant(there, self.own_line())
+
+                def publish(prepared, plant=plant, there=there, real=real):
+                    plant(there)
+                    return real(prepared)
+
+                with mock.patch.object(work_deliver, "publish", publish):
+                    got = self.go()
+                self.stands("delivery_unknown", got)
+                self.stands("delivery_unknown", self.go())
+                os.rmdir(self.dest / part)  # the link alone; what it names stays
+                if part:
+                    shutil.rmtree(self.dest)
+                self.refused("not_delivered", self.go(), RunState.INTEGRATING)  # the empty place gives it back
+                self.done(self.go())
 
     def test_recovery_takes_no_folder_inside_the_repo(self):
         self.live(to=RunState.INTEGRATING)

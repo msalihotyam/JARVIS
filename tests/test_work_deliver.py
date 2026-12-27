@@ -641,12 +641,105 @@ class WorkDeliverTests(unittest.TestCase):
         self.addCleanup(os.rmdir, self.dest)
         self.assertEqual("destination_exists", work_deliver.publish(ready).code)
 
-    def test_neg_unreadable_prepared_page_is_not_already_delivered(self):
+    def test_neg_unreadable_page_at_the_place_is_not_already_delivered(self):
         ready = self.prepare()
         self.assertIsInstance(self.deliver(), Delivered)
-        os.remove(ready.work / PAGE)
-        os.mkdir(ready.work / PAGE)
+        os.remove(self.dest / PAGE)
         self.assertEqual("destination_exists", work_deliver.publish(ready).code)
+        os.mkdir(self.dest / PAGE)
+        self.assertEqual("destination_exists", work_deliver.publish(ready).code)
+
+    def test_neg_prepared_page_on_the_disk_proves_nothing(self):
+        def linked(work):
+            os.remove(work / PAGE)
+            os.link(self.dest / PAGE, work / PAGE)
+        for name, spoil in (("missing", lambda work: os.remove(work / PAGE)), ("linked", linked)):
+            with self.subTest(name=name):
+                ready = self.prepare()
+                self.assertIsInstance(self.deliver(), Delivered)
+                with open(self.dest / PAGE, "ab") as file:
+                    file.write(b"another run\n")
+                spoil(ready.work)
+                self.assertEqual("destination_exists", getattr(work_deliver.publish(ready), "code", "delivered"))
+                with mock.patch.object(work_deliver.os.path, "lexists", return_value=False):  # it came just now
+                    self.assertEqual("delivery_failed", getattr(work_deliver.publish(ready), "code", "delivered"))
+                shutil.rmtree(self.dest)
+                work_deliver.discard(ready)
+
+    def test_prepared_page_is_kept_in_memory(self):
+        ready = self.prepare()
+        self.assertEqual((ready.work / PAGE).read_bytes(), ready.page)
+        self.assertIsInstance(self.deliver(), Delivered)
+        shutil.rmtree(ready.work)
+        self.assertEqual(ready.done, work_deliver.publish(ready))
+        without = work_deliver.Prepared(ready.work, ready.done, ready.made)
+        for size in (0, len(ready.page)):  # no bytes are equal to nothing, not even to an empty page
+            os.truncate(self.dest / PAGE, size)
+            self.assertEqual("destination_exists", work_deliver.publish(without).code)
+
+    def test_neg_place_that_is_swapped_before_the_read_is_not_already_delivered(self):
+        ready, there = self.prepare(), self.deliver(dest=self.out / "there")
+        aside = self.out / "aside"
+
+        def folder():
+            os.rename(self.dest, aside)
+            _winapi.CreateJunction(str(there.folder), str(self.dest))
+
+        def page():
+            os.remove(self.dest / PAGE)
+            os.link(there.page, self.dest / PAGE)
+
+        def result():
+            os.rename(self.dest / RESULT, aside)
+            _winapi.CreateJunction(str(there.folder / RESULT), str(self.dest / RESULT))
+        for name, swap, junction in (("folder", folder, self.dest), ("page", page, None),
+                                     ("result", result, self.dest / RESULT)):
+            with self.subTest(name=name):
+                self.assertIsInstance(self.deliver(), Delivered)
+                swaps = [swap]
+
+                def late(path, *args, **given):
+                    if swaps:
+                        swaps.pop()()
+                    return open(path, *args, **given)
+                with mock.patch.object(work_deliver, "open", late, create=True):
+                    got = work_deliver.publish(ready)
+                self.assertEqual([], swaps)
+                if junction:
+                    os.rmdir(junction)
+                    shutil.rmtree(aside)
+                shutil.rmtree(self.dest, ignore_errors=True)
+                self.assertEqual("destination_exists", getattr(got, "code", "delivered"))
+
+    def test_place_cannot_be_swapped_while_its_page_is_read(self):
+        ready, real, tried = self.prepare(), os.fstat, []
+        self.assertIsInstance(self.deliver(), Delivered)
+
+        def fstat(handle):
+            with self.assertRaises(PermissionError):
+                os.rename(self.dest, self.out / "aside")
+            tried.append(True)
+            return real(handle)
+        with mock.patch.object(work_deliver.os, "fstat", fstat):
+            self.assertEqual(ready.done, work_deliver.publish(ready))
+        self.assertEqual([True], tried)
+
+    def test_page_over_the_cap_is_refused_before_anything_is_made(self):
+        self.assertEqual(64 * 1024, work_deliver.MAX_PAGE)
+        size = len(self.prepare(self.out / "size").page)
+        before = snapshot(self.home)
+        with mock.patch.object(work_deliver, "MAX_PAGE", size - 1):
+            for call in (self.prepare, self.deliver):
+                self.assertEqual("page_too_long", getattr(call(), "code", "made"))
+        self.assertEqual(before, snapshot(self.home))
+        with mock.patch.object(work_deliver, "MAX_PAGE", size):
+            ready = self.prepare()
+            self.assertIsInstance(self.deliver(), Delivered)
+            self.assertEqual(ready.done, work_deliver.publish(ready))
+            self.assertEqual(ready.done, self.deliver())
+            with open(self.dest / PAGE, "ab") as file:
+                file.write(b"x")
+            self.assertEqual("destination_exists", self.deliver().code)  # it begins well but is over the cap
 
     def test_rename_that_took_effect_and_failed_is_delivered(self):
         real = os.rename
