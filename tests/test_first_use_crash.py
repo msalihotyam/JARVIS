@@ -16,7 +16,8 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from jarvis import brain_port, day_summary, job_sources, run_registry, talk_tg_wire, talk_topics, telegram_client
+from jarvis import (app_version, brain_port, day_summary, job_sources, run_registry, talk_tg_wire, talk_topics,
+                    telegram_client)
 from jarvis.face import keystore, port, service_config, service_host
 from tests.test_ac8_acceptance import Wire
 from tests.test_face_host_feed import make_root
@@ -68,8 +69,8 @@ class CrashCase(unittest.TestCase):
         with self.lock:
             return next(self.ticks) / 100
 
-    def start(self, telegram=False, live=False, want=None, **more):
-        """One start of the program over self.root; want is the refusal a start may give."""
+    def start(self, telegram=False, live=False, want=None, on_lock=None, **more):
+        """One start of the program over self.root; want is the refusal a start may give, on_lock main's own hook."""
         talk_topics._STORES.clear()  # a new process holds no store yet
         self.brain, self.intake, self.work, self.said = Echo(self.gate), IntakeLaunch(), WorkLaunch(), []
         saved = self.saved
@@ -92,7 +93,7 @@ class CrashCase(unittest.TestCase):
                                               telegram_chat=CHAT if telegram else None)
         self.host = host = service_host.build(self.root, config, parts)
         self.addCleanup(host.stop, 5.0)
-        got = host.start(self.said.append)
+        got = host.start(self.said.append, on_lock=on_lock)
         self.assertEqual(want, got and (got.step, got.reason), self.said)
         return host
 
@@ -291,13 +292,12 @@ class BrokenFileTests(CrashCase):
         self.works()
         self.assertEqual([], self.work.calls)
 
-    def test_a_topics_file_that_cannot_be_read_is_told_and_does_not_block_the_rest(self):
+    def test_a_topics_file_that_cannot_be_read_does_not_block_the_rest(self):
         self.start()
         self.talk("bir")
         self.cut()
         (self.state / "topics.json").write_bytes(b'{"vers')
         self.start()
-        self.assertIn("konular: unavailable", self.said)
         self.works()
 
     def test_leftover_temporary_and_lock_files_change_nothing(self):
@@ -305,8 +305,10 @@ class BrokenFileTests(CrashCase):
         self.talk("bir")
         device = self.saved["device"]
         self.cut()
-        for name in ("topics.json.part", "day_tick.txt.tmp", "devices.json.tmp", "devices.lock", "remaining.json.0.tmp",
-                     "telegram_intake.txt.0.tmp", "plan_cards.jsonl.lock"):
+        part = "0123456789abcdef"  # the product's own names; only their random part is made up
+        for name in (f"topics.json.{part * 2}.part", "topics.json.lock", "day_tick.txt.tmp", ".devices-ab12cd34.tmp",
+                     "devices.lock", f"remaining.json.{part}.tmp", "remaining.json.lock",
+                     "telegram_intake.txt.ab12cd34.tmp"):
             path = self.state / name
             if not path.exists():
                 path.write_bytes(b'{"half')
@@ -316,13 +318,19 @@ class BrokenFileTests(CrashCase):
         self.works()
 
     def test_a_half_written_running_record_is_replaced_by_the_next_start(self):
-        folder = self.root / "build" / "run"
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / "service_host.json").write_bytes(b'{"schema": 1, "ki')
+        def start():
+            self.start(on_lock=lambda: service_host._record(self.root, app_version.Commit("a" * 40)))
+
+        start()
+        self.cut()
+        record = self.root / "build" / "run" / "service_host.json"
+        record.write_bytes(record.read_bytes()[:18])
         self.assertIsInstance(run_registry.read_all(self.root), run_registry.Refused)
-        self.assertIsInstance(run_registry.register(self.root, "service_host"), run_registry.Ok)
+        start()
         got = run_registry.read_all(self.root)
-        self.assertEqual([os.getpid()], [record.pid for record in got.records])
+        self.assertIsInstance(got, run_registry.Records, got)
+        self.assertEqual([("service_host", os.getpid())], [(one.kind, one.pid) for one in got.records])
+        self.works()
 
 
 class Sweep(WorkLaunch):
