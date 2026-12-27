@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_work_live_writer.LiveWriterContractTests": 102.0,
+    "tests.test_work_live_writer.LiveWriterCommitTests": 187.0,
+    "tests.test_work_live_writer.LiveWriterGuardTests": 145.0
+  }
+}

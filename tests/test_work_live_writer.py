@@ -1,0 +1,502 @@
+"""Offline worker-port tests: repositories under TEMP, a fake runner and a fake clock; no program is started."""
+
+import json
+import math
+import os
+import shutil
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+from jarvis import stage_git, work_live_writer
+from jarvis.stage_commit import Refused, commit_stage
+from jarvis.work_live_writer import MAX_POLL_S, MAX_RENEW_S, MAX_TIME_LIMIT_S, LiveClaudeWriter
+from jarvis.workers.base import AgentProfile
+from jarvis.workers.claude import WorkerRefused
+from jarvis.write_stage import Stage, StageManager
+
+PROFILE = AgentProfile(name="coder", tools=frozenset({"Edit", "Write"}), paths=frozenset({"a.txt"}),
+                       network=False, max_turns=12, budget_sessions=2)
+
+
+def payload(**changes):
+    row = {"type": "result", "subtype": "success", "is_error": False, "result": "done", **changes}
+    return "log line\n" + json.dumps(row)
+
+
+class FakeRunner:
+    """A program that ends by itself after ``polls`` polls (None: never), then ``edit`` has run."""
+
+    def __init__(self, polls=0, edit=None):
+        self.polls, self.edit = polls, edit
+        self.text, self.exit_code = payload(), 0
+        self.started, self.cwds, self.kills = [], [], []
+        self.deaf_kills = 0  # So many kills do nothing.
+        self.poll_error = None
+        self.codes = {}
+
+    def start(self, argv, cwd, env, stdin, verify_cwd):
+        verify_cwd()
+        self.started.append(argv)
+        self.cwds.append(cwd)
+        handle = len(self.started)
+        self.codes[handle] = None
+        if self.polls == 0:
+            self.finish(handle)
+        return handle
+
+    def finish(self, handle):
+        if self.edit:
+            self.edit()
+        self.codes[handle] = self.exit_code
+
+    def poll(self, handle):
+        if self.poll_error:
+            raise self.poll_error
+        if self.codes[handle] is None and self.polls is not None:
+            self.polls -= 1
+            if self.polls <= 0:
+                self.finish(handle)
+        return self.codes[handle]
+
+    def kill(self, handle):
+        self.kills.append(handle)
+        if len(self.kills) > self.deaf_kills:
+            self.codes[handle] = 1
+
+    def output(self, handle):
+        if isinstance(self.text, Exception):
+            raise self.text
+        return self.text
+
+
+class _Case(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(dir=os.environ["TEMP"])
+        cls.addClassCleanup(tmp.cleanup)
+        home = Path(tmp.name).resolve()
+        manager = StageManager(home / "stages")
+        cls.template = manager.create_repo(home / "project")
+        (cls.template / "a.txt").write_bytes(b"one\n")
+        (cls.template / "crlf.txt").write_bytes(b"x\r\ny\r\n")
+        manager._git(cls.template, "add", "-A")
+        manager._git(cls.template, "commit", "-q", "-m", "base")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=os.environ["TEMP"])
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.scratch = self.root / "scratch"
+        self.home = self.root / "home"
+        self.jarvis = self.root / "jarvis"
+        for folder in (self.scratch, self.home, self.jarvis):
+            folder.mkdir()
+        patcher = patch.object(tempfile, "tempdir", str(self.scratch))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.manager = StageManager(self.root / "stages")
+        self.repo = shutil.copytree(self.template, self.root / "project")
+        self.stage = self.manager.create(self.repo, "run1", "slice1")
+        self.runner = FakeRunner(edit=self.edit)
+        self.now = 1000.0
+        self.sleeps = []
+        self.renewals = []
+        self.commits = []
+        real = commit_stage
+
+        def spy(*args, **kw):
+            self.commits.append((self.now, len(self.renewals)))
+            return real(*args, **kw)
+        patcher = patch.object(work_live_writer, "commit_stage", spy)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def edit(self):
+        (self.stage.path / "a.txt").write_bytes(b"two\n")
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def renew(self):
+        self.renewals.append(self.now)
+        return True
+
+    def options(self, **changes):
+        return {
+            "manager": self.manager, "runner": self.runner, "command": str(self.root / "claude-not-run.exe"),
+            "max_budget_usd": 1.0, "jarvis_repo": self.jarvis, "home": self.home, "environ": {"PATH": ""},
+            "time_limit_s": 60.0, "stop_requested": lambda: False, "renew_lease": self.renew,
+            "clock": lambda: self.now, "sleep": self.sleep, **changes,
+        }
+
+    def writer(self, profile=PROFILE, **changes):
+        return LiveClaudeWriter(profile, **self.options(**changes))
+
+    def begin(self, **changes):
+        writer = self.writer(**changes)
+        writer.verify_cwd(self.stage)
+        return writer, writer.start("edit a.txt")
+
+    def tip(self):
+        return self.manager._claim(self.stage)
+
+    def refused(self, code, call, *args, **kw):
+        with self.assertRaises(WorkerRefused) as caught:
+            call(*args, **kw)
+        self.assertEqual(caught.exception.code, code)
+
+    def assertEnded(self):
+        """No program left, no run folder left, nothing committed."""
+        self.assertNotIn(None, self.runner.codes.values())
+        self.assertEqual(os.listdir(self.scratch), [])
+        self.assertEqual(self.commits, [])
+        self.assertEqual(self.tip(), self.stage.base)
+
+
+class LiveWriterContractTests(_Case):
+    """The tests the contract names."""
+
+    def test_start_without_verified_stage_refused(self):
+        writer = self.writer()
+        self.refused("stage_not_verified", writer.start, "edit")
+        writer.verify_cwd(self.stage)
+        writer.start("edit")
+        self.refused("stage_not_verified", writer.start, "again")  # One check serves one start.
+        writer.verify_cwd(self.stage)
+        self.refused("stage_missing", writer.verify_cwd, replace(self.stage, path=self.root / "gone"))
+        self.refused("stage_not_verified", writer.start, "again")  # A failed check takes the old one away.
+        self.assertEqual(len(self.runner.started), 1)
+
+    def test_stop_mark_ends_program(self):
+        for answer in (True, None, 0, "", OSError("x")):
+            with self.subTest(repr(answer)):
+                self.runner = FakeRunner(polls=None, edit=self.edit)
+
+                def mark(answer=answer):
+                    if self.now < 1003:
+                        return False
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
+                self.now = 1000.0
+                writer, run = self.begin(stop_requested=mark)
+                self.refused("stopped", writer.collect, run)
+                self.assertEqual(self.runner.kills, [1])
+                self.assertEqual(self.now, 1003)
+                self.assertEnded()
+
+    def test_time_limit_ends_program(self):
+        self.runner.polls = None
+        writer, run = self.begin(time_limit_s=2.5)
+        result = writer.collect(run)
+        self.assertEqual((result.status, result.evidence), ("timeout", ("time_limit",)))
+        self.assertEqual(self.sleeps, [1.0, 1.0, 0.5])
+        self.assertEqual(self.runner.kills, [1])
+        self.assertEnded()
+        self.assertIs(writer.collect(run), result)
+
+    def test_lost_lease_ends_program(self):
+        for answer in (False, None, 1, OSError("x")):
+            with self.subTest(repr(answer)):
+                self.runner = FakeRunner(polls=None)
+                self.now = 1000.0
+                calls = []
+
+                def renew(answer=answer, calls=calls):
+                    calls.append(self.now)
+                    if len(calls) < 3:
+                        return True
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
+                writer, run = self.begin(renew_lease=renew, renew_s=5)
+                self.refused("lease_lost", writer.collect, run)
+                self.assertEqual(calls, [1000, 1005, 1010])
+                self.assertEqual(self.runner.kills, [1])
+                self.assertEnded()
+
+    def test_no_commit_after_stop_or_error(self):
+        writer, run = self.begin()  # The program has ended well, and then the stop comes.
+        writer.stop(run)
+        self.refused("stopped", writer.collect, run)
+        self.assertEnded()
+        for changes, code, status in (({"is_error": True}, 0, "failed"), ({}, 3, "failed"),
+                                      ({"subtype": "error_max_turns"}, 0, "partial")):
+            with self.subTest(changes, code=code):
+                self.runner = FakeRunner(edit=self.edit)
+                self.runner.text, self.runner.exit_code = payload(**changes), code
+                writer, run = self.begin()
+                self.assertEqual(writer.collect(run).status, status)
+                self.assertEnded()
+
+    def test_no_program_is_worker_refused(self):
+        for command in (None, "", "  ", 5, b"C:\\x.exe"):
+            with self.subTest(repr(command)):
+                self.refused("no_program", self.writer, command=command)
+        self.refused("command_not_absolute", self.writer, command="claude.exe")
+
+    def test_jarvis_repo_is_a_denied_root(self):
+        writer = self.writer(jarvis_repo=self.stage.path.parent)
+        writer.verify_cwd(self.stage)
+        self.refused("stage_in_denied_root", writer.start, "edit")
+        self.assertEqual(self.runner.started, [])
+        for repo in (None, "", ".", "jarvis", self.root / "gone", b"C:\\", 5, "C:\\\0"):
+            with self.subTest(repr(repo)):
+                self.refused("jarvis_repo_invalid", self.writer, jarvis_repo=repo)
+        self.runner.polls = 0
+        self.begin()
+        self.assertIn(self.jarvis.name, " ".join(self.runner.started[0]))
+
+    def test_finished_worker_is_committed_once(self):
+        self.runner.polls = 4
+        writer, run = self.begin()
+        result = writer.collect(run)
+        self.assertEqual(result.status, "completed")
+        self.assertNotEqual(self.tip(), self.stage.base)
+        self.assertEqual(result.evidence[-3:],
+                         (f"commit={self.tip()}", "changed=True", "line_ends_only_files=0/1"))
+        self.assertIn(b"+two", self.manager.diff(self.stage))
+        self.assertIs(writer.collect(run), result)
+        writer.stop(run)
+        self.assertIs(writer.collect(run), result)
+        self.assertEqual(len(self.commits), 1)
+        self.assertEqual(self.runner.kills, [])
+        self.assertEqual(self.runner.cwds, [str(self.stage.path)])
+        self.assertEqual(os.listdir(self.scratch), [])
+
+
+class LiveWriterCommitTests(_Case):
+    def test_lease_is_renewed_before_the_commit(self):
+        writer, run = self.begin()
+        writer.collect(run)
+        self.assertEqual(self.commits, [(1000.0, 2)])  # Before the start and before the commit.
+
+    def test_no_commit_when_lease_or_stop_changes_after_the_end(self):
+        for word, name, bad in (("lease_lost", "renew_lease", False), ("stopped", "stop_requested", True)):
+            with self.subTest(word):
+                answers = [not bad]  # Read once before the start; the program ends at once.
+                writer, run = self.begin(**{name: lambda bad=bad, answers=answers: answers.pop() if answers else bad})
+                self.refused(word, writer.collect, run)
+                self.assertEnded()
+
+    def test_stop_mark_set_while_renewing_wins(self):
+        marks = []
+
+        def renew():
+            self.renewals.append(1)
+            if len(self.renewals) == 2:
+                marks.append(1)
+            return True
+        writer, run = self.begin(renew_lease=renew, stop_requested=lambda: bool(marks))
+        self.refused("stopped", writer.collect, run)
+        self.assertEnded()
+
+    def test_nothing_starts_on_stop_mark_or_lost_lease(self):
+        for word, changes in (("stopped", {"stop_requested": lambda: True}), ("lease_lost", {"renew_lease": lambda: None})):
+            with self.subTest(word):
+                self.refused(word, self.begin, **changes)
+                self.assertEqual(self.runner.started, [])
+
+    def test_time_limit_does_not_count_the_commit(self):
+        self.runner.polls = 3
+
+        def renew():
+            self.now += 500  # Far over the limit once the program has ended.
+            return True
+        writer, run = self.begin(renew_lease=renew, time_limit_s=10)
+        self.assertEqual(writer.collect(run).status, "completed")
+
+    def test_refused_commit_is_never_done(self):
+        writer, run = self.begin()
+        with patch.object(work_live_writer, "commit_stage", lambda *args: Refused("mode", "x")):
+            self.refused("commit_refused_mode", writer.collect, run)
+        self.refused("commit_refused_mode", writer.collect, run)
+        self.assertEqual(self.commits, [])
+
+    def test_second_run_in_a_committed_stage_is_refused(self):
+        writer, run = self.begin()
+        writer.collect(run)
+        tip = self.tip()
+        self.runner.edit = lambda: (self.stage.path / "a.txt").write_bytes(b"three\n")
+        writer.verify_cwd(self.stage)
+        self.refused("commit_refused_tip_moved", writer.collect, writer.start("revise"))
+        self.assertEqual(self.tip(), tip)
+
+    def test_unedited_stage_is_reported_unchanged(self):
+        self.runner.edit = None
+        writer, run = self.begin()
+        self.assertEqual(writer.collect(run).evidence[-2:], (f"commit={self.stage.base}", "changed=False"))
+
+    def test_line_ends_alone_are_reported(self):
+        (self.repo / ".gitattributes").write_bytes(b"crlf.txt text eol=crlf\n")
+        self.manager._git(self.repo, "add", ".gitattributes")
+        self.manager._git(self.repo, "commit", "-q", "-m", "rule")
+        for name, edit, count in (("s2", None, "1/1"), ("s3", self.edit, "1/2")):
+            with self.subTest(name):
+                self.stage = self.manager.create(self.repo, "run2", name)
+                self.runner = FakeRunner(edit=edit)
+                writer, run = self.begin()
+                self.assertEqual(writer.collect(run).evidence[-2:], ("changed=True", f"line_ends_only_files={count}"))
+
+    def test_unreadable_line_ends_are_unknown(self):
+        def broken(*args):
+            raise stage_git.StageGitError("x")
+        for answer in (broken, lambda *args: b"odd\0"):
+            with self.subTest(answer.__name__), patch.object(stage_git, "run", answer):
+                self.assertEqual(work_live_writer._line_end_files(self.stage, self.stage.base), "unknown")
+
+    def test_added_empty_file_is_not_a_line_end_change(self):
+        self.runner.edit = lambda: (self.stage.path / "new\t.txt" if os.name != "nt"
+                                    else self.stage.path / "new.txt").write_bytes(b"")
+        writer, run = self.begin()
+        self.assertEqual(writer.collect(run).evidence[-1], "line_ends_only_files=0/1")
+
+
+class LiveWriterGuardTests(_Case):
+    def test_program_that_does_not_end_is_named(self):
+        self.runner.polls, self.runner.deaf_kills = None, 1
+        writer, run = self.begin(time_limit_s=1)
+        self.assertEqual(writer.collect(run).status, "timeout")  # The second kill worked.
+        self.assertEqual(self.runner.kills, [1, 1])
+        self.runner = FakeRunner(polls=None)
+        self.runner.deaf_kills = 99
+        writer, run = self.begin(time_limit_s=1)
+        self.refused("program_still_running", writer.collect, run)
+        self.refused("program_still_running", writer.stop, run)
+        self.assertEqual(self.commits, [])
+
+    def test_unknown_program_state_is_refused(self):
+        self.runner.polls = None
+        writer, run = self.begin()
+        self.runner.poll_error = OSError("x")
+        self.refused("program_state_unknown", writer.status, run)
+        self.refused("program_still_running", writer.collect, run)
+        self.assertEqual(self.commits, [])
+
+    def test_unreadable_output_is_refused(self):
+        self.runner.text = OSError("output still open")
+        writer, run = self.begin()
+        self.refused("output_unreadable", writer.collect, run)
+        self.assertEqual(self.commits, [])
+
+    def test_bad_clock_ends_program(self):
+        for bad in (999.0, math.nan, math.inf, None, True, 10 ** 400, "2000", OSError("x")):
+            with self.subTest(repr(bad)[:20]):
+                self.runner = FakeRunner(polls=None)
+                values = [1000.0]
+
+                def clock(bad=bad, values=values):
+                    if values:
+                        return values.pop()
+                    if isinstance(bad, Exception):
+                        raise bad
+                    return bad
+                writer, run = self.begin(clock=clock)
+                self.refused("clock_invalid", writer.collect, run)
+                self.assertEqual(self.runner.kills, [1])
+                self.assertEnded()
+
+    def test_failing_sleep_and_interrupt_end_program(self):
+        def broken(seconds):
+            raise OSError("x")
+
+        def interrupt(seconds):
+            raise KeyboardInterrupt
+        self.runner.polls = None
+        writer, run = self.begin(sleep=broken)
+        self.refused("clock_invalid", writer.collect, run)
+        self.assertEnded()
+        for deaf in (0, 99):
+            with self.subTest(deaf=deaf):
+                self.runner = FakeRunner(polls=None)
+                self.runner.deaf_kills = deaf
+                writer, run = self.begin(sleep=interrupt)
+                with self.assertRaises(KeyboardInterrupt):
+                    writer.collect(run)
+                self.assertTrue(self.runner.kills)
+                self.refused("stopped", writer.collect, run)
+                self.assertEqual(self.commits, [])
+
+    def test_stop_during_the_wait_keeps_its_word(self):
+        self.runner.polls = None
+        writer, run = self.begin(sleep=lambda seconds: writer.stop(run), time_limit_s=60)
+        self.assertEqual(writer.status(run), "running")
+        self.refused("stopped", writer.collect, run)
+        self.assertEqual(self.runner.kills, [1])
+        self.assertEnded()
+
+    def test_stop_during_the_commit_checks_keeps_its_word(self):
+        self.runner.text = payload(is_error=True)
+        writer, run = self.begin()
+        real = self.runner.output
+
+        def output(handle):
+            if writer._runs[run].outcome is None:
+                writer.stop(run)
+            return real(handle)
+        self.runner.output = output
+        self.refused("stopped", writer.collect, run)
+
+    def test_sessions_are_counted_over_all_starts(self):
+        writer = self.writer()
+        for _ in range(PROFILE.budget_sessions):
+            writer.verify_cwd(self.stage)
+            writer.start("edit")
+        writer.verify_cwd(self.stage)
+        self.refused("budget_sessions_exhausted", writer.start, "edit")
+        self.assertEqual(len(self.runner.started), PROFILE.budget_sessions)
+
+    def test_start_errors_are_typed(self):
+        writer = self.writer()
+        writer.verify_cwd(self.stage)
+        self.refused("task_empty", writer.start, "")
+        for changes in ({"model": 5}, {}):
+            with self.subTest(changes), patch.object(self.runner, "start", side_effect=OSError("x")):
+                self.refused("program_start_failed", self.begin, **changes)
+        self.assertEqual(os.listdir(self.scratch), [])
+
+    def test_unknown_run_is_refused(self):
+        writer, _ = self.begin()
+        for run in ("live-writer-9", "", None, 1, ["live-writer-1"]):
+            for call in (writer.status, writer.stop, writer.collect):
+                with self.subTest(repr(run), call=call.__name__):
+                    self.refused("run_unknown", call, run)
+
+    def test_bad_stage_is_refused(self):
+        writer = self.writer()
+        for stage in (None, self.stage.path, Stage(self.stage.target, str(self.stage.path), "b", "c")):
+            with self.subTest(type(stage).__name__):
+                self.refused("stage_invalid", writer.verify_cwd, stage)
+
+    def test_bad_options_are_refused(self):
+        numbers = (0, -1, True, None, "1", math.nan, math.inf)
+        cases = [("manager_invalid", "manager", (None, StageManager)),
+                 ("runner_invalid", "runner", (None, object())),
+                 ("environ_invalid", "environ", (None, [("PATH", "")])),
+                 ("home_invalid", "home", (None, ".", self.root / "gone")),
+                 ("time_limit_invalid", "time_limit_s", (*numbers, MAX_TIME_LIMIT_S + 1)),
+                 ("poll_invalid", "poll_s", (*numbers, MAX_POLL_S + 1)),
+                 ("renew_invalid", "renew_s", (*numbers, MAX_RENEW_S + 1))]
+        cases += [("callback_invalid", name, (None, 1)) for name in ("stop_requested", "renew_lease", "clock", "sleep")]
+        for code, name, values in cases:
+            for value in values:
+                with self.subTest(name, value=repr(value)[:40]):
+                    self.refused(code, self.writer, **{name: value})
+        for profile in (None, "coder", replace(PROFILE, budget_sessions=2.5)):
+            with self.subTest(repr(profile)[:20]):
+                self.refused("profile_invalid", self.writer, profile)
+
+    def test_parent_profile_still_limits_the_writer(self):
+        parent = replace(PROFILE, tools=frozenset({"Edit"}))
+        with self.assertRaises(WorkerRefused) as caught:
+            self.begin(parent=parent)
+        self.assertTrue(caught.exception.code.startswith("parent_"), caught.exception.code)
+        self.assertEqual(self.runner.started, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
