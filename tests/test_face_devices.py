@@ -7,6 +7,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -104,6 +105,120 @@ class RegistryFileTests(_Root):
         self.file.unlink()
         self.file.mkdir()
         self.assert_refuses_to_load()
+
+
+class _Clock:
+    """devices.time without waiting: sleep() only moves the clock on, then runs hook. A wait without an end fails."""
+
+    def __init__(self, hook=lambda: None):
+        self.now, self.slept, self.hook = 1_000.0, 0.0, hook
+
+    def monotonic(self):
+        return self.now
+
+    time = monotonic
+
+    def sleep(self, seconds):
+        self.now += seconds
+        self.slept += seconds
+        if self.slept > 20:  # not an OSError: devices.py catches those
+            raise AssertionError("a bounded wait did not end")
+        self.hook()
+
+
+class HeldFileTests(_Root):
+    """DEVWRITE1: Windows refuses os.replace while another handle has devices.json open."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.first = self.paired()
+        self.before = self.file.read_bytes()
+
+    def folder(self):
+        return sorted(f.name for f in self.file.parent.iterdir())
+
+    @contextlib.contextmanager
+    def refused(self, error):
+        """Every replace of devices.json raises error. Yields (the folder at each call, the clock)."""
+        real, calls, clock = os.replace, [], _Clock()
+
+        def replace(src, dst):
+            if Path(dst) != self.file:
+                return real(src, dst)
+            calls.append(self.folder())
+            raise error
+        with mock.patch.object(devices.os, "replace", replace), mock.patch.object(devices, "time", clock):
+            yield calls, clock
+
+    def assert_nothing_written(self) -> None:
+        self.assertEqual(self.folder(), ["devices.json", "devices.writer.lock"])
+        self.assertEqual(self.file.read_bytes(), self.before)
+
+    def test_neg_a_write_that_never_succeeds_raises_and_leaves_no_temp_file(self) -> None:
+        error = PermissionError(13, "in use")
+        code = self.reg.issue_code(T0)
+        with self.refused(error) as (calls, clock), self.assertRaises(PermissionError) as raised:
+            self.reg.pair(code, "second", T0)
+        self.assertIs(raised.exception, error)
+        self.assertGreater(len(calls), 1)
+        temps = {tuple(n for n in seen if n.startswith(".devices-")) for seen in calls}
+        self.assertEqual([len(names) for names in temps], [1])  # one temp file at every try: it was there to be removed
+        self.assertGreaterEqual(clock.slept, devices.REPLACE_WAIT)
+        self.assertLess(clock.slept, devices.LOCK_WAIT)
+        self.assert_nothing_written()
+        self.assertEqual([d.name for d in self.reg.list()], ["Predator"])
+
+    def test_neg_another_error_is_not_tried_again(self) -> None:
+        for error in (OSError(28, "disk full"), FileNotFoundError(2, "gone"), IsADirectoryError(21, "a folder"),
+                      BlockingIOError(11, "again"), ValueError("not an OSError")):
+            with self.subTest(error=error):
+                code = self.reg.issue_code(T0)
+                with self.refused(error) as (calls, clock), self.assertRaises(type(error)) as raised:
+                    self.reg.pair(code, "second", T0)
+                self.assertIs(raised.exception, error)
+                self.assertEqual((len(calls), clock.slept), (1, 0.0))
+                self.assert_nothing_written()
+
+    def test_neg_a_failed_revoke_keeps_the_device_listed_and_says_so(self) -> None:
+        heard = []
+        self.reg.on_revoke(heard.append)
+        with self.refused(PermissionError(13, "in use")) as (calls, _clock):
+            self.assertEqual(self.reg.revoke(self.first.device.id), Refusal("write_failed"))
+        self.assertGreater(len(calls), 1)
+        self.assertEqual(self.reg.list(), (self.first.device,))
+        self.assertFalse(self.first.device.revoked)
+        self.assertEqual(heard, [])  # nobody is told of a revoke that is not on disk
+        self.assert_nothing_written()
+        self.assertEqual(self.reg.check(self.first.key, T0), Refusal("revoked"))  # and still no way in here
+        self.assertTrue(self.reg.revoke(self.first.device.id).revoked)  # asked again once the file is free
+        self.assertEqual(heard, [self.first.device.id])
+        self.assertTrue(self.reg.list()[0].revoked)
+
+    def test_a_file_held_for_a_moment_is_written_at_last(self) -> None:
+        def write(action):
+            """action() while a real handle holds the file; the handle closes at the third sleep."""
+            held, sleeps = open(self.file, "rb"), []
+            self.addCleanup(held.close)
+
+            def hook():
+                sleeps.append(held.closed)
+                if len(sleeps) == 3:
+                    held.close()
+                elif held.closed:  # someone else (a virus scanner) has it: give them real time
+                    time.sleep(devices.RETRY)
+            with mock.patch.object(devices, "time", _Clock(hook)):
+                result = action()
+            if os.name == "nt":  # elsewhere an open handle does not stop a replace
+                self.assertEqual(sleeps[:3], [False] * 3)
+            self.assertEqual(self.folder(), ["devices.json", "devices.writer.lock"])
+            return result
+
+        code = self.reg.issue_code(T0)
+        second = write(lambda: self.reg.pair(code, "second", T0))
+        self.assertIsInstance(second, Paired)
+        self.assertEqual(self.reg.list(), (self.first.device, second.device))
+        self.assertTrue(write(lambda: self.reg.revoke(self.first.device.id)).revoked)
+        self.assertEqual([d.revoked for d in self.reg.list()], [True, False])
 
 
 class CodeTests(_Root):
