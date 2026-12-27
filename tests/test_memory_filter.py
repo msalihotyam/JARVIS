@@ -1,4 +1,7 @@
+import itertools
+import re
 import time
+import unicodedata
 import unittest
 from unittest import mock
 
@@ -327,7 +330,8 @@ REFUSED_SINCE_E5PROOF1 = (
     ("0532, 12, 34, 567", False, True),
     # E5PROOF1FIX3: the first two are named by the series decision, the others have the
     # digits of a phone shape: 0 and 10 digits, 90 and 10 digits, 00 and 8 or more
-    ("0850 / 123 / 2026", True, False),
+    ("0850 / 123 / 2026", True, True),
+    ("0850-123-2026", True, True),
     ("Dosya 0049 2026 000123-02", True, True),
     ("0049-2026-12345", True, True),
     ("INV0012345678", True, True),
@@ -616,7 +620,6 @@ NEAR_GROUPED_PHONES = (
     "22.12.05 32 123 45 67",
     "0 250 10 20 500",
     "0 850 100 20 30",
-    "0850-123-2026",
     "12:05 32 123 45 67",
     "0.250 12.34 567",
     "0250 10 20 300,50",
@@ -728,6 +731,81 @@ NOT_DIALLED = frozenset(
     }
 )
 
+# PK3MEMF1FIX: digits that join on to a date with a one-digit hour, before or after it
+ONE_DIGIT_HOUR_PHONES = (
+    "22.12.2026 1:05:32 123 45 67",
+    "05.10.2026 9:05:32 123 45 67",
+    "22.12.2026 9:05-3:21 234 567",
+    "22.12.2026 9:02 12 345 67 89",
+    "22.12.2026 0:53 212 34 567",
+    "22.12.2026 0:53 2123 4567",
+    "22.12.2026 0:53 2 123 45 67",
+    "05 3.2.2026 1:23",
+    "05 3.2.2026 1:23 45",
+    # forms the review did not name
+    "05 / 3.2.2026 1:23",
+    "(05) 3.2.2026 - 1:23",
+    "05_3.2.2026 1:23",
+    "22.12.2026 0:53) (212) 34 567",
+    "22.12.2026 0:53 / 212 / 34567",
+    "22.12.2026 0:53_212 34 567",
+    # number signs that are no plain digits: circled, Ethiopic, the ideographic zero
+    "\u277a 05.10.2026 9:30",
+    "0\u277a\u2778\u2777 \u2776\u2777\u2778 \u2779\u277a \u277b\u277c 05.10.2026 9:30",
+    "\u24ff\u277a\u2778\u2777 05.10.2026 9:30",
+    "05.10.2026 9:30 \u1369",
+    "05.10.2026 9:30 \u3007",
+    "05.10.2026 9:30,0532,123,2123",
+)
+OTHER_DASHES = "\u2010\u2011\u2012\u2013\u2014\u2015\ufe58\ufe63\uff0d\u2212"
+DASH_LOOKALIKES = "\u2043\u02d7\u2796\u2500\u2501\u30fc\u02c9"
+DASH_LOOKALIKE_PHONES = (
+    *(f"1{d}0850 123 45 67" for d in DASH_LOOKALIKES),
+    *(f"9053 21{d}12{d}2026" for d in "\u2043\u02d7\u2796\u2500\u2501"),
+    *(f"Tel 90{d}53{d}21{d}23{d}45{d}67" for d in "\u2043\u02d7\u2796\u2500\u2501"),
+    # forms the review did not name
+    *(f"3.1{d}0850 123 45 67" for d in DASH_LOOKALIKES),
+)
+
+# PK3MEMF1FIX2: a letter drawn as a dash, with a sign the filter drops after it, joins as a dash does
+LETTER_DASH_PHONES = (
+    *(
+        f"{digits}{dash}{dropped}05.10.2026 9:30"
+        for digits in ("1", "05", "12", "90", "123", "532", "1234", "12 34 56", "532 123")
+        for dash in "\u30fc\u02c9"
+        for dropped in "\u2800\ufe0f\u0301"
+    ),
+    # forms the review did not name: after the date, other letters read as a dash, spaces around them
+    "05.10.2026 9:30\u30fc\u2800532 123",
+    "22/12/2026 - 0:53\u02c9\u030112 34 56",
+    "123\u3161\u280005.10.2026 9:30",
+    "123\u4e00\ufe0f05.10.2026 9:30",
+    "532 123 \u3161 05.10.2026 9:30",
+    "532 123 \u1173 05.10.2026 9:30",
+    "532 123\ua7f7 05.10.2026 9:30",
+    # glued to the digits after the date, and to the date itself
+    "05.10.2026 9:30 \u4e00850 123 45 67",
+    "05.10.2026 9:30 \u01c0123",
+    "05.10.2026 9:30 \u4e000532\u4e00123 45 67",
+    "532 123 \u01c005.10.2026 9:30",
+)
+PHONES_AFTER_CLOCK = (
+    "9:30-0850 100 20 30",
+    "9:30/0850 100 20 30",
+    "9:30-0850 250 50 00",
+    "09:30-0850 100 20 30",
+    # forms the review did not name: other signs, seconds, a date before, the other three groupings
+    "9:30.0850 100 20 30",
+    "9:30,0850 100 20 30",
+    "9:30+0850 100 20 30",
+    "9:30\u20130850 100 20 30",
+    "09:30:15-0850 100 20 30",
+    "05.10.2026 9:30-0850 100 20 30",
+    "9:30-0532 12 34 567",
+    "9:30-05 32 123 45 67",
+    "9:30/90 212 345 67 89",
+)
+
 
 class CategoryTableTests(unittest.TestCase):
     def test_price_of_decision_a_is_refused(self):
@@ -753,6 +831,159 @@ class CategoryTableTests(unittest.TestCase):
             for row in rows:
                 with self.subTest(row=row):
                     self.assertEqual(classify_candidate_text(f"Call {row} now").category, "phone")
+
+    def assert_phone(self, *samples):
+        for sample in samples:
+            for text in (sample, f"Note about {sample} for later."):
+                with self.subTest(text=ascii(text)):
+                    self.assertEqual(classify_candidate_text(text).category, "phone")
+
+    def assert_stored(self, *samples):
+        for sample in samples:
+            for text in (sample, f"Note about {sample} for later."):
+                with self.subTest(text=ascii(text)):
+                    self.assertTrue(classify_candidate_text(text).allowed)
+
+    def test_mobile_with_20xx_group_refused(self):
+        mobiles = ("90532 2001 046", "+90532 2001 046", "0532 2001 046", "9053 2012 0123", "9053/2026/0123", "90532 100 20 30")
+        self.assert_phone(*mobiles)
+        for mobile in mobiles:
+            with self.subTest(key=mobile):
+                self.assertEqual(classify_subject_key(normalize_memory_subject_key(mobile)).category, "phone")
+        # 905 alone is no mobile prefix: a file number
+        self.assert_stored("905 2026 01234", "0123 456 2026")
+
+    def test_phone_with_other_dashes_refused(self):
+        for dash in OTHER_DASHES + DASH_LOOKALIKES:
+            self.assert_phone(f"0532{dash}123{dash}45{dash}67", f"0212 {dash} 345 {dash} 67 {dash} 89")
+            self.assert_phone(f"532{dash}123{dash}4567")
+            self.assert_stored(f"2010{dash}2011", f"5{dash}10 people")
+
+    def test_file_number_exemption_only_its_separators(self):
+        self.assert_phone(
+            "0850-123-2026",
+            "0850/123-2026",
+            "0850-123/2026",
+            "0850.123.2026",
+            "0850_123_2026",
+            "0850 123 2026",
+            "0850 / 123 / 2026",
+            "0850\u2013123\u20132026",
+            *(f"0850{sign}123{sign}2026" for sign in ("|", "~", ":", "*", "\\", "\u2022", "\u2044", " // ", ") (")),
+            "0850/123|2026",
+        )
+        self.assert_stored("0850/123/2026")
+
+    def test_phone_after_clock_time_refused(self):
+        self.assert_phone(
+            "9:30-0212 34 56 789",
+            "9:30/0850 123 45 67",
+            "9:30 0532 123 45 67",
+            "12:30-0212 34 56 789",
+            "1:05 32 123 45 67",
+        )
+        # the digits before the sign are the start of a longer number or a decimal, not minutes
+        self.assert_stored("120/90 212 345 67 89", "12:05 32 123 45 67", "9:30-0212 2026")
+
+    def test_every_grouping_after_clock_time_refused(self):
+        self.assert_phone(*PHONES_AFTER_CLOCK)
+        for sample in PHONES_AFTER_CLOCK:
+            with self.subTest(key=ascii(sample)):
+                self.assertEqual(classify_subject_key(sample).category, "phone")
+
+    def test_empty_or_blank_input_is_no_filter_error(self):
+        for text in ("", " ", "\n", "-", "\u30fc", "\u2800"):
+            for classify in (classify_candidate_text, classify_subject_key):
+                with self.subTest(text=ascii(text), classify=classify.__name__):
+                    self.assertNotEqual(classify(text).category, "filter_error")
+
+    def test_letter_drawn_as_a_dash_joins_digits_to_the_date(self):
+        for sample in LETTER_DASH_PHONES:
+            with self.subTest(text=ascii(sample)):
+                self.assertEqual(classify_candidate_text(sample).category, "phone")
+                self.assertEqual(classify_subject_key(sample).category, "phone")
+        # glued to the front of the date it counts as a "+", which keeps the date in
+        self.assert_phone("\u30fc05.10.2026 9:30", "\u02c905.10.2026 9:30", "\u4e0005.10.2026 9:30:15")
+        # refused for safety: a word of a script without capitals between a digit and the date
+        self.assert_phone("3 \u4f1a\u8b70 05.10.2026 9:30")
+        self.assert_stored(
+            "\u4f1a\u8b70 05.10.2026 9:30",
+            "05.10.2026 9:30 \u30df\u30fc\u30c6\u30a3\u30f3\u30b0",
+            "3 ki\u015fi 05.10.2026 9:30",
+        )
+
+    def test_date_with_one_digit_hour_kept(self):
+        self.assert_phone(
+            "05.10.2026 1:05 32 123 45 67",
+            "05.10.2026 9:00 49 151 234 567",
+            "05.10.2026 9:30 532 123 45 67",
+            "05.10.2026 9:75",
+            "05.32.2026 9:30",
+            "05.10/2026 9:30",
+            "0532.10.2026 9:30",
+            "+05.10.2026 9:30",
+            "+5.1.2026 9:05",
+            "05.5.1.2026 9:05",
+            "05-10-2026 9:30:123 45 67",
+            "0532 05.10.2026 9:30",
+        )
+        # a phone next to the date is refused as it is next to the same date with 09:30
+        compared = 0
+        for phone in (*GROUPED_PHONES, *WRITTEN_PHONES, *JOINED_PHONES):
+            for form in ("05.10.2026 {}:30 %s", "05.10.2026 {}:05 - %s", "%s, 05.10.2026 {}:30"):
+                form = form.replace("%s", phone)
+                if classify_candidate_text(form.format("14")).allowed:
+                    continue
+                compared += 1
+                with self.subTest(text=ascii(form)):
+                    self.assertFalse(classify_candidate_text(form.format("9")).allowed)
+        self.assertGreater(compared, 300)
+        self.assert_stored(
+            "05.10.2026 9:30",
+            "05/10/2026 9:30",
+            "05-10-2026 9:30",
+            "05.10.2026 - 9:30",
+            "05.10.2026 9:30:15",
+            "05-10-2026 9:30: toplant\u0131",
+            "05.10.2026 9:05 toplant\u0131 3 ki\u015fi",
+            "05.10.2026 9:30, 06.10.2026 9:45",
+            "05.10.2026 9:30\n06.10.2026 9:45",
+            "05\n3.2.2026 1:23",
+            "x_05.10.2026 9:30",
+            "9:30,05.10.2026 9:30",
+            "\u4e00 05.10.2026 9:30",  # a letter, though it means one
+        )
+
+    def test_digits_next_to_a_date_with_one_digit_hour_refused(self):
+        self.assert_phone(*ONE_DIGIT_HOUR_PHONES)
+        for sample in ONE_DIGIT_HOUR_PHONES:
+            with self.subTest(key=ascii(sample)):
+                self.assertEqual(classify_subject_key(sample).category, "phone")
+        # refused for safety: a second time or a count may be the rest of a number
+        self.assert_phone(
+            "05.10.2026 9:30-10:30",
+            "05.10.2026 9:30 - 11:00",
+            "05.10.2026 9:00 - 9:45",
+            "05.10.2026 9:30 (3 kişi)",
+            "9:30-05.10.2026 9:30",
+            "+ 3.2.2026 1:23",
+            "Tel05.10.2026 9:30",
+            "05.10.2026\t9:30",
+            "05.10.2026 9:30x",
+            "05.10.2026 9:30 _5",
+            "+90\n05.10.2026 9:30",  # as before: the text with its date is still asked
+        )
+
+    def test_dash_lookalike_excuses_nothing(self):
+        for sample in DASH_LOOKALIKE_PHONES:
+            with self.subTest(text=ascii(sample)):
+                self.assertEqual(classify_candidate_text(sample).category, "phone")
+                self.assertEqual(classify_subject_key(sample).category, "phone")
+
+    def test_0850_pattern_excuses_only_the_slash_file_number(self):
+        # only the 0850 pattern refuses these: the "x" and the last date hide them from the joined digits
+        self.assert_phone("3x0850-123-2012", "0x0850 123 2012", "3x0850/123-2012", "3x0850_123_2012", "0850 123 2026/10/05")
+        self.assert_stored("3x0850/123/2012")
 
     def test_month_first_date_with_a_time_is_stored_as_a_subject_key(self):
         for raw in MONTH_FIRST_KEYS:
@@ -858,6 +1089,133 @@ class CategoryTableTests(unittest.TestCase):
         self.assertEqual(classify_candidate_text("4111\u200b 1111 1111 1111").category, "payment_card")
 
 
+def _sign(char):
+    """The sign the filter reads for one character: any dash is "-", a fullwidth sign its plain one."""
+    plain = unicodedata.normalize("NFKC", char)
+    if plain in OTHER_DASHES + DASH_LOOKALIKES:
+        return "-"
+    return plain if len(plain) == 1 else char
+
+
+def _is_number_sign(char):
+    return char.isnumeric() and not char.isalpha()
+
+
+def _is_uncased(char):
+    return unicodedata.category(char) in ("Lo", "Lm")
+
+
+def without_lone_dates(text):
+    """text with "x" for each full date and h:mm(:ss) that has no other digit joined to it.
+
+    Written apart from the filter's own pattern: it walks from the date to both sides, and a
+    digit met before a letter, a comma, a semicolon or a line end keeps the date in. A letter
+    without a capital form does not count, as it may be drawn as a dash."""
+    plain = "".join(map(_sign, text))
+    out, done = "", 0
+    for match in re.finditer(r"(\d{1,2})([./-])(\d{1,2})\2(?:19|20)\d\d(?: {1,3}| ?- ?)\d:[0-5]\d(?::[0-5]\d)?", plain):
+        stops = [
+            next((char for char in side if char in ",;\n\r" or char.isalnum() and not _is_uncased(char)), "")
+            for side in (reversed(plain[: match.start()]), plain[match.end() :])
+        ]
+        if 1 <= int(match[1]) <= 31 and 1 <= int(match[3]) <= 12 and not any(map(_is_number_sign, stops)):
+            out += text[done : match.start()] + "x"
+            done = match.end()
+    return out + text[done:]
+
+
+class BaseComparisonTests(unittest.TestCase):
+    """What the filter refuses without the PK3MEMF1 rules stays refused, but for a lone date with a one-digit hour.
+
+    The other side is this module with its two new rules taken out, not the old file: it refuses
+    what the old file did and more, so a text stored now that the old file refused is seen here."""
+
+    SEPARATORS = (
+        " ", "-", ".", "/", "(", ")", "+", "_", ":", "|", ",", ";", "\n", "  ", " - ", " / ", " (", ") ", " +", " x ",
+        "\t", "\x0b", "\x0c", "\x85", "\u2028", "*", "{", "}", "\u2022", "\U0001f4de",
+        *OTHER_DASHES, *DASH_LOOKALIKES, *(f" {dash} " for dash in DASH_LOOKALIKES),
+        *(dash + dropped for dash in "\u30fc\u02c9" for dropped in "\u2800\ufe0f\u0301"), "\u3161", " \u4e00 ",
+    )  # fmt: skip
+
+    def setUp(self):
+        # "Without the new rules" is this module without the date rule and with the minus sign as the only
+        # look-alike. The other PK3MEMF1 changes only refuse more, so nothing is missed by them.
+        normalise, minus = memory_filter._normalise, frozenset("\u2212")
+        self.without_new_rules = mock.patch.multiple(
+            memory_filter,
+            _DATE_ONE_DIGIT_HOUR=re.compile(r"()(?!)"),
+            _normalise=lambda text, dashes=minus: normalise(text, minus),
+        )
+
+    def generated(self):
+        for date, clock, digits in itertools.product(
+            ("22.12.2026", "3-2-2026", "05/10/2026"), ("0:53", "9:05:32"), ("05", "212 34 567", "123 45 67", "0850 123 2026")
+        ):
+            for order in (*itertools.permutations((date, clock, digits)), (digits, date, clock, digits)):
+                for sep in self.SEPARATORS:
+                    yield sep.join(order)
+                    if order.index(clock) == order.index(date) + 1:
+                        yield sep.join(order).replace(date + sep + clock, f"{date} {clock}")
+
+    def fixtures(self):
+        samples = [sample for refused, stored in CASES.values() for sample in (*refused, *stored)]
+        samples += [row[0] for row in REFUSED_SINCE_E5PROOF1]
+        for table in (
+            SEPARATED_PHONES, FOREIGN_PHONES, STILL_STORED, GROUPED_PHONES, JOINED_PHONES, WRITTEN_PHONES,
+            NEAR_GROUPED_PHONES, MONTH_FIRST_KEYS, ONE_DIGIT_HOUR_PHONES, DASH_LOOKALIKE_PHONES,
+            LETTER_DASH_PHONES, PHONES_AFTER_CLOCK,
+        ):  # fmt: skip
+            samples += table
+        for sample in samples:
+            yield from (sample, f"05.10.2026 9:30 {sample}", f"{sample} - 05.10.2026 9:30:15", f"05.10.2026 9:30, {sample}")
+            for dash in DASH_LOOKALIKES if "-" in sample else "":
+                yield sample.replace("-", dash)
+
+    def leaks(self, samples):
+        """(compared, lone dates stored, everything else stored that is refused without the new rules)"""
+        calls = [(check, text) for text in dict.fromkeys(samples) for check in (classify_candidate_text, classify_subject_key)]
+        stored = [(check, text) for check, text in calls if check(text).allowed]
+        with self.without_new_rules:
+            new = [(check, text) for check, text in stored if not check(text).allowed]
+            other = [
+                f"{check.__name__} {ascii(text)[:80]}"
+                for check, text in new
+                if without_lone_dates(text) == text or not check(without_lone_dates(text)).allowed
+            ]
+        return len(calls), len(new) - len(other), other
+
+    def test_every_order_and_separator_refused_without_the_new_rules_stays_refused(self):
+        compared, lone, other = self.leaks(self.generated())
+        self.assertEqual(other[:5], [])
+        self.assertGreater(compared, 10_000)
+        self.assertGreater(lone, 50)
+
+    def test_every_fixture_refused_without_the_new_rules_stays_refused(self):
+        compared, lone, other = self.leaks(self.fixtures())
+        self.assertEqual(other[:5], [])
+        self.assertGreater(compared, 5_000)
+        self.assertGreater(lone, 50)
+
+    def test_the_comparison_sees_a_leak(self):
+        # the date rule as PK3MEMF1 and PK3MEMF1FIX had it: cut anywhere, and cut after any letter
+        anywhere = re.compile(r"()\b\d\d?[./-]\d\d?[./-]20\d\d \d:\d\d")
+        for name, rule, planted in (
+            ("_DATE_ONE_DIGIT_HOUR", anywhere, "05 3.2.2026 1:23"),
+            (
+                "_cut_lone_dates",
+                lambda text: memory_filter._DATE_ONE_DIGIT_HOUR.sub(r"\1x", text),
+                "532 123\u30fc\u280005.10.2026 9:30",
+            ),
+        ):
+            with self.subTest(rule=name):
+                self.assertEqual(self.leaks([planted])[2], [])
+                with mock.patch.object(memory_filter, name, rule):
+                    _, lone, other = self.leaks([planted, "05.10.2026 9:30"])
+                self.assertTrue(any(ascii(planted) in line for line in other), other)
+                self.assertGreater(lone, 0)
+                self.assertFalse(any(ascii("05.10.2026 9:30") in line for line in other), other)
+
+
 class FailClosedTests(unittest.TestCase):
     def test_too_long_is_refused(self):
         verdict = classify_candidate_text("a" * (MAX_CANDIDATE_CHARS + 1))
@@ -912,6 +1270,7 @@ class BoundedRuntimeTests(unittest.TestCase):
         "+45 -- " * 14_286,
         "00.00.00 " * 11_112,
         "05.10 250 " * 10_000,
+        "05.10.2026 9:30 " * 6_250,
     )
 
     def test_scan_is_linear_on_100k_adversarial_strings(self):
