@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_studio_pptx.RichContractTests": 1.0,
+    "tests.test_studio_pptx.RichRenderTests": 1.0,
+    "tests.test_studio_pptx.RealRichTests": 1.0
+  }
+}

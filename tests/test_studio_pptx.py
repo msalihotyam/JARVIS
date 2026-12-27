@@ -14,9 +14,10 @@ import types
 import unicodedata
 import unittest
 import zipfile
+import zlib
 from unittest import mock
 
-from jarvis import studio_deps, studio_pptx
+from jarvis import image_header, studio_deps, studio_pptx
 from jarvis.studio_deps import STUDIO_MISSING, Refused
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each
 
@@ -55,6 +56,33 @@ SAMPLE = deck(
     bullets([], title="Boş"),
     subtitle="Alt başlık",
 )
+
+
+def columns(left=(), right=(), title="s", **extra):
+    return {"type": "columns", "title": title, "left": list(left), "right": list(right), **extra}
+
+
+def picture(data, title="s", **extra):
+    return {"type": "picture", "title": title, "picture": data, **extra}
+
+
+def png(width=2, height=1):
+    def chunk(name, body):
+        return len(body).to_bytes(4, "big") + name + body + zlib.crc32(name + body).to_bytes(4, "big")
+
+    size = width.to_bytes(4, "big") + height.to_bytes(4, "big")
+    pixels = zlib.compress((b"\x00" + b"\x80" * width) * height)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", size + b"\x08\x00\x00\x00\x00")
+            + chunk(b"IDAT", pixels) + chunk(b"IEND", b""))
+
+
+def jpeg(width=2, height=1):
+    frame = b"\x08" + height.to_bytes(2, "big") + width.to_bytes(2, "big") + b"\x01\x01\x11\x00"
+    return (b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+            b"\xff\xc0\x00\x0b" + frame + b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x00\xff\xd9")
+
+
+WEBP = b"RIFF" + (22).to_bytes(4, "little") + b"WEBPVP8X" + (10).to_bytes(4, "little") + bytes(4) + b"\x01\0\0\0\0\0"
 
 
 def lib_missing():
@@ -343,7 +371,10 @@ class _Table:
 
 class _Shapes:
     def __init__(self):
-        self.title, self.tables = types.SimpleNamespace(text=None), []
+        self.title, self.tables, self.pictures = types.SimpleNamespace(text=None), [], []
+
+    def add_picture(self, stream, left, top, width, height):
+        self.pictures.append([stream.read().hex(), left, top, width, height])
 
     def add_table(self, rows, cols, left, top, width, height):
         self.tables.append(_Table(rows, cols, [left, top, width, height]))
@@ -353,11 +384,26 @@ class _Shapes:
 class _Slide:
     def __init__(self, layout):
         self.layout, self.shapes, self.placeholders = layout, _Shapes(), {1: _Placeholder()}
+        if layout == 3:
+            self.placeholders[2] = _Placeholder()
+        self.notes = None
+
+    @property
+    def notes_slide(self):  # made on first use, as the library does
+        self.notes = self.notes or types.SimpleNamespace(notes_text_frame=_Frame())
+        return self.notes
 
     def dump(self):
+        extra = {}  # only what a slide has, so the dump of a slide without them is the old one
+        if 2 in self.placeholders:
+            extra["right"] = [[p.text, p.level] for p in self.placeholders[2].text_frame.paragraphs]
+        if self.notes:
+            extra["notes"] = self.notes.notes_text_frame.text
+        if self.shapes.pictures:
+            extra["pictures"] = self.shapes.pictures
         body = [[p.text, p.level] for p in self.placeholders[1].text_frame.paragraphs]
         tables = [t.dump() for t in self.shapes.tables]
-        return {"layout": self.layout, "title": self.shapes.title.text, "body": body, "tables": tables}
+        return {"layout": self.layout, "title": self.shapes.title.text, "body": body, "tables": tables, **extra}
 
 
 class _Presentation:
@@ -730,6 +776,133 @@ class FakeLibraryRenderTests(unittest.TestCase):
             self.assertEqual(render(SAMPLE), Refused("render_failed"))
 
 
+class RichContractTests(unittest.TestCase):
+    """PPTXRICH1: what notes, columns and pictures refuse, judged with the library reported missing."""
+
+    def check(self, value, expected):
+        with lib_missing():
+            self.assertEqual(render(deck(value)), expected)
+
+    def test_neg_picture_that_is_not_png_or_jpeg_is_refused(self):
+        self.assertEqual(image_header.read_header(WEBP).kind, "webp")
+        cut = png()[:20], jpeg()[:20], b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff"
+        for data in (WEBP, b"", b"GIF89a" + bytes(30), b"BM" + bytes(60), b"<svg/>", b"MZ" + bytes(60),
+                     b"PK\x03\x04" + bytes(30), b"%PDF-1.7", b"II*\x00" + bytes(30), png(0, 1), *cut):
+            with self.subTest(data=data[:8]):
+                self.check(picture(data), bad("picture"))
+
+    def test_neg_oversize_picture_is_refused(self):
+        limit = studio_pptx.MAX_PICTURE
+        self.assertEqual(limit, 1024 * 1024)
+        self.check(picture(png().ljust(limit, b"\0")), MISSING)
+        with mock.patch.object(image_header, "read_header", side_effect=AssertionError("looked inside")):
+            self.check(picture(png().ljust(limit + 1, b"\0")), bad("picture_size"))
+
+    def test_neg_picture_with_too_many_pixels_is_refused(self):
+        self.assertEqual(studio_pptx.MAX_SIDE, 9000)
+        for make in (jpeg, png):
+            self.check(picture(make(9000, 1)), MISSING)
+            self.check(picture(make(1, 9000)), MISSING)
+            self.check(picture(make(9001, 1)), bad("picture_size"))
+            self.check(picture(make(1, 9001)), bad("picture_size"))
+
+    def test_neg_picture_path_or_link_is_refused(self):
+        class BytesSub(bytes):
+            pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp, "a.png")
+            path.write_bytes(png())
+            with path.open("rb") as handle:
+                for value in (str(path), path, os.fsencode(path), handle, "https://example.com/a.png",
+                              b"https://example.com/a.png", "data:image/png;base64,AA==", io.BytesIO(png()),
+                              bytearray(png()), memoryview(png()), BytesSub(png()), [png()], None, 1, True):
+                    with self.subTest(value=type(value).__name__):
+                        self.check(picture(value), bad("picture"))
+        self.check({"type": "picture", "title": "s"}, bad("picture"))
+        for key in ("path", "link", "url", "alt"):
+            self.check(picture(png(), **{key: "x"}), bad("slide"))
+
+    def test_neg_pictures_of_a_deck_are_counted_together(self):
+        one = png().ljust(studio_pptx.MAX_PICTURE, b"\0")
+        with lib_missing():
+            self.assertEqual(render(deck(picture(one), picture(one))), MISSING)
+            self.assertEqual(render(deck(picture(one), picture(one), picture(png()))), bad("too_much"))
+
+    def test_neg_speaker_notes_are_text_up_to_the_cap(self):
+        kinds = bullets(), table([["x"]]), columns(), picture(png())
+        for one in kinds:
+            with self.subTest(kind=one["type"]):
+                self.check(dict(one, speaker_notes="x" * 3000), MISSING)
+                self.check(dict(one, speaker_notes="x" * 3001), bad("speaker_notes"))
+                self.check(dict(one, notes="x"), bad("slide"))
+        for value in (None, 1, b"x", ["x"], StrSub("x"), "a\x00b", "a\rb", "\ud800"):
+            self.check(dict(bullets(), speaker_notes=value), bad("speaker_notes"))
+        with lib_missing():
+            full = [dict(bullets(title="t"), speaker_notes="x" * 2999)] * 66
+            rest = 200000 - 66 * 3000 - len("Sunum") - 1
+            self.assertEqual(render(deck(*full, dict(bullets(title="t"), speaker_notes="x" * rest))), MISSING)
+            self.assertEqual(render(deck(*full, dict(bullets(title="t"), speaker_notes="x" * (rest + 1)))),
+                             bad("too_much"))
+
+    def test_neg_each_column_follows_the_bullet_rules(self):
+        self.check(columns([bul()] * 12, [bul()] * 12), MISSING)
+        for side in ("left", "right"):
+            with self.subTest(side=side):
+                for value in ([bul()] * 13, (bul(),), "x", None, {}):
+                    self.check(dict(columns(), **{side: value}), bad(side))
+                self.check({k: v for k, v in columns().items() if k != side}, bad(side))
+                self.check(dict(columns(), **{side: ["x"]}), bad("bullet"))
+                self.check(dict(columns(), **{side: [bul("")]}), bad("text"))
+                self.check(dict(columns(), **{side: [bul("x", 3)]}), bad("level"))
+        self.check(columns(bullets=[]), bad("slide"))
+        self.check(dict(bullets(), left=[]), bad("slide"))
+
+
+class RichRenderTests(unittest.TestCase):
+    """PPTXRICH1 slides against the stand-in library."""
+
+    def body(self, *slides):
+        with present(), fake_library():
+            out = render(deck(*slides))
+        self.assertIsInstance(out, bytes)
+        return unpack(out)[1][1:]
+
+    def test_old_decks_unchanged(self):
+        with present(), fake_library():
+            body = unpack(render(SAMPLE))[1]
+        self.assertEqual([sorted(one) for one in body], [["body", "layout", "tables", "title"]] * 5)
+
+    def test_notes_and_both_columns_are_present(self):
+        left, right = [bul("Sol"), bul("Alt", 1)], [bul("Sağ", 2)]
+        self.assertEqual(self.body(columns(left, right, "İki", speaker_notes="Bunu\nsöyle"), columns()), [
+            dict(slide(3, "İki", [("Sol", 0), ("Alt", 1)]), right=[["Sağ", 2]], notes="Bunu\nsöyle"),
+            dict(slide(3, "s"), right=[["", 0]])])
+
+    def test_empty_notes_make_no_notes_slide(self):
+        self.assertEqual(self.body(dict(bullets(), speaker_notes="")), [slide(1, "s")])
+
+    def test_notes_of_a_split_table_are_on_its_first_page_only(self):
+        pages = self.body(table([["x"]] * 30, speaker_notes="bir kez"))
+        self.assertGreater(len(pages), 1)
+        self.assertEqual([page.get("notes") for page in pages], ["bir kez"] + [None] * (len(pages) - 1))
+
+    def test_picture_is_centred_with_its_proportions_and_never_enlarged(self):
+        for size, place in (((100, 50), [4095750, 3648075, 952500, 476250]),
+                            ((4000, 1000), [457200, 2857500, 8229600, 2057400]),
+                            ((1000, 4000), [3943350, 1371600, 1257300, 5029200])):
+            for make in (png, jpeg):
+                with self.subTest(size=size, make=make.__name__):
+                    data = make(*size)
+                    self.assertEqual(self.body(picture(data, "Foto", speaker_notes="n")),
+                                     [dict(slide(5, "Foto"), notes="n", pictures=[[data.hex(), *place]])])
+
+    def test_thinnest_pictures_keep_a_size(self):
+        for size in ((1, 9000), (9000, 1)):
+            [one] = self.body(picture(jpeg(*size)))
+            self.assertGreater(min(one["pictures"][0][3:]), 0)
+
+
 def no_file_writes():
     """open() in a write mode, tempfile and os.replace/os.rename all fail while active."""
     real_open = builtins.open
@@ -807,6 +980,35 @@ class RealLibraryTests(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(out)) as z:
             for name in z.namelist():
                 self.assertNotRegex(name.lower(), "vbaproject|oleobject|embeddings|/media/|notesslide")
+                if name.endswith(".rels"):
+                    self.assertNotIn(b'TargetMode="External"', z.read(name))
+
+
+class RealRichTests(unittest.TestCase):
+    """PPTXRICH1 round trip with python-pptx, or the studio refusal without it."""
+
+    def test_notes_columns_and_pictures_round_trip_or_studio_refusal(self):
+        value = deck(columns([bul("Sol")], [bul("Sağ", 1)], speaker_notes="Bunu\nsöyle"),
+                     picture(png(100, 50)), picture(jpeg(40, 80), speaker_notes="foto"), bullets())
+        out = render(value)
+        if studio_deps.require("pptx") is not None:
+            self.assertEqual(out, MISSING)
+            return
+        import pptx
+
+        self.assertIsInstance(out, bytes)
+        self.assertEqual(render(value), out)
+        slides = list(pptx.Presentation(io.BytesIO(out)).slides)[1:]
+        self.assertEqual([slides[0].placeholders[n].text_frame.text for n in (1, 2)], ["Sol", "Sağ"])
+        self.assertLess(slides[0].placeholders[1].left, slides[0].placeholders[2].left)
+        self.assertEqual([one.notes_slide.notes_text_frame.text if one.has_notes_slide else None for one in slides],
+                         ["Bunu\nsöyle", None, "foto", None])
+        shapes = [next(shape for shape in one.shapes if hasattr(shape, "image")) for one in slides[1:3]]
+        self.assertEqual([shape.image.blob for shape in shapes], [png(100, 50), jpeg(40, 80)])
+        self.assertEqual([(shape.width, shape.height) for shape in shapes], [(952500, 476250), (381000, 762000)])
+        with zipfile.ZipFile(io.BytesIO(out)) as z:
+            for name in z.namelist():
+                self.assertNotRegex(name.lower(), "vbaproject|oleobject|embeddings")
                 if name.endswith(".rels"):
                     self.assertNotIn(b'TargetMode="External"', z.read(name))
 

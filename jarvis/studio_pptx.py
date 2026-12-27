@@ -1,9 +1,11 @@
-"""PowerPoint (.pptx) producer from structured content: a title slide, then bullet and table slides.
+"""PowerPoint (.pptx) producer from structured content: a title slide, then bullet, table,
+two column and picture slides, each with optional speaker notes.
 
 render_pptx(deck) returns the presentation bytes or studio_deps.Refused(reason); it never raises.
 The input is validated first in pure python, then the studio extra is required, and only then
 python-pptx is imported. Everything is built in memory: no file, temp file, subprocess or network.
-Text goes in as plain runs, so no links, media, macros, notes or embedded objects can be made.
+Text goes in as plain runs, so no links, macros or embedded objects can be made. A picture is taken only as the
+bytes of a png or jpeg, never as a path or a link, and is stored as given (its metadata too).
 """
 
 import datetime
@@ -11,7 +13,7 @@ import io
 import re
 import zipfile
 
-from jarvis import studio_deps
+from jarvis import image_header, studio_deps
 from jarvis.studio_deps import Refused
 
 MAX_BYTES = 2 * 1024 * 1024  # K107 per-file cap
@@ -26,6 +28,9 @@ MAX_ROWS = 50
 MAX_CELLS_PER_ROW = 12
 MAX_CELL = 500
 MAX_TOTAL_CHARS = 200000
+MAX_NOTES = 3000
+MAX_PICTURE = 1024 * 1024  # bytes of one picture; all pictures of a deck together: MAX_BYTES
+MAX_SIDE = 9000  # pixels; 9000 x 9000 stays below the size the image library warns about
 # DECISION TAKEN: no separate cell cap; the shape already bounds it at 100 x 50 x 12 = 60000 cells
 
 AUTHOR = "JARVIS"
@@ -35,8 +40,11 @@ ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 # layouts of the python-pptx default template
 TITLE_LAYOUT = 0  # Title Slide: title + subtitle
 BULLETS_LAYOUT = 1  # Title and Content
+COLUMNS_LAYOUT = 3  # Two Content
 TABLE_LAYOUT = 5  # Title Only
+PICTURE_LAYOUT = 5
 EMU_PER_INCH = 914400
+EMU_PER_PIXEL = EMU_PER_INCH // 96
 TABLE_TOP = EMU_PER_INCH * 3 // 2
 ROW_HEIGHT = EMU_PER_INCH * 2 // 5  # one line: LINE_HEIGHT + top and bottom cell margins
 LINE_HEIGHT = EMU_PER_INCH * 3 // 10  # 18 pt (the template's table font size) x 1.2
@@ -79,8 +87,10 @@ _PIECES = [re.compile(rule) for rule in (
 _LINE_BREAK = re.compile("[\\n\\x85\\u2028\\u2029]")
 
 _KEYS = {
-    "bullets": ({"type", "title", "bullets"}, set()),
-    "table": ({"type", "title", "rows"}, {"header"}),
+    "bullets": ({"type", "title", "bullets"}, {"speaker_notes"}),
+    "table": ({"type", "title", "rows"}, {"header", "speaker_notes"}),
+    "columns": ({"type", "title", "left", "right"}, {"speaker_notes"}),
+    "picture": ({"type", "title", "picture"}, {"speaker_notes"}),
 }
 
 
@@ -93,6 +103,7 @@ class _Bad(Exception):
 class _Budget:
     def __init__(self):
         self.chars = 0
+        self.picture_bytes = 0
 
     def text(self, value, field, low, high):
         if type(value) is not str:
@@ -129,7 +140,31 @@ def _bullet(bullet, budget):
     return (text, level)
 
 
+def _bullets(bullets, field, budget):
+    if type(bullets) is not list or len(bullets) > MAX_BULLETS:
+        raise _Bad(field)
+    return [_bullet(bullet, budget) for bullet in bullets]
+
+
+def _picture(data, budget):
+    """(bytes, width, height) of a png or jpeg; anything but exact bytes (a path, a link, a file) is refused."""
+    if type(data) is not bytes:
+        raise _Bad("picture")
+    if len(data) > MAX_PICTURE:
+        raise _Bad("picture_size")
+    budget.picture_bytes += len(data)  # the same object on two slides counts twice
+    if budget.picture_bytes > MAX_BYTES:
+        raise _Bad("too_much")
+    header = image_header.read_header(data)
+    if type(header) is not image_header.ImageHeader or header.kind not in ("png", "jpeg"):
+        raise _Bad("picture")
+    if max(header.width, header.height) > MAX_SIDE:
+        raise _Bad("picture_size")
+    return (data, header.width, header.height)
+
+
 def _slide(slide, budget):
+    """(kind, title, speaker notes, content); the content of a table is (rows, header)."""
     if type(slide) is not dict:
         raise _Bad("slide")
     kind = slide.get("type")
@@ -139,11 +174,13 @@ def _slide(slide, budget):
     if not set(slide) <= required | optional:
         raise _Bad("slide")
     title = budget.text(slide.get("title"), "slide_title", 1, MAX_TITLE)
+    notes = budget.text(slide.get("speaker_notes", ""), "speaker_notes", 0, MAX_NOTES)
     if kind == "bullets":
-        bullets = slide.get("bullets")
-        if type(bullets) is not list or len(bullets) > MAX_BULLETS:
-            raise _Bad("bullets")
-        return ("bullets", title, [_bullet(bullet, budget) for bullet in bullets])
+        return (kind, title, notes, _bullets(slide.get("bullets"), "bullets", budget))
+    if kind == "columns":
+        return (kind, title, notes, [_bullets(slide.get(side), side, budget) for side in ("left", "right")])
+    if kind == "picture":
+        return (kind, title, notes, _picture(slide.get("picture"), budget))
     header = slide.get("header", False)
     if type(header) is not bool:
         raise _Bad("header")
@@ -157,7 +194,7 @@ def _slide(slide, budget):
         clean.append([budget.text(cell, "cell", 0, MAX_CELL) for cell in row])
         if not all(map(_CELL.fullmatch, clean[-1])):
             raise _Bad("cell_script")  # text whose lines cannot be counted
-    return ("table", title, clean, header)
+    return (kind, title, notes, (clean, header))
 
 
 def _validate(deck):
@@ -238,8 +275,8 @@ def _pages(prs, rows, header, number):
 
 
 def _plan(prs, slides):
-    """The table pages of each slide ([] for bullets), or _Bad when the deck gets too long."""
-    plan = [_pages(prs, parsed[2], parsed[3], number) if parsed[0] == "table" else []
+    """The table pages of each slide ([] for any other slide), or _Bad when the deck gets too long."""
+    plan = [_pages(prs, *parsed[3], number) if parsed[0] == "table" else []
             for number, parsed in enumerate(slides, 1)]
     if sum(len(pages) or 1 for pages in plan) > MAX_SLIDES:
         raise _Bad("pages")
@@ -258,6 +295,32 @@ def _table(prs, slide, rows, width, header):
             table.cell(r, c).text = text
 
 
+def _fill(frame, bullets):
+    frame.text = ""
+    for index, (text, level) in enumerate(bullets):
+        paragraph = frame.paragraphs[0] if index == 0 else frame.add_paragraph()
+        paragraph.text = text
+        paragraph.level = level
+
+
+def _place(prs, slide, data, width, height):
+    """The picture centred below the title, its proportions kept, made smaller to fit but never larger."""
+    margin = EMU_PER_INCH // 2
+    room, space = prs.slide_width - 2 * margin, prs.slide_height - TABLE_TOP - margin
+    wide = min(width * EMU_PER_PIXEL, room, space * width // height)
+    high = wide * height // width
+    left, top = margin + (room - wide) // 2, TABLE_TOP + (space - high) // 2
+    slide.shapes.add_picture(io.BytesIO(data), left, top, wide, high)
+
+
+def _add(prs, layout, title, notes):
+    slide = prs.slides.add_slide(prs.slide_layouts[layout])
+    slide.shapes.title.text = title
+    if notes:  # asking for the notes slide makes one
+        slide.notes_slide.notes_text_frame.text = notes
+    return slide
+
+
 def _build(title, subtitle, slides):
     import pptx  # lazy: the studio extra is optional and only needed past validation
 
@@ -272,24 +335,20 @@ def _build(title, subtitle, slides):
     first = prs.slides.add_slide(prs.slide_layouts[TITLE_LAYOUT])
     first.shapes.title.text = title
     first.placeholders[1].text = subtitle
-    for parsed, pages in zip(slides, plan):
-        if parsed[0] == "bullets":
-            _, slide_title, bullets = parsed
-            slide = prs.slides.add_slide(prs.slide_layouts[BULLETS_LAYOUT])
-            slide.shapes.title.text = slide_title
-            frame = slide.placeholders[1].text_frame
-            frame.text = ""
-            for index, (text, level) in enumerate(bullets):
-                paragraph = frame.paragraphs[0] if index == 0 else frame.add_paragraph()
-                paragraph.text = text
-                paragraph.level = level
+    for (kind, slide_title, notes, content), pages in zip(slides, plan):
+        if kind == "bullets":
+            _fill(_add(prs, BULLETS_LAYOUT, slide_title, notes).placeholders[1].text_frame, content)
+        elif kind == "columns":
+            slide = _add(prs, COLUMNS_LAYOUT, slide_title, notes)
+            for place, bullets in enumerate(content, 1):
+                _fill(slide.placeholders[place].text_frame, bullets)
+        elif kind == "picture":
+            _place(prs, _add(prs, PICTURE_LAYOUT, slide_title, notes), *content)
         else:
-            _, slide_title, rows, header = parsed
+            rows, header = content
             width = max(len(row) for row in rows)
-            for page in pages:
-                slide = prs.slides.add_slide(prs.slide_layouts[TABLE_LAYOUT])
-                slide.shapes.title.text = slide_title
-                _table(prs, slide, page, width, header)
+            for index, page in enumerate(pages):  # the notes go on the first page only
+                _table(prs, _add(prs, TABLE_LAYOUT, slide_title, "" if index else notes), page, width, header)
     stream = io.BytesIO()
     prs.save(stream)
     return stream.getvalue()
