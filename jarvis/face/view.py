@@ -32,6 +32,7 @@ PANE_TICK_MS = 30_000  # age labels only; the timer never calls the service
 WATCH_TICK_MS = 250  # FACEREFRESH1: one cached view read per tick; a pull only when it changed (<= 1 s to show)
 _UNSEEN = object()  # the watch marker no read equals: the next tick pulls
 PANE_TABS = ("kalanlar", "konveyor")
+STATE_LABELS = {"verified": "doğrulandı", "unverified": "üretildi, doğrulanmadı", "": "bilinmiyor"}  # XLSXLABEL1
 CARD_CAP = 50  # face.cards keeps the newest cards by the view model's order
 DRAFT_CAP = 4  # K36: a draft holds at most this many attachments; attachAvailable is False from here on
 PAIR_TIMEOUT_MS = 30_000
@@ -122,12 +123,16 @@ def chip_dict(c):
     """
     if type(c) is not port.Chip:
         return None
-    name, size, kind, att, origin, phone = (getattr(c, f, "") for f in port.Chip.__slots__)
+    name, size, kind, att, origin, phone, state = (getattr(c, f, "") for f in port.Chip.__slots__)
 
     def one_of(v, allowed):
         return v if type(v) is str and v in allowed else ""
-    return {"name": name, "size": size, "kind": kind, "attachmentId": att if port.is_attachment_id(att) else "",
-            "origin": one_of(origin, port.CHIP_ORIGINS), "phone": one_of(phone, port.PHONE_STATES)}
+    shown = {"name": name, "size": size, "kind": kind, "attachmentId": att if port.is_attachment_id(att) else "",
+             "origin": one_of(origin, port.CHIP_ORIGINS), "phone": one_of(phone, port.PHONE_STATES)}
+    made = all(type(v) is str for v in (kind, att, origin)) and (kind, att, origin) == ("file", "", "")
+    if made and port.is_workbook(name):
+        shown["stateLabel"] = STATE_LABELS[one_of(state, port.CHIP_STATES)]  # XLSXLABEL1: a workbook JARVIS made
+    return shown
 
 
 def _marker(vm):

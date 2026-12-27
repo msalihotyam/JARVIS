@@ -157,6 +157,32 @@ class OutputChipQmlTests(unittest.TestCase):
         self.assertEqual(self.face.calls, [("open", "reply:1", 0), ("open", "reply:1", 1),
                                            ("save", "reply:1", 0), ("save", "reply:1", 1)])
 
+    def test_the_state_words_stand_between_the_name_and_the_buttons(self):
+        """XLSXLABEL1: the real chip_dict of each state; plain text, only on .xlsx, over no name and no button."""
+        made = [port.Chip(name=n, size=None, kind="file", state=s) for n, s in (
+            ("a.xlsx", "verified"), ("b.xlsx", "unverified"), ("c.xlsx", ""), ("d.md", ""))]
+        self.show(*(view.chip_dict(c) for c in made))
+        states = self.items("outputState")
+        self.assertEqual([i.property("text") for i in states],
+                         ["doğrulandı", "üretildi, doğrulanmadı", "bilinmiyor"])
+        self.assertEqual([self.js(i, "textFormat") for i in states], [0, 0, 0])  # Text.PlainText
+        names, opens = self.items("outputName"), self.items("outputOpen")
+        self.assertEqual((len(names), len(opens)), (4, 4))
+        for name, state, button in zip(names, states, opens):
+            (nx, _, nw, _), (sx, _, sw, _), (bx, _, _, _) = self.at(name), self.at(state), self.at(button)
+            self.assertGreater(sw, 0)
+            self.assertLess(nx + nw, sx)
+            self.assertLessEqual(sx + sw, bx + 0.5)
+
+    def test_long_workbook_names_with_a_state_stay_in_the_column(self):
+        long = "çok uzun bir dosya adı " * 8
+        self.show(*(chip(f"{long}{n}.xlsx", stateLabel="üretildi, doğrulanmadı") for n in range(6)))
+        left, _, width, _ = self.at(self.one("outputChips"))
+        self.assertEqual(len(self.items("outputState")), 6)
+        for item in self.items("outputChip") + self.items("outputState") + self.buttons():
+            x, _, w, _ = self.at(item)
+            self.assertTrue(left - 0.5 <= x and x + w <= left + width + 0.5)
+
     def test_many_long_names_stay_in_the_column(self):
         self.show(*(chip("çok uzun bir dosya adı " * 8 + f"{n}.docx") for n in range(6)))
         left, _, width, _ = self.at(self.one("outputChips"))

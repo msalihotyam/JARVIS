@@ -189,6 +189,9 @@ KINDS = ("text", "voice", "image", "file", "transcript", "approval_card")
 CHIP_KINDS = ("txt", "md", "csv", "json", "xlsx", "docx", "png", "jpg", "pdf", "webp")
 CHIP_ORIGINS = ("", "pc", "phone")  # FACEPORTGAP4B: "" = no attachment behind the chip
 PHONE_STATES = ("", "sending", "sent", "failed")
+# XLSXLABEL1: whether a made workbook was read back; "" = nobody knows. The brain's "unknown" is never put on a chip:
+# an older window refuses a chip with a field it does not have, so only a value that says something is sent.
+CHIP_STATES = ("", "verified", "unverified")
 UNSUPPORTED = "desteklenmeyen"
 MAX_SEND_CHARS = 4000
 MAX_TEXT_CHARS = 4000
@@ -294,8 +297,8 @@ class Refusal(_Record):
 
 
 class Chip(_Record):
-    __slots__ = ("name", "size", "kind", "attachment_id", "origin", "phone")
-    _defaults = {"attachment_id": "", "origin": "", "phone": ""}
+    __slots__ = ("name", "size", "kind", "attachment_id", "origin", "phone", "state")
+    _defaults = {"attachment_id": "", "origin": "", "phone": "", "state": ""}
 
 
 class Row(_Record):
@@ -641,6 +644,11 @@ def _output_chip(entry_id, index, view):
 def is_attachment_id(value) -> bool:
     """att_ then 16 lowercase hex chars (no re here: the FACESHELL1 import cap)."""
     return type(value) is str and len(value) == 20 and value[:4] == "att_" and all(ch in _HEX for ch in value[4:])
+
+
+def is_workbook(name) -> bool:
+    """XLSXLABEL1: only an .xlsx file has a read-back state to show."""
+    return type(name) is str and name.lower().endswith(".xlsx")
 
 
 def _command(command, view, origin):

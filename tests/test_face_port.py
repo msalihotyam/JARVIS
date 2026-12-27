@@ -452,6 +452,22 @@ def output_chip(name="rapor.docx", **fields):
     return port.Chip(name=name, size=None, kind="file", **fields)
 
 
+class WorkbookNameTests(unittest.TestCase):
+    """XLSXLABEL1: only a plain .xlsx name has a read-back state."""
+
+    def test_only_a_plain_xlsx_name_is_a_workbook(self):
+        for name in ("a.md", "xlsx", "a.xlsx.md", "a.xls", "a.xlsm", "a.xlsx ", "", None, 7, b"a.xlsx", ["a.xlsx"],
+                     Liar("a.xlsx")):
+            with self.subTest(name=name):
+                self.assertIs(port.is_workbook(name), False)
+        for name in ("a.xlsx", "ŞUBE.XLSX", "a.md.xlsx"):
+            with self.subTest(name=name):
+                self.assertIs(port.is_workbook(name), True)
+
+    def test_a_chip_has_no_state_unless_told(self):
+        self.assertEqual((output_chip("a.xlsx").state, port.CHIP_STATES), ("", ("", "verified", "unverified")))
+
+
 class OutputGetTests(unittest.TestCase):
     """CHATFILEGATE1: output_get names a reply row and a chip number in this device's own view, nothing else."""
 

@@ -199,6 +199,7 @@ def _chip(data):
         and _one(data["kind"], _CHIP_KINDS)
         and (attachment_id == "" or port.is_attachment_id(attachment_id))
         and _one(data.get("origin", ""), port.CHIP_ORIGINS) and _one(data.get("phone", ""), port.PHONE_STATES)
+        and _one(data.get("state", ""), port.CHIP_STATES)
     )
     _check(ok, "chip")
     return port.Chip(**data)

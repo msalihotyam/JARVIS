@@ -18,7 +18,7 @@ from unittest import mock
 from jarvis import brain_out, brain_port, brain_record, brain_serve, brain_tools, job_sources, studio_xlsx, xlsx_verify
 from jarvis import brain_runtime as br
 from jarvis import talk_tg_out as out
-from jarvis.face import local_service, service_config, service_host, wire
+from jarvis.face import local_service, service_config, service_host, view, wire
 from jarvis.face import port as fport
 from tests import test_brain_runtime as tbr
 from tests import test_brain_serve as tbs
@@ -306,6 +306,68 @@ class PortBrainTest(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertLessEqual(len(pb._outputs), 256)
 
+    def test_only_whole_and_known_states_are_kept(self):
+        """XLSXLABEL1: anything but one closed-list string per file keeps the files and no state."""
+        class Text(str):
+            pass
+
+        names = ("a.xlsx", "b.xlsx")
+        whole = (["verified", "verified"], ("verified",), ("verified",) * 3, "verified", None, 7, {}, ())
+        for states in whole:
+            with self.subTest(states=str(states)[:80]):
+                pb = local_service._PortBrain(Port(names))
+                pb._keep("in:pc:x", names, states)
+                self.assertIs(pb.outputs_for("reply:x"), names)
+                self.assertEqual(pb.output_states("reply:x", names), ())
+        for odd in ("unknown", "VERIFIED", "", None, 1, 1.5, ["verified"], {}, Text("verified"), "x" * 5000):
+            with self.subTest(odd=str(odd)[:80]):
+                pb = local_service._PortBrain(Port(names))
+                pb._keep("in:pc:x", names, (odd, "unverified"))
+                kept = pb.output_states("reply:x", names)
+                self.assertEqual(kept, ("", "unverified"))
+                self.assertEqual([type(v) for v in kept], [str, str])
+
+    def test_a_state_is_read_only_beside_its_own_files(self):
+        """XLSXLABEL1: an equal tuple of another turn, an odd key or a key never kept gives no state."""
+        names = tuple(["a.xlsx"])
+        pb = local_service._PortBrain(Port(names))
+        pb._keep("in:pc:x", names, ("verified",))
+        self.assertEqual(pb.output_states("reply:x", names), ("verified",))
+        for other in (tuple(["a.xlsx"]), ("b.xlsx",), ["a.xlsx"], (), None):
+            with self.subTest(other=str(other)[:80]):
+                self.assertEqual(pb.output_states("reply:x", other), ())
+        for key in ("reply:y", "", None, 3, [], {}, ("reply:x",)):
+            with self.subTest(key=str(key)[:80]):
+                self.assertEqual(pb.output_states(key, names), ())
+
+    def test_states_and_names_stay_together_under_threads(self):
+        """XLSXLABEL1, C12: the same turn kept again and again never pairs one answer's files with another's states."""
+        good, bad = (tuple(["a.xlsx", "b.xlsx"]), ("verified",) * 2), (tuple(["c.xlsx"]), ("unverified",))
+        pb, gate, errors = local_service._PortBrain(Port(())), threading.Barrier(16), []
+
+        def work(i):
+            try:
+                gate.wait(30)
+                for _ in range(200):
+                    if i % 2:
+                        pb._keep("in:pc:x", *(good if i % 4 == 1 else bad))
+                        continue
+                    names = pb.outputs_for("reply:x")
+                    states = pb.output_states("reply:x", names)
+                    want = good[1] if names is good[0] else bad[1]
+                    if states and states != want:
+                        errors.append("mixed")
+            except Exception as exc:  # noqa: BLE001 - the test reads the type below
+                errors.append(type(exc).__name__)
+
+        threads = [threading.Thread(target=work, args=(i,)) for i in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertFalse(any(t.is_alive() for t in threads))
+        self.assertEqual(errors, [])
+
 
 class OutBrain(tsh.Brain):
     OUT = TWO
@@ -324,6 +386,16 @@ SUFFIXED = ("rapor.md", "rapor (2).md")
 
 class SuffixBrain(OutBrain):
     OUT = brain_port._outputs(SUFFIXED)  # the names the real port lets through (BRAINOUTCHIP1R-PSFIX3)
+
+
+class BookBrain(OutBrain):
+    """XLSXLABEL1: three workbooks with each state and one other file whose state is never shown."""
+    OUT = ("a.xlsx", "b.xlsx", "c.xlsx", "d.md")
+
+    def ask(self, text, entry=""):
+        got = super().ask(text, entry)
+        states = (brain_port.VERIFIED, brain_port.UNVERIFIED, brain_port.UNKNOWN, brain_port.VERIFIED)
+        return dataclasses.replace(got, output_states=states) if type(got) is brain_port.Reply else got
 
 
 class _Drawn:
@@ -406,6 +478,14 @@ class ServiceHostChipTest(unittest.TestCase):
             with self.subTest(view=name):
                 self.assertEqual([c.name for c in row.chips], list(SUFFIXED))
         self.assertEqual(host._names(local.entry_id), SUFFIXED)
+
+    def test_state_visible_through_service_host_build(self):
+        _host, remote_row, local_row = self.round_trip(BookBrain)
+        for row in (remote_row, local_row):
+            self.assertEqual([c.name for c in row.chips], list(BookBrain.OUT))
+            self.assertEqual([c.state for c in row.chips], ["verified", "unverified", "", ""])
+            self.assertEqual([view.chip_dict(c).get("stateLabel") for c in row.chips],
+                             ["doğrulandı", "üretildi, doğrulanmadı", "bilinmiyor", None])
 
 
 class PhoneTest(unittest.TestCase):

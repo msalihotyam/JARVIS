@@ -56,9 +56,22 @@ Item {
         Accessible.role: Accessible.StaticText
         Accessible.name: text
     }
+    Text {                      // XLSXLABEL1: a made workbook's read-back state; the model gives no label to other files
+        id: stateText
+        objectName: "outputState"
+        visible: text !== ""
+        x: nameText.x + nameText.width + (visible ? chip.pad : 0)
+        anchors.verticalCenter: parent.verticalCenter
+        text: chip.str("stateLabel")
+        textFormat: Text.PlainText
+        color: chip.t.color_text2 || "transparent"
+        font.pixelSize: chip.t.type_meta_size || 1
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
+    }
     Row {
         id: buttons
-        x: nameText.x + nameText.width
+        x: stateText.x + stateText.width
         height: parent.height
         ChipButton {
             objectName: "outputOpen"

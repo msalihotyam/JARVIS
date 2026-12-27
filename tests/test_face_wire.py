@@ -178,6 +178,32 @@ class ViewTests(WireCase):
             with self.subTest(reason=reason):
                 self.assertReason(reason, wire.decode_view, mutate(change))
 
+    def test_unknown_state_value_refused(self) -> None:
+        """XLSXLABEL1: the state on a chip is one of a closed list; anything else refuses the whole view."""
+        data = json.loads(wire.encode_view("b", 1, VIEW))
+        chip = data["view"]["rows"][0]["chips"][0]
+        for state in ("unknown", "Verified", " verified", "doğrulandı", "<b>", None, True, 0, [], ["verified"], {}):
+            chip["state"] = state
+            with self.subTest(state=state):
+                self.assertReason("chip", wire.decode_view, json.dumps(data).encode())
+
+    def test_row_without_state_reads_as_before(self) -> None:
+        out = wire.encode_view("b", 1, VIEW)
+        self.assertNotIn(b'"state"', out)  # no value, no field: an older window still reads the row
+        chip = wire.decode_view(out)[2].rows[0].chips[0]
+        self.assertEqual((chip, chip.state), (VIEW.rows[0].chips[0], ""))
+
+    def test_state_survives_the_wire(self) -> None:
+        for state in port.CHIP_STATES:
+            made = port.Chip(name="a.xlsx", size=None, kind="file", state=state)
+            row = port.Row(**{**{s: getattr(VIEW.rows[0], s) for s in port.Row.__slots__}, "chips": (made,)})
+            vm = port.ViewModel(**{**{s: getattr(VIEW, s) for s in port.ViewModel.__slots__},
+                                   "rows": (row,) + tuple(VIEW.rows[1:])})
+            with self.subTest(state=state):
+                out = wire.encode_view("b", 1, vm)
+                self.assertEqual(out.count(b'"state"'), 1 if state else 0)
+                self.assertEqual(wire.decode_view(out)[2].rows[0].chips, (made,))
+
     def test_view_size_limit_on_encode_and_decode(self) -> None:
         out = wire.encode_view("b", 1, VIEW)
         exact = out + b" " * (wire.MAX_VIEW_BYTES - len(out))

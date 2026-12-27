@@ -1706,6 +1706,39 @@ class OutputChipViewTests(unittest.TestCase):
             face = self.face(rows)
             self.refused(face, "not_output", rows.entry_id, 0)
 
+    def test_md_chip_has_no_state_label(self):
+        """XLSXLABEL1: only a workbook JARVIS made has a state; every other chip is the same dict as before."""
+        for made in [out_chip(n, state="verified") for n in OUTPUTS if n != "c.xlsx"] + [
+                out_chip("c.xlsx", state="verified", origin="pc"), out_chip("c.xlsx", state="verified", origin="x"),
+                out_chip("c.xlsx", state="verified", attachment_id="att_0123456789abcdef"),
+                out_chip("c.xlsx", state="verified", attachment_id="bad"),
+                port.Chip(name="c.xlsx", size=9, kind="xlsx", state="verified")]:
+            with self.subTest(chip=made):
+                self.assertEqual(set(view.chip_dict(made)), {"name", "size", "kind", "attachmentId", "origin", "phone"})
+
+    def test_missing_state_shows_bilinmiyor(self):
+        self.assertEqual(view.chip_dict(out_chip("c.xlsx"))["stateLabel"], "bilinmiyor")
+        for state in ("unknown", "Verified", None, 1, [], {}, type("Sub", (str,), {})("verified")):
+            with self.subTest(state=state):
+                self.assertEqual(view.chip_dict(out_chip("c.xlsx", state=state))["stateLabel"], "bilinmiyor")
+
+    def test_each_state_has_its_words(self):
+        got = {s: view.chip_dict(out_chip("C.XLSX", state=s))["stateLabel"] for s in port.CHIP_STATES}
+        self.assertEqual(got, {"verified": "doğrulandı", "unverified": "üretildi, doğrulanmadı", "": "bilinmiyor"})
+
+    def test_odd_chip_fields_get_no_label_and_never_raise(self):
+        class Same(str):
+            __hash__ = str.__hash__
+
+            def __eq__(self, other):
+                raise RuntimeError("compared")
+
+        for field in ("kind", "attachment_id", "origin", "name"):
+            for value in (None, 7, [], {}, Same("file"), Same("")):
+                fields = {"name": "c.xlsx", "size": None, "kind": "file", "state": "verified", field: value}
+                with self.subTest(field=field, value=type(value).__name__):
+                    self.assertNotIn("stateLabel", view.chip_dict(port.Chip(**fields)))
+
     def test_off_until_the_shell_says_ready(self):
         face = self.face(ready=False)
         seen = []

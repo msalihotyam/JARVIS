@@ -1214,6 +1214,88 @@ class VoiceWireBuiltTests(unittest.TestCase):
         self.assertNotEqual(self.job(job_id), ["sürüyor"])
 
 
+class WorkbookStateBuiltTests(unittest.TestCase):
+    """XLSXLABEL1RL: the state of a made workbook, from the brain of service_host.build to both windows. That brain
+    (test_face_host_parity.BOOKS) gives every answer of its own the same files; the service's own answers have none."""
+
+    built = VoiceCmdRemoteTests.built
+    chat, chat_remote = VoiceCmdRemoteTests.chat, VoiceCmdRemoteTests.chat_remote
+    chat_local = VoiceCmdRemoteTests.chat_local
+
+    def start(self):
+        self.run_ = self.built()
+        self.h = Harness(self, service=self.run_.service)
+        _device, self.key = self.h.pair("nitro")
+
+    def turn(self, side, words):
+        """One turn of that side's window -> its reply row in the local view, the remote view and the wire's JSON."""
+        run, h, key = self.run_, self.h, self.key
+        before = {r.entry_id for r in run.local_view().rows}
+        if side == "remote":
+            self.chat_remote(run, h, key, words)
+        else:
+            self.chat_local(run, words)
+        local = [r for r in run.local_view().rows if r.entry_id.startswith("reply:") and r.entry_id not in before]
+        self.assertEqual(len(local), 1, words)
+        entry = local[0].entry_id
+        status, body = h.ask(req("GET", "/view?since=0", key=key))
+        self.assertEqual(status, 200)
+        remote = [r for r in wire.decode_view(body)[2].rows if r.entry_id == entry]
+        raw = [r for r in json.loads(body)["view"]["rows"] if r["entry_id"] == entry]
+        self.assertEqual((len(remote), len(raw)), (1, 1), words)
+        return local[0], remote[0], raw[0]
+
+    def test_neg_a_turn_without_a_file_reads_as_before(self):
+        from tests import test_face_host_parity as parity
+        self.start()
+        for side in ("remote", "local"):
+            self.assertEqual(len(self.turn(side, "tablo yap")[0].chips), len(parity.BOOKS))  # files of another turn
+            local, remote, raw = self.turn(side, "saat kaç")  # answered by the service, no brain behind it
+            self.assertEqual((local.text, remote.text), (parity.LOCAL_ANSWER,) * 2, side)
+            self.assertEqual((local.chips, remote.chips, raw["chips"]), ((), (), []), side)
+        with mock.patch.object(parity, "BOOKS", {}):  # a brain answer that made no file
+            for side in ("remote", "local"):
+                local, remote, raw = self.turn(side, "merhaba")
+                self.assertEqual((local.text, remote.text), (parity.CSV_ANSWER,) * 2, side)
+                self.assertEqual((local.chips, remote.chips, raw["chips"]), ((), (), []), side)
+
+    def test_neg_a_brain_without_output_states_reads_as_before(self):
+        from tests import test_face_host_parity as parity
+        self.start()
+        inner = self.run_.svc._brain
+
+        class Older:
+            """The host's own brain as it was before output_states."""
+            def __getattr__(self, name):
+                if name == "output_states":
+                    raise AttributeError(name)
+                return getattr(inner, name)
+
+        self.addCleanup(setattr, self.run_.svc, "_brain", inner)
+        self.run_.svc._brain = Older()
+        for side in ("remote", "local"):
+            local, remote, raw = self.turn(side, "tablo yap")
+            for row in (local, remote):
+                self.assertEqual([(c.name, c.size, c.kind, c.origin, c.state) for c in row.chips],
+                                 [(name, None, "file", "", "") for name in parity.BOOKS], side)
+            self.assertEqual([c["name"] for c in raw["chips"]], list(parity.BOOKS), side)
+            self.assertFalse([c for c in raw["chips"] if "state" in c], side)  # an older window reads the row
+
+    def test_the_state_reaches_a_remote_window_on_the_built_host(self):
+        from jarvis.face.view import chip_dict
+        from tests import test_face_host_parity as parity
+        self.start()
+        labels = {name: label for name, (_state, label) in parity.BOOKS.items()}
+        for side in ("remote", "local"):
+            local, remote, raw = self.turn(side, "tablo yap")
+            for row in (local, remote):
+                self.assertEqual({c.name: chip_dict(c).get("stateLabel") for c in row.chips}, labels, side)
+            self.assertEqual({c["name"]: c["state"] for c in raw["chips"] if "state" in c},
+                             {"a.xlsx": "verified", "b.xlsx": "unverified"}, side)  # no other state is sent
+            self.assertEqual({c.name: c.state for c in remote.chips if c.state},
+                             {"a.xlsx": "verified", "b.xlsx": "unverified"}, side)
+
+
 class StaticTests(unittest.TestCase):
     def test_the_peer_tally_debt_marker_is_gone(self):
         # AUD3R-S1 acceptance: the "tallies are unbounded" shortcut comment is removed, in any spelling or marker form

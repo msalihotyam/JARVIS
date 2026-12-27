@@ -12,12 +12,14 @@ import threading
 import unittest
 from unittest import mock
 from collections import namedtuple
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace as NS
 
 from jarvis import brain_choice, brain_port, talk_redact, talk_tg_wire, telegram_client
 from jarvis.face import keystore, md_blocks, net_server, port, service_config, service_host, wire
 from jarvis.face.port import Command
+from jarvis.face.view import chip_dict
 from tests.test_brain_menu import ROWS as MENU_ROWS, catalog_file
 from tests.test_face_host_feed import FIRST_TOPICS, NOW, lane_ids, make_root
 from tests.test_face_local_service import until
@@ -70,6 +72,8 @@ def _upload(run, kind, name, body):
 
 LOCAL_ANSWER = "Saat 11:00."  # E1LOCALWIRE1: NOW at the injected offset of +180 minutes
 DAY_ANSWER = "Bugün kayıtlı iş yok."  # AC9ASK1: the day text of an empty journal
+BOOKS = {"a.xlsx": (brain_port.VERIFIED, "doğrulandı"), "b.xlsx": (brain_port.UNVERIFIED, "üretildi, doğrulanmadı"),
+         "c.xlsx": (brain_port.UNKNOWN, "bilinmiyor"), "d.md": (brain_port.UNKNOWN, None)}  # XLSXLABEL1: state, label
 CSV_ANSWER = "```csv\nad,adet\nelma,3\n```"  # STUDIOCSV1: the fake brain answers with one csv fence
 
 
@@ -77,7 +81,16 @@ def _csv_port():
     """E1LOCALWIRE1: the same answer from a real BrainPort over a fake runner; only such a brain has local answers."""
     def runner(argv, stdin, timeout):
         return 0, CSV_ANSWER.encode(), "s-1", False
-    return brain_port.BrainPort(runner, lambda *_a: ("brain",), object(), {}, lambda: 0.0, 30.0, 1000)
+
+    made = brain_port.BrainPort(runner, lambda *_a: ("brain",), object(), {}, lambda: 0.0, 30.0, 1000)
+    plain = made.ask
+
+    def ask(*args, **kw):  # XLSXLABEL1: each answer also made the BOOKS files
+        got = plain(*args, **kw)
+        return replace(got, outputs=tuple(BOOKS), output_states=tuple(s for s, _ in BOOKS.values())) \
+            if type(got) is brain_port.Reply else got
+    made.ask = ask  # on the object, not a subclass: only an exact BrainPort has local answers
+    return made
 
 
 def _command(run, side, command):
@@ -185,6 +198,14 @@ def probe_csv_table(_run, _side, view):
     return len(answers) == 2 and blocks == [(want,)] * 2
 
 
+def probe_workbook_state(_run, _side, view):
+    """The labels as the window itself reads them from the row's chips (view.chip_dict)."""
+    want = {name: label for name, (_state, label) in BOOKS.items()}
+    rows = [r for r in view.rows if r.text == CSV_ANSWER]
+    return len(rows) == 2 and all(
+        {c.name: chip_dict(c).get("stateLabel") for c in r.chips} == want for r in rows)
+
+
 def probe_local(_run, _side, view):
     return sum(r.text == LOCAL_ANSWER for r in view.rows) == 2  # both sides' questions, in both views
 
@@ -245,6 +266,8 @@ ROWS = (
         "the device's conveyor_requests carry its request", None, act_conv, probe_conv),
     Row("csv_table", "parts['brain'] answer row -> md_blocks.parse, as view.blocks_of (STUDIOCSV1)",
         "a ```csv answer row reads as one table block", None, act_csv, probe_csv_table),
+    Row("workbook_state", "parts['brain'] Reply.output_states -> _PortBrain.output_states -> Chip.state (XLSXLABEL1)",
+        "each made .xlsx chip has its state label, the .md chip has none", None, None, probe_workbook_state),
     Row("local_answer", "parts['tz'] and wall -> brain_local.answer before the brain (E1LOCALWIRE1)",
         "each side's \"saat kaç\" is answered with the time", None, act_local, probe_local),
     Row("day_answer", "Host.day_text -> the service's day_text before the brain (AC9ASK1)",
@@ -352,6 +375,7 @@ class HostParityTests(ParityCase):
         names = [row.name for row in ROWS]
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual({"pane_feed", "proposals", "speaker", "jobs", "outbox", "dictation", "conv_receipts",
+                          "workbook_state",
                           "attachments", "csv_table", "local_answer", "day_answer", "job_detail", "work_starts",
                           "card_line", "phone_ready", "topics"}, set(names))
         for row in ROWS:

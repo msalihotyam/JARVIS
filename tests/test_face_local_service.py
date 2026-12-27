@@ -127,6 +127,24 @@ class SendTests(Case):
         self.assertEqual(items, [{"id": "b00t-000000001", "kind": "text", "text": "secret words"}])
         self.assertNotIn("secret", items[0]["id"])
 
+    def test_a_brain_without_states_still_chips_its_files(self):
+        """XLSXLABEL1: a brain that names files but knows no states (or answers nothing) draws chips with none."""
+        class Files(Brain):
+            def outputs_for(self, key):
+                return ("a.xlsx", "b.md") if key.startswith("reply:") else ()
+
+        class Silent(Files):
+            def output_states(self, key, names):
+                return ()
+
+        for brain in (Files(), Silent()):
+            with self.subTest(brain=type(brain).__name__):
+                svc = self.service(brain)
+                svc.send(text("x"))
+                self.assertTrue(until(lambda: "ok:x" in self.texts(svc)))
+                row = next(r for r in svc.view().rows if r.text == "ok:x")
+                self.assertEqual([(c.name, c.state) for c in row.chips], [("a.xlsx", ""), ("b.md", "")])
+
     def test_concurrent_sends_are_neither_lost_nor_duplicated(self):
         tmp = self.tmp()
         brain = Brain()

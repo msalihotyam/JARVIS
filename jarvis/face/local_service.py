@@ -34,9 +34,9 @@ import jarvis.talk_topics_src as talk_topics_src
 import jarvis.voice_job as voice_job
 from jarvis.brain_port import FAILURES, BrainPort, Failure, Reply
 from jarvis.brain_standby import BrainStandby
-from jarvis.face.port import (CHIP_KINDS, JOB_RUNNING_CAP, LOCAL_DEVICE, MAX_LABEL_CHARS, MAX_SIZE, PHONE_STATES,
-                              SPEECH_STATES, WINDOW_ROWS, Chip, Command, Refusal, Row, ViewModel, common_view,
-                              device_view, is_device, present, validate)
+from jarvis.face.port import (CHIP_KINDS, CHIP_STATES, JOB_RUNNING_CAP, LOCAL_DEVICE, MAX_LABEL_CHARS, MAX_SIZE,
+                              PHONE_STATES, SPEECH_STATES, WINDOW_ROWS, Chip, Command, Refusal, Row, ViewModel,
+                              common_view, device_view, is_device, is_workbook, present, validate)
 from jarvis.face.port import clean as _clean_text
 from jarvis.job_registry import TITLE_CAP, Job, build_view, make_job
 from jarvis.talk_boundary import REPLY_CAP, KeyedLog, config, wrap
@@ -311,7 +311,7 @@ class _PortBrain:
 
     def __init__(self, port):
         self._port = port
-        self._outputs, self._olock = {}, threading.Lock()  # BRAINOUTCHIP1: reply key -> written file names
+        self._outputs, self._olock = {}, threading.Lock()  # BRAINOUTCHIP1: reply key -> (names, states)
 
     def _hops(self):
         """The port, the one wrapper hop beneath it and, beneath a Refeed hop, its port."""
@@ -365,7 +365,7 @@ class _PortBrain:
             if feed is not None:
                 feed.hand(entry, None)  # a busy or refused ask never leaves the packet for a later one
         if type(got) is Reply and got.text.strip() != STOP_WORD:  # a brain cannot fake the stop
-            self._keep(entry, got.outputs)
+            self._keep(entry, got.outputs, got.output_states)
             return got.text
         if type(got) is Failure and got.code == "dora":
             return DORA_NOTE  # N5DORAGATE1: the turn ends on this one line, never the refused text
@@ -381,17 +381,26 @@ class _PortBrain:
         except Exception:  # noqa: BLE001 - the switch or the turn that asked for it goes on
             return False
 
-    def _keep(self, entry, names):
+    def _keep(self, entry, names, states=()):
         if names and type(names) is tuple and type(entry) is str and entry.startswith("in:pc:"):
+            whole = type(states) is tuple and len(states) == len(names)  # XLSXLABEL1: one state per file, or none
+            kept = tuple(s if type(s) is str and s in CHIP_STATES else "" for s in states) if whole else ()
             with self._olock:
-                self._outputs["reply:" + entry[6:]] = names
+                self._outputs["reply:" + entry[6:]] = (names, kept)
                 while len(self._outputs) > 256:
                     del self._outputs[next(iter(self._outputs))]
 
     def outputs_for(self, key):
         """BRAINOUTCHIP1: the file names a reply's turn wrote (names only, never read back); () when none."""
         with self._olock:
-            return self._outputs.get(key, ()) if type(key) is str else ()
+            return self._outputs.get(key, ((), ()))[0] if type(key) is str else ()
+
+    def output_states(self, key, names):
+        """XLSXLABEL1: one port.CHIP_STATES value per name; names is the very tuple outputs_for(key) gave. () when
+        none is known or that tuple is no longer kept, so a state is never read beside another turn's file."""
+        with self._olock:
+            files, states = self._outputs.get(key, ((), ())) if type(key) is str else ((), ())
+        return states if files is names else ()
 
 
 def local_offset(now):
@@ -701,6 +710,7 @@ class LocalService:
         """ATTINTAKE1R: each PC turn row carries the attachments bound to it (ids; origin "phone" for a Telegram
         record, else "pc"); never a path."""
         names = getattr(self._brain, "outputs_for", None)  # BRAINOUTCHIP1: a reply row chips its written files
+        states = getattr(self._brain, "output_states", None)  # XLSXLABEL1
         if self._attach is None and not callable(names):
             return vm
         rows, changed = [], False
@@ -711,10 +721,13 @@ class LocalService:
                 row, changed = Row(**{**{s: getattr(row, s) for s in Row.__slots__},
                                       "chips": tuple(_chip(r) for r in bound)}), True
             files = names(entry) if callable(names) and entry.startswith("reply:") else ()
-            if files:  # brain-output chip: origin "" = no attachment behind it (port.CHIP_ORIGINS; BRAINOUTCHIP1R-PSFIX)
+            if files:
+                known = (states(entry, files) if callable(states) else ()) or ("",) * len(files)
+                # brain-output chip: origin "" = no attachment behind it (port.CHIP_ORIGINS; BRAINOUTCHIP1R-PSFIX)
                 row, changed = Row(**{**{s: getattr(row, s) for s in Row.__slots__},
-                                      "chips": tuple(row.chips) + tuple(Chip(name=n, size=None, kind="file")
-                                                                        for n in files)}), True
+                                      "chips": tuple(row.chips) + tuple(
+                                          Chip(name=n, size=None, kind="file", state=s if is_workbook(n) else "")
+                                          for n, s in zip(files, known))}), True
             rows.append(row)
         if not changed:
             return vm
