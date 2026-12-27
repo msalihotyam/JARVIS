@@ -595,7 +595,8 @@ class M6KpiTests(unittest.TestCase):
         self.assertEqual(code, 0, said)
         packet = builder._packet(root)
         folder = packet.with_name(packet.name + ".inputs")
-        _, facts = phase3._REAL_REBUILD({p.name: p.read_bytes() for p in folder.iterdir()})
+        with mock.patch.object(phase3.gate, "ROOT", root):  # the checkout the drill record names
+            _, facts = phase3._REAL_REBUILD({p.name: p.read_bytes() for p in folder.iterdir()})
         phase3.gate._check_rows(facts)
 
 

@@ -17,7 +17,7 @@ How to fill the record, in this order (plain UTF-8 without a BOM, LF line ends):
    the orchestrator ran it; any other words are refused, the older "yes, live, by Salih" too):
        - ROLLBACK DRILL passed (yes/no, by whom): yes, live, approved by Salih, run by the orchestrator
    The packet's DRILL line shows what the drill's own record says. The gate opens only when that is
-   live, a slice, lost 0 and doubled 0.
+   live, of this checkout, a slice, lost 0 and doubled 0, and when the record's own rows say the same.
    Leave the ``<packet>.inputs`` folder beside it as it is.
    The JUDGE and SALIH lines stay blank: their answers are the files below, because an answer
    written into the packet would change the hash it has to name.
@@ -159,7 +159,8 @@ def _read_inputs(folder: Path) -> dict[str, bytes]:
 
 
 def _rebuild(files: dict[str, bytes]) -> tuple[str, pack.Facts]:
-    """The packet and its rows, built from the checked bytes and not from the folder again."""
+    """The packet and its rows, built from the checked bytes and not from the folder again. The folder is a temp one,
+    so the checkout that the drill record must name goes in apart from it."""
     with tempfile.TemporaryDirectory(prefix="n6-phase3-") as tmp:
         root = Path(tmp).resolve()
         for name, data in files.items():
@@ -167,7 +168,7 @@ def _rebuild(files: dict[str, bytes]) -> tuple[str, pack.Facts]:
         try:
             return pack.build_with_facts(root / pack.e8.SET_NAME, root / pack.KPI_NAME, root / pack.BASE_NAME,
                                          root, root / pack.M6_NAME, root / pack.SCORE_NAME,
-                                         root / pack.DRILL_NAME)
+                                         root / pack.DRILL_NAME, checkout=ROOT)
         except pack.KpiNotProven:
             raise _Refused("kpi_not_proven") from None
         except pack.PackError:

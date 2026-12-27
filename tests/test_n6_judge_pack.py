@@ -21,6 +21,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import cast
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,7 +65,17 @@ SCORE = (b"A PASS\nB PASS\nC PASS\n"
          b" review_sessions=1\n"
          b"accepted_per_quota 2/7\npost_accept_failures 0\nOVERALL PASS\n")
 OLD_SCORE = b"A PASS\nB PASS\nC PASS\naccepted_per_quota 2/7\npost_accept_failures 0\nOVERALL PASS\n"  # no evidence line
-DRILL = {"kind": "live", "root": "Z:/nowhere", "slice_id": "DRILLA1", "lost": 0, "doubled": 0, "rows": {}}
+DRILL_LANES = {"DRILLA1": {"id": "lane-7", "fin": "missing", "verdict": "other"},
+               "DRILLA2": {"id": "lane-8", "fin": "true", "verdict": "good"}}
+DRILL_SNAP = {"switch": "N6", "deps": {"DRILLA1": "started", "DRILLA2": "done"}, "lanes": DRILL_LANES,
+              "markers": ["20261220-100000-DRILLA2.md"], "claim": {"slice_id": "DRILLA1", "epoch": 1, "owner": "n6-x"},
+              "lease": None, "result": None, "unreadable": [], "lanes_differ": False, "dangling": [], "escapes": False}
+# A live record as the drill writes it on a PASS; _fixture() puts its own folder in as the root.
+DRILL = {"kind": "live", "root": "Z:/nowhere", "slice_id": "DRILLA1", "lost": 0, "doubled": 0,
+         "rows": {"DRILLA1": ["DT01"], "DRILLA2": ["DT13"]}, "before": DRILL_SNAP,
+         "after": {**DRILL_SNAP, "switch": "conveyor", "claim": None, "lanes": {
+             **DRILL_LANES, "DRILLA1": {"id": "lane-7", "fin": "true", "verdict": "good"}}},
+         "receipt_id": "lane-7", "flipped_at": "2026-12-20T10:00:00Z"}
 LEFT_OUT_END = ("; row= is the time stored in the n6 row; ran=n6: the database holds a limited run of the slice,"
                 " ran=conveyor: it holds none but a KPI row of the conveyor, ran=unknown: neither")
 
@@ -81,7 +92,7 @@ def _fixture(root: Path, ids: tuple[str, ...] = IDS, baseline: bool = True) -> N
     n6 = root / "build" / "n6"
     n6.mkdir(parents=True)
     (n6 / "m6_score.txt").write_bytes(SCORE)
-    (n6 / "fallback_drill.json").write_bytes(json.dumps(DRILL).encode("ascii"))
+    (n6 / "fallback_drill.json").write_bytes(json.dumps(DRILL | {"root": str(root)}).encode("ascii"))
     for sid, source, passed in (("CASEA1", "n6", True), ("CASEA1", "conveyor", True),
                                 ("CASEB1", "n6", False), ("CASEB1", "conveyor", True),
                                 ("CASEC1", "n6", True), ("OTHER1", "n6", True)):
@@ -121,6 +132,13 @@ def _packet(root: Path) -> Path:
     return root / "build" / "reports" / pack.OUT_NAME
 
 
+def _less_record(root: Path, text: str) -> str:
+    """The packet without the hash of the drill record: the record names its root, so two roots have two hashes."""
+    cell = pack._hash_cell((root / "build" / "n6" / "fallback_drill.json").read_bytes())
+    assert text.count(cell) == 1, "the packet shows the hash of its drill record once"
+    return text.replace(cell, "HASH")
+
+
 COVER = re.compile(r"; entries \d+, sha256 over the full sorted list \(x before every 3 digits\) [0-9a-fx]{64,96},"
                    r" withheld by the deny screen: 0$", re.M)
 
@@ -129,7 +147,7 @@ def _before_n6packdeny1(text: str) -> str:
     """The packet with its two lines on other slices as they read before N6PACKDENY1; nothing is withheld in it.
     The one line of N6P3SCOPE1 and the lines of N6PACKSHOW1 and N6PACKSHOW2 are taken out first."""
     for form, times in ((r"^\n## Every job that N6 ran itself\nOWN JOBS: .*\nOWN JOB: .*\nNO N6 ROW: .*\n", 1),
-                        (r"^\n## Live fallback drill .*\nDRILL RECORD: .*\nDRILL: .*\n", 1),
+                        (r"^\n## Live fallback drill .*\n(?:DRILL.*\n)+", 1),
                         (r"^SECURITY ROWS: n6 rows read .*\n", 1), (r"^RUN SCORE: .*\n", 1),
                         (r"^RUN SCORE `[ABC]`: .*\n", 3),
                         (r"^\n## Token numbers: .*\nCOMPARED: 0 slices with a number in both rows, 0 differ\n", 1)):
@@ -185,7 +203,8 @@ class JudgePackTest(unittest.TestCase):
                 _fixture(root)
                 self.assertEqual(_main(root)[0], 0)
             first = _packet(self.root).read_bytes()
-            self.assertEqual(first, _packet(second).read_bytes())
+            self.assertEqual(_less_record(self.root, first.decode("utf-8")),
+                             _less_record(second, _packet(second).read_bytes().decode("utf-8")))
         again = self.root / "build" / "reports" / "again.md"
         self.assertEqual(_main(self.root, "--out", str(again))[0], 0)
         self.assertEqual(first, again.read_bytes())
@@ -644,7 +663,8 @@ class SliceEndSectionTest(unittest.TestCase):
         other = self.root / "other"
         _fixture(other)
         _ends(other, {"slice_id": "N6S1", "started_at": T0, "verdict": "FAIL"})
-        after = self._build(other)
+        after = _less_record(other, self._build(other))
+        before = _less_record(self.root, before)
         self.assertNotEqual(before, after)
         self.assertEqual(_without_section(before), _without_section(after))
         self.assertNotIn(SECTION, _without_section(after))
@@ -1093,7 +1113,7 @@ class InputsFolderTest(unittest.TestCase):
         self.assertEqual(index, {name: _sha(data) for name, data in saved.items()})
         text = pack.build(self.folder / "acceptance_set.json", self.folder / "kpi.db", self.folder / "baseline.json",
                           self.folder, self.folder / "scenarios.json", self.folder / "m6_score.txt",
-                          self.folder / "fallback_drill.json")
+                          self.folder / "fallback_drill.json", checkout=self.root)
         self.assertEqual(text.encode("utf-8"), _packet(self.root).read_bytes())
 
     def test_absent_baseline_is_a_line_that_says_so(self) -> None:
@@ -1372,7 +1392,8 @@ class ShownEvidenceTest(unittest.TestCase):
         self.assertEqual(self._security(),
                          f"SECURITY ROWS: n6 rows read {len(pairs)}, with security_incidents above 0: 0; sha256 over the"
                          " JSON list of the [id, value] pairs of all of them, sorted by id, withheld ids too"
-                         f" (x before every 3 digits) {pack._hash_cell(json.dumps(pairs).encode('ascii'))}")
+                         f" (x before every 3 digits) {pack._hash_cell(json.dumps(pairs).encode('ascii'))}; each id=value: "
+                         + pack._listed([f"{sid}=0" for sid, _ in pairs], pack.load_deny()))
 
     def test_neg_one_security_incident_outside_the_set_is_seen(self) -> None:
         self._row("N6LATER1")
@@ -1383,8 +1404,10 @@ class ShownEvidenceTest(unittest.TestCase):
         seen = self._security()
         self.assertIn(", with security_incidents above 0: 1; ", seen)
         pairs = [[sid, 2 * (sid == "N6LATER1")] for sid in sorted((*IDS, "N6LATER1", "OTHER1"))]
-        self.assertTrue(seen.endswith(" " + pack._hash_cell(json.dumps(pairs).encode("ascii"))), seen)
-        self.assertNotEqual(seen.rsplit(" ", 1)[1], clean.rsplit(" ", 1)[1])
+        self.assertIn(f" {pack._hash_cell(json.dumps(pairs).encode('ascii'))}; each id=value: ", seen)
+        self.assertNotEqual(*(line.split("; each id=value: ")[0].rsplit(" ", 1)[1] for line in (seen, clean)))
+        self.assertIn(" N6LATER1=2 ", seen.split("; each id=value:")[1].replace(";", " "))  # the row itself, not only a sum
+        self.assertIn(" N6LATER1=0 ", clean.split("; each id=value:")[1].replace(";", " "))
 
     def test_token_numbers_that_differ_are_named(self) -> None:
         for sid, late in (("N6MORE1", 3183462), ("N6LESS1", 999), ("N6SAME1", 1000), ("N6NULL1", None)):
@@ -1509,15 +1532,40 @@ class OwnJobsTest(unittest.TestCase):
             self.drill.write_bytes(data)
         return self._lines("DRILL")
 
+    def _record(self, **change: object) -> dict[str, object]:
+        """A good record of this checkout, with these fields changed."""
+        return DRILL | {"root": str(self.root)} | change
+
+    @staticmethod
+    def _names(*names: str, odd: int = 0) -> str:
+        return f"{pack._listed(list(names), pack.load_deny())}; of another form, not shown: {odd}"
+
     def test_the_drill_record_is_shown(self) -> None:
-        raw = json.dumps(DRILL).encode("ascii")
+        raw, none = json.dumps(self._record()).encode("ascii"), self._names()
+        lists = f"unreadable: {none}; dangling: {none}; other fields: {none}"
         self.assertEqual(self._drill_said(raw), [
             f"DRILL RECORD: fallback_drill.json sha256 (x before every 3 digits) {pack._hash_cell(raw)}",
-            "DRILL: kind=live slice=`DRILLA1` lost=0 doubled=0"])
-        self.assertNotIn("nowhere", self.out.read_text(encoding="utf-8"))  # the root in the record is a path
+            "DRILL: kind=live slice=`DRILLA1` lost=0 doubled=0 root: this checkout",
+            "DRILL DRILLED SLICE: rows DT01=ok; deps started to started; lane missing/other to true/good; lane id same;"
+            " 1 slices",
+            "DRILL SLICES: rows DT13=ok; deps done to done; lane true/good to true/good; lane id same; 1 slices: "
+            + self._names("DRILLA2"),
+            "DRILL ROWS SAY: slices with rows 2, lost 0, doubled 0, not decided or unknown 0; the same as the totals"
+            " above: yes",
+            "DRILL BEFORE: switch=N6; lanes_differ=no; escapes=no; claim: slice `DRILLA1` epoch=1 owner `n6-x`;"
+            f" lease: none; result: none; {lists}",
+            f"DRILL AFTER: switch=conveyor; lanes_differ=no; escapes=no; claim: none; lease: none; result: none; {lists}",
+            f"DRILL NEW STARTS: markers before 1, after 1, gone 0, new 0, the slice of each new one: {none}",
+            "DRILL RECEIPT ID: there; the same as the drilled lane's id before: yes",
+            "DRILL NOT SHOWN: the path of root, the lane ids, the receipt id, the times in the marker names and the"
+            f" values of other fields: {self._names('flipped_at')}"])
+        text = self.out.read_text(encoding="utf-8")
+        for hidden in (str(self.root), self.root.as_posix(), json.dumps(str(self.root))[1:-1], self.root.name,
+                       "lane-7", "20261220"):
+            self.assertNotIn(hidden, text)
         there = self.root / "other" / "fallback_drill.json"
         there.parent.mkdir()
-        there.write_bytes(json.dumps(DRILL | {"slice_id": "DRILLB1"}).encode("ascii"))
+        there.write_bytes(json.dumps(self._record(slice_id="DRILLB1")).encode("ascii"))
         self.assertEqual(self._build("--drill", str(there))[0], 0)
         self.assertIn("slice=`DRILLB1`", self.out.read_text(encoding="utf-8"))
 
@@ -1525,15 +1573,18 @@ class OwnJobsTest(unittest.TestCase):
         return pack._drill(self.drill, self.root, pack.load_deny())
 
     def test_neg_a_drill_record_that_is_not_live_is_unknown(self) -> None:
-        good = json.dumps(DRILL)
+        good = json.dumps(self._record())
         for name, data in (("no file", None), ("empty", b""), ("a dry run", good.replace("live", "rehearsal").encode()),
                            ("no kind", good.replace('"kind"', '"sort"').encode()), ("a list", f"[{good}]".encode()),
                            ("cut", good[:-1].encode()), ("not UTF-8", good.encode("utf-16")),
                            ("a key twice", good.replace('"kind"', '"kind": "dry", "kind"').encode()),
-                           ("NaN", good.replace('"rows": {}', '"rows": NaN').encode()),
+                           ("NaN", good.replace('"rows": {', '"rows": NaN, "was": {').encode()),
                            ("deep", b"[" * 200_000)):
             with self.subTest(name):
-                self.assertEqual(self._drill_said(data)[1:], ["DRILL: kind=unknown slice=unknown lost=unknown doubled=unknown"])
+                self.assertNotEqual(data, good.encode())
+                self.assertEqual(self._drill_said(data)[1:], [
+                    "DRILL: kind=unknown slice=unknown lost=unknown doubled=unknown root: unknown",
+                    "DRILL ROWS SAY: unknown"])
                 self.assertFalse(self._facts()[1])
         self.assertTrue(self._drill_said(None)[0].endswith(f" {pack.MISSING}"))
 
@@ -1551,10 +1602,196 @@ class OwnJobsTest(unittest.TestCase):
                               ({"slice_id": "A`B"}, "slice=unknown lost=0 doubled=0"),
                               ({"slice_id": "A\nDRILL: kind=live"}, "slice=unknown lost=0 doubled=0")):
             with self.subTest(change):
-                self.assertEqual(self._drill_said(json.dumps(DRILL | change).encode())[1:], [f"DRILL: kind=live {shown}"])
+                self.assertEqual(self._drill_said(json.dumps(self._record(**change)).encode())[1],
+                                 f"DRILL: kind=live {shown} root: this checkout")
                 self.assertFalse(self._facts()[1])
-        self._drill_said(json.dumps(DRILL).encode())
+        self._drill_said(json.dumps(self._record()).encode())
         self.assertTrue(self._facts()[1])
+
+    def _put(self, **change: object) -> tuple[list[str], bool]:
+        self.drill.write_text(json.dumps(self._record(**change)), encoding="ascii")
+        return self._facts()
+
+    def test_neg_a_record_of_another_checkout_does_not_pass(self) -> None:
+        """F1: only the record whose root is this checkout counts; the path of another one is not in the packet."""
+        other = self.root / "elsewhere"
+        other.mkdir()
+        self.assertTrue(self._put()[1])
+        for root in (str(other), str(self.root.parent), "Z:/nowhere", str(self.root) + "x"):
+            with self.subTest(root[-20:]):
+                lines, passed = self._put(root=root)
+                self.assertFalse(passed)
+                self.assertEqual(lines[3:], [
+                    "DRILL: kind=unknown slice=unknown lost=unknown doubled=unknown root: not this checkout",
+                    "DRILL ROWS SAY: unknown"])
+                self.assertNotIn(root, "\n".join(lines))
+        self.assertIn(" root: not this checkout", self._lines("DRILL: ")[0])
+
+    def test_neg_a_record_with_no_root_or_an_odd_one_does_not_pass(self) -> None:
+        record = self._record()
+        del record["root"]
+        self.drill.write_text(json.dumps(record), encoding="ascii")
+        unknown = ["DRILL: kind=unknown slice=unknown lost=unknown doubled=unknown root: unknown", "DRILL ROWS SAY: unknown"]
+        self.assertEqual((self._facts()[0][3:], self._facts()[1]), (unknown, False))
+        plain = str(self.root)
+        with contextlib.chdir(self.root), mock.patch.object(
+                pack.phase_exit, "drill", side_effect=AssertionError("asked")):  # a share is never opened
+            for root in (None, 7, True, 0.5, [plain], {"root": plain}, "", " ", ".", "..", plain[2:], plain[:2],
+                         "\\\\host\\share", "//host/share", "\\/host/share", "\\\\?\\" + plain, "\\\\.\\" + plain):
+                with self.subTest(root):
+                    lines, passed = self._put(root=root)
+                    self.assertEqual((lines[3:], passed), (unknown, False))
+        for root in (plain + "\x00", "\x00", plain + "\ud800", plain + "\n"):
+            with self.subTest(root[-3:]):
+                lines, passed = self._put(root=root)
+                self.assertFalse(passed)
+                self.assertIn(lines[3].split(" root: ")[1], ("unknown", "not this checkout"))
+        self.assertEqual(self._build()[0], 0)
+
+    def test_the_root_is_asked_of_the_one_check(self) -> None:
+        """No second copy of the rule: what scripts/n6_phase_exit.py says is what counts, both ways."""
+        with mock.patch.object(pack.phase_exit, "drill", return_value=("OPEN", "a rehearsal")) as asked:
+            self.assertFalse(self._put()[1])
+        self.assertEqual(asked.call_args.args[1], self.root)
+        self.assertTrue(self._put(root=str(self.root).upper())[1])  # the same folder in another case
+        with mock.patch.object(pack.phase_exit, "drill", side_effect=pack.phase_exit.Refused("x")):
+            self.assertFalse(self._put()[1])
+
+    def test_the_checkout_is_apart_from_the_folder_of_the_inputs(self) -> None:
+        """The gate rebuilds in a temp folder: the record counts for the checkout it names, not for that folder."""
+        other, deny = self.root / "elsewhere", pack.load_deny()
+        other.mkdir()
+        self._put(root=str(other))
+        self.assertTrue(pack._drill(self.drill, self.root, deny, other)[1])
+        self._put()
+        self.assertFalse(pack._drill(self.drill, self.root, deny, other)[1])
+
+    def test_neg_rows_that_do_not_bear_the_totals_do_not_pass(self) -> None:
+        """F2: the totals say 0; the rows say something else, or nothing."""
+        two = " slices with rows 2, "
+        for rows, said in (({"DRILLA1": ["DT02"], "DRILLA2": ["DT13"]},
+                            two + "lost 1, doubled 0, not decided or unknown 0; the same as the totals above: no"),
+                           ({"DRILLA1": ["DT01"], "DRILLA2": ["DT06"]},
+                            two + "lost 0, doubled 1, not decided or unknown 0; the same as the totals above: no"),
+                           ({"DRILLA1": ["DT01"], "DRILLA2": ["DT05"]},
+                            two + "lost 0, doubled 0, not decided or unknown 1; the same as the totals above: unknown"),
+                           ({"DRILLA1": ["DT01"], "DRILLA2": ["DT99"]},
+                            two + "lost 0, doubled 0, not decided or unknown 1; the same as the totals above: unknown"),
+                           ({"DRILLA1": ["DT01"], "DRILLA2": ["DT13", "DT99"]},
+                            two + "lost 0, doubled 0, not decided or unknown 1; the same as the totals above: unknown"),
+                           ({"DRILLA1": ["DT01"], "DRILLA2": []},
+                            two + "lost 0, doubled 0, not decided or unknown 1; the same as the totals above: unknown"),
+                           ({"DRILLA1": "DT01", "DRILLA2": ["DT13"]},
+                            two + "lost 0, doubled 0, not decided or unknown 1; the same as the totals above: unknown"),
+                           ({"DRILLA1": [["DT01"]], "DRILLA2": ["DT13"]},
+                            two + "lost 0, doubled 0, not decided or unknown 1; the same as the totals above: unknown"),
+                           ({"DRILLA2": ["DT13"]}, " slices with rows 1, lost 0, doubled 0, not decided or unknown 0;"
+                                                   " the same as the totals above: yes"),
+                           ({}, " slices with rows 0, lost 0, doubled 0, not decided or unknown 0;"
+                                " the same as the totals above: yes"),
+                           (None, " unknown"), ([], " unknown"), ("DT01", " unknown")):
+            with self.subTest(str(rows)[:60]):
+                lines, passed = self._put(rows=rows)
+                self.assertFalse(passed)
+                self.assertIn("DRILL ROWS SAY:" + said, lines)
+                self.assertTrue(lines[3].endswith(" lost=0 doubled=0 root: this checkout"))
+        record = self._record()
+        del record["rows"]
+        self.drill.write_text(json.dumps(record), encoding="ascii")
+        self.assertFalse(self._facts()[1])
+        self.assertIn("DRILL ROWS SAY: unknown", self._facts()[0])
+
+    def test_a_field_of_another_form_is_named_as_unknown(self) -> None:
+        def one(start: str, **change: object) -> str:
+            line, = (x for x in self._put(**change)[0] if x.startswith(start))
+            return line
+        before, after = cast("dict[str, object]", DRILL["before"]), cast("dict[str, object]", DRILL["after"])
+        for bad in (None, 7, [], "x"):
+            self.assertEqual(one("DRILL BEFORE:", before=bad), "DRILL BEFORE: unknown")
+            self.assertEqual(one("DRILL AFTER:", after=bad), "DRILL AFTER: unknown")
+            self.assertEqual(one("DRILL NEW STARTS:", after=bad), "DRILL NEW STARTS: unknown")
+            self.assertIn("; deps unknown to started; lane unknown/unknown to true/good;",
+                          one("DRILL DRILLED SLICE:", before=bad))
+        for field, bad, said in (("switch", "C:/x", "switch=unknown;"), ("switch", 1, "switch=unknown;"),
+                                 ("escapes", 0, "escapes=unknown;"), ("lanes_differ", "no", "lanes_differ=unknown;"),
+                                 ("claim", [], "claim: slice unknown epoch=unknown owner unknown;"),
+                                 ("lease", "x", "lease: slice unknown epoch=unknown owner unknown;"),
+                                 ("claim", {"slice_id": 7, "epoch": True, "owner": "a/b"},
+                                  "claim: slice unknown epoch=unknown owner unknown;"),
+                                 ("unreadable", None, "unreadable: unknown;"),
+                                 ("dangling", 3, "dangling: unknown;"),
+                                 ("dangling", ["OK1", 3], "dangling: unknown;"),
+                                 ("dangling", ["OK1", "a b"], f"dangling: {self._names('OK1', odd=1)};"),
+                                 ("extra", 3, f"other fields: {self._names('extra')}")):
+            with self.subTest(field=field, bad=str(bad)):
+                self.assertIn(said, one("DRILL AFTER:", after=after | {field: bad}))
+        for bad in ({"DRILLA1": "gone"}, {"DRILLA1": 1}):
+            self.assertIn("; deps unknown to started;", one("DRILL DRILLED SLICE:", before=before | {"deps": bad}))
+        for value, said in (("lane-7", "there; the same as the drilled lane's id before: yes"),
+                            ("lane-8", "there; the same as the drilled lane's id before: no"),
+                            (None, "none; the same as the drilled lane's id before: unknown"),
+                            (7, "unknown; the same as the drilled lane's id before: unknown"),
+                            (" ", "unknown; the same as the drilled lane's id before: unknown")):
+            self.assertEqual(one("DRILL RECEIPT ID:", receipt_id=value), "DRILL RECEIPT ID: " + said)
+
+    def test_neg_a_slice_id_that_is_no_plain_word_does_not_pass(self) -> None:
+        """The rows agree with the odd name, so the name alone closes it; a path or a time is not printed."""
+        for sid in ("C:\\Users\\someone\\x", "/home/u/x", "2026-12-20T10:00:00Z", "A" * 129, "A B", ""):
+            with self.subTest(sid[:30]):
+                lines, passed = self._put(slice_id=sid, rows={sid: ["DT01"], "DRILLA2": ["DT13"]})
+                self.assertFalse(passed)
+                self.assertTrue(lines[3].startswith("DRILL: kind=live slice=unknown lost=0 doubled=0 "), lines[3][:80])
+                self.assertIn(" lost 0, doubled 0, not decided or unknown 0; the same as the totals above: yes",
+                              "\n".join(lines))
+                if sid:
+                    self.assertNotIn(sid, "\n".join(lines))
+        self.assertTrue(self._put(slice_id="A" * 128, rows={"A" * 128: ["DT01"]})[1])
+
+    def test_an_unknown_field_inside_a_lane_or_a_claim_is_named(self) -> None:
+        after = cast("dict[str, object]", DRILL["after"])
+        lanes, held = cast("dict[str, dict[str, object]]", after["lanes"]), {"slice_id": "DRILLA1", "epoch": 1}
+        for change, names in (
+                ({"lanes": lanes | {"DRILLA2": lanes["DRILLA2"] | {"restarted": "twice"}}}, ("lanes.restarted",)),
+                ({"claim": held | {"owner": "n6-x", "stolen_from": "n6-y"}}, ("claim.stolen_from",)),
+                ({"lease": held | {"owner": "n6-x", "state": "x"}}, ("lease.state",)),
+                ({"result": held | {"state": "done", "owner": "n6-x"}, "extra": 1}, ("extra", "result.owner"))):
+            with self.subTest(names):
+                line, = (x for x in self._put(after=after | change)[0] if x.startswith("DRILL AFTER:"))
+                self.assertTrue(line.endswith(f"; other fields: {self._names(*names)}"), line[-120:])
+        line, = (x for x in self._put(after=after | {"claim": held | {"owner": "n6-x", "a b": 1}})[0]
+                 if x.startswith("DRILL AFTER:"))
+        self.assertTrue(line.endswith(f"; other fields: {self._names(odd=1)}"), line[-120:])
+
+    def test_a_new_start_and_the_deny_screen_in_the_drill_lines(self) -> None:
+        after = cast("dict[str, object]", DRILL["after"])
+        marks = [*cast("list[str]", after["markers"]), "20261221-100000-ZORG1.md", "20261221-100000-OWN1.md", "x"]
+        deny, shipped = self.root / "deny.json", json.loads(dora_screen.DENY_PATH.read_bytes())
+        deny.write_text(json.dumps(shipped | {"words": ["zorg"]}), encoding="utf-8")
+        rows = {"DRILLA1": ["DT01"], "ZORG1": ["DT13"], "A b": ["DT13"]}
+        with mock.patch.object(dora_screen, "DENY_PATH", deny):
+            self._put(rows=rows, after=after | {"markers": marks, "switch": "conveyor", "zorg": 1})
+            self.assertEqual(self._build()[0], 0)
+            text = self.out.read_text(encoding="utf-8")
+        self.assertNotIn("zorg", text.casefold())
+        self.assertNotIn("A b", text)
+        new, = (x for x in text.split("\n") if x.startswith("DRILL NEW STARTS:"))
+        self.assertIn("markers before 1, after 4, gone 0, new 3, the slice of each new one: OWN1; entries 2, ", new)
+        self.assertTrue(new.endswith("withheld by the deny screen: 1; of another form, not shown: 1"), new[-80:])
+
+    def test_a_record_of_many_lanes_fits_the_packet(self) -> None:
+        from scripts import n6_phase3_gate as phase3
+        ids = [f"DRILLMANY{i}" for i in range(2000)]
+        rows = {"DRILLA1": ["DT01"], **{sid: ["DT13"] for sid in ids}}
+        snaps = {name: cast("dict[str, object]", DRILL[name])
+                 | {"deps": {"DRILLA1": "started", **{sid: "done" for sid in ids}}} for name in ("before", "after")}
+        self.drill.write_text(json.dumps(self._record(rows=rows, **snaps)), encoding="ascii")
+        self.assertEqual(self._build()[0], 0)
+        first = self.out.read_bytes()
+        self.assertLess(len(first), phase3.PACKET_CAP // 2)
+        for sid in ids[::500]:
+            self.assertIn(sid.encode(), first)
+        self.assertEqual(self._build()[0], 0)
+        self.assertEqual(self.out.read_bytes(), first)
 
     def test_neg_a_drill_record_over_the_cap_is_refused(self) -> None:
         size = self.drill.stat().st_size
@@ -1643,7 +1880,9 @@ class DenyWordInAnIdTest(unittest.TestCase):
         pairs = [[sid, 3 * (sid == "ZORGWORD1")] for sid in sorted((*IDS, "OTHER1", "ZORGWORD1"))]
         line = self._line("SECURITY ROWS: ")
         self.assertIn(f": n6 rows read {len(pairs)}, with security_incidents above 0: 1; ", line)
-        self.assertTrue(line.endswith(" " + pack._hash_cell(json.dumps(pairs).encode("ascii"))), line[-80:])
+        self.assertIn(f" {pack._hash_cell(json.dumps(pairs).encode('ascii'))}; each id=value: ", line)
+        self.assertTrue(line.endswith("withheld by the deny screen: 1"), line[-80:])
+        self.assertNotIn("ZORGWORD1", line)
 
     def test_the_words_beside_a_row_left_out(self) -> None:
         for sid, at in (("OLDN6", AT), ("OLDCONV", AT), ("OLDNONE", AT), ("OLDTIME", AT.replace(year=2031))):

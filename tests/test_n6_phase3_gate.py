@@ -11,11 +11,13 @@ import json
 import os
 import random
 import re
+import shutil
 import sqlite3
 import stat
 import sys
 import tempfile
 import unittest
+import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import fields as columns, replace
 from datetime import datetime, timedelta, timezone
@@ -58,6 +60,9 @@ SECOND = timedelta(seconds=1)
 Rows = dict[tuple[str, str], KpiRow]
 _REAL_REBUILD = gate._rebuild
 _SEEN: dict[tuple[tuple[str, bytes], ...], object] = {}
+# The checkout every packet here is built in, and the root that the record of the live drill names.
+CHECKOUT = Path(tempfile.gettempdir()).resolve() / f"n6gate-{uuid.uuid4().hex}"
+DRILL_RECORD = json.dumps(builder.DRILL | {"root": str(CHECKOUT)}).encode("ascii")
 
 
 def _rebuild_once(files: dict[str, bytes]) -> object:
@@ -98,11 +103,12 @@ def ran(ended: datetime, sid: str = "N6OUTSIDE1", run: str = "run1") -> LimitedE
 def made(change: Callable[[Rows], object] = lambda rows: None, ids: tuple[str, ...] = builder.IDS,
          baseline: bool = True, score: bytes | None = builder.SCORE,
          runs: Sequence[LimitedEvent] = (), stored: Sequence[str] = (),
-         drill: bytes | None = json.dumps(builder.DRILL).encode("ascii")) -> tuple[str, dict[str, bytes]]:
+         drill: bytes | None = DRILL_RECORD) -> tuple[str, dict[str, bytes]]:
     """The packet and its inputs folder as the real command writes them, from these KPI rows and this score.
     ``stored``: SQL on the KPI database before the command reads it, for cells that no writer of ours makes."""
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp).resolve()
+    root = CHECKOUT
+    root.mkdir()
+    try:
         builder._fixture(root, ids=ids, baseline=baseline)
         db = root / "build" / "n6" / "kpi.db"
         db.unlink()
@@ -127,6 +133,8 @@ def made(change: Callable[[Rows], object] = lambda rows: None, ids: tuple[str, .
         packet = builder._packet(root)
         folder = packet.with_name(packet.name + ".inputs")
         return packet.read_bytes().decode("utf-8"), {p.name: p.read_bytes() for p in folder.iterdir()}
+    finally:
+        shutil.rmtree(root)
 
 
 good = functools.cache(made)
@@ -163,7 +171,7 @@ class Record(unittest.TestCase):
         cls.blank, cls.files = good()
         cls.filled = answered(cls.blank)
         for name, value in (("SET_PINNED_SHA", hashlib.sha256(cls.files["acceptance_set.json"]).hexdigest()),
-                            ("_rebuild", _rebuild_once)):
+                            ("ROOT", CHECKOUT), ("_rebuild", _rebuild_once)):
             patch = mock.patch.object(gate, name, value)
             patch.start()
             cls.addClassCleanup(patch.stop)
@@ -729,8 +737,13 @@ class OwnJobsTest(Record):
         self.assertEqual((self.ask().on, self.ask().reason), (True, "signed"))
 
     def test_neg_no_live_drill_record_closes_the_gate(self) -> None:
-        live = json.dumps(builder.DRILL).encode("ascii")
+        live, record = DRILL_RECORD, json.loads(DRILL_RECORD)
+        no_root = {key: value for key, value in record.items() if key != "root"}
         for name, drill, said in (
+                ("no root", json.dumps(no_root).encode("ascii"), "DRILL: kind=unknown "),
+                ("another checkout", json.dumps(record | {"root": str(CHECKOUT.parent)}).encode("ascii"),
+                 "DRILL: kind=unknown "),
+                ("one lost in the rows alone", live.replace(b'"DT13"', b'"DT02"'), "DRILL: kind=live "),
                 ("missing", None, "DRILL: kind=unknown "), ("empty", b"", "DRILL: kind=unknown "),
                 ("rehearsal", live.replace(b'"live"', b'"rehearsal"'), "DRILL: kind=unknown "),
                 ("no JSON", b"live", "DRILL: kind=unknown "),
@@ -744,6 +757,9 @@ class OwnJobsTest(Record):
                 self.off("drill_record")
         self.load(*made(drill=live))
         self.assertIs(self.ask().on, True)
+        # The checkout is the gate's own, not the temp folder it rebuilds in, nor what the packet says of itself.
+        with mock.patch.object(gate, "ROOT", CHECKOUT.parent), mock.patch.object(gate, "_rebuild", _REAL_REBUILD):
+            self.assertIsNot(self.ask().on, True)
 
 
 class ProvenInputTest(Record):

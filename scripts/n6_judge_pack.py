@@ -47,6 +47,8 @@ and conveyor KPI row differ; each id of FALSE PASS LEFT OUT carries the time and
 N6PACKSHOW2: "Every job that N6 ran itself" names each slice with a limited run: a line for every one outside the set
 and one more for every one without an n6 row. The gate counts the same rows again. The live drill's record
 (build/n6/fallback_drill.json) is one more input: the packet shows its kind, slice, lost, doubled and hash, or unknown.
+N6PACKSHOW2FIX: it counts only when scripts/n6_phase_exit.py takes its root for this checkout; the DRILL line says so in
+words, never the path. The DRILL lines below it show the record's rows, before, after and whether a receipt id is there.
 The drill line that a person fills in after reading them reads, letter for letter:
 - ROLLBACK DRILL passed (yes/no, by whom): yes, live, approved by Salih, run by the orchestrator
 """
@@ -72,7 +74,9 @@ from typing import cast
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))  # CLI: make ``jarvis`` importable
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # and the sibling E8 report
+import n6_drill_table as drill_table  # noqa: E402
 import n6_e8_report as e8  # noqa: E402
+import n6_phase_exit as phase_exit  # noqa: E402
 from jarvis.dora_screen import Deny, load_deny, screen  # noqa: E402
 from jarvis.n6_kpi import (  # noqa: E402
     ORIGINS, SLICE_END_FIELDS, SOURCES, KpiRow, LimitedEvent, SliceEnd, limited_times)
@@ -409,13 +413,14 @@ def _rows_cell(by: dict[tuple[str, str], KpiRow]) -> str:
     return _hash_cell(json.dumps(dump, default=datetime.isoformat).encode("ascii"))
 
 
-def _security(rows: Iterable[KpiRow]) -> str:
-    """What a zero of security incidents stands on: every n6 row read, a withheld one too."""
+def _security(rows: Iterable[KpiRow], deny: Deny) -> str:
+    """What a zero of security incidents stands on: every n6 row read with its number, a withheld one in the counts."""
     pairs = sorted((row.slice_id, row.security_incidents) for row in rows if row.source == "n6")
     return (f"SECURITY ROWS: n6 rows read {len(pairs)}, with security_incidents above 0:"
             f" {sum(value > 0 for _, value in pairs)}; sha256 over the JSON list of the [id, value] pairs of all of"
             f" them, sorted by id, withheld ids too (x before every 3 digits)"
-            f" {_hash_cell(json.dumps(pairs).encode('ascii'))}")
+            f" {_hash_cell(json.dumps(pairs).encode('ascii'))}; each id=value:"
+            f" {_listed([f'{sid}={value}' for sid, value in pairs], deny)}")
 
 
 def _tokens(ends: Iterable[SliceEnd], by: dict[tuple[str, str], KpiRow], deny: Deny) -> list[str]:
@@ -446,7 +451,7 @@ class Facts:
     e8_code: int
     limited: tuple[LimitedEvent, ...]
     times: tuple[tuple[str, str, str], ...]  # limited_times()
-    drill_passed: bool  # the drill's record says live, a slice, and exactly 0 lost and 0 doubled
+    drill_passed: bool  # the drill's record says live, this checkout, a slice, 0 lost, 0 doubled, and its rows say so
 
 
 def false_pass(row: KpiRow) -> bool:
@@ -587,9 +592,159 @@ def _once(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return found
 
 
-def _drill(path: Path, root: Path, deny: Deny) -> tuple[list[str], bool]:
-    """What the record of the live drill says, and whether it says that nothing was lost or doubled. Its root is an
-    absolute path and is not shown; scripts/n6_phase_exit.py compares it."""
+_PLAIN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")  # one word: a list of them, set apart by blanks, is clear
+_ROW_OUTCOME = {row["id"]: row["outcome"] for row in cast(tuple[dict[str, str], ...], drill_table.ROWS)}
+
+
+def _obj(value: object) -> dict[str, object] | None:
+    return cast(dict[str, object], value) if type(value) is dict else None
+
+
+def _drill_root(where: object, checkout: Path) -> str:
+    """The record's root in words. scripts/n6_phase_exit.py holds the one check; it is asked about this root alone.
+    A network or device path is not asked for: resolving it could go over the network."""
+    if type(where) is not str or (where[:1] in "\\/" and where[1:2] in "\\/") or not Path(where).is_absolute():
+        return "unknown"
+    with tempfile.TemporaryDirectory(prefix="n6-drill-") as tmp:
+        asked = Path(tmp) / DRILL_NAME
+        asked.write_text(json.dumps({"kind": "live", "root": where, "slice_id": "ROOT", "lost": 0, "doubled": 0}),
+                         encoding="ascii")
+        try:
+            counts = phase_exit.drill(asked, checkout)[0] == phase_exit.PASS
+        except phase_exit.Refused:
+            return "unknown"
+    return "this checkout" if counts else "not this checkout"
+
+
+def _names(entries: Iterable[str], deny: Deny) -> str:
+    """_listed() over the entries that are one plain word; the others are counted in words."""
+    entries = list(entries)
+    plain = sorted(entry for entry in entries if _PLAIN_ID.fullmatch(entry))
+    return f"{_listed(plain, deny)}; of another form, not shown: {len(entries) - len(plain)}"
+
+
+def _word(value: object, words: Iterable[str]) -> str:
+    return value if type(value) is str and value in tuple(words) else "unknown"
+
+
+def _yes_no(value: object) -> str:
+    return ("yes" if value else "no") if type(value) is bool else "unknown"
+
+
+def _drill_rows(value: object) -> dict[str, str] | None:
+    """The counting table's rows of one slice with their outcomes; None when it is no list of them."""
+    ids = cast(list[object], value) if type(value) is list else [None]
+    found = {name: _ROW_OUTCOME[name] for name in ids if type(name) is str and name in _ROW_OUTCOME}
+    return found if len(found) == len(ids) else None
+
+
+def _drill_state(snap: dict[str, object], sid: str) -> tuple[str, str, object]:
+    """A slice in one snapshot: its deps word, its lane's finished/verdict words, and its lane id (False: not known)."""
+    deps, lanes = _obj(snap.get("deps")), _obj(snap.get("lanes"))
+    dep = "unknown" if deps is None else _word(deps[sid], drill_table.DEP_STATES) if sid in deps else "none"
+    if lanes is not None and sid not in lanes:
+        return dep, "none", None
+    lane = _obj((lanes or {}).get(sid)) or {}
+    lane_id = lane.get("id", False)
+    return (dep, f"{_word(lane.get('fin'), drill_table.FIN)}/{_word(lane.get('verdict'), drill_table.VERDICTS)}",
+            lane_id if lane_id is None or type(lane_id) is str else False)
+
+
+def _drill_held(value: object, last: str, deny: Deny) -> str:
+    """claim, lease or claim result of one snapshot."""
+    if value is None:
+        return "none"
+    held = _obj(value) or {}
+    epoch = held.get("epoch")
+    cells = [f"{name} {_shown(text, deny) if type(text) is str and _PLAIN_ID.fullmatch(text) else 'unknown'}"
+             for name, text in (("slice", held.get("slice_id")), (last, held.get(last)))]
+    number = f"epoch={epoch}" if type(epoch) is int and 0 <= epoch < _INT64 else "epoch=unknown"
+    return f"{cells[0]} {_cells([number], deny)} {cells[1]}"
+
+
+def _drill_snap(name: str, record: dict[str, object], deny: Deny) -> str:
+    """The parts of one snapshot that belong to no single slice."""
+    snap = _obj(record.get(name))
+    if snap is None:
+        return f"DRILL {name.upper()}: unknown"
+    cells = [f"switch={_word(snap.get('switch'), ('N6', 'conveyor', 'unknown'))}",
+             *(f"{key}={_yes_no(snap.get(key))}" for key in ("lanes_differ", "escapes"))]
+    for key, last in (("claim", "owner"), ("lease", "owner"), ("result", "state")):
+        cells.append(f"{key}: {_drill_held(snap[key], last, deny) if key in snap else 'unknown'}")
+    for key in ("unreadable", "dangling"):
+        found = _strings(snap.get(key))
+        cells.append(f"{key}: {'unknown' if found is None else _names(found, deny)}")
+    other = {key for key in snap if key not in drill_table.SNAP_KEYS}
+    for lane in (_obj(snap.get("lanes")) or {}).values():
+        other |= {f"lanes.{key}" for key in _obj(lane) or {} if key not in ("id", "fin", "verdict")}
+    for name_in, last in (("claim", "owner"), ("lease", "owner"), ("result", "state")):
+        other |= {f"{name_in}.{key}" for key in _obj(snap.get(name_in)) or {} if key not in ("slice_id", "epoch", last)}
+    return f"DRILL {name.upper()}: {'; '.join(cells)}; other fields: {_names(other, deny)}"
+
+
+def _strings(value: object) -> list[str] | None:
+    found = cast(list[object], value) if type(value) is list else [None]
+    strings = [text for text in found if type(text) is str]
+    return strings if len(strings) == len(found) else None
+
+
+def _drill_starts(before: dict[str, object], after: dict[str, object], deny: Deny) -> str:
+    """The slices with a started marker that is new since the first snapshot, once per marker."""
+    old, new = _strings(before.get("markers")), _strings(after.get("markers"))
+    if old is None or new is None:
+        return "DRILL NEW STARTS: unknown"
+    fresh = sorted(set(new) - set(old))
+    marks = [cast("re.Match[str] | None", drill_table.MARKER_RE.fullmatch(name)) for name in fresh]
+    return (f"DRILL NEW STARTS: markers before {len(set(old))}, after {len(set(new))}, gone {len(set(old) - set(new))},"
+            f" new {len(marks)}, the slice of each new one: {_names([mark[1] if mark else '' for mark in marks], deny)}")
+
+
+def _drill_evidence(record: dict[str, object], drilled: str, deny: Deny) -> tuple[list[str], bool]:
+    """What the two totals stand on, one line per group of slices with the same cells and the drilled one alone; and
+    whether every slice's rows are known and ok, the drilled one's too, as the drill writes them on a PASS."""
+    rows = _obj(record.get("rows"))
+    before, after = _obj(record.get("before")) or {}, _obj(record.get("after")) or {}
+    known = {sid: _drill_rows(value) for sid, value in (rows or {}).items()}
+    ids = set(known).union(*(_obj(snap.get(key)) or {} for snap in (before, after) for key in ("deps", "lanes")))
+    groups: dict[tuple[bool, str], list[str]] = {}
+    for sid in sorted(ids | {drilled}):
+        found = known.get(sid)
+        said = ("unknown" if rows is None or (sid in known and found is None) else "none" if not found else
+                " ".join(f"{name}={outcome}" for name, outcome in sorted(found.items())))
+        (dep, lane, was), (dep_after, lane_after, now) = _drill_state(before, sid), _drill_state(after, sid)
+        sides = ["unknown" if side is False else "none" if side is None else "there" if side else "empty"
+                 for side in (was, now)]
+        lane_id = " to ".join(sides) if sides != ["there", "there"] else "same" if was == now else "changed"
+        cells = f"rows {said}; deps {dep} to {dep_after}; lane {lane} to {lane_after}; lane id {lane_id}"
+        groups.setdefault((sid != drilled, cells), []).append(sid)
+    lines = [f"DRILL {'SLICES' if other else 'DRILLED SLICE'}: {cells}; {len(sids)} slices"
+             f"{': ' + _names(sids, deny) if other else ''}" for (other, cells), sids in sorted(groups.items())]
+    outcomes = [set((found or {"": "unknown"}).values()) for found in known.values()]
+    lost, doubled = (sum(word in found for found in outcomes) for word in ("lost", "doubled"))
+    odd = sum(bool(found - {"ok", "lost", "doubled"}) for found in outcomes)
+    totals = [record.get(name) for name in ("lost", "doubled")]
+    agree = "unknown" if rows is None or odd or any(type(value) is not int for value in totals) else _yes_no(
+        [lost, doubled] == totals)
+    lines.append("DRILL ROWS SAY: unknown" if rows is None else
+                 f"DRILL ROWS SAY: slices with rows {len(known)}, lost {lost}, doubled {doubled}, not decided or unknown"
+                 f" {odd}; the same as the totals above: {agree}")
+    lines += [_drill_snap("before", record, deny), _drill_snap("after", record, deny),
+              _drill_starts(before, after, deny)]
+    receipt, was = record.get("receipt_id", False), _drill_state(before, drilled)[2]
+    there = "none" if receipt is None else "there" if type(receipt) is str and receipt.strip() else "unknown"
+    same = _yes_no(receipt == was) if there == "there" and type(was) is str else "unknown"
+    lines.append(f"DRILL RECEIPT ID: {there}; the same as the drilled lane's id before: {same}")
+    other = [key for key in record if key not in ("kind", "root", "slice_id", "lost", "doubled", "rows", "before",
+                                                 "after", "receipt_id")]
+    lines.append("DRILL NOT SHOWN: the path of root, the lane ids, the receipt id, the times in the marker names and"
+                 f" the values of other fields: {_names(other, deny)}")
+    return lines, drilled in known and all(found == {"ok"} for found in outcomes)
+
+
+def _drill(path: Path, root: Path, deny: Deny,
+           checkout: Path | None = None) -> tuple[list[str], bool]:
+    """What the record of the live drill says, and whether it says that nothing was lost or doubled on ``checkout``
+    (``root`` when not given). A record of another kind or root is read as unknown."""
     cap = INPUT_CAPS[DRILL_NAME]
     raw, doc = None, cast(object, None)
     try:
@@ -603,29 +758,35 @@ def _drill(path: Path, root: Path, deny: Deny) -> tuple[list[str], bool]:
         doc = json.loads((raw or b"").decode("utf-8"), parse_constant=_no_constant, object_pairs_hook=_once)
     except (ValueError, RecursionError):  # UnicodeDecodeError is a ValueError
         pass
-    record = cast(dict[str, object], doc) if type(doc) is dict else {}
-    if record.get("kind") != "live":
+    record = _obj(doc) or {}
+    where = _drill_root(record.get("root"), checkout or root) if record.get("kind") == "live" else "unknown"
+    if where != "this checkout":
         record = {}
     sid, counts = record.get("slice_id"), [record.get(name) for name in ("lost", "doubled")]
-    named = type(sid) is str and bool(sid.strip()) and "`" not in sid and not _unsafe(sid)
+    named = type(sid) is str and _PLAIN_ID.fullmatch(sid) is not None  # so no path either
     shown = [f"{name}={value}" if type(value) is int and 0 <= value < _INT64 else f"{name}=unknown"
              for name, value in zip(("lost", "doubled"), counts)]
+    hashed = MISSING if raw is None else _hash_cell(raw)
     lines = ["", "## Live fallback drill (what its record says; no verdict of this packet)",
-             f"DRILL RECORD: {DRILL_NAME} sha256 (x before every 3 digits) {MISSING if raw is None else _hash_cell(raw)}",
+             f"DRILL RECORD: {DRILL_NAME} sha256 (x before every 3 digits) {hashed}",
              f"DRILL: kind={'live' if record else 'unknown'} slice={_shown(sid, deny) if named else 'unknown'}"
-             f" {_cells(shown, deny)}"]
-    return lines, named and all(type(value) is int and value == 0 for value in counts)
+             f" {_cells(shown, deny)} root: {where}"]
+    evidence, borne = _drill_evidence(record, sid if type(sid) is str else "", deny) if record else (
+        ["DRILL ROWS SAY: unknown"], False)
+    return lines + evidence, named and borne and all(type(value) is int and value == 0 for value in counts)
 
 
 def build(acceptance_set: Path, kpi_db: Path, baseline: Path, root: Path, scenarios: Path | None = None,
-          m6_score: Path | None = None, drill: Path | None = None) -> str:
+          m6_score: Path | None = None, drill: Path | None = None, checkout: Path | None = None) -> str:
     """The packet text; raises PackError (nothing written) on any refused input."""
-    return build_with_facts(acceptance_set, kpi_db, baseline, root, scenarios, m6_score, drill)[0]
+    return build_with_facts(acceptance_set, kpi_db, baseline, root, scenarios, m6_score, drill, checkout)[0]
 
 
 def build_with_facts(acceptance_set: Path, kpi_db: Path, baseline: Path, root: Path, scenarios: Path | None = None,
-                     m6_score: Path | None = None, drill: Path | None = None) -> tuple[str, Facts]:
-    """build()'s text and the rows behind it, from one read."""
+                     m6_score: Path | None = None, drill: Path | None = None,
+                     checkout: Path | None = None) -> tuple[str, Facts]:
+    """build()'s text and the rows behind it, from one read. ``checkout`` is the one the live drill must have run on,
+    when ``root`` is only a folder with copies of the inputs."""
     set_path = _not_operator(acceptance_set, root)
     _not_operator(set_path.parent / e8.SUMS_NAME, root)  # load_set reads it too
     try:
@@ -653,7 +814,7 @@ def build_with_facts(acceptance_set: Path, kpi_db: Path, baseline: Path, root: P
         raise PackError("refused: the E8 report no longer has the two lines that list other slices")
     by = {(r.slice_id, r.source): r for r in rows}
     score, ran = _score_cells(m6_score or root / "build" / "n6" / SCORE_NAME, root)
-    drill_lines, drill_passed = _drill(drill or root / "build" / "n6" / DRILL_NAME, root, deny)
+    drill_lines, drill_passed = _drill(drill or root / "build" / "n6" / DRILL_NAME, root, deny, checkout)
     runs: dict[str, list[LimitedEvent]] = {}
     for event in limited:
         runs.setdefault(event.slice_id, []).append(event)
@@ -668,7 +829,7 @@ def build_with_facts(acceptance_set: Path, kpi_db: Path, baseline: Path, root: P
              f"BASELINE: {_v(baseline.name)} sha256 {base_sha}",
              f"M6 SCORE: {SCORE_NAME} sha256 (x before every 3 digits) {score}",
              f"KPI ROWS: every loaded value of every row, sha256 (x before every 3 digits) {_rows_cell(by)}",
-             _security(rows),
+             _security(rows, deny),
              _left_out(by, judged(slice_ids, [s["id"] for s in m6], limited, times, E8_START), set(ids), deny), "",
              "## Per-case inputs and observed verdicts"]
     if not slice_ids:
