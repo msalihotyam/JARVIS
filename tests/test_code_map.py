@@ -26,6 +26,12 @@ FIXTURE = {
     "tools/tools_x.py": '"""X."""\n',
 }
 
+# Documented and undocumented symbols, functions before classes, a "|" inside a signature.
+MIXED = (
+    "def z(p: int | None):\n    pass\n\n\nclass Y(Base):\n    pass\n\n\nclass X:\n    pass\n\n\n"
+    'def w():\n    """W doc."""\n\n\ndef v() -> str:\n    pass\n'
+)
+
 
 def make(tmp: Path, files: dict) -> None:
     for rel, text in files.items():
@@ -53,7 +59,7 @@ class CodeMapTest(unittest.TestCase):
             "  imports: pkg/b.py",
             "  class A(Base) @6 - The A.",
             "  def f(x, y=1) -> int @17 - Does f.",
-            "  async def g(*a, k: str='v') @24",
+            "  no doc: async def g(*a, k: str='v') @24",
             "## pkg/sub/",
             "  imports: pkg/a.py",
             "## tools/",
@@ -66,6 +72,61 @@ class CodeMapTest(unittest.TestCase):
         self.assertEqual(mods["pkg/b.py"]["imports"], ["pkg/a.py", "pkg/sub/c.py"])
         self.assertEqual(mods["pkg/b.py"]["imported_by"], ["pkg/a.py"])
         self.assertEqual(mods["tools/tools_x.py"]["imported_by"], ["tools/t.py"])
+
+    def _blocks(self, text):
+        """path -> the lines of that module's block, head line first."""
+        blocks, cur = {}, None
+        for ln in text.splitlines():
+            if ln.startswith("- "):
+                cur = blocks.setdefault(ln.split()[1], [])
+            elif not ln.startswith("  "):
+                cur = None
+            if cur is not None:
+                cur.append(ln)
+        return blocks
+
+    def _check_every_symbol(self, root, out, roots):
+        code_map.write(root, out, roots)
+        mods = json.loads((out / "map.json").read_bytes())["modules"]
+        blocks = self._blocks((out / "MAP.md").read_bytes().decode("utf-8"))
+        for rel, mod in mods.items():
+            symbols = mod["classes"] + mod["functions"]
+            want = [f"  {s['signature']} @{s['line']} - {s['doc']}" for s in symbols if s["doc"]]
+            bare = [f"{s['signature']} @{s['line']}" for s in symbols if not s["doc"]]
+            if bare:
+                want.append("  no doc: " + " | ".join(bare))
+            got = [ln for ln in blocks[rel][1:] if not ln.startswith("  imports: ")]
+            self.assertTrue(got == want, f"{rel}: {str(got)[:80]}")
+        return mods
+
+    def test_neg_no_symbol_is_lost(self):
+        make(self.src, {"pkg/mix.py": MIXED})
+        mods = self._check_every_symbol(self.src, self.tmp / "fix", ("pkg", "tools"))
+        self.assertEqual([len(mods["pkg/mix.py"][k]) for k in ("classes", "functions")], [2, 3])
+        # by hand: classes first, then functions, source order; a "|" inside a signature stays
+        text = (self.tmp / "fix" / "MAP.md").read_bytes().decode("utf-8")
+        self.assertEqual(self._blocks(text)["pkg/mix.py"], [
+            "- pkg/mix.py [18]",
+            "  def w() @13 - W doc.",
+            "  no doc: class Y(Base) @5 | class X @9 | def z(p: int | None) @1 | def v() -> str @17",
+        ])
+        self._check_every_symbol(ROOT, self.tmp / "real", code_map.ROOTS)
+
+    def test_neg_a_symbol_with_a_doc_keeps_its_own_line(self):
+        make(self.src, {"pkg/mix.py": MIXED})
+        text = code_map.render(code_map.build(self.src, ("pkg", "tools")))
+        lines = text.splitlines()
+        for want in ("  class A(Base) @6 - The A.", "  def f(x, y=1) -> int @17 - Does f.", "  def w() @13 - W doc."):
+            self.assertEqual(lines.count(want), 1)
+        self.assertEqual([ln for ln in lines if "no doc: " in ln and ("def w(" in ln or "def f(" in ln or "class A(" in ln)], [])
+
+    def test_a_module_with_only_documented_symbols_has_no_such_line(self):
+        make(self.src, {"pkg/full.py": 'class C:\n    """C doc."""\n\n\ndef d():\n    """D doc."""\n'})
+        text = code_map.render(code_map.build(self.src, ("pkg", "tools")))
+        self.assertEqual(self._blocks(text)["pkg/full.py"],
+                         ["- pkg/full.py [6]", "  class C @1 - C doc.", "  def d() @5 - D doc."])
+        self.assertEqual(self._blocks(text)["tools/tools_x.py"], ["- tools/tools_x.py [1] X."])  # no symbol at all
+        self.assertIn(" / no doc: signature @line | ", text.splitlines()[2])
 
     def test_syntax_error_is_listed_and_does_not_stop_the_rest(self):
         make(self.src, {"pkg/bad.py": "def broken(:\n    pass\n"})
