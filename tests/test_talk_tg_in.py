@@ -39,6 +39,8 @@ class Client:
         self.answers, self.repeat, self.calls = list(answers), repeat, []
 
     def call(self, method, body):
+        if method not in tg.ALLOWED_METHODS:  # as the real client: nothing leaves
+            return tg.Refused("method_not_allowed")
         self.calls.append((method, dict(body)))
         got = self.answers.pop(0) if self.answers else self.repeat
         if isinstance(got, BaseException):

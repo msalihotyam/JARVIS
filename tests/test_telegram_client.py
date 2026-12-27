@@ -150,7 +150,8 @@ class ClientCallTests(unittest.TestCase):
         self.assertEqual(client(t).call("getUpdates", {"timeout": 0}), tc.Ok([{"update_id": 1}]))
 
     def test_allowlist_is_fixed(self):
-        want = {"getUpdates", "sendMessage", "sendVoice", "sendPhoto", "sendDocument", "getFile"}
+        want = {"getUpdates", "sendMessage", "sendVoice", "sendPhoto", "sendDocument", "getFile",
+                "answerCallbackQuery"}
         self.assertEqual(tc.ALLOWED_METHODS, want)
         self.assertEqual(tc.API_HOST, "api.telegram.org")
 
@@ -527,6 +528,125 @@ class ClientSafetyTests(unittest.TestCase):
         for leak in (marker, TOKEN, SECRET, "api.telegram.org", "setWebhook"):
             self.assertNotIn(leak, text)
         self.assertTrue(all(r.exc_info is None for r in logs.records))
+
+
+ANSWER = {"callback_query_id": "cbq-1", "show_alert": False, "text": "Onaylandı"}
+
+
+class PressAnswerTests(unittest.TestCase):
+    """TGPRESSANS1: the short answer to a button press leaves in one closed form, or not at all."""
+
+    def refused(self, body, reason="bad_answer", method="answerCallbackQuery"):
+        t = FakeTransport(ok(True))
+        self.assertEqual(client(t).call(method, body), tc.Refused(reason))
+        self.assertEqual(t.calls, [])
+
+    def test_neg_an_answer_with_a_url_is_refused(self):
+        for extra in ({"url": "https://example.com"}, {"url": ""}, {"cache_time": 0},
+                      {"chat_id": CHAT}, {"Text": "x"}, {1: "x"}):
+            with self.subTest(extra=extra):
+                self.refused({**ANSWER, **extra})
+
+    def test_neg_an_answer_with_free_text_is_refused(self):
+        near = ("Plan: iki lane", "", "onaylandı", "Onaylandı ", "Onaylandi", "O" * 200, "O" * 201,
+                None, 1, ["Onaylandı"], type("S", (str,), {})("Onaylandı"))
+        each(self, near + tuple(HOSTILE_TEXT), lambda text: self.refused({**ANSWER, "text": text}))
+
+    def test_neg_another_method_is_still_refused(self):
+        for method in ("answerInlineQuery", "answercallbackquery", "answerCallbackQuery ",
+                       "editMessageText", "setWebhook"):
+            with self.subTest(method=method):
+                self.refused(ANSWER, "method_not_allowed", method)
+
+    def test_neg_a_missing_field_is_refused(self):
+        for field in ANSWER:
+            with self.subTest(field=field):
+                self.refused({k: v for k, v in ANSWER.items() if k != field})
+        self.refused(None)
+
+    def test_neg_a_bad_query_id_is_refused(self):
+        bad = ("", "x" * 65, "a b", "a\n", "a\x7f", "é", "１", None, 7, True, b"cbq-1", ["cbq-1"],
+               type("S", (str,), {})("cbq-1"))
+        each(self, bad, lambda cid: self.refused({**ANSWER, "callback_query_id": cid}))
+
+    def test_neg_show_alert_is_a_bool(self):
+        each(self, (0, 1, None, "true", []), lambda v: self.refused({**ANSWER, "show_alert": v}))
+
+    def test_edge_forms_and_every_fixed_sentence_leave(self):
+        from jarvis import talk_tg_in
+
+        self.assertEqual(tc.ANSWER_TEXTS, {talk_tg_in.STALE, *talk_tg_in._WORDS.values()})
+        bodies = [{**ANSWER, "text": text} for text in tc.ANSWER_TEXTS]
+        bodies += [{**ANSWER, "callback_query_id": "x" * 64}, {**ANSWER, "callback_query_id": "!~"},
+                   {**ANSWER, "show_alert": True}]
+        for body in bodies:
+            with self.subTest(body=body):
+                t = FakeTransport(ok(True))
+                self.assertEqual(client(t).call("answerCallbackQuery", body), tc.Ok(True))
+                self.assertEqual(json.loads(t.calls[0][0].data), body)
+
+    def test_an_answer_takes_only_a_bool_back_and_is_never_sent_twice(self):
+        self.assertNotIn("answerCallbackQuery", tc.SEND_METHODS)
+        for reply, want in ((ok({}), "bad_response"), (ok(1), "bad_response"),
+                            (TimeoutError(), "timeout")):
+            with self.subTest(want=want):
+                t = FakeTransport(reply, ok(True))
+                got = client(t).call("answerCallbackQuery", ANSWER)
+                self.assertEqual((type(got), got.kind, len(t.calls)), (tc.Failed, want, 1))
+
+    def test_neg_the_fake_clients_refuse_what_the_real_one_refuses(self):
+        from tests import test_first_use_tgfmt, test_talk_tg_card_in, test_talk_tg_in
+        from tests import test_talk_tg_out, test_talk_tg_wire
+
+        fakes = (test_talk_tg_card_in.Client(), test_talk_tg_in.Client(), test_talk_tg_out.Client(),
+                 test_talk_tg_wire.FakeClient(None, CHAT), test_talk_tg_wire.Uploads(),
+                 test_first_use_tgfmt.Telegram())
+        for fake in fakes:
+            with self.subTest(fake=type(fake).__module__ + "." + type(fake).__name__):
+                got = fake.call("editMessageText", {"text": "x", "offset": 0})
+                self.assertEqual(got, tc.Refused("method_not_allowed"))
+                self.assertFalse(getattr(fake, "calls", None) or getattr(fake, "messages", None))
+
+    def run_presses(self, *letters):
+        """Presses on one plan through the real inbox, builder and client; the words that left."""
+        from tests import test_talk_tg_card_in as cards
+
+        core = cards.Core()
+        cid = core.card()
+        presses = [cards.press(7 + n, f"{cid}:{letter}", cid=f"cbq-{n}")
+                   for n, letter in enumerate(letters)]
+        t = Bot(presses)
+        self.assertEqual(cards.box(client(t), core).take(10), [])
+        self.assertEqual(core.decisions, 1)
+        self.assertLessEqual({host for host, _, _ in t.sent}, {tc.API_HOST})
+        return [body for _, method, body in t.sent if method == "answerCallbackQuery"]
+
+    def test_a_press_gets_its_short_answer_through_the_real_client(self):
+        for letter, word in (("a", "Onaylandı"), ("r", "Reddedildi")):
+            with self.subTest(letter=letter):
+                self.assertEqual(self.run_presses(letter), [
+                    {"callback_query_id": "cbq-0", "show_alert": False, "text": word}])
+
+    def test_a_second_press_is_answered(self):
+        answers = self.run_presses("a", "a")
+        self.assertEqual([(a["callback_query_id"], a["text"]) for a in answers],
+                         [("cbq-0", "Onaylandı"), ("cbq-1", "Bu kart artık geçerli değil")])
+
+
+class Bot:
+    """Telegram behind the real client: one batch of updates, then plain successes."""
+
+    def __init__(self, updates):
+        self.updates, self.sent = updates, []
+
+    def __call__(self, request, timeout):
+        url = urllib.parse.urlsplit(request.full_url)
+        method = url.path.rsplit("/", 1)[1]
+        self.sent.append((url.hostname, method, json.loads(request.data)))
+        if method == "getUpdates":
+            batch, self.updates = self.updates, []
+            return FakeTransport(ok(batch))(request, timeout)
+        return FakeTransport(ok(True if method == "answerCallbackQuery" else {}))(request, timeout)
 
 
 class PressRestartTests(unittest.TestCase):

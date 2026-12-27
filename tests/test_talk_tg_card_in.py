@@ -65,6 +65,8 @@ class Client:
         self.replies = {"answerCallbackQuery": answer, "sendMessage": message}
 
     def call(self, method, body):
+        if method not in tg.ALLOWED_METHODS:  # as the real client: nothing leaves
+            return tg.Refused("method_not_allowed")
         self.calls.append((method, body))
         if method == "getUpdates":
             return tg.Ok(self.batches.pop(0) if self.batches else [])

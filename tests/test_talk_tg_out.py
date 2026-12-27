@@ -13,7 +13,7 @@ from jarvis import talk_tg_out as out
 from jarvis import talk_tg_wire as wire
 from jarvis.face import local_service
 from jarvis.talk_redact import FIXED_LINE, redact
-from jarvis.telegram_client import Failed, Ok, Refused
+from jarvis.telegram_client import ALLOWED_METHODS, Failed, Ok, Refused
 from tests.adversarial import HOSTILE_TEXT
 from tests.test_talk_redact import LEAK_PROBES, SHAPES
 
@@ -71,6 +71,8 @@ class Client:
         self.calls, self.events, self.result = [], events if events is not None else [], result
 
     def call(self, method, body):
+        if method not in ALLOWED_METHODS:  # as the real client: nothing leaves
+            return Refused("method_not_allowed")
         self.calls.append((method, dict(body)))
         self.events.append(("call", body.get("text")))
         return self.result()

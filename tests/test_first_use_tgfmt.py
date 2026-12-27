@@ -12,7 +12,7 @@ from pathlib import Path
 from jarvis import talk_tg_out, talk_tg_wire
 from jarvis.face import local_service, md_blocks, tg_render
 from jarvis.talk_redact import redact
-from jarvis.telegram_client import Ok
+from jarvis.telegram_client import ALLOWED_METHODS, Ok, Refused
 from tests.test_talk_tg_out import Clock, S, reply
 from tests.test_talk_tg_wire import no_socket
 
@@ -31,7 +31,9 @@ class Telegram:
     def __init__(self, die=False):
         self.die, self.messages, self.pictures = die, [], []
 
-    def call(self, _method, body):
+    def call(self, method, body):
+        if method not in ALLOWED_METHODS:  # as the real client: nothing leaves
+            return Refused("method_not_allowed")
         self.messages.append(body)
         if self.die:
             raise KeyboardInterrupt

@@ -85,6 +85,8 @@ class FakeClient:
         self.send, self.broken = send or (lambda: telegram_client.Ok({})), broken
 
     def call(self, method, body):
+        if method not in telegram_client.ALLOWED_METHODS:  # as the real client: nothing leaves
+            return telegram_client.Refused("method_not_allowed")
         self.calls.append((method, dict(body)))
         if self.broken:
             raise RuntimeError(SECRET)  # even a hostile error text must not leak
@@ -534,6 +536,8 @@ class Uploads:
         return self.result()
 
     def call(self, method, body):
+        if method not in telegram_client.ALLOWED_METHODS:  # as the real client: nothing leaves
+            return telegram_client.Refused("method_not_allowed")
         self.calls.append(body["text"])
         return telegram_client.Ok({})
 

@@ -27,10 +27,16 @@ from jarvis.telegram_files import FILE_MIMES, VOICE_MIMES, DownloadPlan, plan_do
 
 API_HOST = "api.telegram.org"
 ALLOWED_METHODS = frozenset(
-    {"getUpdates", "sendMessage", "sendVoice", "sendPhoto", "sendDocument", "getFile"}
+    {"getUpdates", "sendMessage", "sendVoice", "sendPhoto", "sendDocument", "getFile",
+     "answerCallbackQuery"}
 )
 SEND_METHODS = frozenset({"sendMessage", "sendVoice", "sendPhoto", "sendDocument"})
-RESULT_TYPES = {"getUpdates": list, "getFile": dict, **{m: dict for m in SEND_METHODS}}
+RESULT_TYPES = {"getUpdates": list, "getFile": dict, "answerCallbackQuery": bool,
+                **{m: dict for m in SEND_METHODS}}
+# The answer to a button press is a closed form: exactly these fields, and one of the fixed
+# sentences of the phone inbox (a test holds the two lists equal), never free text.
+ANSWER_FIELDS = frozenset({"callback_query_id", "text", "show_alert"})
+ANSWER_TEXTS = frozenset({"Onaylandı", "Reddedildi", "Bu kart artık geçerli değil"})
 DEFAULT_TIMEOUT = 30.0
 DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024
 DEFAULT_MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # Bot API getFile limit
@@ -47,6 +53,7 @@ BOUNDARY_TRIES = 8
 _BAD_NAME_CHARS = frozenset('"\\\x7f\x85  ') | frozenset(map(chr, range(32)))
 
 _LOG = logging.getLogger(__name__)
+_CALLBACK_ID_RE = re.compile(r"[\x21-\x7e]{1,64}", re.ASCII)  # K30: printable ASCII, no space
 _TOKEN_RE = re.compile(r"[0-9]{1,20}:[A-Za-z0-9_-]{30,64}", re.ASCII)
 # Telegram file paths look like "voice/file_12.oga": ASCII segments, a dot only in the last
 # one (so "evil.com/x" is refused).
@@ -200,6 +207,15 @@ def _valid_path(path: object) -> bool:
             and _FILE_PATH_RE.fullmatch(path) is not None)
 
 
+def _valid_answer(body: dict) -> bool:
+    if body.keys() != ANSWER_FIELDS:  # url, cache_time and any other field refused
+        return False
+    query_id, text = body["callback_query_id"], body["text"]
+    return (type(query_id) is str and _CALLBACK_ID_RE.fullmatch(query_id) is not None
+            and type(text) is str and text in ANSWER_TEXTS
+            and type(body["show_alert"]) is bool)
+
+
 def _inside(path: str, root: str) -> bool:
     """path strictly below root, compared as text only (no filesystem call)."""
     key, key_root = os.path.normcase(path), os.path.normcase(root)
@@ -306,6 +322,8 @@ class TelegramClient:
             refusal = self._chat_refusal(body)
             if refusal is not None:
                 return refusal
+        if method == "answerCallbackQuery" and not _valid_answer(body):
+            return Refused("bad_answer")
         payload = _encode(body)
         if payload is None:
             return Refused("bad_body")
