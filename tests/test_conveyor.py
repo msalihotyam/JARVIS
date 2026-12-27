@@ -13545,19 +13545,44 @@ class TestChain(AutopilotBase):
                     self.assertEqual(why, "CDX-SRC report does not prove Codex ran")
                     self.assertNotIn("chain_slices", ap)
 
-    def test_a_mention_of_the_stop_marker_inside_a_line_is_prose(self):
-        for line in ("NOTE: the CODEX STOP line is read by cdx_limit_only", "CHECK: no CODEX STOP line in this report",
+    def test_neg_the_stop_letters_anywhere_refuse_a_cdx_pass(self):
+        """CODEXQUOTA1FIX6 F1: the letters of the whole report count, so nothing before or between them hides the marker."""
+        stop = "CODEX STOP: usage_limit"
+        for line in (f"\u2162 {stop}", f"\u216b. {stop}", f"{chr(0xB9) * 8} {stop}", f"{chr(0xBD) * 8} {stop}",  # the review's forms
+                     # forms the review did not name
+                     f"\u2488 {stop}", f"\u3289 {stop}", f"\u5341\u4e8c {stop}", f"Result: {stop}", f"{'word ' * 40}{stop}",
+                     "CODEX\nSTOP: usage_limit", "C\nO\nD\nE\nX\n\nS\nT\nO\nP", "| CODEX | STOP |", "CODEX 1 STOP: usage_limit",
+                     "CODE\u2169 STOP: usage_limit", "\u24b8\u24c4\u24b9\u24ba\u24cd STOP: usage_limit", "CODEX \u017fTOP",
+                     "CODEX\u0345 STOP: usage_limit", "CODEX\u2028STOP", "CODEX\x00STOP", "CODEX\u202eSTOP",
+                     # on purpose: a mention is refused too, a person boards that PASS
+                     "NOTE: the CODEX STOP line is read by cdx_limit_only", "CHECK: no CODEX STOP line in this report",
                      "The CODEX STOP: usage_limit line is absent"):
+            for text in (f"{self.CDXPICK}{line}\n", f"{self.REVPICK}{line}\nCODEX RUN: rc=0 calls=1\n"):  # either order
+                with self.subTest(line=line, after=text.startswith(self.CDXPICK)):
+                    why, ap = self.review(text)
+                    self.assertEqual(why, "CDX-SRC report does not prove Codex ran")
+                    self.assertNotIn("chain_slices", ap)
+
+    def test_a_cdx_pass_without_the_stop_letters_still_writes_the_int(self):
+        for line in ("CHECK: Codex ran, no stop", "CHECK: codex_state and quota_stop read", "NOTE: \u2162 \u00bd \u0130 \u00df \ufdfa"):
             with self.subTest(line=line):
                 why, ap = self.review(f"{self.CDXPICK}{line}\n")
                 self.assertIsNone(why)
                 self.assertEqual(ap["chain_slices"][-1]["id"], "INT-SRC")
 
-    def test_the_stop_marker_check_normalises_a_bounded_part_of_a_long_line(self):
+    def test_the_stop_marker_check_normalises_one_character_at_a_time(self):
         """NFKD of one long line grows faster than its length (U+FDFA, 1 MiB: over a minute), so no long text may reach it."""
         with mock.patch.object(conveyor.unicodedata, "normalize", wraps=conveyor.unicodedata.normalize) as normalize:
             self.assertTrue(conveyor.chain_codex_ran(f"{self.CDXPICK}{chr(0xFDFA) * 5000}\n"))
-        self.assertLessEqual(max(len(c.args[1]) for c in normalize.call_args_list), 16)
+        self.assertEqual({len(c.args[1]) for c in normalize.call_args_list}, {1})
+        self.assertLess(normalize.call_count, 200)  # each distinct character once, whatever the length
+
+        class NoTranslate(str):
+            def translate(self, table):
+                raise AssertionError("str.translate is quadratic when one character becomes many (U+FDFA, 1 MiB: 5 to 16 s)")
+
+        self.assertTrue(conveyor.chain_codex_ran(NoTranslate(f"{self.CDXPICK}{chr(0xFDFA) * 340000}\n")))
+        self.assertFalse(conveyor.chain_codex_ran(NoTranslate(f"{self.CDXPICK}{chr(0xFDFA) * 340000}\nCODEX STOP: usage_limit\n")))
 
     def test_a_cdx_pass_with_the_marker_writes_the_int_and_a_clrev_needs_no_marker(self):
         for calls in (1, 2):
@@ -19337,6 +19362,11 @@ class TestCodexQuota(QuotaFixture, AutopilotBase):
             "window list": self.quota(primary=[1]), "used text": self.quota(primary={**win, "used_percent": "5"}),
             "used bool": self.quota(primary={**win, "used_percent": True}), "nan": self.quota(primary={**win, "used_percent": float("nan")}),
             "negative": self.quota(primary={**win, "used_percent": -1}), "minutes": self.quota(primary={**win, "window_minutes": 3e2}),
+            # CODEXQUOTA1FIX6 F4: a window has a positive length
+            "minutes negative": self.quota(primary={**win, "window_minutes": -300}), "minutes -1": self.quota(primary={**win, "window_minutes": -1}),
+            "minutes zero": self.quota(primary={**win, "window_minutes": 0}), "minutes bool": self.quota(primary={**win, "window_minutes": True}),
+            "minutes huge negative": self.quota(primary={**win, "window_minutes": -10 ** 400}),
+            "second negative": self.quota(secondary={**win, "window_minutes": -10080}),
             "reset text": self.quota(primary={**win, "resets_at": "9"}), "reset negative": self.quota(primary={**win, "resets_at": -1}),
             "reset huge": self.quota(primary={**win, "resets_at": 1 << 40}),
         }.items():
@@ -19775,6 +19805,14 @@ class TestCodexQuotaChain(QuotaFixture, TestReviewAutoFix):
             # other scripts, control characters and other line ends are no part of the form
             ("FILES: none", "FILES: none\u2028F1 open"), ("FILES: none", "FILES: none\rF1 open"), ("FILES: none", "FILES: none\x0bF1"),
             ("FILES: none", "FILES: n\u043ene"), ("rc=1", "rc=\u0661"), ("5:50", "\uff15:50"), ("PM", "PM\x00"), ("PM", "PM\u200b")))
+
+    def test_neg_a_label_without_its_separator_is_a_verdict(self):  # CODEXQUOTA1FIX6 F2
+        self.refused(self.REAL[1] + x + "\n" for x in (
+            "GIT STATUS", "GIT STATUS --SHORT", "GIT STATUS  ", "GIT STATUS --SHORT\t", "GIT STATUS\r", "GIT STATUS clean",
+            "GIT STATUS\uff1a", "GIT STATUS\nGIT STATUS --SHORT:", "FILES", "BRANCH", "CHANGED ASSERTS"))
+        for x in ("GIT STATUS:", "GIT STATUS --SHORT:", "GIT STATUS --SHORT: clean", ""):
+            with self.subTest(x):
+                self.assertTrue(conveyor.cdx_limit_only(f"{self.REAL[1]}{x}\n"))
 
     def test_neg_a_fix_slice_line_is_a_verdict(self):  # CODEXQUOTA1FIX F1
         self.refused(self.REAL[0] + x + "\n" for x in (

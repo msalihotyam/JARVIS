@@ -2325,14 +2325,13 @@ def chain_polish_auto(text, files=()):
 
 def chain_codex_ran(text):
     """CONVCHAIN1FIXD: a CDX report has one exact marker, no other CODEX RUN: line and neither refusal phrase.
-    CODEXQUOTA1FIX5: nor a CODEX STOP line, whatever its value: of a line only the letters count, so no bullet, quote,
-    number, case, separator or missing colon hides one, nor one letter before it ("- [x]", "a."). After a word it is prose.
-    Only a line's first 16 letters are normalised: NFKD of a 1 MiB line can take a minute. Look-alike letters are not caught.
+    CODEXQUOTA1FIX6: nor the letters "codexstop" anywhere: only the letters of the whole report count (NFKD, casefolded), so
+    nothing before or between them hides a CODEX STOP line. A PASS that only speaks of the marker is refused too, on purpose.
+    Each distinct character is normalised once: NFKD of a 1 MiB line can take a minute. Look-alike letters are not caught.
     ponytail: self-attested, report text cannot prove a process ran."""
-    for line in text.splitlines():
-        head = unicodedata.normalize("NFKD", re.sub(r"[\W\d_]+", "", line)[:16])
-        if re.match("[A-Z]?CODEXSTOP", re.sub(r"[\W\d_]+", "", head).upper()):
-            return False
+    letters = {c: "".join(filter(str.isalpha, unicodedata.normalize("NFKD", c))).casefold() for c in set(text)}
+    if "codexstop" in "".join([letters[c] for c in text]):  # not str.translate: quadratic when one character becomes many
+        return False
     marks = chain_labelled(text, "CODEX RUN:")
     low = text.lower()
     return len(marks) == 1 and bool(CHAIN_CODEX_RE.fullmatch(marks[0])) and "did not run" not in low and "usage limit" not in low
@@ -2379,7 +2378,7 @@ def cdx_limit_only(text):
             continue
         value = value.lstrip(" ")
         form = CDX_STOP_FORMS.get(label)
-        if form is None or label in seen or not form.fullmatch(value):
+        if not sep or form is None or label in seen or not form.fullmatch(value):
             return False
         seen.add(label)
     return CDX_STOP_NEEDS <= seen
@@ -2418,7 +2417,7 @@ def quota_view(state, now):
             continue
         w = w if isinstance(w, dict) else {}
         used, mins, reset = w.get("used_percent"), w.get("window_minutes"), w.get("resets_at")
-        if (type(used) not in (int, float) or not 0 <= used <= 1000 or type(mins) is not int
+        if (type(used) not in (int, float) or not 0 <= used <= 1000 or type(mins) is not int or mins <= 0
                 or type(reset) is not int or not 0 < reset < 1 << 32):
             return None, f"bad {name} window in the Codex state"
         out[name] = {"used": used, "reset": reset, "week": mins == QUOTA_WEEK_MIN}
