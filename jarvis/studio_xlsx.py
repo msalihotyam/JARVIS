@@ -94,9 +94,9 @@ the application properties, author stamps (fixed as in render_xlsx), what Excel 
 the extension lists of the workbook and the styles, in a header or footer all but one font, size and
 color per section, backupFile, filterPrivacy, updateLinks and defaultThemeVersion of the workbook, the
 format of a blank cell hidden in a merged range, the aca and ca marks of an array formula, whether Excel
-fitted a row height or column width itself (customHeight, customWidth). A number a step writes is stored
-with 16 digits. The limits of the dxfs are checked after the load. calcId and fullCalcOnLoad are for the
-calculation on opening. The creator of the source stays.
+fitted a column width itself (customWidth); a row height it fitted is said, see Derived.heights. A number
+a step writes is stored as the same double. The limits of the dxfs are checked after the load. calcId and
+fullCalcOnLoad are for the calculation on opening. The creator of the source stays.
 _quiet leaves its warnings filter in place for the process.
 Four things of a sheet are dropped knowingly (XLSXREAL2), each only in the form that holds nothing of the
 user's: the printer settings of a file that was printed, a drawing part that is a root alone (as Google
@@ -104,7 +104,7 @@ Sheets writes one), phoneticPr and ignoredErrors. A second relationship to such 
 of the file or to a name another part would have, a relationship the sheet does not use, a part with
 relationships of its own and a drawing with anything in it refuse. A workbook without a calcPr gets one,
 so that the calculation on opening can be asked for. derive_report does the same work and says which of
-these happened: Derived(data, dropped, added, landed), dropped as (sheet name, kind) in the order of the
+these happened: Derived(data, dropped, added, landed, heights), dropped as (sheet name, kind) in the order of the
 sheets, landed as a Landing for each place a step wrote to, in order. read_cells(data) reads the cells of a
 file with their kinds, so that a caller can hold the copy against the source and the landings.
 More reasons: not_editable:relation, :part, :content, :names, :lost, edit_failed, too_large, and those of
@@ -1499,6 +1499,9 @@ def _sheet_counts(body, cover, uses):
         elif name[1] in ("formula", "formula1", "formula2"):  # of a rule or a validation
             _formula_text(buf)
         elif len(path) == 3 and path[1] == data:
+            if cell["inline"] and cell["t"] != "inlineStr" \
+                    or cell["v"] and cell["t"] == "inlineStr" and not cell["formula"]:
+                raise _No("not_editable:content")  # a text and a value in one cell: openpyxl drops one of them
             if cell["full"]:
                 cells.append(cell["formula"] or (
                     cell["t"], cell["inline" if cell["t"] == "inlineStr" else "v"]))
@@ -1542,6 +1545,25 @@ def _header_text(text):
         elif not code.group(1):
             sections[-1][1] += code.group()
     return [section for section in sections if section[1]]
+
+
+_WHOLE = re.compile(r"([+-]?[0-9]+)(?:\.0*)?")
+
+
+def _number(text):
+    """The number a cell's text says: a float, or an int for a whole number in digits that no float holds."""
+    number = float(text)
+    whole = _WHOLE.fullmatch(text.strip()) if MAX_INT <= abs(number) < math.inf else None
+    return int(whole[1]) if whole and int(whole[1]) != number else number
+
+
+def _written(number):
+    """The text of a _number: the shortest one that reads back as the same number. openpyxl alone writes 16 digits,
+    which is noise for 65536.01 and another number for 0.30000000000000004."""
+    if type(number) is int:
+        return str(number)
+    short, exact = "%.16g" % number, repr(number)
+    return short if repr(float(short)) == exact and len(short) <= len(exact) else exact
 
 
 def _kept(kind, text, value, epoch):
@@ -1624,7 +1646,7 @@ def _same_formula(source, cell, masters):
 def _same(wb, held, strings):
     """Whether each cell value, formula and header and footer text openpyxl would write is the one in the
     file. The counts of the cells are equal already, and openpyxl holds them in file order. A number gets
-    the text to write: openpyxl cuts it to 16 digits, a date to the millisecond and the sign of -0."""
+    the text to write (_written): openpyxl cuts it to 16 digits, a date to the millisecond and the sign of -0."""
     try:
         for ws in wb.worksheets:
             cells, headers = held[ws.title]
@@ -1640,9 +1662,7 @@ def _same(wb, held, strings):
                 if not _kept(kind, strings[int(text)] if kind == "s" else text, cell.value, wb.epoch):
                     return False
                 if kind == "n":
-                    number = float(text)
-                    short = "%.16g" % number  # as openpyxl writes it
-                    cell._value = short if repr(float(short)) == repr(number) else repr(number)
+                    cell._value = _written(_number(text))
                     cell.data_type = "n"  # a date too: its serial
             for name, text in headers.items():
                 if _header_text(str(getattr(ws.HeaderFooter, name))) != _header_text(text):
@@ -1821,16 +1841,27 @@ def _line(attrs):
     return frozenset(pair for pair in said.items() if pair[1] or pair[0] == "ht" and not said.get("hidden"))
 
 
-def _sheet_facts(body, strings, rels=None, dxfs=None):
+def _spend(room, kind, count):
+    """Takes count cells off the room of a kind, None for no limit."""
+    if room is not None:
+        room[kind] -= count
+        if room[kind] < 0:
+            raise _No("too_large:cells")
+
+
+def _sheet_facts(body, strings, rels=None, dxfs=None, room=None):
     """What one worksheet part says, without the spelling: {(row, column): (value, style number)} with
     value None for no value and ("text", "") for an empty text, the style numbers of whole rows and
     columns, {column: width}, {cell of a merged range: its outer sides}, {ranges: rules}, the validations
     and {cell: [(target, place)] of its links}; rels: _relations of the part. A link whose range starts
     in a merged range but not at its first cell raises ValueError: openpyxl drops it. "lines" is
-    {("row" or "col", number): _line}."""
+    {("row" or "col", number): _line}, "fitted" how many rows have a height without the mark that it was set by
+    hand. room: {"values": , "ranges": } the cells with a value and the cells of merged ranges and links that may
+    still come, counted down here, _No when there are more."""
     buf, cell, rule, data = [], {}, {}, (_MAIN_NS, "sheetData")
     cells, rows, columns, merged, rules, validations, widths, links, lines = {}, {}, {}, {}, {}, [], {}, {}, {}
     starts, at, own = set(), [0, 0, 0], [{}]  # of the links; the row, the cell's column, the last column of a col
+    fitted = [0]
 
     def visit(path, name, attrs):
         del buf[:]
@@ -1841,6 +1872,8 @@ def _sheet_facts(body, strings, rels=None, dxfs=None):
                 rows[at[0]] = int(attrs.get("s", "0"))
             if said := _line(attrs):
                 lines["row", at[0]] = said
+            fitted[0] += bool(_spelled("ht", attrs.get("ht", "0"))
+                              and not _spelled("customHeight", attrs.get("customHeight", "0")))
         elif len(path) == 3 and path[1] == data:
             row, column = _coordinate(attrs["r"]) if "r" in attrs else (at[0], at[1] + 1)
             if row != at[0] or (row, column) in cells:
@@ -1866,6 +1899,7 @@ def _sheet_facts(body, strings, rels=None, dxfs=None):
                 widths.update(dict.fromkeys(range(first, last + 1), width))  # openpyxl drops the 0 of a hidden one
         elif name[1] == "mergeCell":
             top, left, bottom, right = _range(attrs["ref"])
+            _spend(room, "ranges", (bottom - top + 1) * (right - left + 1))
             for row in range(top, bottom + 1):
                 for column in range(left, right + 1):
                     merged[row, column] = (row, column) == (top, left), frozenset(
@@ -1873,6 +1907,7 @@ def _sheet_facts(body, strings, rels=None, dxfs=None):
                                                  ("left", column == left), ("right", column == right)) if outer)
         elif name[1] == "hyperlink":
             top, left, bottom, right = _range(attrs["ref"])
+            _spend(room, "ranges", (bottom - top + 1) * (right - left + 1))
             starts.add((top, left))
             target = (rels or {})[attrs[_REL_ID]]["Target"] if _REL_ID in attrs else None
             for row in range(top, bottom + 1):
@@ -1897,7 +1932,9 @@ def _sheet_facts(body, strings, rels=None, dxfs=None):
                 cell["is"] += _shown(text, own[0])
             del buf[:]
         elif len(path) == 3 and path[1] == data:
-            cells[at[0], at[1]] = _fact(cell, strings), cell["s"]
+            fact = _fact(cell, strings)
+            _spend(room, "values", fact is not None)
+            cells[at[0], at[1]] = fact, cell["s"]
         elif name[1] == "formula":
             rule["of"][-1].append(text)
         elif name[1] in ("formula1", "formula2") and text:
@@ -1907,11 +1944,14 @@ def _sheet_facts(body, strings, rels=None, dxfs=None):
     if any(start in merged and not merged[start][0] for start in starts):
         raise ValueError
     return {"cells": cells, "rows": rows, "columns": columns, "merged": merged, "rules": rules,
-            "validations": validations, "widths": widths, "links": links, "lines": lines}
+            "validations": validations, "widths": widths, "links": links, "lines": lines, "fitted": fitted[0]}
 
 
 def _fact(cell, strings):
-    """(kind, value) of one cell, or None; the stored result of a formula is not compared."""
+    """(kind, value) of one cell, or None; the stored result of a formula is not compared. A cell with an inline
+    text beside a value raises ValueError: only one of the two could be named."""
+    if cell.get("is") and cell["t"] != "inlineStr" or cell.get("v") and cell["t"] == "inlineStr" and "f" not in cell:
+        raise ValueError
     if "f" in cell:
         attrs, text = cell["f"]
         kind = attrs.get("t", "normal")
@@ -1925,7 +1965,7 @@ def _fact(cell, strings):
         return None
     if kind in ("s", "str", "inlineStr"):
         return "text", _decoded(strings[int(text)] if kind == "s" else text)
-    return kind, repr(float(text)) if kind == "n" else text  # repr: the same double, and -0 is not 0
+    return kind, repr(_number(text)) if kind == "n" else text  # repr: the same double, and -0 is not 0
 
 
 def _looks(body, dxfs):
@@ -1962,9 +2002,9 @@ def _settings(body):
     return found
 
 
-def _facts(manifest, known):
+def _facts(manifest, known, room=None):
     """({sheet name: _sheet_facts}, _formats, [the _looks of every part that has some, _settings,
-    _properties], _names) of a workbook."""
+    _properties], _names) of a workbook; room: see _sheet_facts, for all sheets together."""
     rels = _relations(manifest["xl/_rels/workbook.xml.rels"])
     strings = _strings(manifest["xl/sharedStrings.xml"], _shown) if "xl/sharedStrings.xml" in manifest else []
     sheets, dxfs = {}, {}
@@ -1974,7 +2014,7 @@ def _facts(manifest, known):
         target = rels[rel]["Target"]
         part = target[1:] if target.startswith("/") else posixpath.normpath("xl/" + target)
         own = "%s/_rels/%s.rels" % posixpath.split(part)
-        sheets[name] = _sheet_facts(manifest[part], strings, _relations(manifest.get(own)), dxfs)
+        sheets[name] = _sheet_facts(manifest[part], strings, _relations(manifest.get(own)), dxfs, room)
     looks = [_looks(body, dxfs) for part, body in manifest.items() if part.casefold().endswith((".xml", ".rels"))]
     custom = manifest.get("docProps/custom.xml")
     return sheets, formats, [collections.Counter(filter(None, looks)),  # openpyxl gives the parts new names
@@ -2090,13 +2130,14 @@ def _shows_date(code):
 @dataclass(frozen=True, slots=True)
 class Landing:
     """One place a step wrote to. cell: (row, column), None for a new sheet. kind and value, as read_cells gives
-    them: "text" a str, "number" and "date" a float (a date is a number in a date format), "bool" a bool; and
+    them: "text" a str, "number" and "date" a float, or an int for a whole number no float holds (a date is a
+    number in a date format), "bool" a bool; and
     "empty" (a cleared cell) and "sheet" (a new one) with None. A text is the one that was asked for: a file may
     hold one of only white space shortened, see text_landed. The user's text, not for a log."""
     sheet: str
     cell: tuple[int, int] | None
     kind: str
-    value: str | float | bool | None = None
+    value: str | float | int | bool | None = None
 
 
 def text_landed(text, cell):
@@ -2126,7 +2167,7 @@ def _landings(wb, landed):
                 shown = cell.number_format  # asked first: a new cell has no _style before it
                 date = _shows_date(shown) or cell._style.numFmtId in xlsx_edit.BUILTIN_DATES
                 found.append(Landing(name, (row, column), "date" if date else "number",
-                                     float("%.16g" % value if type(value) is float else value)))
+                                     float(value)))
     return tuple(found)
 
 
@@ -2135,7 +2176,9 @@ def read_cells(data):
     sheets in their order, or Refused(reason). An empty text is no value: the library stores none for it. It
     reads the parts of the file itself, not through the library that writes them, and says what is stored:
     "text", "number", "date", "bool" as in Landing, "error" with its text and "formula" with its text (of an
-    array or a data table: with its range), never a formula's stored result. A cell that shares the formula of
+    array or a data table: with its range), never a formula's stored result. A formula in a number format other
+    than General has the code of that format as a third item. More than MAX_TOTAL_CELLS cells with a value, or as
+    many in merged ranges and links, are Refused("too_large:cells"). A cell that shares the formula of
     another gives its own text; only that text is asked of the library. Never raises."""
     try:
         manifest = validate_zip(data)
@@ -2144,7 +2187,7 @@ def read_cells(data):
         refused = studio_deps.require("xlsx")  # _facts takes the default colours from it
         if refused is not None:
             return refused
-        sheets, formats, *_ = _facts(manifest, {})
+        sheets, formats, *_ = _facts(manifest, {}, {"values": MAX_TOTAL_CELLS, "ranges": MAX_TOTAL_CELLS})
         dates = [_shows_date(entry[0][0]) for entry in formats]
         book = None
         if any(value == _SHARED for facts in sheets.values() for value, _ in facts["cells"].values()):
@@ -2161,16 +2204,21 @@ def read_cells(data):
                     continue
                 kind = value[0]
                 if kind == "n":
-                    cells[address] = "date" if dates[style] else "number", float(value[1])
+                    cells[address] = "date" if dates[style] else "number", _number(value[1])
                 elif kind == "b":
                     cells[address] = "bool", value[1] in ("1", "true")
                 elif kind in ("text", "e"):
                     cells[address] = "text" if kind == "text" else "error", value[1]
-                elif kind == "formula":
-                    cells[address] = kind, book[name]._cells[address].value[1:] if value == _SHARED else value[1]
                 else:
-                    cells[address] = "formula", value
+                    code = formats[style][0][0]
+                    if value == _SHARED:
+                        value = book[name]._cells[address].value[1:]
+                    elif kind == "formula":
+                        value = value[1]
+                    cells[address] = ("formula", value) + ((code,) if code.casefold() != "general" else ())
         return found
+    except _No as no:
+        return Refused(no.args[0] if no.args[0].startswith("too_large:") else "cells_unread")
     except Exception:  # a form it does not know: typed refusal, nothing partial
         return Refused("cells_unread")
 
@@ -2179,12 +2227,15 @@ def read_cells(data):
 class Derived:
     """The changed copy and what else is different in it. dropped: (sheet name, kind) of what the source had
     and the copy has not, the kinds printer_settings, empty_drawing, phonetic and ignored_errors; added:
-    "calc_pr" when the source had none; landed: where the steps wrote. Sheet names are the user's text, not
-    for a log."""
+    "calc_pr" when the source had none; landed: where the steps wrote; heights: (sheet name,
+    number of rows) where the program had fitted the height of a row itself and the copy has it as set by hand
+    (openpyxl writes customHeight beside every height), so it no longer follows the text. Sheet names are the
+    user's text, not for a log."""
     data: bytes
     dropped: tuple[tuple[str, str], ...] = ()
     added: tuple[str, ...] = ()
     landed: tuple[Landing, ...] = ()
+    heights: tuple[tuple[str, int], ...] = ()
 
 
 def derive_xlsx(data, steps):
@@ -2240,6 +2291,11 @@ def derive_report(data, steps):
         wb.calculation.fullCalcOnLoad = True  # openpyxl stores no formula results
         for ws in wb.worksheets:  # openpyxl counts the column groups only after it wrote this attribute
             ws.column_dimensions.max_outline = ws.sheet_format.outlineLevelCol
+            for address in asked[ws.title]:  # what a step wrote gets its text to write, as in _same
+                cell = ws._cells.get(address)
+                if cell is not None and type(cell.value) is float:
+                    cell._value = _written(cell.value)
+                    cell.data_type = "n"
         out = _saved(lambda: wb, "edit_failed")
         if isinstance(out, Refused):
             return out
@@ -2248,6 +2304,7 @@ def derive_report(data, steps):
             return saved
         if not _untouched(before, saved, asked, shared, known):
             return Refused("not_editable:lost")
-        return Derived(out, tuple(dropped), added, _landings(wb, done.landed))
+        return Derived(out, tuple(dropped), added, _landings(wb, done.landed), tuple(
+            (name, facts["fitted"]) for name, facts in before[0].items() if facts["fitted"]))
     except Exception:  # any library or unexpected error: typed refusal, nothing partial
         return Refused("edit_failed")

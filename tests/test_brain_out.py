@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -416,6 +417,23 @@ class PptxTests(Case):
 
     def cells(self, *literals):
         return ['{"sheets":[{"name":"S","rows":[["x",%s]]}]}' % literal for literal in literals]
+
+    def test_timestamp_fraction_is_accepted(self):  # PK4XLSX1
+        """The digits of a second are no digits of a number; anything longer, or beside more text, still is."""
+        head = "2026-01-20 10:30:15"
+        for value in (head + ".1234567", head + ".4111111111111111", "x " + head + ".123456", head + ".123456 5"):
+            with self.subTest(stopped=value):
+                self.assertTrue(bo._guarded(self.cells(json.dumps(value))[0]))
+        for value in (head, head + ".1", head + ".123", head + ".123456", head.replace(" ", "T") + ".123456"):
+            with self.subTest(value=value):
+                self.assertFalse(bo._guarded(self.cells(json.dumps(value))[0]))
+
+    def test_neg_every_digit_of_a_changed_copy_is_read(self):  # PK4XLSX1
+        """An edit writes all 17 digits of a number: they are read too, not only the 16 of a new workbook."""
+        deny = (1, [re.compile("30000000000000004")], [])
+        with mock.patch.object(dora_screen, "load_deny", return_value=deny):
+            self.assertTrue(bo._guarded(self.cells("3.0000000000000004e-1")[0]))
+            self.assertFalse(bo._guarded(self.cells("0.3")[0]))
 
     def test_neg_a_long_number_cell_writes_no_file(self):  # PPTXWIRE1FIX3 F2
         texts = self.cells("4111111111111111", "-4111111111111111", "4111111111111111.0", "4111111111111111.25",
@@ -1218,6 +1236,86 @@ class RealEditTests(unittest.TestCase):
         self.run_steps(fill, self.add(["q", 1e15, 0.1 + 0.2, None, False], [None], [""]), self.put("AA50", "far"),
                        self.add(["z"]), self.put("D3", 46000), self.put("E5", None), self.put("A2", "a_x000D_b\r\nc"),
                        {"op": "add_sheet", "name": "N"}, {"op": "append_rows", "sheet": "N", "rows": [[None], [None, 1.1]]})
+
+    def test_integer_above_2_53_that_differs_is_refused(self):  # PK4XLSX1
+        """2**53 + 1 is no float: a copy with the float beside it holds another number."""
+        if self.absent():
+            return
+        big = 2 ** 53 + 1
+
+        def exact(data):  # the library writes 16 digits, Excel all of them
+            out = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(data)) as old, zipfile.ZipFile(out, "w") as new:
+                for name in old.namelist():
+                    new.writestr(name, old.read(name).replace(b"<v>%d</v>" % (big - 1), b"<v>%d</v>" % big))
+            return out.getvalue()
+        source = exact(self.book(lambda ws: ws.append([big])))
+        with mock.patch.object(self, "book", return_value=source):
+            found = self.run_steps(None, self.put("B1", 5))
+        self.assertEqual(found, {(1, 1): ("number", big), (1, 2): ("number", 5.0)})
+        for other in (big - 1, big + 1):
+            with self.subTest(other=other):
+                near = self.book(lambda ws: ws.append([other, 5]))
+                self.assertEqual(bo._check_edit(self.source, self.text, near, self.landed), bo.Refusal("check_mismatch"))
+
+    def test_too_many_cells_are_refused(self):
+        """A copy too large to compare is never called verified."""
+        if self.absent():
+            return
+        self.run_steps(lambda ws: ws.append([1, 2, 3]), self.put("B1", 5))
+        with mock.patch.object(studio_xlsx, "MAX_TOTAL_CELLS", 2):
+            self.assertEqual(bo._check_edit(self.source, self.text, self.made, self.landed), "unverified:too_large")
+
+    def test_formula_with_other_format_is_refused(self):
+        if self.absent():
+            return
+
+        def fill(code, *more):
+            def write(ws):
+                ws.append(["=B1+1", *more])
+                ws["A1"].number_format = code
+            return write
+        for code, other in (("0.00", "yyyy-mm-dd"), ("0.00", "0%"), ("General", "0.00"), ("0.00", "General")):
+            with self.subTest(code=code, other=other):
+                self.run_steps(fill(code), self.put("B1", 5))
+                self.assertEqual(bo._check_edit(self.source, self.text, self.book(fill(other, 5)), self.landed),
+                                 bo.Refusal("check_mismatch"))
+
+    def test_formula_in_the_other_date_system_is_refused(self):
+        """A formula may give a day too: in the other date system it is another one."""
+        if self.absent():
+            return
+        import openpyxl
+        from openpyxl.utils.datetime import CALENDAR_MAC_1904
+
+        def fill(ws):
+            ws["A1"] = "=B1+1"
+            ws["A1"].number_format = "yyyy-mm-dd"
+        self.run_steps(fill, self.put("B1", 5))
+        wb, out = openpyxl.load_workbook(io.BytesIO(self.made)), io.BytesIO()
+        wb.epoch = CALENDAR_MAC_1904
+        wb.save(out)
+        self.assertEqual(studio_xlsx.read_cells(out.getvalue()), studio_xlsx.read_cells(self.made))
+        self.assertEqual(bo._check_edit(self.source, self.text, out.getvalue(), self.landed), bo.Refusal("check_mismatch"))
+
+    def test_65536_01_is_accepted(self):
+        """The copy holds what was asked, not its 16 digits; the noise of a sum is part of the number."""
+        if self.absent():
+            return
+        found = self.run_steps(lambda ws: ws.append([65536.01, "x"]), self.put("B1", 65536.01), self.put("C1", 0.1 + 0.2))
+        self.assertEqual(found, {(1, 1): ("number", 65536.01), (1, 2): ("number", 65536.01), (1, 3): ("number", 0.1 + 0.2)})
+        near = self.book(lambda ws: ws.append([65536.01, 65536.01, 0.3]))
+        self.assertEqual(bo._check_edit(self.source, self.text, near, self.landed), bo.Refusal("check_mismatch"))
+
+    def test_clear_then_set_keeps_date_format(self):
+        if self.absent():
+            return
+        found = self.run_steps(lambda ws: ws.append([date(2026, 1, 20), 5]), self.put("A1", None), self.put("A1", 46000))
+        self.assertEqual(found, {(1, 1): ("date", 46000.0), (1, 2): ("number", 5.0)})
+        lost = self.book(lambda ws: ws.append([46000, 5]))  # the format went with the value, and the landing says so too
+        landed = tuple(replace(one, kind="number") if one.kind == "date" else one for one in self.landed)
+        self.assertNotEqual(landed, self.landed)
+        self.assertEqual(bo._check_edit(self.source, self.text, lost, landed), bo.Refusal("check_mismatch"))
 
 
 class SheetTextTests(unittest.TestCase):

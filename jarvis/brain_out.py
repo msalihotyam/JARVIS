@@ -222,7 +222,8 @@ def _guarded(text):
     """True when the outbound text gate (dora_screen) stops a studio text. It reads every string (keys too, each
     one of a repeated key) alone, as the producer gets it, the text of "runs" joined, as studio_docx does, and the
     whole text raw and decoded. Every number is read alone too, without its sign: as written and by its value (an
-    exponent written out, rounded as studio_xlsx does). So an amount with the digits of a phone, card or identity
+    exponent written out, in full and rounded as studio_xlsx does). A date with a time is read without the fraction
+    of its second. So an amount with the digits of a phone, card or identity
     number is stopped. A number beyond a float is left to the producer, which refuses it.
     The gate joins digits over any gap without a letter, so a row of amounts would read as a phone number: on a
     whole text a pattern counts only when it hits with every digit masked too, which no number shape does. So a
@@ -237,8 +238,9 @@ def _guarded(text):
             exact = repr(float(literal))
             if exact.endswith("inf"):
                 return
-            # studio_xlsx writes "%.16g": read it when it drops digits, not when it adds noise (8443.530000000001)
-            for form in (literal, min(exact, "%.16g" % float(literal), key=len)):
+            # a new workbook holds "%.16g": read it when it drops digits, not when it adds noise (8443.530000000001);
+            # a changed copy holds every digit
+            for form in (literal, exact, min(exact, "%.16g" % float(literal), key=len)):
                 found.add(re.sub(r"\.0+$", "", form.lstrip("-")))  # 444123.0 has six digits, not seven
 
         try:
@@ -254,7 +256,7 @@ def _guarded(text):
                     pairs = [pair for run in value[1] if type(run) is list for pair in run if type(pair) is tuple]
                     found.add("".join(piece for key, piece in pairs if key == "text" and type(piece) is str))
             elif type(value) is str:
-                found.add(value)
+                found.add(value[:19] if _DATE.fullmatch(value) else value)  # 2026-01-20 10:30:15, no .123456
         for form in whole:
             masked = re.sub(r"\d", "q", form)
             shapes = dora_screen.shape_hits(masked, deny[1]) and [
@@ -311,8 +313,9 @@ def _book_refusal(out, missing):
 
 def _check_edit(source, text, data, landed):
     """VERIFIED when each landed place of the copy holds what its step asked for and every other cell what the
-    source holds there, Refusal when not, "unverified:<reason>" when one of the two cannot be read. The
-    landings say where to look, the file says whether it is true. No file system access."""
+    source holds there (a formula: also in its number format), Refusal when not, "unverified:<reason>" when one
+    of the two cannot be read. The landings say where to look, the file says whether it is true. No file system
+    access."""
     try:
         from jarvis import studio_xlsx, xlsx_verify  # lazy, as in _produce
         books = []
@@ -331,7 +334,7 @@ def _check_edit(source, text, data, landed):
         same = False
     if not same:
         return Refusal("check_mismatch")
-    if any(kind == "date" for cells in after.values() for kind, _ in cells.values()):
+    if any(cell[0] in ("date", "formula") for cells in after.values() for cell in cells.values()):
         if type(base) is not bool or type(base_after) is not bool:
             return UNVERIFIED + ":date_system"  # the numbers are the same, the days may not be
         if base != base_after:
@@ -347,6 +350,7 @@ def _expected(book, steps, landed, after, text_landed):
     book = {name: dict(cells) for name, cells in book.items()}
     landed = iter(landed)
     texts = {}  # place -> text, where the last value of a step is one
+    days = {}  # place -> "date" or "number", what its format makes of a number, also while it is empty
 
     def take(name, value, cell=None):
         landing = next(landed)
@@ -355,8 +359,12 @@ def _expected(book, steps, landed, after, text_landed):
         if (landing.sheet != name or (cell or landing.cell) != landing.cell or found != kind
                 or type(landing.value) is not type(stored) or landing.value != stored):
             raise ValueError
-        if {landing.kind, book[name].get(landing.cell, ("",))[0]} == {"date", "number"}:
+        shown = days.get((name, landing.cell)) or book[name].get(landing.cell, ("",))[0]
+        if {landing.kind, shown} == {"date", "number"}:
             raise ValueError  # a step changes a value, never the format that makes a day of it
+        for one in (shown, landing.kind):
+            if one in ("date", "number"):
+                days[name, landing.cell] = one
         texts.pop((name, landing.cell), None)
         if kind == "text":
             texts[name, landing.cell] = stored
@@ -404,14 +412,14 @@ def _expected(book, steps, landed, after, text_landed):
 
 
 def _stored(value):
-    """(kind, value) of a step's value as a workbook stores it: line ends as one kind, 16 digits of a number."""
+    """(kind, value) of a step's value as a workbook stores it: line ends as one kind, every digit of a number."""
     if value is None:
         return "empty", None
     if type(value) is bool:
         return "bool", value
     if type(value) is str:
         return "text", value.replace("\r\n", "\n").replace("\r", "\n")
-    return "number", float("%.16g" % value if type(value) is float else value)
+    return "number", float(value)
 
 
 def _blank(row):

@@ -3370,5 +3370,119 @@ class LandingTests(unittest.TestCase):  # XLSXFROM1RL: where the steps wrote, an
             self.assertEqual(studio_xlsx.read_cells(editable_bytes()), Refused("cells_unread"))
 
 
+class ExactTests(unittest.TestCase):  # PK4XLSX1: numbers and dates as the file has them, nothing dropped unsaid
+    setUp, made, absent = DeriveTests.setUp, DeriveTests.made, DeriveTests.absent
+    cell_file, landed = DeriveTests.cell_file, LandingTests.landed
+    TAIL = {"op": "set_cell", "sheet": "S1", "cell": "C9", "value": 1}
+
+    def text_of(self, raw, cell="A1"):
+        """The <v> of a cell, as the file spells it."""
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            sheet = z.read("xl/worksheets/sheet1.xml").decode()
+        return re.search(r'<c r="%s"[^>]*><v>([^<]*)</v>' % cell, sheet)[1]
+
+    def test_integer_above_2_53_that_differs_is_refused(self):
+        """2**53 + 1 is no float: read as one it is the number beside it, and a copy with that one passed."""
+        if self.absent():
+            return
+        for text in ("9007199254740993", "-9007199254740993", "9007199254740993.0", "9007199254740993."):
+            with self.subTest(text=text):
+                raw = self.cell_file('<c r="A1"><v>%s</v></c>' % text)
+                whole = int(text.partition(".")[0])
+                self.assertEqual(studio_xlsx.read_cells(raw), {"S1": {(1, 1): ("number", whole)}})
+                out = studio_xlsx.derive_xlsx(raw, [self.TAIL])
+                self.assertIs(type(out), bytes, out)
+                self.assertEqual(self.text_of(out), str(whole))
+                with mock.patch.object(studio_xlsx, "_written", lambda number: "%.16g" % number):  # as it was
+                    self.assertIsInstance(studio_xlsx.derive_xlsx(raw, [self.TAIL]), Refused)
+
+    def test_a_number_a_float_holds_stays_a_float(self):
+        for text, number in (("9007199254740992", 2.0 ** 53), ("9007199254740994", 2.0 ** 53 + 2), ("1e300", 1e300),
+                             ("9.007199254740993E+15", 2.0 ** 53), ("65536.01", 65536.01), (" 7 ", 7.0)):
+            with self.subTest(text=text):
+                found = studio_xlsx._number(text)
+                self.assertEqual((type(found), found), (float, number))
+
+    def test_too_many_cells_are_refused(self):
+        if self.absent():
+            return
+        merged = '<mergeCells count="1"><mergeCell ref="B2:C3"/></mergeCells>'
+        linked = '<hyperlinks><hyperlink ref="B2:C3" location="S1!A1"/></hyperlinks>'
+        values = "".join('<c r="%s1"><v>1</v></c>' % column for column in "ABCD")
+        for name, raw in (("values", self.cell_file(values)), ("merged", self.cell_file("", after=merged)),
+                          ("linked", self.cell_file("", after=linked))):
+            with self.subTest(name=name):
+                with mock.patch.object(studio_xlsx, "MAX_TOTAL_CELLS", 3):
+                    self.assertEqual(studio_xlsx.read_cells(raw), Refused("too_large:cells"))
+                with mock.patch.object(studio_xlsx, "MAX_TOTAL_CELLS", 4):
+                    self.assertIsInstance(studio_xlsx.read_cells(raw), dict)
+
+    def test_the_cells_of_all_sheets_are_counted_together(self):
+        if self.absent():
+            return
+
+        def fill(wb, ws):
+            ws.append([1, 2])
+            wb.create_sheet("S2").append([3, 4])
+        raw = self.made(fill)
+        with mock.patch.object(studio_xlsx, "MAX_TOTAL_CELLS", 4):
+            self.assertEqual(studio_xlsx.read_cells(raw), Refused("too_large:cells"))
+        with mock.patch.object(studio_xlsx, "MAX_TOTAL_CELLS", 5):
+            self.assertEqual({name: len(cells) for name, cells in studio_xlsx.read_cells(raw).items()}, {"S1": 3, "S2": 2})
+
+    def test_a_formula_is_read_with_its_format(self):
+        if self.absent():
+            return
+
+        def fill(wb, ws):
+            for cell, code in (("A1", "General"), ("B1", "yyyy-mm-dd"), ("C1", "0.00")):
+                ws[cell] = "=1+1"
+                ws[cell].number_format = code
+        self.assertEqual(studio_xlsx.read_cells(self.made(fill)), {"S1": {
+            (1, 1): ("formula", "1+1"), (1, 2): ("formula", "1+1", "yyyy-mm-dd"), (1, 3): ("formula", "1+1", "0.00")}})
+        shared = self.cell_file('<c r="A1" s="1"><f t="shared" ref="A1:B1" si="0">C1+1</f></c>'
+                                '<c r="B1" s="1"><f t="shared" si="0"/></c>', code="0.0")
+        self.assertEqual([cell[2:] for cell in studio_xlsx.read_cells(shared)["S1"].values()], [("0.0",)] * 2)
+
+    def test_65536_01_is_accepted(self):
+        if self.absent():
+            return
+        for value, text in ((65536.01, "65536.01"), (0.1 + 0.2, "0.30000000000000004"), (1.5, "1.5"), (7, "7"),
+                            (1e300, "1e+300"), (-65536.01, "-65536.01")):
+            with self.subTest(value=value):
+                raw = self.made(lambda wb, ws: None)
+                self.landed(raw, {**STEP, "value": value})
+                self.assertEqual(self.text_of(studio_xlsx.derive_xlsx(raw, [{**STEP, "value": value}]), "B2"), text)
+                self.assertEqual(self.landed(raw, {**STEP, "value": value}), [("S1", (2, 2), "number", float(value))])
+
+    def test_hand_set_height_is_reported(self):
+        """A height the program fitted is one set by hand in the copy: said. One the user set is no change."""
+        if self.absent():
+            return
+        for attrs, said in (('ht="30"', (("S1", 1),)), ('ht="30" customHeight="0"', (("S1", 1),)),
+                            ('ht="30" customHeight="1"', ()), ('ht="30" customHeight="true"', ()), ("", ())):
+            with self.subTest(attrs=attrs):
+                raw = editable_bytes({"xl/worksheets/sheet1.xml": sheet_part(
+                    '<row r="1" %s><c r="A1"><v>1</v></c></row>' % attrs)})
+                found = studio_xlsx.derive_report(raw, [STEP])
+                self.assertIsInstance(found, studio_xlsx.Derived, found)
+                self.assertEqual(found.heights, said)
+                with zipfile.ZipFile(io.BytesIO(found.data)) as z:
+                    self.assertEqual(b'customHeight="1"' in z.read("xl/worksheets/sheet1.xml"), "ht=" in attrs)
+
+    def test_inline_text_beside_value_is_named(self):
+        if self.absent():
+            return
+        for cell in ('<c r="A1"><v>5</v><is><t>secret</t></is></c>', '<c r="A1"><is><t>secret</t></is></c>',
+                     '<c r="A1" t="inlineStr"><v>5</v><is><t>secret</t></is></c>', '<c r="A1" t="inlineStr"><v>5</v></c>'):
+            with self.subTest(cell=cell):
+                raw = self.cell_file(cell)
+                self.assertEqual(studio_xlsx.derive_report(raw, [self.TAIL]), Refused("not_editable:content"))
+                self.assertEqual(studio_xlsx.read_cells(raw), Refused("cells_unread"))
+        plain = self.cell_file('<c r="A1" t="inlineStr"><is><t>open</t></is></c>')
+        self.assertEqual(studio_xlsx.read_cells(plain), {"S1": {(1, 1): ("text", "open")}})
+        self.assertIsInstance(studio_xlsx.derive_report(plain, [self.TAIL]), studio_xlsx.Derived)
+
+
 if __name__ == "__main__":
     unittest.main()
