@@ -277,6 +277,26 @@ def _table_lines(text):
     return out
 
 
+def _read_tables(text):
+    """[(first, end)] of _table_lines in the lines of text as written, for each way a line end is read: as written (the
+    pictures), a lone CR as LF (the formatter) and each line end as LF (the phone). Tables that share a line are one."""
+    found = _table_lines(text)  # with its CRLF too: a "\r" left after a closing fence joins the block to its table
+    text = text.replace("\r\n", "\n")  # as many lines
+    for reading in {text.replace("\r", "\n"), _flat(text)}:
+        at, owner = 0, []  # owner[n]: the line of text that line n of this reading is a part of
+        for i, line in enumerate(text.split("\n")):
+            owner += [i] * (reading.count("\n", at, at + len(line)) + 1)
+            at += len(line) + 1
+        found += [(owner[first], owner[end - 1] + 1) for first, end in _table_lines(reading)]
+    out = []
+    for first, end in sorted(found):
+        if out and first < out[-1][1]:
+            out[-1] = (out[-1][0], max(end, out[-1][1]))
+        else:
+            out.append((first, end))
+    return out
+
+
 def _links(text):
     """TGLINKMARK1: text with "a (.py)" for a file name and LINK_MARK for each line, and each whole table, that the
     outbound guard still refuses (pure). Nothing inside a refused line is read; marks in a row are one."""
@@ -288,7 +308,7 @@ def _links(text):
         if refused[i]:
             lines[i] = _NAME_RE.sub(r"\1\2 (.\3)\4", line)
             refused[i] = _refused(lines[i])
-    for first, end in _table_lines(text):
+    for first, end in _read_tables(text):
         if any(refused[first:end]):
             if any(_card_lines(line) for line in lines[first:end]):
                 return text

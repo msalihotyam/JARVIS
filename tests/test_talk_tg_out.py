@@ -1360,6 +1360,46 @@ class LinkMarkTest(unittest.TestCase):
                     self.assertEqual([body["text"] for body in bodies], [out.GUARD_LINE])
                 self.assertEqual(pics.drawn, [])
 
+    def test_neg_a_table_with_an_odd_line_end_is_one_mark(self):
+        """CLREV-TGLINKMARK1FIX F1: a table is the one the formatter or the phone reads, also without a chart."""
+        head, rule, bad, row = "| zqa | zqb |", "| - | - |", "| x.com | zq |", "| zqT | zq |"
+        for end in ("\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029", "\r\r\n"):
+            for text in (f"{head}{end}{rule}\n{row}\n{bad}", f"{head}{end}{rule}{end}{bad}\n{row}",  # the finding's three
+                         f"{head}\n{rule}{end}{bad}\n{row}",
+                         f"{head}{end}{rule}\r\n{row}\r\n{bad}\r\n{row}",  # a CRLF text with one odd end
+                         f"{head}\n{rule}\n{row}{end}{row}\n{bad}", f"{bad}{end}{rule}\n{row}\n{row}",
+                         f"{head}{end}{rule}\n{row}\n| ```\nzq\n``` | x.com |"):  # the last is cut by a code block
+                pics = Pics()
+                for port in (None, pics):
+                    with self.subTest(text=text, pictures=port is pics):
+                        body, = self.sent(f"bir\n\n{text}\n\niki", pictures=port)
+                        self.assertEqual(body["text"].replace("\r", ""), f"bir\n\n{out.LINK_MARK}\n\niki")
+                self.assertEqual(pics.drawn, [])
+
+    def test_neg_a_crlf_table_cut_by_a_code_block_is_one_mark(self):
+        for text in ("| zqa | zqb |\n| - | - |\n| zq | x.com ```\n| zq | zq |\n```\nson",
+                     "| zqa | zqb |\n| - | - |\n| zq | ```\nzq | x.com\n```\nson",
+                     "zqa | x.com ```\n- | -\nzq | zq\n```\nson"):
+            pics = Pics()
+            for port in (None, pics):
+                with self.subTest(text=text, pictures=port is pics):
+                    body, = self.sent(text.replace("\n", "\r\n"), pictures=port)
+                    self.assertEqual(body["text"].replace("\r", ""), f"{out.LINK_MARK}\nson")
+            self.assertEqual(pics.drawn, [])
+
+    def test_neg_an_odd_line_end_frees_no_line_and_no_card(self):
+        for end in "\r\v\x85\u2028":
+            self.assert_sent(((f"bak https://x.com{end}zq son", out.LINK_MARK),
+                              (f"| zq | b |{end}| - | - |\n| x.com | b |{end}{end}| zq | b |{end}| - | - |\n| zq | b |",
+                               out.LINK_MARK),  # two tables share a line; next: the refused line is in the second only
+                              (f"| zq | b |{end}| - | - |\n| zq | b |{end}{end}| zq | b |{end}| - | - |\n| x.com | b |",
+                               out.LINK_MARK),
+                              (f"Onay PC'de: a | b{end}- | -\nx.com | c", out.GUARD_LINE)))
+        self.assert_sent((("| x.com | b |\r| - | - |\nzq\v| zq |", out.LINK_MARK),))  # a row for the formatter only
+        table = "| Ad | Yer |\r| - | - |\n| zq | {} |"
+        self.assert_sent(((table.format("a.py"), "Ad  Yer\n--  -------\nzq  a (.py)"),  # a name alone holds nothing back
+                          (table.format("b") + "\n\nx.com", f"Ad  Yer\n--  ---\nzq  b\n\n{out.LINK_MARK}")))
+
     def test_neg_text_without_a_link_is_not_touched(self):
         for text in ("a . b", "x ://y", "[a](b) [c] (d)", "3.14 ve 1.2.3", "evil**.com** son", "(1) [2] !", ""):
             self.assertIs(out._links(text), text)
