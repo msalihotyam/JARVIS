@@ -724,6 +724,7 @@ def settings_refusal(root):
     return f"{SETTINGS} deny lacks {missing}" if missing else None
 REQUIRED_WORKFLOWS = ("tests",)  # .github/workflows/tests.yml (runs on ci/** pushes)
 CI_WORKFLOW_FILE = "tests.yml"  # PUSHSAFE1: GitHub itself lists only this file's runs, a name can be copied
+FETCH_MAIN = "+refs/heads/main:refs/remotes/origin/main"  # names its target, whatever the fetch mapping is
 CI_EVENT = "push"  # the event a pushed ci/* branch starts; a run started any other way is no key 2
 SCHEMA_LINE = "SCHEMA_VERSION = 10"  # jarvis/memory.py; rollback targets read schema 10
 SHA_RE = re.compile(r"[0-9a-f]{40}")
@@ -7216,7 +7217,9 @@ class Conveyor:
     def int_pushed(self, dep, lanes):
         """CONVINTDEP: local main == origin/main and holds the SHA of the finished integration lane
         `dep` (or of its re-run), and so does the sha of any recorded push (a stacked push too; which
-        record is last does not matter). Anything unknown: False, the dependent stays queued."""
+        record is last does not matter). Anything unknown: False, the dependent stays queued.
+        PUSHSAFE1RLFIX F5, accepted limit: a push row more than EVENTS_SCAN_MAX_BYTES (64 MiB) of events
+        back is not seen, so the dependent stays queued."""
         name = f"{dep}-R" if self.slice_done(f"{dep}-R", lanes) else dep
         try:
             ln = lanes.get(name) or {}
@@ -10324,7 +10327,7 @@ class Conveyor:
             return why, None, None
         if got != sha or runs.pop() not in CI_RUN_RE.findall(url or ""):
             return "the CI run the gate verified is not the report's", None, None
-        why = self.protected_change(sha)
+        why = self.protected_change(sha, self.push_facts["main"])
         if why:
             return why, None, None
         return None, approval, url
@@ -10348,13 +10351,16 @@ class Conveyor:
             pass
         return f"{CHAIN_KEY1}; protected paths unknown, check by hand: needs Salih's manual key 1"
 
-    def protected_change(self, sha):
+    def protected_change(self, sha, om=None):
         """Why origin/main..sha needs Salih's manual key 1 (it touches PROTECTED_DIRS,
         PROTECTED_FILES, a skip/allow list or the state file's load-sensitive list), else None.
+        `om`: the origin/main the caller judged and leases; None reads the ref here (no push follows).
         Fail closed: any git error is a reason."""
         manual = "needs Salih's manual key 1"
         try:
-            rc, om = self.cmd(["git", "rev-parse", "--verify", "refs/remotes/origin/main"])
+            rc = 0
+            if om is None:
+                rc, om = self.cmd(["git", "rev-parse", "--verify", "refs/remotes/origin/main"])
             if rc == 0:
                 rc, out = self.cmd(["git", "diff", "--name-only", "--no-renames", "--ignore-submodules=none",
                                     f"{om.strip()}..{sha}"])
@@ -10588,9 +10594,10 @@ class Conveyor:
             raise RuntimeError(f"git merge-base rc={rc}: {out.strip()[-120:]}")
         return rc == 0
 
-    def stacked(self, sha, lanes, window):
+    def stacked(self, sha, lanes, window, main="refs/remotes/origin/main"):
         """[(lane, ci record)] of the handoff lanes whose sha is a strict ancestor of `sha` and not
-        on origin/main (the local remote-tracking ref; once seen there it is cached as on_origin).
+        on origin/main (`main`: the one push_checks judges, else the local remote-tracking ref; once
+        seen there it is cached as on_origin).
         A failed record counts until the orchestrator acks that lane's attention item (it decides
         about main) or its re-run <lane>-R's sha (for a lane failed by stacking: the re-run of the
         failed lane it stacked on) is at or under `sha`; any other record only while
@@ -10616,7 +10623,7 @@ class Conveyor:
             elif self.now() - c.get("since", 0) > window:
                 continue
             if self.is_ancestor(c["sha"], sha):
-                if self.is_ancestor(c["sha"], "refs/remotes/origin/main"):
+                if self.is_ancestor(c["sha"], main):
                     c["on_origin"] = True
                 else:
                     out.append((n, c))
@@ -10950,12 +10957,16 @@ class Conveyor:
                 return f"waits for the older {f.name[:60]}: it is not finished"
         return None
 
-    def push_end(self, f, h):
+    def push_end(self, f, h, judged):
         """The one end of a push GitHub has (push_finish's): local main holds the sha,
         then the "fast_forward" event, then the "push" event, then the approval moves and the page is
         sent. None when all is done, else what is not (the approval stays and no later step ran).
         PUSHSAFE1FIX4: recorded at least once: a pair the log's tail does not show is written (again), and
-        each reader counts a sha once."""
+        each reader counts a sha once.
+        PUSHSAFE1RLFIX F6: only the approval's judged bytes are archived; another content stays for the next
+        look, but the page is sent now: no later look may finish this approval.
+        F2, accepted limit: ci_runs sees the newest 50 runs of the ci branch, so a cut-off push with more
+        than 50 later ones there stays unrecorded, and push_left says so."""
         sha = h["sha"]
         why = self.fast_forward(sha)
         if self.ff_paths:  # a push asked for by an earlier process: only this range is known
@@ -10974,12 +10985,12 @@ class Conveyor:
                     break
             else:
                 return f"the {kind} event did not reach the event log"
-        why = self.to_done(f)
-        if why:
+        same = key1_read(f)[2] == judged  # else replaced while CI was asked
+        if same and (why := self.to_done(f)):
             return why  # the page is sent when the approval has moved
         if self.loads_any(self.push_range.pop(f.name, [])):
             self.page(f"main {sha[:7]}: konveyör kodu, panelden yeniden başlat")  # else silent
-        return None
+        return None if same else "the approval is not the one that was checked"
 
     def push_finish(self):
         """PUSHSAFE1: finish a push that GitHub took, the gate's own or one cut off: push_end for each
@@ -11004,7 +11015,7 @@ class Conveyor:
             for f in valid:  # all of them: one that is not due may be the older one
                 self.push_finish_tried[f.name] = self.now()
                 self.push_left.pop(f.name, None)
-            if self.cmd(["git", "fetch", "origin", "main"])[0] != 0:
+            if self.cmd(["git", "fetch", "origin", FETCH_MAIN])[0] != 0:
                 return
             rc, om = self.cmd(["git", "rev-parse", "--verify", "refs/remotes/origin/main"])
             om = om.strip()
@@ -11033,8 +11044,8 @@ class Conveyor:
 
     def push_finish_one(self, f):
         """One approval whose sha is on origin/main: None when all is done, else what is not."""
-        why, h = key1_validated(f)  # read again: the fetch took time
-        return why or self.push_end(f, h)
+        why, h, judged = key1_read(f)  # read again: the fetch took time
+        return why or self.push_end(f, h, judged)
 
     def unrecorded(self, sha):
         """The rows events_tail lacks for exactly sha, in order: a "push" row counts only after a
@@ -11135,7 +11146,9 @@ class Conveyor:
         origin/main and not CI success is refused (strict push order). CONVINT: a candidate's
         sha sits on top of local main (push_gate fast-forwards main to it after the push); a
         sibling candidate built on an older main is not, and is refused. PUSHSAFE1: a range
-        protected_change names passes only with manual, a key 1 whose header says by=manual."""
+        protected_change names passes only with manual, a key 1 whose header says by=manual.
+        PUSHSAFE1RLFIX F1: origin/main is read once, here; stacked, protected_change, push_facts and
+        with it the push's lease get this one value, and none of them reads the ref again."""
         lanes = self.load_lanes() if lanes is None else lanes
         m = APPROVAL_RE.fullmatch(name)
         if not m:
@@ -11152,7 +11165,7 @@ class Conveyor:
                 sha = want
         if rc != 0 or not SHA_RE.fullmatch(sha) or not sha.startswith(want):
             return f"local main {head[:12]} is not {want}", want, None
-        rc, _ = self.cmd(["git", "fetch", "origin", "main"])
+        rc, _ = self.cmd(["git", "fetch", "origin", FETCH_MAIN])
         if rc != 0:
             return f"git fetch rc={rc}", sha, None
         rc, om = self.cmd(["git", "rev-parse", "--verify", "refs/remotes/origin/main"])
@@ -11172,7 +11185,7 @@ class Conveyor:
         rc, _ = self.cmd(["git", "merge-base", "--is-ancestor", om, sha])
         if rc != 0:
             return f"not a fast-forward of origin/main {om[:7]}", sha, None
-        late = [(n, c) for n, c in self.stacked(sha, lanes, CI_STACK_S) if c.get("state") != "success"]
+        late = [(n, c) for n, c in self.stacked(sha, lanes, CI_STACK_S, om) if c.get("state") != "success"]
         if late:
             n, c = late[0]
             return f"stacked on {n} {c['sha'][:7]} whose CI is {c.get('state') or 'pending'}", sha, None
@@ -11208,7 +11221,7 @@ class Conveyor:
         state, url, why = self.ci_runs(branch, sha)
         if state != "success":
             return why, sha, None
-        why = None if manual else self.protected_change(sha)
+        why = None if manual else self.protected_change(sha, om)
         if why:
             return why, sha, None
         self.push_facts = {  # ci_branch: the one in the lane's own CI record for this sha, None without one

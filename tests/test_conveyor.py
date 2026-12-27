@@ -168,7 +168,8 @@ class FakeGit:
                 return v
         if a == ("git", "rev-parse", "--verify", "refs/heads/main"):
             return 0, self.main + "\n"
-        if a == ("git", "fetch", "origin", "main"):
+        if a in (("git", "fetch", "origin", "main"),
+                 ("git", "fetch", "origin", "+refs/heads/main:refs/remotes/origin/main")):
             return 0, ""
         if a == ("git", "rev-parse", "--verify", "refs/remotes/origin/main"):
             return 0, self.origin + "\n"
@@ -8025,7 +8026,8 @@ class TestPushGate(Base):
         self.c.pass_once()
         self.assertEqual(self.git.pushes(), [push_argv(MAIN)])
         self.assertEqual({a for c in self.git.calls for a in c if a == "-f" or a.startswith(("--force", "+"))},
-                         {f"--force-with-lease=refs/heads/main:{ORIGIN}"})  # PUSHSAFE1FIX4: the lease only
+                         {f"--force-with-lease=refs/heads/main:{ORIGIN}",  # PUSHSAFE1FIX4: the lease only
+                          "+refs/heads/main:refs/remotes/origin/main"})  # PUSHSAFE1RLFIX F3: the fetch's own target
         self.assertIn(["gh", "run", "list", "--branch", "ci/p2b", "--workflow", "tests.yml", "--limit", "50", "--json",
                        "headSha,conclusion,status,workflowName,url,attempt,event"], self.git.calls)
         self.assertFalse(f.exists())
@@ -20411,6 +20413,75 @@ class TestPushSafeGit(PushSafeRepo):
         self.assertEqual(len(seen), 2)
         self.assert_nothing_pushed("protected-path check: git rc=128")
 
+    # ---- PUSHSAFE1RLFIX F1: one origin/main for the whole push
+
+    def during_ci(self, act):
+        """act() once, right after GitHub answered push_checks' CI question."""
+        asked, todo = self.c.ci_runs, [act]
+
+        def ci_runs(*a, **k):
+            out = asked(*a, **k)
+            if todo:
+                todo.pop()()
+            return out
+        return mock.patch.object(self.c, "ci_runs", ci_runs)
+
+    def ranges(self):
+        return [c[-1] for c in self.calls if c[:3] == ["git", "diff", "--name-only"] and ".." in c[-1]]
+
+    def test_neg_a_tracking_ref_that_moves_during_the_ci_question_hides_no_protected_path(self):
+        self.runs = [self.run_row(self.prot)]
+        self.approve(self.prot)
+        with self.during_ci(lambda: self.g("update-ref", "refs/remotes/origin/main", self.prot)):
+            self.gate_only(self.prot)
+        self.assertEqual(self.ranges(), [f"{self.start}..{self.prot}"] * 2)
+        self.assert_nothing_pushed("the range touches scripts/conveyor.py: needs Salih's manual key 1")
+
+    def test_neg_a_remote_that_moves_during_the_ci_question_refuses_the_push(self):
+        moved = self.side("moved", "c.txt")
+        self.g("push", "-q", "origin", "moved")
+        self.runs = [self.run_row(self.good)]
+        self.approve(self.good)
+
+        def act():
+            self.g("--git-dir", str(self.remote), "update-ref", "refs/heads/main", moved)
+            self.g("update-ref", "refs/remotes/origin/main", moved)
+        with self.during_ci(act):
+            self.gate_only(self.good)
+        self.assertEqual(self.ranges(), [f"{self.start}..{self.good}"] * 2)
+        self.assertEqual(self.sent(), [push_argv(self.good, self.start)])
+        self.assertEqual((self.at(), self.ev("push"), self.ev("fast_forward")), ((self.start, moved), [], []))
+        self.assertTrue(self.key_file.is_file())
+
+    def test_neg_a_stacked_sha_is_looked_for_on_the_judged_main(self):
+        """The tracking ref moves right after push_checks read it: the lane below is not on the judged main."""
+        self.g("checkout", "-q", "-b", "top", self.good)
+        top = self.put("d.txt", "1\n")
+        self.g("checkout", "-q", "main")
+        self.runs = [self.run_row(top)]
+        self.approve(top)
+
+        def hook(when, args):
+            if when == "after" and args == ["git", "rev-parse", "--verify", "refs/remotes/origin/main"]:
+                self.g("update-ref", "refs/remotes/origin/main", self.good)
+        self.hook = hook
+        self.c.push_gate({
+            "INT0": {"ci": {"sha": self.good, "branch": "ci/int0", "state": "pending", "since": self.t}},
+            "INT1": {"ci": {"sha": top, "cand": True, "branch": "ci/int1", "state": "success"}}})
+        self.hook = None
+        self.assert_nothing_pushed(f"stacked on INT0 {self.good[:7]} whose CI is pending")
+
+    def test_an_automatic_key_1_is_judged_on_the_same_main(self):
+        self.runs = [self.run_row(self.good)]
+        report = self.root / "INT1.md"
+        report.write_text(f"STATUS: CI_PENDING\nNEW MAIN SHA: {self.good}\nCI BRANCH: ci/int1\n", encoding="utf-8")
+        ln = {"report": str(report), "ci": {"sha": self.good, "cand": True, "branch": "ci/int1", "state": "success",
+                                            "url": "https://github.com/x/y/actions/runs/7"}}
+        with mock.patch.object(self.c, "protected_change", wraps=self.c.protected_change) as judged:
+            why, name, _ = self.c.approval_for("INT1", ln, {"INT1": ln}, {})
+        self.assertEqual((why, name), (None, f"push-{self.good}-int1"))
+        self.assertEqual(judged.call_args_list, [mock.call(self.good, self.start)] * 2)
+
     def test_manual_key_still_pushes_a_protected_path(self):
         self.runs = [self.run_row(self.prot)]
         self.approve(self.prot, "manual", "Salih said onay")
@@ -20577,10 +20648,10 @@ class TestPushEndGit(PushSafeRepo):
         self.t += dt
         self.c.pass_once()
 
-    def cut_off(self, sha):
+    def cut_off(self, sha, *by):
         """GitHub takes sha, our process stops there (no end of the push) and CI cannot be read next time."""
         self.runs = [self.run_row(sha)]
-        self.approve(sha)
+        self.approve(sha, *by)
 
         def hook(when, args):
             if when == "after" and args[:2] == ["git", "push"]:
@@ -20924,6 +20995,76 @@ class TestPushEndGit(PushSafeRepo):
         self.assert_finished(self.prot)
         self.assertEqual((len(self.restart_pages()), len(self.sent())), (1, 1))
 
+    def test_neg_an_approval_replaced_during_the_last_ci_question_is_not_archived(self):
+        """PUSHSAFE1RLFIX F6: only the bytes that were judged go to done/; the next look judges the new ones."""
+        self.cut_off(self.good)
+        self.runs = [self.run_row(self.good)]
+        now = self.key_file.read_bytes() + b"\n"  # still a valid key 1
+        asked = self.c.ci_runs
+
+        def ci_runs(*a, **k):
+            out = asked(*a, **k)
+            self.key_file.write_bytes(now)
+            return out
+        with mock.patch.object(self.c, "ci_runs", ci_runs):
+            self.later()
+        self.assertEqual(self.key_file.read_bytes(), now)
+        self.assertFalse((self.key_file.parent / "done" / self.key_file.name).exists())
+        self.assertEqual(self.c.push_left[self.key_file.name],
+                         "already on origin/main, not finished: the approval is not the one that was checked")
+        self.later()
+        self.assert_finished(self.good)
+        self.assertEqual((self.key_file.parent / "done" / self.key_file.name).read_bytes(), now)
+
+    def test_the_restart_page_comes_once_when_the_approval_leaves_during_the_last_ci_question(self):
+        """PUSHSAFE1RLFIX F6: no later look finishes a deleted or refused approval, so its page goes at once."""
+        asked, old = self.c.ci_runs, "good"
+        for n, (name, change) in enumerate((
+                ("replaced", lambda f: f.write_bytes(f.read_bytes() + b"\n")),
+                ("deleted", lambda f: f.unlink()),
+                ("refused", lambda f: f.write_bytes(b"no key 1")))):
+            with self.subTest(name):
+                old = sha = self.side_of(old, f"page{n}", "scripts/conveyor.py")
+                self.cut_off(sha, "manual", "I looked at it")
+                self.runs, f = [self.run_row(sha)], self.key_file
+
+                def ci_runs(*a, **k):
+                    out = asked(*a, **k)
+                    change(f)
+                    return out
+                with mock.patch.object(self.c, "ci_runs", ci_runs):
+                    self.later()
+                self.assertEqual(self.at(), (sha, sha))
+                self.assertEqual(len(self.restart_pages()), n + 1)
+                for _ in range(2):
+                    self.later()
+                self.assertEqual(len(self.restart_pages()), n + 1)
+                self.assertFalse(f.exists())
+                self.assertEqual([e["sha"] for e in self.ev("push")].count(sha), 1)
+
+    # ---- PUSHSAFE1RLFIX F3: the fetch names its target; a remote whose fetch mapping leaves main out
+
+    def narrow_mapping(self):
+        self.g("config", "remote.origin.fetch", "+refs/heads/ci/*:refs/remotes/origin/ci/*")
+
+    def test_a_cut_off_push_is_finished_without_a_fetch_mapping_for_main(self):
+        self.narrow_mapping()
+        self.cut_off(self.good)
+        self.g("update-ref", "refs/remotes/origin/main", self.start)  # whatever the push itself did to it
+        self.runs = [self.run_row(self.good)]
+        self.later()
+        self.assert_finished(self.good)
+
+    def test_neg_a_moved_remote_is_seen_without_a_fetch_mapping_for_main(self):
+        moved = self.side("moved", "c.txt")
+        self.g("push", "-q", "origin", "moved:main")
+        self.g("update-ref", "refs/remotes/origin/main", self.start)
+        self.narrow_mapping()
+        self.runs = [self.run_row(self.good)]
+        self.approve(self.good)
+        self.gate_only(self.good)
+        self.assertEqual((self.sent(), self.at()), ([], (self.start, moved)))
+        self.assertIn(f"not a fast-forward of origin/main {moved[:7]}", self.ev("push_blocked")[-1]["reason"])
 
 
 class TestPushFinish(Base):
