@@ -1,18 +1,24 @@
 """BRAINOUT1: the output folder writes one new text file, never overwrites, never leaves its root."""
 
 import ast
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import date, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from jarvis import brain_out as bo
-from jarvis import studio_xlsx, xlsx_verify
+from jarvis import dora_screen, studio_xlsx, xlsx_verify
 from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
+from tests.test_studio_xlsx import editable_bytes
+
+L = studio_xlsx.Landing
 
 SOURCE = Path(bo.__file__).read_text(encoding="utf-8")
 REPO = Path(__file__).resolve().parents[1]
@@ -469,6 +475,539 @@ class ReadBackTests(Case):
             self.assertEqual((got, folder.state), ("g.xlsx", "verified"))
 
 
+class EditTests(Case):
+    """XLSXFROM1: write(..., source) makes a changed copy and checks it against the source and the landings.
+    The producer and the reader are fakes; the comparison is the real one."""
+
+    BOOK, DATA = b"PK-source", b"PK-made"
+    ROWS = [["ad", 5], ["x", 2.5]]
+    STEPS = [{"op": "set_cell", "sheet": "S", "cell": "B2", "value": 7}]
+    SEVEN = (L("S", (2, 2), "number", 7.0),)
+    ADD = [{"op": "append_rows", "sheet": "S", "rows": [["y", 1], [None, True]]}]
+    ADDED = (L("S", (3, 1), "text", "y"), L("S", (3, 2), "number", 1.0), L("S", (4, 2), "bool", True))
+
+    @staticmethod
+    def cells(rows):
+        """Rows as read_cells names them: "=..." is a formula, a tuple stands as it is."""
+        kinds = {bool: "bool", str: "text", int: "number", float: "number"}
+        found = {}
+        for r, row in enumerate(rows, 1):
+            for c, value in enumerate(row, 1):
+                if type(value) is tuple:
+                    found[r, c] = value
+                elif type(value) is str and value[:1] == "=":
+                    found[r, c] = "formula", value[1:]
+                elif value is not None and value != "":
+                    found[r, c] = kinds[type(value)], float(value) if type(value) is int else value
+        return found
+
+    def edit(self, read, steps=None, *, landed=SEVEN, rows=None, made=None, name="a.xlsx", source=BOOK,
+             date1904=False, text=None):
+        """(result, state) of one edit. rows: the source sheet; read: what the copy reads back as;
+        landed: where the editor says it wrote; date1904: of both books, or a pair."""
+        def load(data):
+            found = {self.BOOK: rows or self.ROWS, self.DATA: read}[data]
+            if isinstance(found, Exception):
+                raise found
+            if type(found) is studio_xlsx.Refused:
+                return found
+            return {n: self.cells(r) for n, r in (found if type(found) is dict else {"S": found}).items()}
+
+        def base(data):
+            return date1904[data == self.DATA] if type(date1904) is tuple else date1904
+        folder = self.folder()
+        self.asked = []
+
+        def edit(source, steps):
+            self.asked.append((source, steps))
+            return studio_xlsx.Derived(self.DATA, landed=landed) if made is None else made
+        with mock.patch.dict(bo._PRODUCERS, {"edit": edit}), mock.patch.object(studio_xlsx, "read_cells", load), \
+                mock.patch.object(xlsx_verify, "read_date1904", base):
+            text = json.dumps(self.STEPS if steps is None else steps) if text is None else text
+            got = folder.write(name, ".xlsx", text, source)
+        self.reason = folder.reason
+        return got, folder.state
+
+    def refused(self, got, code):
+        self.assertEqual(got, (bo.Refusal(code), ""))
+        self.assertFalse(self.root.exists())
+
+    def verified(self, got):
+        self.assertEqual((got[1], self.reason), ("verified", ""))
+        self.assertIs(type(got[0]), str)
+
+    def test_neg_a_wrong_landing_is_a_mismatch(self):
+        """The file holds what was asked for; the landing says something else, in one field each."""
+        good = [["ad", 5], ["x", 7]]
+        for wrong in (L("T", (2, 2), "number", 7.0), L("S", (2, 1), "number", 7.0), L("S", (1, 2), "number", 7.0),
+                      L("S", None, "number", 7.0), L("S", (2, 2), "text", 7.0), L("S", (2, 2), "bool", 7.0),
+                      L("S", (2, 2), "number", 7), L("S", (2, 2), "number", 8.0), L("S", (2, 2), "text", "7"),
+                      L("S", (2, 2), "date", 7.0), L("S", (2, 2), "empty"), L("S", None, "sheet")):
+            with self.subTest(landing=wrong):
+                self.refused(self.edit(good, landed=(wrong,)), "check_mismatch")
+        for landed in ((), self.SEVEN * 2, None):  # too few, too many, none at all
+            with self.subTest(landed=landed):
+                self.refused(self.edit(good, landed=landed), "check_mismatch")
+
+    def test_neg_file_and_landing_wrong_alike_is_a_mismatch(self):
+        """They agree, but the step named another cell, or a text and not an error."""
+        self.refused(self.edit([*self.ROWS, [None, 7]], landed=(L("S", (3, 2), "number", 7.0),)), "check_mismatch")
+        steps = [{**self.STEPS[0], "value": "#N/A"}]
+        self.refused(self.edit([["ad", 5], ["x", ("error", "#N/A")]], steps,
+                               landed=(L("S", (2, 2), "error", "#N/A"),)), "check_mismatch")
+
+    def test_a_text_of_spaces_alone_is_no_mismatch(self):
+        for text, held in ((" ", ""), ("\r\n\t", ""), (" \xa0", "\xa0"), (" x ", " x ")):
+            with self.subTest(text=text):
+                self.verified(self.edit([["ad", 5], ["x", held]], [{**self.STEPS[0], "value": text}],
+                                        landed=(L("S", (2, 2), "text", held),)))
+
+    def test_neg_a_wrong_landing_of_an_added_row_is_a_mismatch(self):
+        """The file agrees with the landing, both are wrong: a column, a row, a place over what is filled."""
+        y, one, true = self.ADDED
+        shifted = (L("S", (3, 2), "text", "y"), L("S", (3, 3), "number", 1.0), L("S", (4, 3), "bool", True))
+        apart = (y, one, L("S", (5, 2), "bool", True))
+        split = (y, L("S", (4, 2), "number", 1.0), true)
+        self.refused(self.edit([*self.ROWS, [None, "y", 1], [None, None, True]], self.ADD, landed=shifted),
+                     "check_mismatch")
+        self.refused(self.edit([*self.ROWS, ["y", 1], [], [None, True]], self.ADD, landed=apart), "check_mismatch")
+        self.refused(self.edit([*self.ROWS, ["y"], [None, True]], self.ADD, landed=split), "check_mismatch")
+        rows = [["ad", 5], [], [None, None, "z"]]  # row 2 is free, but it is not under the last filled one
+        self.refused(self.edit([["ad", 5], ["y"], [None, None, "z"]], [{"op": "append_rows", "sheet": "S",
+                                                                         "rows": [["y"]]}],
+                               landed=(L("S", (2, 1), "text", "y"),), rows=rows), "check_mismatch")
+        self.verified(self.edit([*self.ROWS, ["y", 1], [None, True]], self.ADD, landed=self.ADDED))
+
+    def test_neg_a_wrong_landing_of_a_new_sheet_is_a_mismatch(self):
+        steps, read = [{"op": "add_sheet", "name": "T"}], {"S": self.ROWS, "T": []}
+        self.verified(self.edit(read, steps, landed=(L("T", None, "sheet"),)))
+        for landing in (L("U", None, "sheet"), L("T", (1, 1), "sheet"), L("T", None, "empty")):
+            with self.subTest(landing=landing):
+                self.assertEqual(self.edit(read, steps, landed=(landing,))[0], bo.Refusal("check_mismatch"))
+        again = [{"op": "add_sheet", "name": "S"}]  # it would empty the sheet that is there
+        self.assertEqual(self.edit({"S": []}, again, landed=(L("S", None, "sheet"),))[0],
+                         bo.Refusal("check_mismatch"))
+        self.assertEqual(self.edit({"T": [], "S": self.ROWS}, steps, landed=(L("T", None, "sheet"),))[0],
+                         bo.Refusal("check_mismatch"))  # not at the end
+
+    def test_neg_a_text_in_a_date_cell_is_a_mismatch(self):
+        day, steps = ("date", 45000.0), [{"op": "set_cell", "sheet": "S", "cell": "B2", "value": "2023-03-15"}]
+        landed, rows = (L("S", (2, 2), "text", "2023-03-15"),), [["ad", 5], ["x", day]]
+        self.refused(self.edit(rows, steps, landed=landed, rows=rows), "check_mismatch")  # never written
+        for read in ("2023-03-15", ("number", 45000.0), ("date", 45001.0)):  # a neighbour that was a date
+            with self.subTest(read=read):
+                self.refused(self.edit([["ad", read], ["x", 7]], rows=[["ad", day], ["x", 2.5]]), "check_mismatch")
+        self.verified(self.edit([["ad", day], ["x", 7]], rows=[["ad", day], ["x", 2.5]]))
+
+    def test_neg_a_moved_row_is_a_mismatch(self):
+        steps = [{"op": "append_rows", "sheet": "S", "rows": [["new"]]}]
+        for read, place in (([self.ROWS[0], [], self.ROWS[1], ["new"]], 4), ([[], *self.ROWS, ["new"]], 4),
+                            ([*self.ROWS, [], ["new"]], 3), ([*self.ROWS, ["new"]], 4)):
+            with self.subTest(read=read):
+                self.refused(self.edit(read, steps, landed=(L("S", (place, 1), "text", "new"),)), "check_mismatch")
+
+    def test_neg_a_changed_neighbour_cell_is_a_mismatch(self):
+        for row in (["ad", 5.5], ["ad", "5"], ["ad", True], ["ad"], ["ad", 5, "more"], ["AD", 5], ["ad", "=5"],
+                    ["ad", ("error", "#N/A")], [None, "ad", 5]):
+            with self.subTest(row=row):
+                self.refused(self.edit([row, ["x", 7]]), "check_mismatch")
+        self.refused(self.edit([["ad", 5], ["x", 7], [None, "low"]]), "check_mismatch")
+
+    def test_edit_mismatch_writes_no_file(self):
+        for read in ([["ad", 5], ["x", 2.5]], [["ad", 5], ["x", 8]], [["ad", 6], ["x", 7]], [["ad", 5]],
+                     {"S": [["ad", 5], ["x", 7]], "T": []}, {"T": [["ad", 5], ["x", 7]]},
+                     [["ad", 5], ["x", 7], ["more"]]):
+            with self.subTest(read=read):
+                self.refused(self.edit(read), "check_mismatch")
+
+    def test_a_source_that_is_no_bytes_or_for_another_kind_is_refused(self):
+        for source in ("PK", 5, [], bytearray(b"PK"), str(self.tmp / "a.xlsx")):
+            with self.subTest(source=source):
+                self.refused(self.edit(self.ROWS, source=source), "bad_source")
+                self.assertEqual(self.asked, [])
+        for kind, text in ((".docx", "{}"), (".md", "x"), (".csv", "a,b")):
+            with self.subTest(kind=kind):
+                self.assertEqual(self.folder().write("a" + kind, kind, text, b"PK"), bo.Refusal("bad_source"))
+        self.assertFalse(self.root.exists())
+
+    def test_steps_that_are_no_strict_json_are_refused(self):
+        for text in ("", "[", "nope", "[NaN]", '[{"op": 1, "op": 2}]', "[" * 100000):
+            with self.subTest(text=text[:30]):
+                self.refused(self.edit(self.ROWS, text=text), "bad_json")
+                self.assertEqual(self.asked, [])
+
+    def test_a_producer_refusal_is_one_plain_code(self):
+        missing = studio_xlsx.studio_deps.STUDIO_MISSING
+        for reason, code in ((missing, "studio_unavailable"), ("macro", "not_editable"),
+                             ("not_editable:picture", "not_editable"), ("load_failed", "load_failed"),
+                             ("bad_step:3", "bad_step"), (None, "render_failed"), (5, "render_failed")):
+            with self.subTest(reason=reason):
+                self.refused(self.edit(self.ROWS, made=SimpleNamespace(reason=reason)), code)
+
+    def test_edited_copy_is_verified(self):
+        self.assertEqual(self.edit([["ad", 5], ["x", 7]]), ("a.xlsx", "verified"))
+        self.assertEqual(self.asked, [(self.BOOK, self.STEPS)])
+        self.assertEqual((self.root / "a.xlsx").read_bytes(), self.DATA)
+
+    def test_every_step_kind_is_followed(self):
+        steps = [{"op": "set_cell", "sheet": "S", "cell": "AA4", "value": "far"},
+                 {"op": "append_rows", "sheet": "S", "rows": [[None, True], [None], ["z"]]},
+                 {"op": "append_rows", "sheet": "S", "rows": [[None, None]]},
+                 {"op": "append_rows", "sheet": "S", "rows": [["after"]]},
+                 {"op": "add_sheet", "name": "T"},
+                 {"op": "append_rows", "sheet": "T", "rows": [[1]]}]
+        landed = (L("S", (4, 27), "text", "far"), L("S", (5, 2), "bool", True), L("S", (7, 1), "text", "z"),
+                  L("S", (9, 1), "text", "after"), L("T", None, "sheet"), L("T", (1, 1), "number", 1.0))
+        read = {"S": [["ad", 5], ["x", 2.5], [], [None] * 26 + ["far"], [None, True], [], ["z"], [], ["after"]],
+                "T": [[1]]}
+        self.assertEqual(self.edit(read, steps, landed=landed), ("a.xlsx", "verified"))
+        read["S"][3] = [None] * 25 + ["far"]
+        self.assertEqual(self.edit(read, steps, landed=landed), (bo.Refusal("check_mismatch"), ""))
+
+    def test_the_last_value_of_a_place_counts(self):
+        steps = [{"op": "set_cell", "sheet": "S", "cell": "B2", "value": v} for v in (1, None, "a\r\nb\rc")]
+        landed = (L("S", (2, 2), "number", 1.0), L("S", (2, 2), "empty"), L("S", (2, 2), "text", "a\nb\nc"))
+        self.verified(self.edit([["ad", 5], ["x", "a\nb\nc"]], steps, landed=landed))
+        self.assertEqual(self.edit([["ad", 5], ["x", 1]], steps, landed=landed)[0], bo.Refusal("check_mismatch"))
+        self.verified(self.edit([["ad", 5], ["x"]], steps[:2], landed=landed[:2]))
+        self.verified(self.edit([["ad", 5], ["x"]], [{**steps[0], "value": ""}], landed=(L("S", (2, 2), "text", ""),)))
+
+    def test_edit_never_overwrites_the_source(self):
+        self.root.mkdir()
+        (self.root / "a.xlsx").write_bytes(self.BOOK)
+        self.assertEqual(self.edit([["ad", 5], ["x", 7]]), ("a (2).xlsx", "verified"))
+        self.assertEqual((self.root / "a.xlsx").read_bytes(), self.BOOK)
+        self.assertEqual(self.files(), ["a (2).xlsx", "a.xlsx"])
+
+    def test_a_number_in_a_date_cell_is_verified_and_a_wrong_one_is_refused(self):
+        """Each wrong read-back is held against its own number."""
+        for value, wrong in ((45000, (45001.0, 44999.0)), (0.5, (13 / 24, 0.0)), (0.0625, (2.5 / 24, -0.0625))):
+            steps = [{"op": "set_cell", "sheet": "S", "cell": "B2", "value": value}]
+            landed, rows = (L("S", (2, 2), "date", float(value)),), [["ad", 5], ["x", ("date", 1.0)]]
+            with self.subTest(value=value):
+                self.verified(self.edit([["ad", 5], ["x", ("date", float(value))]], steps, landed=landed, rows=rows))
+            for read in (*(("date", number) for number in wrong), ("number", float(value)), "2023-03-15", "text"):
+                with self.subTest(value=value, read=read):
+                    self.assertEqual(self.edit([["ad", 5], ["x", read]], steps, landed=landed, rows=rows),
+                                     (bo.Refusal("check_mismatch"), ""))
+
+    def test_a_step_never_makes_a_day_of_a_number(self):
+        """The format of a cell stays: a landing and a file that agree on another one are both wrong."""
+        for held, landing in ((2.5, "date"), (("date", 2.5), "number")):
+            read = ("date", 7.0) if landing == "date" else 7
+            with self.subTest(landing=landing):
+                self.refused(self.edit([["ad", 5], ["x", read]], landed=(L("S", (2, 2), landing, 7.0),),
+                                       rows=[["ad", 5], ["x", held]]), "check_mismatch")
+
+    def test_added_rows_in_another_place_and_wrong_values_are_refused(self):
+        steps, landed = [{"op": "append_rows", "sheet": "S", "rows": [["y", 1]]}], self.ADDED[:2]
+        for read in ([*self.ROWS, [], ["y", 1]], [*self.ROWS, [], ["y", 2]], [*self.ROWS, ["y", 2]]):
+            with self.subTest(read=read):
+                self.assertEqual(self.edit(read, steps, landed=landed), (bo.Refusal("check_mismatch"), ""))
+        # no row was added to this sheet: a moved row in it is a wrong book
+        other = {"S": [["ad", 5], [], ["x", 2.5]], "T": [["y", 1]]}
+        steps = [{"op": "add_sheet", "name": "T"}, {"op": "append_rows", "sheet": "T", "rows": [["y", 1]]}]
+        landed = (L("T", None, "sheet"), L("T", (1, 1), "text", "y"), L("T", (1, 2), "number", 1.0))
+        self.verified(self.edit({"S": self.ROWS, "T": [["y", 1]]}, steps, landed=landed))
+        self.assertEqual(self.edit(other, steps, landed=landed), (bo.Refusal("check_mismatch"), ""))
+
+    def test_a_check_that_cannot_run_is_unverified(self):
+        self.assertEqual(self.edit(RuntimeError("SECRET")), ("a.xlsx", "unverified"))
+        self.assertEqual(self.reason, "check_failed")
+        self.assertEqual(self.edit(studio_xlsx.Refused("cells_unread:SECRET")), ("a (2).xlsx", "unverified"))
+        self.assertEqual(self.reason, "cells_unread")
+        self.assertEqual(self.edit(self.ROWS, rows=studio_xlsx.Refused("cells_unread"))[1], "unverified")
+
+    def test_a_formula_is_compared_as_it_is_written(self):
+        self.assertEqual(self.edit([["ad", 5], ["x", 7]], rows=[["ad", "=1+1"], ["x", 2.5]])[1], "")  # a formula lost by the copy
+        steps, landed = [{"op": "set_cell", "sheet": "S", "cell": "A1", "value": "no"}], (L("S", (1, 1), "text", "no"),)
+        rows = [["ad", 5], ["x", "=1+1"]]
+        self.assertEqual(self.edit([["no", 5], ["x", "=1+2"]], steps, landed=landed, rows=rows)[1], "")
+        self.verified(self.edit([["no", 5], ["x", "=1+1"]], steps, landed=landed, rows=rows))
+
+    def test_the_date_base_of_the_copy_is_used(self):
+        steps = [{"op": "set_cell", "sheet": "S", "cell": "B2", "value": 45000}]
+        landed, rows = (L("S", (2, 2), "date", 45000.0),), [["ad", 5], ["x", ("date", 1.0)]]
+        read = [["ad", 5], ["x", ("date", 45000.0)]]
+        unknown = xlsx_verify.Refused("unverifiable:date_system")
+        for base in ((True, False), (False, True)):  # the same number is another day
+            with self.subTest(base=base):
+                self.refused(self.edit(read, steps, landed=landed, rows=rows, date1904=base), "check_mismatch")
+        self.verified(self.edit(read, steps, landed=landed, rows=rows, date1904=True))
+        for base in (unknown, (unknown, False), (False, unknown)):
+            with self.subTest(base=base):
+                self.assertEqual(self.edit(read, steps, landed=landed, rows=rows, date1904=base)[1], "unverified")
+                self.assertEqual(self.reason, "date_system")
+        self.assertEqual(self.edit([["ad", 5], ["x", 7]], date1904=unknown)[1], "verified")  # no day in it
+        wrong = self.edit([["ad", 5], ["x", 8]], date1904=unknown)
+        self.assertEqual(wrong, (bo.Refusal("check_mismatch"), ""))
+
+    def test_only_an_answer_of_the_editor_with_bytes_is_taken(self):
+        for made in (self.DATA, SimpleNamespace(data=self.DATA, landed=self.SEVEN), studio_xlsx.Derived("PK"),
+                     studio_xlsx.Derived(None)):
+            with self.subTest(made=made):
+                self.refused(self.edit([["ad", 5], ["x", 7]], made=made), "render_failed")
+
+    def test_a_file_that_does_not_hold_the_checked_bytes_is_unverified(self):
+        with mock.patch.object(bo, "_holds", return_value=False):
+            self.assertEqual(self.edit([["ad", 5], ["x", 7]]), ("a.xlsx", "unverified"))
+        self.assertEqual(self.reason, "not_held")
+
+    def test_the_real_editor_and_reader(self):
+        """In-body branch, never a skip: without openpyxl the editor refuses and nothing is written."""
+        source = studio_xlsx.render_xlsx({"sheets": [{"name": "Gider", "header": True,
+                                                      "rows": [["ad", "tutar"], ["Ömer", 5], ["_x0041_", 2.5]]}]})
+        steps = [{"op": "set_cell", "sheet": "Gider", "cell": "B2", "value": 7.25},
+                 {"op": "append_rows", "sheet": "Gider", "rows": [["yeni", True]]}, {"op": "add_sheet", "name": "Boş"}]
+        folder = self.folder()
+        got = folder.write("g.xlsx", ".xlsx", json.dumps(steps), source if type(source) is bytes else editable_bytes())
+        if type(source) is not bytes:
+            self.assertEqual((got, self.files()), (bo.Refusal("studio_unavailable"), []))
+            return
+        self.assertEqual((got, folder.state), ("g.xlsx", "verified"))
+        self.assertEqual(bo.sheet_text((self.root / "g.xlsx").read_bytes()),
+                         "sheet: Gider\n1\tad\ttutar\n2\tÖmer\t7.25\n3\t_x0041_\t2.5\n4\tyeni\tTRUE\nsheet: Boş")
+        self.assertEqual(folder.write("h.xlsx", ".xlsx", json.dumps(steps), b"no workbook"), bo.Refusal("not_xlsx"))
+
+
+class RealEditTests(unittest.TestCase):
+    """The faults of the replayed check, on workbooks of the real library: (bytes, answer) of an edit, less the
+    file. In-body branch, never a skip: without openpyxl the one plain refusal is asserted instead."""
+
+    @staticmethod
+    def book(fill):
+        import openpyxl
+        wb, out = openpyxl.Workbook(), io.BytesIO()
+        wb.active.title = "S"
+        fill(wb.active)
+        wb.save(out)
+        return out.getvalue()
+
+    def absent(self):
+        if type(studio_xlsx.render_xlsx({"sheets": [{"name": "S", "rows": [["a"]]}]})) is bytes:
+            return False
+        self.assertEqual(bo._derive(editable_bytes(), json.dumps([self.put("A1", 1)])),
+                         (bo.Refusal("studio_unavailable"), None))
+        return True
+
+    @staticmethod
+    def put(cell, value):
+        return {"op": "set_cell", "sheet": "S", "cell": cell, "value": value}
+
+    @staticmethod
+    def add(*rows):
+        return {"op": "append_rows", "sheet": "S", "rows": [list(row) for row in rows]}
+
+    def run_steps(self, fill, *steps):
+        """The cells of the copy, after its check said "verified"."""
+        self.source, self.text = self.book(fill), json.dumps(steps)
+        self.made, self.landed = bo._derive(self.source, self.text)
+        self.assertIs(type(self.made), bytes)
+        self.assertEqual(bo._check_edit(self.source, self.text, self.made, self.landed), "verified")
+        return studio_xlsx.read_cells(self.made)["S"]
+
+    def test_append_after_an_empty_text_is_verified(self):
+        if self.absent():
+            return
+        found = self.run_steps(lambda ws: ws.append(["x"]), self.put("A2", ""), self.add(["tail"]), self.put("A2", "mid"))
+        self.assertEqual(found, {(1, 1): ("text", "x"), (2, 1): ("text", "mid"), (3, 1): ("text", "tail")})
+
+    def test_append_below_a_merged_range_is_verified(self):
+        if self.absent():
+            return
+
+        def fill(ws):
+            ws["A1"] = "x"
+            ws.merge_cells("C1:C3")
+        found = self.run_steps(fill, self.add(["tail"]), self.put("A2", "mid"))
+        self.assertEqual(found, {(1, 1): ("text", "x"), (2, 1): ("text", "mid"), (4, 1): ("text", "tail")})
+
+    def test_appended_dates_are_verified(self):
+        if self.absent():
+            return
+
+        def fill(ws):
+            ws["A1"] = "x"
+            ws.merge_cells("C1:C3")
+            ws["A4"].number_format = "yyyy-mm-dd"
+        found = self.run_steps(fill, self.add([45000]), self.add([45001.5]))
+        self.assertEqual(found, {(1, 1): ("text", "x"), (4, 1): ("date", 45000.0), (5, 1): ("number", 45001.5)})
+
+    def test_a_source_that_was_not_changed_is_a_mismatch(self):
+        if self.absent():
+            return
+        found = self.run_steps(lambda ws: ws.append([date(2026, 1, 20), 5]), self.put("A1", "2026-01-20"))
+        self.assertEqual(found, {(1, 1): ("text", "2026-01-20"), (1, 2): ("number", 5.0)})
+        self.assertEqual(bo._check_edit(self.source, self.text, self.source, self.landed), bo.Refusal("check_mismatch"))
+
+    def test_a_row_of_the_source_that_moved_is_a_mismatch(self):
+        if self.absent():
+            return
+        self.run_steps(lambda ws: [ws.append([v]) for v in "ab"], self.add(["new"]))
+        moved = self.book(lambda ws: [ws.append([v]) for v in ("a", None, "b", "new")])
+        self.assertEqual(bo._check_edit(self.source, self.text, moved, self.landed), bo.Refusal("check_mismatch"))
+
+    def test_a_mixed_sheet_is_verified(self):
+        if self.absent():
+            return
+
+        def fill(ws):
+            for n in range(40):
+                ws.append(["n%d" % n, n, n * 0.1, date(2026, 1, 1) + timedelta(n), "=B1*2", True])
+        self.run_steps(fill, self.add(["q", 1e15, 0.1 + 0.2, None, False], [None], [""]), self.put("AA50", "far"),
+                       self.add(["z"]), self.put("D3", 46000), self.put("E5", None), self.put("A2", "a_x000D_b\r\nc"),
+                       {"op": "add_sheet", "name": "N"}, {"op": "append_rows", "sheet": "N", "rows": [[None], [None, 1.1]]})
+
+
+class SheetTextTests(unittest.TestCase):
+    """XLSXFROM1: what the brain may see of a workbook."""
+
+    def text(self, book, screen=lambda text: (True, "")):
+        seen = []
+
+        def gate(text):
+            seen.append(text)
+            return screen(text)
+        load = mock.Mock(side_effect=book) if isinstance(book, Exception) else mock.Mock(return_value=book)
+        with mock.patch.object(studio_xlsx, "load_xlsx", load), mock.patch.object(dora_screen, "screen", gate):
+            return bo.sheet_text(b"PK"), seen
+
+    @staticmethod
+    def book(*rows, name="S"):
+        return {"sheets": [{"name": name, "rows": list(rows)}]}
+
+    def test_a_hit_of_the_outbound_gate_is_not_read(self):
+        for verdict in ((False, "name"), (None, ""), ("yes", "")):  # only a plain True lets it through
+            with self.subTest(verdict=verdict):
+                self.assertEqual(self.text(self.book(["x"]), lambda text, v=verdict: v)[0], bo.Refusal("dora"))
+        late = self.book(["x" * 100000], ["LAST"])  # past every cut
+        self.assertEqual(self.text(late, lambda text: ("LAST" not in text, "")), (bo.Refusal("dora"), mock.ANY))
+
+    def test_bytes_that_are_no_workbook_are_refused_before_the_gate(self):
+        for reason, code in (("load_failed", "load_failed"), ("macro", "not_editable"),
+                             (studio_xlsx.studio_deps.STUDIO_MISSING, "studio_unavailable")):
+            with self.subTest(reason=reason):
+                self.assertEqual(self.text(SimpleNamespace(reason=reason)), (bo.Refusal(code), []))
+
+    def test_an_error_is_a_code_without_its_text(self):
+        def broken(_text):
+            raise RuntimeError("SECRET")
+        self.assertEqual(self.text(RuntimeError("SECRET"))[0], bo.Refusal("sheet_failed"))
+        self.assertEqual(self.text(self.book(["x"]), broken)[0], bo.Refusal("sheet_failed"))
+
+    def test_the_form_of_the_text(self):
+        got, seen = self.text(self.book(["a", None, True, False, 2.5], [None, ""], [None, "b"]))
+        self.assertEqual(got, "sheet: S\n1\ta\t\tTRUE\tFALSE\t2.5\n3\t\tb")
+        # the gate sees what the brain sees, less the row numbers that are no text of the workbook
+        self.assertEqual(seen, ["\nrow\n".join(
+            ("S", "a\t\tTRUE\tFALSE\t2.5", "a", "TRUE", "FALSE", "2.5", "\tb", "b", "S\na\t\tTRUE\tFALSE\tq.q\n\tb"))])
+
+    def shipped(self, *rows, name="S"):
+        """sheet_text of these rows behind the real gate with the shipped deny list."""
+        with mock.patch.object(studio_xlsx, "load_xlsx", return_value=self.book(*rows, name=name)):
+            return bo.sheet_text(b"PK")
+
+    def test_a_long_dated_sheet_passes_the_shipped_shapes(self):
+        days = [date(2026, 1, 1) + timedelta(n) for n in range(100)]
+        forms = {"iso": str, "moment": "{} 00:00:00".format, "dotted": "{:%d.%m.%Y}".format, "date": lambda day: day}
+        for form, cell in forms.items():
+            for size in (19, 20, 100):
+                with self.subTest(form=form, size=size):
+                    got = self.shipped(["tarih", "not"], *([cell(day), "market"] for day in days[:size]))
+                    self.assertIsInstance(got, str)
+                    lines = got.split("\n")  # the brain still gets every row number
+                    self.assertEqual([line.split("\t")[0] for line in lines[1:]], [str(n + 1) for n in range(size + 1)])
+
+    def test_a_row_number_makes_no_phone_number(self):
+        for column in (lambda n: n, lambda n: 1000 + n, lambda n: 202600 + n):
+            rows = [[column(n), "market"] for n in range(90)]
+            with self.subTest(first=rows[0][0]):
+                self.assertIsInstance(self.shipped(*rows), str)
+
+    def test_a_phone_number_in_the_cells_is_still_refused(self):
+        head, mid, tail = "05" + "55", "000", "11" + "22"  # made up
+        whole = head + mid + tail
+        filler = [["market", "not"]] * 24
+        cases = {"one cell": [["x", whole]], "spaced": [["x", f"{head} {mid} {tail}"]],
+                 "a number": [["x", int(whole)]], "country code": [["x", "+90 " + whole[1:]]],
+                 "two cells": [["x", head, mid + tail]], "three cells": [["x", head, mid, tail]],
+                 "over an empty cell": [["x", head, None, mid + tail]], "column A": [[whole, "x"]],
+                 "stored break": [[head + "_x000A_" + mid + tail]]}
+        for case, rows in cases.items():
+            for before in ([], filler):  # also where the row number has two digits
+                with self.subTest(case=case, before=len(before)):
+                    self.assertEqual(self.shipped(*before, *rows), bo.Refusal("dora"))
+        self.assertEqual(self.shipped(["x"], name="tel " + whole), bo.Refusal("dora"))
+
+    def test_digits_of_two_rows_never_join(self):
+        """A phone number written over rows is not looked for: a year above a count would read as one as well."""
+        head, mid, tail = "05" + "55", "000", "11" + "22"  # made up
+        for rows in ([["x", head], [mid + tail, "x"]], [[head], [mid], [tail]], [["x", head], [None], [mid + tail]]):
+            with self.subTest(rows=len(rows)):
+                self.assertIsInstance(self.shipped(*rows), str)
+                self.assertEqual(self.shipped(*rows, ["x", head, mid + tail]), bo.Refusal("dora"))
+        self.assertIsInstance(self.shipped([mid + tail], name="n" + head), str)  # nor the name of the sheet
+
+    def test_a_year_and_a_count_are_no_dora_hit(self):
+        for rows in ([[2024, 20], [2025, 31]], [[2024, 120], [2025, 131], [2026, 207]],
+                     [[n % 12 + 2014, 100 + n * 7] for n in range(40)], [[2024], [120], [2025], [131]]):
+            with self.subTest(rows=len(rows)):
+                self.assertIsInstance(self.shipped(["yıl", "adet"], *rows), str)
+
+    def test_a_number_beside_a_date_is_no_dora_hit(self):
+        day = date(2026, 1, 20)
+        for rows in ([[20, day, "market"]], [[n, day, "market"] for n in range(1, 29)], [[day, 1250.5]],
+                     [["market", day, 48]], [[20, "20.01.2026", 48]], [[20, "2026-01-20", 48]], [[day, day, 48]]):
+            with self.subTest(rows=len(rows), first=rows[0]):
+                self.assertIsInstance(self.shipped(*rows), str)
+
+    def test_neg_an_id_over_two_cells_is_refused(self):
+        """Every shipped digit shape, in one cell, cut at every place over two cells of a row, a date before,
+        between and after: what the gate refuses in the row alone is refused in the sheet. All made up."""
+        shapes = ("1234567" + "8950", "123 456 78" + " 950", "12345 678" + " 950",
+                  "TR33 0006 1005 1978" + " 6457 8413 26", "TR3300061005" + "19786457841326", "0555 000" + " 11 22",
+                  "0555000" + "1122", "+90 555 000" + " 11 22", "555000" + "1122", "0212 000" + " 11 22", "444 0" + " 111")
+        day, refused = date(2026, 1, 20), 0
+        for shape in shapes:
+            rows = [[shape]] + [[shape[:n], shape[n:]] for n in range(1, len(shape))]
+            rows += [[int(a), int(b)] for a, b in (r for r in rows[1:]) if a.isdigit() and b.isdigit()]
+            self.assertFalse(dora_screen.screen(shape)[0], len(shape))
+            for row in rows:
+                if dora_screen.screen("\t".join(map(str, row)))[0]:
+                    continue  # the gate does not know this cut as an identifier
+                refused += 1
+                sheets = [row, ["x", *row, "x"], [day, *row], [*row, day], [row[0], day, *row[1:]],
+                          [row[0], "20.01.2026", *row[1:]], [row[0], None, *row[1:]]]
+                for sheet in sheets:
+                    with self.subTest(cells=len(row), cut=len(str(row[0])), shape=shapes.index(shape),
+                                      form=sheets.index(sheet)):
+                        self.assertEqual(self.shipped(["ad", "no"], sheet, ["y", 5]), bo.Refusal("dora"))
+        self.assertGreater(refused, 100)
+
+    def test_a_date_with_more_in_its_cell_is_no_date_cell(self):
+        """Only a cell that is a date and nothing else stands apart."""
+        head, tail = "05" + "55", "00" + "11" + "22"
+        for first in ("20.01.2026 " + head, head + " 20.01.2026", "2026-01-20" + head, "20.01.1826", "2026-1-20"):
+            row = [first, tail]
+            if dora_screen.screen("\t".join(row))[0]:
+                continue
+            with self.subTest(first=len(first)):
+                self.assertEqual(self.shipped(row), bo.Refusal("dora"))
+
+    def test_a_denied_name_split_over_rows_is_refused(self):
+        deny = (1, [], [("zeynepkurgu", False, False)])
+        with mock.patch.object(dora_screen, "load_deny", return_value=deny):
+            for rows in ([["Zeynep Kurgu"]], [["Zeynep", "Kurgu"]], [["x", "Zeynep"], ["Kurgu", "x"]]):
+                with self.subTest(rows=rows):
+                    self.assertEqual(self.shipped(*rows), bo.Refusal("dora"))
+            self.assertEqual(self.shipped(["Zeynep"], ["x"]), "sheet: S\n1\tZeynep\n2\tx")
+
+    def test_a_cell_cannot_break_its_line_or_hide_a_character(self):
+        got, _ = self.text(self.book(["a\nb\r\tc", "Do_x0072_a", "x_x000A_y", "s\ud800e", "u\u2028v"], name="N\nM"))
+        self.assertEqual(got, "sheet: N M\n1\ta b  c\tDora\tx y\ts e\tu v")
+        got.encode("utf-8")
+
+
 class StaticTests(unittest.TestCase):
     def test_no_delete_move_run_or_network(self):
         banned = {"remove", "unlink", "rename", "renames", "rmtree", "rmdir", "removedirs", "startfile",
@@ -494,7 +1033,10 @@ class StaticTests(unittest.TestCase):
                   for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
                   for n in ast.walk(f) if isinstance(n, (ast.Import, ast.ImportFrom))]
         self.assertEqual(nested, [("_produce", "jarvis", ["studio_docx", "studio_xlsx"]),
-                                  ("_check", "jarvis", ["studio_xlsx", "xlsx_verify"])])  # XLSXCHECK1
+                                  ("_check", "jarvis", ["studio_xlsx", "xlsx_verify"]),  # XLSXCHECK1
+                                  ("_derive", "jarvis", ["studio_xlsx"]),  # XLSXFROM1, and all below
+                                  ("_check_edit", "jarvis", ["studio_xlsx", "xlsx_verify"]),
+                                  ("sheet_text", "jarvis", ["dora_screen", "studio_xlsx"])])
         for word in ("brain" + "_fs", "brain" + "_tools", "talk" + "_card", "environ", "getenv"):
             self.assertNotIn(word, SOURCE)
 
@@ -511,6 +1053,14 @@ class StaticTests(unittest.TestCase):
     def test_public_functions_never_raise(self):
         self.assertEqual(bo.name_refusal(object(), object()), bo.Refusal("bad_kind"))
         self.assertEqual(bo.root_refusal(object(), object()), bo.Refusal("bad_root"))
+        for data in (None, 5, "PK", b"", b"PK", [], object()):  # XLSXFROM1
+            with self.subTest(data=data):
+                self.assertIsInstance(bo.sheet_text(data), bo.Refusal)
+        folder = bo.OutputFolder("")
+        for source in (5, "PK", b"PK", object()):
+            for text in (None, 5, "", "[]", "{}", "[1]"):
+                with self.subTest(source=source, text=text):
+                    self.assertIsInstance(folder.write("a.xlsx", ".xlsx", text, source), bo.Refusal)
 
 
 if __name__ == "__main__":

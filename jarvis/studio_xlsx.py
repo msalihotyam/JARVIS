@@ -104,7 +104,9 @@ Sheets writes one), phoneticPr and ignoredErrors. A second relationship to such 
 of the file or to a name another part would have, a relationship the sheet does not use, a part with
 relationships of its own and a drawing with anything in it refuse. A workbook without a calcPr gets one,
 so that the calculation on opening can be asked for. derive_report does the same work and says which of
-these happened: Derived(data, dropped, added), dropped as (sheet name, kind) in the order of the sheets.
+these happened: Derived(data, dropped, added, landed), dropped as (sheet name, kind) in the order of the
+sheets, landed as a Landing for each place a step wrote to, in order. read_cells(data) reads the cells of a
+file with their kinds, so that a caller can hold the copy against the source and the landings.
 More reasons: not_editable:relation, :part, :content, :names, :lost, edit_failed, too_large, and those of
 xlsx_edit.apply_steps.
 """
@@ -1999,6 +2001,8 @@ def _same_format(one, other, seen, place=None):
 
 
 _UNREAD = (_No, ValueError, OverflowError, LookupError, TypeError)  # _facts of something it does not know
+_EAST_DATES = frozenset(map(str, (*range(27, 37), *range(50, 59))))  # built-in dates _formats has no text for
+_SHARED = "formula", ""  # what _facts gives for a cell that shares the formula of another
 
 
 def _untouched(before, after, asked, shared, known):
@@ -2078,14 +2082,101 @@ def _inherit(wb, old, asked):
     return True
 
 
+def _shows_date(code):
+    """Whether a number format shows a date; code: as _formats gives it, an unknown built-in one as its number."""
+    return code in _EAST_DATES or xlsx_edit._is_date_format(code)
+
+
+@dataclass(frozen=True, slots=True)
+class Landing:
+    """One place a step wrote to. cell: (row, column), None for a new sheet. kind and value, as read_cells gives
+    them: "text" a str, "number" and "date" a float (a date is a number in a date format), "bool" a bool; and
+    "empty" (a cleared cell) and "sheet" (a new one) with None. The user's text, not for a log."""
+    sheet: str
+    cell: tuple[int, int] | None
+    kind: str
+    value: str | float | bool | None = None
+
+
+def _landings(wb, landed):
+    """A Landing for each place in landed (xlsx_edit.Edited), in the order of the steps. wb: as it is saved, so
+    a cell has the format that says whether its number is a date."""
+    found = []
+    for name, cells in landed:
+        if cells is None:
+            found.append(Landing(name, None, "sheet"))
+            continue
+        for row, column, value in cells:
+            if value is None:
+                found.append(Landing(name, (row, column), "empty"))
+            elif type(value) is bool:
+                found.append(Landing(name, (row, column), "bool", value))
+            elif type(value) is str:
+                found.append(Landing(name, (row, column), "text", _decoded(_shown(value, {}))))
+            else:
+                cell = wb[name]._cells[row, column]
+                shown = cell.number_format  # asked first: a new cell has no _style before it
+                date = _shows_date(shown) or cell._style.numFmtId in xlsx_edit.BUILTIN_DATES
+                found.append(Landing(name, (row, column), "date" if date else "number",
+                                     float("%.16g" % value if type(value) is float else value)))
+    return tuple(found)
+
+
+def read_cells(data):
+    """{sheet name: {(row, column): (kind, value)}} of every cell with a value in untrusted .xlsx bytes, the
+    sheets in their order, or Refused(reason). An empty text is no value: the library stores none for it. It
+    reads the parts of the file itself, not through the library that writes them, and says what is stored:
+    "text", "number", "date", "bool" as in Landing, "error" with its text and "formula" with its text (of an
+    array or a data table: with its range), never a formula's stored result. A cell that shares the formula of
+    another gives its own text; only that text is asked of the library. Never raises."""
+    try:
+        manifest = validate_zip(data)
+        if isinstance(manifest, Refused):
+            return manifest
+        refused = studio_deps.require("xlsx")  # _facts takes the default colours from it
+        if refused is not None:
+            return refused
+        sheets, formats, *_ = _facts(manifest, {})
+        dates = [_shows_date(entry[0][0]) for entry in formats]
+        book = None
+        if any(value == _SHARED for facts in sheets.values() for value, _ in facts["cells"].values()):
+            import openpyxl
+
+            _quiet()
+            book = openpyxl.load_workbook(io.BytesIO(_rebuild(manifest)), read_only=False, keep_vba=False,
+                                          keep_links=False, data_only=False)
+        found = {}
+        for name, facts in sheets.items():
+            cells = found[name] = {}
+            for address, (value, style) in facts["cells"].items():
+                if value is None or value == ("text", ""):
+                    continue
+                kind = value[0]
+                if kind == "n":
+                    cells[address] = "date" if dates[style] else "number", float(value[1])
+                elif kind == "b":
+                    cells[address] = "bool", value[1] in ("1", "true")
+                elif kind in ("text", "e"):
+                    cells[address] = "text" if kind == "text" else "error", value[1]
+                elif kind == "formula":
+                    cells[address] = kind, book[name]._cells[address].value[1:] if value == _SHARED else value[1]
+                else:
+                    cells[address] = "formula", value
+        return found
+    except Exception:  # a form it does not know: typed refusal, nothing partial
+        return Refused("cells_unread")
+
+
 @dataclass(frozen=True, slots=True)
 class Derived:
     """The changed copy and what else is different in it. dropped: (sheet name, kind) of what the source had
     and the copy has not, the kinds printer_settings, empty_drawing, phonetic and ignored_errors; added:
-    "calc_pr" when the source had none. Sheet names are the user's text, not for a log."""
+    "calc_pr" when the source had none; landed: where the steps wrote. Sheet names are the user's text, not
+    for a log."""
     data: bytes
     dropped: tuple[tuple[str, str], ...] = ()
     added: tuple[str, ...] = ()
+    landed: tuple[Landing, ...] = ()
 
 
 def derive_xlsx(data, steps):
@@ -2149,6 +2240,6 @@ def derive_report(data, steps):
             return saved
         if not _untouched(before, saved, asked, shared, known):
             return Refused("not_editable:lost")
-        return Derived(out, tuple(dropped), added)
+        return Derived(out, tuple(dropped), added, _landings(wb, done.landed))
     except Exception:  # any library or unexpected error: typed refusal, nothing partial
         return Refused("edit_failed")

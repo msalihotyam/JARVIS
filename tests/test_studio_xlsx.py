@@ -3219,5 +3219,120 @@ class DeriveTests(unittest.TestCase):  # XLSXDERIVE1: on the real openpyxl; with
         self.assertEqual(openpyxl.load_workbook(io.BytesIO(xlsx_bytes(minus)))["S1"]["A1"].value, "last")
 
 
+class LandingTests(unittest.TestCase):  # XLSXFROM1RL: where the steps wrote, and the cells of a file as stored
+    setUp, made, absent = DeriveTests.setUp, DeriveTests.made, DeriveTests.absent
+
+    def landed(self, raw, *steps):
+        """(sheet, cell, kind, value) of every landing; the copy holds what the landings say."""
+        found = studio_xlsx.derive_report(raw, list(steps))
+        self.assertIsInstance(found, studio_xlsx.Derived, found)
+        self.assertEqual(studio_xlsx.derive_xlsx(raw, list(steps)), found.data)  # its answer is still the bytes
+        cells = studio_xlsx.read_cells(found.data)
+        last = {(one.sheet, one.cell): one for one in found.landed}
+        for (sheet, cell), one in last.items():
+            if one.kind not in ("sheet", "empty") and one.value != "":
+                self.assertEqual(cells[sheet][cell], (one.kind, one.value))
+            else:
+                self.assertIsNone(cells[sheet].get(cell))
+        return [(one.sheet, one.cell, one.kind, one.value) for one in found.landed]
+
+    def test_every_step_says_where_it_wrote_in_order(self):
+        if self.absent():
+            return
+
+        def fill(wb, ws):
+            ws["B1"].number_format = "yyyy-mm-dd"
+            ws["C1"].number_format = "0.00"
+        put = [{"op": "set_cell", "sheet": "S1", "cell": cell, "value": value} for cell, value in
+               (("A1", "x"), ("A1", None), ("B1", 45000), ("C1", 1.5), ("D1", True), ("A1", ""))]
+        add = [{"op": "append_rows", "sheet": "S1", "rows": [[1.1, None, "z", 7]]},
+               {"op": "add_sheet", "name": "S2"}, {"op": "append_rows", "sheet": "S2", "rows": [[False]]}]
+        found = self.landed(self.made(fill), *put, *add)
+        self.assertEqual(found, [
+            ("S1", (1, 1), "text", "x"), ("S1", (1, 1), "empty", None), ("S1", (1, 2), "date", 45000.0),
+            ("S1", (1, 3), "number", 1.5), ("S1", (1, 4), "bool", True), ("S1", (1, 1), "text", ""),
+            ("S1", (2, 1), "number", 1.1), ("S1", (2, 3), "text", "z"), ("S1", (2, 4), "number", 7.0),
+            ("S2", None, "sheet", None), ("S2", (1, 1), "bool", False)])
+        self.assertEqual([type(row[3]) for row in found], [str, type(None), float, float, bool, str, float, str,
+                                                           float, type(None), bool])
+
+    def test_an_appended_row_lands_below_a_merged_range_and_an_empty_text(self):
+        if self.absent():
+            return
+        add = {"op": "append_rows", "sheet": "S1", "rows": [["t"]]}
+        self.assertEqual(self.landed(self.made(lambda wb, ws: ws.merge_cells("C1:C3")), add),
+                         [("S1", (4, 1), "text", "t")])
+        self.assertEqual(self.landed(self.made(), {**STEP, "value": ""}, add),
+                         [("S1", (2, 2), "text", ""), ("S1", (3, 1), "text", "t")])
+
+    def test_a_text_of_spaces_alone_lands_as_the_file_holds_it(self):
+        if self.absent():
+            return
+        for text, held in ((" ", ""), ("\n\t", ""), ("\xa0", "\xa0"), (" \xa0 ", "\xa0"), (" x ", " x ")):
+            with self.subTest(text=text):
+                self.assertEqual(self.landed(self.made(), {**STEP, "value": text}), [("S1", (2, 2), "text", held)])
+
+    def test_a_number_in_a_date_format_lands_as_a_date(self):
+        if self.absent():
+            return
+        for code, kind in (("dd/mm/yy", "date"), ("h:mm", "date"), ("0.00", "number"), ("General", "number"),
+                           ('"d" 0', "number")):
+            raw = self.made(lambda wb, ws: setattr(ws["B2"], "number_format", code))
+            with self.subTest(code=code):
+                self.assertEqual(self.landed(raw, STEP), [("S1", (2, 2), kind, 7.0)])
+
+    def test_an_east_asian_date_format_is_read_as_a_date(self):
+        """Built-in formats 27 to 36 and 50 to 58 have no text in a file."""
+        if self.absent():
+            return
+        for number, kind in ((14, "date"), (26, None), (27, "date"), (36, "date"), (37, None), (49, None),
+                             (50, "date"), (58, "date"), (59, None), (2, "number")):
+            styles = ('<styleSheet xmlns="%s"><fonts count="1"><font/></fonts><fills count="1"><fill><patternFill/>'
+                      '</fill></fills>'
+                      '<borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" '
+                      'fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" '
+                      'fillId="0" borderId="0"/><xf numFmtId="%d" fontId="0" fillId="0" borderId="0"/></cellXfs>'
+                      '</styleSheet>' % (MAIN_NS, number))
+            raw = editable_bytes({"xl/styles.xml": styles, "[Content_Types].xml": content_types(
+                '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.'
+                'spreadsheetml.styles+xml"/>')}, sheet=sheet_part('<row r="1"><c r="A1" s="1"><v>5</v></c></row>'),
+                rels=rels_part(("worksheet", "worksheets/sheet1.xml"), ("styles", "styles.xml")))
+            with self.subTest(number=number):
+                got = studio_xlsx.read_cells(raw)
+                self.assertEqual(got, {"S1": {(1, 1): (kind or "number", 5.0)}})
+                self.assertEqual(self.landed(raw, {**STEP, "cell": "A1"}), [("S1", (1, 1), kind or "number", 7.0)])
+
+    def test_the_cells_of_a_file_are_read_with_their_kinds(self):
+        if self.absent():
+            return
+        rows = ('<row r="1"><c r="A1"><v>1</v></c><c r="B1" t="b"><v>1</v></c><c r="C1" t="b"><v>0</v></c>'
+                '<c r="D1" t="e"><v>#N/A</v></c><c r="E1" t="inlineStr"><is><t>a b</t></is></c>'
+                '<c r="F1" t="inlineStr"><is><t></t></is></c><c r="G1"/><c r="H1"><f>A1+1</f><v>9</v></c></row>')
+        self.assertEqual(studio_xlsx.read_cells(editable_bytes(sheet=sheet_part(rows))), {"S1": {
+            (1, 1): ("number", 1.0), (1, 2): ("bool", True), (1, 3): ("bool", False), (1, 4): ("error", "#N/A"),
+            (1, 5): ("text", "a b"), (1, 8): ("formula", "A1+1")}})
+
+    def test_a_shared_formula_is_read_with_its_own_text(self):
+        rows = "".join('<row r="%d"><c r="A%d"><v>%d</v></c>%s</row>' % (n, n, n, shared(
+            "B%d" % n, **({"ref": "B1:B3", "text": "A1*2"} if n == 1 else {}))) for n in (1, 2, 3))
+        raw = editable_bytes(sheet=sheet_part(rows))
+        if self.absent():
+            return
+        cells = studio_xlsx.read_cells(raw)["S1"]
+        self.assertEqual([cells[n, 2] for n in (1, 2, 3)], [("formula", "A%d*2" % n) for n in (1, 2, 3)])
+
+    def test_what_cannot_be_read_is_a_typed_refusal(self):
+        for raw in (b"PK-SECRET", b"", None, "x", editable_bytes()[:-9]):
+            got = studio_xlsx.read_cells(raw)
+            self.assertIsInstance(got, Refused)
+            self.assertNotIn("SECRET", got.reason)
+        with library({"openpyxl"}):
+            self.assertEqual(studio_xlsx.read_cells(b"PK-SECRET"), Refused("not_xlsx:eocd"))
+        with library(False):
+            self.assertEqual(studio_xlsx.read_cells(editable_bytes()), MISSING)
+        with library({"openpyxl"}), mock.patch.object(studio_xlsx, "_facts", side_effect=ValueError("SECRET")):
+            self.assertEqual(studio_xlsx.read_cells(editable_bytes()), Refused("cells_unread"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,14 +4,19 @@ import ast
 import io
 import json
 import tempfile
+import types
 import unittest
+from datetime import date, timedelta
 from pathlib import Path
 from unittest import mock
 
-from jarvis import brain_record, brain_serve, brain_tools
+from jarvis import brain_out, brain_record, brain_serve, brain_tools, brain_view, dora_screen, studio_xlsx
 from tests.adversarial import HOSTILE_PATH_PARTS, each
+from tests.test_brain_view import Box
+from tests.test_studio_xlsx import editable_bytes
 
 SOURCE = Path(brain_serve.__file__)
+SHIPPED = dora_screen.DENY_PATH  # SheetTests works with a made-up list
 
 
 class Spy:
@@ -318,6 +323,188 @@ class OutRootTests(Case):
         records = brain_record.read(self.record)
         self.assertEqual([(r["outcome"], r["reason"]) for r in records], [("refused", "no_output_root")])
         self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["brain", "rec.jsonl", "svc"])
+
+
+class SheetTests(Case):
+    """XLSXFROM1: the sheet of this very message is read and edited through the real process entry.
+    In-body branches, never a skip: without openpyxl every sheet call is refused and nothing is written."""
+
+    def setUp(self):
+        super().setUp()
+        self.box = Box(self)
+        self.out = Path(self.tmp) / "out"
+        made = studio_xlsx.render_xlsx({"sheets": [{"name": "Gider", "header": True,
+                                                    "rows": [["ad", "tutar"], ["Kalem", 5]]}]})
+        self.real = type(made) is bytes
+        self.book = made if self.real else editable_bytes()  # a workbook: the library is what is missing
+        deny = Path(self.tmp) / "deny.json"  # a made-up name; a file in the wrong form would refuse everything
+        deny.write_text(json.dumps({"version": 1, "shapes": [], "words": ["zeynepkurgu"]}), encoding="utf-8")
+        patch = mock.patch.object(dora_screen, "DENY_PATH", deny)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def calls(self, *calls):
+        """The replies to the tool calls, in order."""
+        messages = [{"jsonrpc": "2.0", "id": n, "method": "tools/call", "params": {"name": name, "arguments": args}}
+                    for n, (name, args) in enumerate(calls, 2)]
+        argv = ["--out-root", str(self.out), *self.args(), "--turn", str(self.box.manifest),
+                "--att-root", str(self.box.root)]
+        code, stdout, _ = self.run_main(argv, stdin=frame(INIT, *messages))
+        self.assertEqual(code, 0)
+        return [json.loads(row)["result"] for row in stdout.splitlines()][1:]
+
+    def rows(self):
+        return [(row["tool"], row["outcome"], row["reason"]) for row in brain_record.read(self.record)]
+
+    VIEW = ("view_attachment", {"attachment_id": "ek1"})
+    EDIT = ("write_output", {"name": "a.xlsx", "kind": ".xlsx", "from": "ek1",
+                             "text": '[{"op":"set_cell","sheet":"Gider","cell":"B2","value":7}]'})
+
+    def test_an_unknown_image_id_in_a_sheet_only_turn_is_no_attachment(self):
+        self.box.add("ek1", self.book, kind="xlsx")
+        self.box.write()
+        got = self.calls(("view_attachment", {"attachment_id": "ek9"}), ("write_output", {**self.EDIT[1], "from": "ek9"}))
+        self.assertEqual([one["isError"] for one in got], [True, True])
+        self.assertEqual([row[1:] for row in self.rows()], [("refused", "no_attachment"), ("refused", "unknown_id")])
+        self.assertFalse(self.out.exists() and any(self.out.iterdir()))
+
+    def test_a_turn_without_an_attachment_reads_nothing(self):
+        self.box.write()
+        got = self.calls(self.VIEW, self.EDIT)
+        self.assertEqual([one["isError"] for one in got], [True, True])
+        self.assertEqual([row[1:] for row in self.rows()], [("refused", "no_attachment")] * 2)
+
+    def test_a_turn_that_is_no_text_is_refused(self):
+        self.box.add("ek1", self.book, kind="xlsx")
+        self.box.write()
+        viewer = brain_serve._TextOnly(self.box.viewer())
+        for turn in (None, 1, b"turn-1", ["turn-1"]):
+            with self.subTest(turn=turn):
+                self.assertEqual(viewer.view("ek1", turn).reason, "turn_changed")
+                self.assertEqual(viewer.read_xlsx("ek1", turn).reason, "turn_changed")
+
+    def test_the_manifest_reader_is_not_asked_without_a_turn_or_an_attachment(self):
+        asked = []
+        inner = types.SimpleNamespace(turn=None, _read_manifest=lambda: ("turn-1", {}),
+                                      view=lambda *a: asked.append(a), read_xlsx=lambda *a: asked.append(a))
+        viewer = brain_serve._TextOnly(inner)
+        for call in (viewer.view, viewer.read_xlsx):
+            for turn, code in ((None, "turn_changed"), (b"turn-1", "turn_changed"), ("turn-1", "no_attachment")):
+                with self.subTest(turn=turn):
+                    self.assertEqual(call("ek1", turn).reason, code)
+        self.assertEqual(asked, [])
+
+    def test_a_sheet_that_the_reader_refuses_keeps_its_reason(self):
+        inner = types.SimpleNamespace(turn=None, _read_manifest=lambda: ("turn-1", {"ek1": 1}),
+                                      view=lambda *a: brain_view.Refused("unsupported"),
+                                      read_xlsx=lambda *a: brain_view.Refused("changed"))
+        self.assertEqual(brain_serve._TextOnly(inner).view("ek1", "turn-1").reason, "changed")
+
+    def test_bytes_that_are_no_workbook_are_not_read(self):
+        self.box.add("ek1", b"PK-SECRET", kind="xlsx")
+        self.box.write()
+        got = self.calls(self.VIEW, self.EDIT)
+        self.assertEqual([one["isError"] for one in got], [True, True])
+        self.assertEqual([row[1:] for row in self.rows()], [("refused", "not_xlsx")] * 2)  # with or without the library
+        self.assertNotIn("SECRET", json.dumps(got))
+
+    def test_a_denied_name_in_the_sheet_is_neither_read_nor_edited(self):
+        made = studio_xlsx.render_xlsx({"sheets": [{"name": "S", "header": True, "rows": [["ad"], ["Zeynep Kurgu"]]}]})
+        self.box.add("ek1", made if self.real else self.book, kind="xlsx")
+        self.box.write()
+        got = self.calls(self.VIEW, self.EDIT)
+        self.assertEqual([one["isError"] for one in got], [True, True])
+        code = "dora" if self.real else "studio_unavailable"
+        self.assertEqual([row[1:] for row in self.rows()], [("refused", code)] * 2)
+        self.assertNotIn("Zeynep", json.dumps(got, ensure_ascii=False))
+        self.assertFalse(self.out.exists() and any(self.out.iterdir()))
+
+    def test_the_sheet_is_read_and_an_edited_copy_is_verified(self):
+        self.box.add("ek1", self.book, kind="xlsx")
+        self.box.write()
+        before = {one: one.read_bytes() for one in self.box.root.rglob("*") if one.is_file()}
+        got = self.calls(self.VIEW, self.EDIT)
+        if not self.real:
+            self.assertEqual([row[1:] for row in self.rows()], [("refused", "studio_unavailable")] * 2)
+            return
+        self.assertEqual(got[0]["content"][0]["text"],
+                         brain_tools.SHEET_LABEL + "sheet: Gider\n1\tad\ttutar\n2\tKalem\t5")
+        self.assertEqual(self.rows(), [("view_attachment", "ok", ""), ("write_output", "ok", "verified")])
+        self.assertEqual(brain_out.sheet_text((self.out / "a.xlsx").read_bytes()),
+                         "sheet: Gider\n1\tad\ttutar\n2\tKalem\t7")
+        self.assertEqual({one: one.read_bytes() for one in before}, before)  # the source is untouched
+
+    def shipped(self, *rows):
+        """View and edit of a sheet of these rows with the shipped deny list; the edit sets B2 of "Gider"."""
+        made = studio_xlsx.render_xlsx({"sheets": [{"name": "Gider", "header": True, "rows": list(rows)}]})
+        self.box.add("ek1", made if self.real else self.book, kind="xlsx")
+        self.box.write()
+        with mock.patch.object(dora_screen, "DENY_PATH", SHIPPED):
+            self.calls(self.VIEW, self.EDIT)
+        return [row[1:] for row in self.rows()]
+
+    def dated(self, size):
+        days = [str(date(2026, 1, 1) + timedelta(n)) for n in range(size)]
+        ok = [("ok", ""), ("ok", "verified")] if self.real else [("refused", "studio_unavailable")] * 2
+        self.assertEqual(self.shipped(["tarih", "not"], *([day, "market"] for day in days)), ok)
+
+    def test_a_dated_sheet_of_20_rows_is_read_and_edited(self):
+        self.dated(20)
+
+    def test_a_dated_sheet_of_100_rows_is_read_and_edited(self):
+        self.dated(100)
+
+    def phone(self, *row):
+        code = "dora" if self.real else "studio_unavailable"
+        self.assertEqual(self.shipped(["ad", "a", "b"], ["market", *row]), [("refused", code)] * 2)
+        self.assertFalse(self.out.exists() and any(self.out.iterdir()))
+
+    def test_a_phone_number_in_one_cell_is_neither_read_nor_edited(self):
+        self.phone("05" + "55 000 1122", "x")  # made up
+
+    def test_a_phone_number_over_two_cells_is_neither_read_nor_edited(self):
+        self.phone("05" + "55", "000 1122")
+
+    def test_a_gate_that_fails_stops_the_edit_too(self):
+        self.box.add("ek1", self.book, kind="xlsx")
+        self.box.write()
+        with mock.patch.object(dora_screen, "screen", side_effect=RuntimeError("SECRET")):
+            got = self.calls(self.VIEW, self.EDIT)
+        code = "sheet_failed" if self.real else "studio_unavailable"
+        self.assertEqual([row[1:] for row in self.rows()], [("refused", code)] * 2)
+        self.assertNotIn("SECRET", json.dumps(got))
+        self.assertFalse(self.out.exists() and any(self.out.iterdir()))
+
+    def test_a_book_whose_text_cannot_be_read_is_not_edited(self):
+        """The editor takes more books than the reader (here a cell in column 201): their text is not screened."""
+        made = self.book
+        if self.real:
+            import openpyxl
+            book, data = openpyxl.Workbook(), io.BytesIO()
+            book.active.title = "Gider"
+            book.active["B2"] = "05" + "55 000 1122"  # made up
+            book.active.cell(1, 201, "x")
+            book.save(data)
+            made = data.getvalue()
+        self.box.add("ek1", made, kind="xlsx")
+        self.box.write()
+        got = self.calls(self.VIEW, self.EDIT)
+        code = "bad_input" if self.real else "studio_unavailable"
+        self.assertEqual([row[1:] for row in self.rows()], [("refused", code)] * 2)
+        self.assertNotIn("1122", json.dumps(got))
+        self.assertFalse(self.out.exists() and any(self.out.iterdir()))
+
+    def test_every_refusal_of_the_text_keeps_the_bytes_back(self):
+        inner = types.SimpleNamespace(turn=None, _read_manifest=lambda: ("turn-1", {"ek1": 1}),
+                                      read_xlsx=lambda *a: b"PK")
+        viewer = brain_serve._TextOnly(inner)
+        for code in ("dora", "sheet_failed", "not_xlsx", "bad_input", "too_large", "load_failed", "not_editable",
+                     "render_failed", "studio_unavailable"):
+            with self.subTest(code=code), mock.patch.object(brain_out, "sheet_text",
+                                                            return_value=brain_out.Refusal(code)):
+                self.assertEqual(viewer.read_xlsx("ek1", "turn-1"), brain_view.Refused(code))
+        with mock.patch.object(brain_out, "sheet_text", return_value="sheet: S"):
+            self.assertEqual(viewer.read_xlsx("ek1", "turn-1"), b"PK")
 
 
 if __name__ == "__main__":
