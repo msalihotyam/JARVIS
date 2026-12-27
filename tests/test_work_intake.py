@@ -18,7 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from jarvis import app_home, job_sources, work_intake, work_planner
+from jarvis import app_home, clarify, job_sources, work_finish, work_intake, work_planner
 from jarvis.core import AgentCore
 from jarvis.face.proposals import item_id
 from jarvis.memory import SQLiteMemoryStore
@@ -28,6 +28,7 @@ from jarvis.work_plan import Refusal
 from jarvis.work_provider import Refused, slice_steps
 from tests.adversarial import HOSTILE_PATH_PARTS, each
 from tests.test_work_clarify_dialog import REST
+from tests.test_work_finish import git, ran
 from tests.test_work_plan import example
 from tests.test_work_planner import NOT_PLAIN, FakePlanner, covering, generated_forms
 
@@ -490,6 +491,60 @@ class IntakeBuildTests(IntakeBase):
                               timeout=120, env={**env, "PATH": "", "PYTHONDONTWRITEBYTECODE": "1"})
         self.assertEqual((1, b"", b""), (done.returncode, done.stdout, done.stderr))
         self.assertEqual({"end": "no_model"}, json.loads(self.report_path.read_text(encoding="ascii")))
+
+
+class IntakeContractTests(IntakeBase):
+    """AC2LIVEGIVE1: the run keeps the hash of its brief, so its last check has a contract."""
+
+    def built(self):
+        """A run of the intake whose work is done and waits for the last check; its bound brief."""
+        self.write_brief(target_location=self.root.replace("\\", "/"))  # as a person writes a folder
+        self.assertEqual("building", self.approve(self.intake()["plan_hash"])["end"])
+        self.core.advance_project_run(RUN, RunState.ACCEPTING, boot_id=BOOT, at=self.now)
+        repo = Path(self.root)
+        repo.mkdir(exist_ok=True)
+        (repo / "a.txt").write_text("a", encoding="utf-8")
+        git(repo, "init", "-q")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "one")
+        git(repo, "update-ref", f"refs/heads/jarvis/{RUN}/main", git(repo, "rev-parse", "HEAD"))
+        return replace(work_intake._read_brief(str(self.brief_path)), target_location=self.root)
+
+    def finish(self, brief):
+        self.delivered = []
+
+        def deliver(_run_id, commit, root):
+            self.delivered.append(root)
+            return work_finish.Delivered(commit, "place")
+        with mock.patch.object(work_finish, "run_check", return_value=ran()) as self.check:
+            return work_finish.finish_run(
+                self.core, RUN, brief=brief, repo=Path(self.root), scratch=self.dir, boot_id=BOOT,
+                clock=lambda: self.now, deliver=deliver,
+                approval=lambda run_id, at: self.core.project_approval_refusal(run_id, at=at),
+                delivered=lambda *_: None, notify=lambda *_: True)
+
+    def test_neg_a_changed_brief_is_refused(self):
+        brief = self.built()
+        for changes in ({"goal": "baska bir is"}, {"acceptance_examples": brief.acceptance_examples * 2},
+                        {"target_location": str(self.dir / "other")}):
+            with self.subTest(changes=list(changes)):
+                got = self.finish(replace(brief, **changes))
+                self.assertIs(Refusal, type(got))
+                self.assertEqual("brief", got.code)
+                self.assertEqual([], self.delivered)
+                self.check.assert_not_called()
+        self.assertIs(RunState.ACCEPTING, self.state())
+
+    def test_a_run_from_the_intake_has_its_acceptance_contract(self):
+        brief = self.built()
+        rows = [json.loads(event.payload_json) for event in self.memory.work_events(RUN)]
+        self.assertEqual(clarify.brief_hash(brief), rows[0]["brief_hash"])
+        self.assertEqual([rows[0]["brief_hash"]],
+                         [row["approval"]["brief_hash"] for row in rows if "approval" in row])
+        got = self.finish(brief)
+        self.assertIs(work_finish.Finished, type(got), got)
+        self.assertEqual(1, self.check.call_count)  # contract-1, the one example of the brief
+        self.assertEqual([Path(self.root)], [Path(root) for root in self.delivered])
 
 
 class IntakeTargetTests(IntakeBase):

@@ -440,7 +440,7 @@ def _intake(core, pairs, plan_model, clock, facts):
         return "plan_failed"
     try:  # large whatever the plan's shape: the ledger lets only a large run wait for a card
         core.create_project_run(run_id, planned.plan, project_root=root, jarvis_repo=known["jarvis_repo"],
-                                size=RunSize.LARGE, boot_id=boot, at=at)
+                                size=RunSize.LARGE, boot_id=boot, at=at, brief_hash=clarify.brief_hash(brief))
         return _wait_for_card(core, run_id, planned.plan_hash, planned.size, boot, at, facts)
     except WorkLedgerError:
         return "ledger_refused"  # e.g. another intake of this item got there first

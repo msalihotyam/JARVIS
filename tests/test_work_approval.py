@@ -71,6 +71,33 @@ class ApprovalGateTests(unittest.TestCase):
             "approved_at": int((T0 + timedelta(minutes=1)).timestamp()), "expires_at": int((T0 + DAY).timestamp()),
         })
 
+    def test_neg_a_bad_brief_hash_makes_no_run(self):
+        class Text(str):
+            pass
+        good = "a1" * 32
+        for bad in ("", good[:-1], good + "0", good + "\n", good.upper(), "g" * 64, "\u0661" * 64,
+                    Text(good), good.encode(), 1, True, [good]):
+            with self.subTest(bad=repr(bad)[:80]):
+                with self.assertRaisesRegex(WorkLedgerError, "brief_hash"):
+                    self.core.create_project_run(
+                        "r1", self.plan, project_root=self.root, jarvis_repo=False,
+                        size=RunSize.LARGE, boot_id="old", at=T0, brief_hash=bad)
+                self.assertIsNone(self.memory.latest_work_run("r1"))
+                self.assertEqual([], list(self.memory.work_events("r1")))
+
+    def test_the_brief_hash_is_the_only_new_field_of_the_event(self):
+        text = {}
+        for run_id, extra in (("r1", {}), ("r2", {"brief_hash": None}), ("r3", {"brief_hash": "a1" * 32})):
+            self.core.create_project_run(run_id, self.plan, project_root=self.root, jarvis_repo=False,
+                                         size=RunSize.LARGE, boot_id="old", at=T0, **extra)
+            (event,) = self.memory.work_events(run_id)
+            text[run_id] = event.payload_json
+        old = {"to": "planning", "boot_id": "old", "plan": self.plan.to_dict(), "plan_hash": self.plan.plan_hash,
+               "project_root": self.root, "jarvis_repo": False, "size": "large"}
+        self.assertEqual(old, json.loads(text["r1"]))
+        self.assertEqual(text["r1"], text["r2"])
+        self.assertEqual({**old, "brief_hash": "a1" * 32}, json.loads(text["r3"]))
+
     def test_small_without_a_readback_cannot_build(self):
         self.core.create_project_run(
             "r1", self.plan, project_root=self.root, jarvis_repo=False,

@@ -8,6 +8,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import sqlite3
 import threading
 from contextlib import contextmanager, nullcontext
@@ -1574,9 +1575,15 @@ class AgentCore:
         size: RunSize,
         boot_id: str,
         at: datetime,
+        brief_hash: str | None = None,
     ) -> WorkRun:
         """Record a new run in ``planning`` bound to a plan the PM10 validator
-        accepts; resume revalidates against exactly this binding."""
+        accepts; resume revalidates against exactly this binding. ``brief_hash``
+        (64 lowercase hex) binds the brief too: approve, resume and finish check it."""
+        if brief_hash is not None and (
+            type(brief_hash) is not str or re.fullmatch(r"[0-9a-f]{64}", brief_hash) is None
+        ):
+            raise WorkLedgerError("brief_hash must be 64 lowercase hex characters")
         refusals = validate_work_plan(plan, project_root, jarvis_repo=jarvis_repo)
         if refusals:
             raise WorkLedgerError(
@@ -1589,6 +1596,7 @@ class AgentCore:
             "to": run.state.value, "boot_id": boot_id, "plan": plan.to_dict(),
             "plan_hash": plan.plan_hash, "project_root": project_root,
             "jarvis_repo": jarvis_repo, "size": size.value,
+            **({} if brief_hash is None else {"brief_hash": brief_hash}),
         }, prior=None)
         return run
 
@@ -1645,7 +1653,7 @@ class AgentCore:
                 return "the read-back does not bind this plan"
         elif type(approver) is not str or approver not in _PLAN_APPROVERS:
             return "approver not allowed"
-        # Only a create_project_run binding has no brief; then the record has none either.
+        # A create_project_run call without a brief_hash binds no brief; then the record has none either.
         elif ("brief_hash" in bound or "brief_hash" in record) and not same_brief:
             return "the approval does not bind this brief"
         try:

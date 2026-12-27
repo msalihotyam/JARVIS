@@ -1,0 +1,5 @@
+{"version": 1, "classes": {
+  "tests.test_work_intake.IntakeContractTests": 3.0,
+  "tests.test_work_live_boot.BootPortTests": 1.0,
+  "tests.test_work_live_boot.SmallJobBudgetTests": 0.2
+}}

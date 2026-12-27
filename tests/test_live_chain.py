@@ -4,8 +4,8 @@ Two small Python programs stand where ``claude`` and ``codex`` will stand. They 
 read their task from stdin and answer on stdout. All else is the product: the live ports, the
 Claude writer, the Codex review, the project driver, the checks and the live finish step.
 
-No caller gives these yet, so ``Chain`` does: the wraps of ``LivePorts.review_of`` around the check
-ports, the three boot ports, the budget of a large run and the brief hash in the first ledger row.
+The boot ports, the budget of the run and the brief hash in its first ledger row are the product's too
+(AC2LIVEGIVE1). No caller gives the wraps of ``LivePorts.review_of`` yet, so ``Chain`` does.
 """
 
 import json
@@ -19,16 +19,17 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from jarvis import n6_boot, work_brief_store, work_deliver, work_live_finish, work_ports, work_provider
+from jarvis import work_brief_store, work_deliver, work_live_boot, work_live_finish, work_planner, work_ports
+from jarvis import work_provider
 from jarvis.clarify import AcceptanceExample, ProjectBrief, brief_hash
 from jarvis.core import AgentCore
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.notify import NotificationCore
 from jarvis.registry import ToolRegistry
-from jarvis.work_controls import Budget, Usage
+from jarvis.work_controls import Usage
 from jarvis.work_finish import Finished
 from jarvis.work_intake import _Runner
-from jarvis.work_ledger import EventKind, RunSize, RunState, StepState, WorkRun
+from jarvis.work_ledger import RunSize, RunState, StepState
 from jarvis.work_live_ports import LivePorts, Refused, live_ports
 from jarvis.work_plan import Plan, PlanBudget, PlanCheck, PlanSlice, Refusal
 
@@ -120,6 +121,7 @@ class Chain(unittest.TestCase):
             budgets=PlanBudget(worker_sessions=4, revisions_per_slice=2, failed_slices=1,
                                wall_clock_seconds=7200, model_calls=9),
             child_count=1, expires_at=4102444800, new_dependencies=())
+        self.facts = work_planner.brief_facts(self.brief, large_forced=False)[1]  # no folder yet, as at the intake
         self.open("boot-1")
 
     def end_programs(self):
@@ -152,11 +154,9 @@ class Chain(unittest.TestCase):
 
     def approve(self):
         """The rows of the clarify step, the yes of the operator, and the tasks of the slices."""
-        run = WorkRun(run_id=RUN, state=RunState.PLANNING, created_at=NOW, updated_at=NOW, size=RunSize.LARGE)
-        self.memory.append_work_run(run, event_kind=EventKind.RUN_STATE, event_payload={
-            "plan": self.plan.to_dict(), "plan_hash": self.plan.plan_hash, "size": "large",
-            "project_root": str(self.folder), "jarvis_repo": False, "brief_hash": brief_hash(self.brief),
-            "to": "planning", "boot_id": self.boot}, prior=None)
+        self.core.create_project_run(
+            RUN, self.plan, project_root=str(self.folder), jarvis_repo=False, size=RunSize.LARGE,
+            boot_id=self.boot, at=NOW, brief_hash=brief_hash(self.brief))
         self.core.advance_project_run(RUN, RunState.AWAITING_APPROVAL, boot_id=self.boot, at=NOW)
         work_brief_store.write_brief(self.root / "briefs", ITEM, self.brief, brief_hash(self.brief))
         self.core.approve_project_plan(RUN, self.plan.plan_hash, approver="operator", boot_id=self.boot, at=NOW,
@@ -195,9 +195,8 @@ class Chain(unittest.TestCase):
         def deps(run_id, step):
             driven.append(step)
             given = live(run_id, step)
-            return given if isinstance(given, Refused) else {
-                **given, "boot_scan": lambda: n6_boot.Report("chain", "", None, (), self.root / "n6.lease", 0.0),
-                "boot_record": lambda _item: None, "boot_resume": lambda _item: None}
+            return given if isinstance(given, Refused) else {**given, **work_live_boot.boot_ports(
+                self.memory, run_id, boot_id=self.boot, lease_path=self.root / "n6.lease", clock=lambda: NOW)}
 
         real = work_ports.build_ports
 
@@ -211,7 +210,7 @@ class Chain(unittest.TestCase):
         self.core.project_drive = work_provider.project_drive(
             boot_id=self.boot, clock=lambda: NOW, lease=timedelta(minutes=10), granted_targets=TARGETS,
             usage=lambda _run: Usage(sessions=0), quota_available=lambda: True, deps=deps,
-            large_budget=Budget(sessions=4, wall_seconds=7200, model_calls=9))
+            large_budget=work_live_boot.small_job_budget(self.plan, self.facts))
         with patch.object(work_ports, "build_ports", build):
             try:
                 for one in work_provider.slice_steps()(self.core, RUN):
@@ -327,6 +326,7 @@ class LiveChainTests(Chain):
         self.open("boot-2")
         self.core.recover_project_runs("boot-2", now=NOW)
         self.assertIsNone(self.drive())
+        self.assertEqual(1, self.rows().count('"outcome":"unknown"'))  # the cut session, by the real boot ports
         real = work_deliver.publish
 
         def publish(*args, **kw):

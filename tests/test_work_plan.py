@@ -233,7 +233,7 @@ LIVE_CHAIN = tuple(f"jarvis/{name}.py" for name in """
     job_sources run_spec shell_card work_brief_store work_card work_ci_watch work_fuse
     work_inbox work_intake work_live_finish work_live_ports work_live_review work_live_writer
     work_preview work_proc work_provider work_queue work_usage face/card_view start_dialog
-    accept_store
+    accept_store work_live_boot
     """.split())
 #: AC7PROTECT4: what the measurement found open. Hard-coded for the same reason.
 MEASURED = tuple(f"jarvis/{name}.py" for name in """
