@@ -120,7 +120,8 @@ class ReadCommitTests(Base):
             with self.subTest(name):
                 self.commit_is(A, self.stored(body=json.dumps({**good, "files": {name: "0" * 64}}).encode()))
         for name in ("", ".", "..", "/", "../outside", "a/../b", "a/..", "./a", "/a", "a/", "a//b", "C:/a", "C:a", "a\\b",
-                     "..\\outside", "a.py:stream", "a\0b", "a. ", "a /b", "a./b", ".. /b"):
+                     "..\\outside", "a.py:stream", "a\0b", "a. ", "a /b", "a./b", ".. /b",
+                     "a?b", "a*", "a|b", "a<b", "a>b", 'a"b', "a\x01b", "a\tb", "a\nb", "a\x1fb", "d?/a.py"):
             with self.subTest(name):
                 files = {"jarvis/a.py": "0" * 64, name: "0" * 64}
                 self.unknown("copy list", self.stored(body=json.dumps({**good, "files": files}).encode()))

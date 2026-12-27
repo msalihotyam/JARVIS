@@ -196,8 +196,9 @@ def copy_list(body: object, sha: str) -> tuple[int, dict[str, str]] | None:
 
 
 def _inside(name: str) -> bool:
-    """Whether name is a relative path with "/" that stays in its folder, as Windows reads it too: no device."""
-    return not re.search(r"[\\:\0]", name) and all(
+    """Whether name is a relative path with "/" that stays in its folder, as Windows reads it too: no device
+    and no character that Windows cannot store."""
+    return not re.search(r'[\\:*?"<>|\x00-\x1f]', name) and all(
         part and part[-1] not in ". " and not _DEVICE.fullmatch(part) for part in name.split("/"))
 
 

@@ -7,19 +7,26 @@ from the working files. It is built under a ``.half-`` name and renamed last: a 
 finished. The list finds damage and leftovers; it is not signed, so it is no proof against
 someone who can write to ``base``.
 
+Every file and the list are flushed to disk before that rename. Windows cannot flush the folder entry
+itself, so after a power cut the newest copy may be missing or still have its ``.half-`` name. A copy
+whose list is missing, short or damaged is no copy: ``make_copy`` moves it aside whole to a ``.bad-``
+name, which nothing here deletes, and makes it again, so each commit can always become active.
+
 ``prune`` deletes only what ``make_copy`` made. A copy that holds any other file (say, data that
 a program wrote there) stays and is reported. It renames to ``.old-`` first, which Windows refuses
 while a file in the copy is open, and the next ``prune`` finishes a deletion that was cut off. After
-the rename it unlinks one by one the files that belong to the copy, and removes only empty folders,
-the lists last: a file that somebody adds meanwhile stays, and so does its folder, which is reported.
+the rename it unlinks one by one the files that belong to the copy, the lists last, and removes only
+the folders that those files need (and Python's ``__pycache__``) once they are empty. A file or an
+empty folder that somebody else adds stays, and so does its copy, which is reported.
 It also removes the ``.half-`` folder of a ``make_copy`` that was cut off. While that call is alive
 it holds a lock file beside the folder open, and ``prune`` leaves such a folder alone. Windows
-removes the lock file together with the handle, also when the process is killed. Such a folder says
-in ``names.json``, later in ``manifest.json``, which files belong to it: with any other file in it, or
-with files and no readable list, it stays whole and is reported.
+removes the lock file together with the handle, also when the process is killed, but only when that
+call created it: one that was there before (a user's file, or left by a power cut) is never deleted.
+Such a folder says in ``names.json``, later in ``manifest.json``, which files belong to it: with
+anything else in it, or with files and no readable list, it stays whole and is reported.
 
 The store survives a crash or a power cut at any line, a file or folder that the user puts there by
-hand (an empty folder goes with its copy), a link or junction that stands there when a call looks, and
+hand, a link or junction that stands there when a call looks, and
 a second JARVIS. Accepted limit: another program with the same rights that swaps folders within the few
 milliseconds of a call can lead a deletion or a rename elsewhere. Such a program can delete the
 user's files by itself.
@@ -40,7 +47,7 @@ from collections.abc import Set as AbstractSet
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import IO, Any, cast
 
 from jarvis.app_version import _inside, _pairs, copy_list  # pyright: ignore[reportPrivateUsage]
 from jarvis.stage_git import _OID, StageGitError, _linked, export_commit, run  # pyright: ignore[reportPrivateUsage]
@@ -59,6 +66,8 @@ _OLD = re.compile(r"\.old-([0-9a-f]{40}|[0-9a-f]{64})-[0-9a-f]{8}")
 _HALF = re.compile(r"\.half-([0-9a-f]{40}|[0-9a-f]{64})-[0-9a-f]{8}")
 #: ERROR_SHARING_VIOLATION: somebody holds the file open.
 _BUSY = 32
+#: ERROR_CRC, ERROR_IO_DEVICE, ERROR_FILE_CORRUPT, ERROR_DISK_CORRUPT: the disk lost what the file held.
+_LOST = frozenset({23, 1117, 1392, 1393})
 #: Folders at the root of the repository that hold operator data or build output.
 _PRIVATE_ROOTS = frozenset({"data", "data-gws-gmail", "talk", "build"})
 _FAILURES = (StageGitError, ValueError, OSError, RecursionError)
@@ -102,10 +111,13 @@ class _Record:
 
 
 def make_copy(repo: str | Path, commit: str, base: str | Path) -> AppCopy | StoreRefused:
-    """Copy ``commit`` of ``repo`` into ``base``. An existing copy is never touched ("exists")."""
+    """Copy ``commit`` of ``repo`` into ``base``. A copy with a good list is never touched ("exists").
+
+    Anything else with that name is moved aside whole to a ``.bad-`` name once the new copy is ready.
+    """
     try:
         root, commit = _root(base), _id(commit)
-        if os.path.lexists(root / commit):
+        if _listed(root, commit):
             raise _No("exists")
         names = _committed(repo, commit)
         planned = _fits(json.dumps(sorted(names)))
@@ -116,20 +128,29 @@ def make_copy(repo: str | Path, commit: str, base: str | Path) -> AppCopy | Stor
             try:
                 with open(half / _NAMES, "x", encoding="utf-8", newline="\n") as out:
                     out.write(planned)
+                    _flush(out)
                 export_commit(repo, commit, half / _APP)
                 files = {name: _sha256(half / _APP / name) for name in _files(half / _APP)}
                 if files.keys() != names:
                     raise _No("incomplete")
+                for name in files:
+                    with open(half / _APP / name, "r+b") as done:  # Windows flushes only a file open for writing
+                        _flush(done)
                 order = 1 + max((copy.order for copy in _copies(root)), default=0)
                 body = {"schema": _SCHEMA, "commit": commit, "order": order, "files": files}
                 _fits(json.dumps(body))
                 with open(half / _LIST, "x", encoding="utf-8", newline="\n") as out:
                     json.dump(body, out)
+                    _flush(out)
                 os.unlink(half / _NAMES)
+                if _listed(root, commit):
+                    raise _No("exists")
+                if not _gone(root / commit):
+                    os.rename(root / commit, root / f".bad-{commit}-{secrets.token_hex(4)}")
                 os.rename(half, root / commit)  # on Windows this never replaces an existing target
             except BaseException:
                 with suppress(_No, *_FAILURES):  # only this call's own unfinished folder
-                    _clear(half, names, {_LIST, _NAMES})
+                    _clear(half, names, _folders(names), {_LIST, _NAMES})
                 raise
         return AppCopy(commit, root / commit / _APP, order)
     except _No as no:
@@ -225,14 +246,42 @@ def _gone(path: Path) -> bool:
     return False
 
 
+def _listed(root: Path, commit: str) -> bool:
+    """Whether ``commit`` has a copy that ``list_copies`` shows, or one whose list cannot be read just now."""
+    try:
+        _record(root / commit, commit)
+        _plain(root / commit / _APP)
+    except (_No, FileNotFoundError):
+        return False
+    except OSError as exc:
+        return exc.winerror not in _LOST
+    return True
+
+
+def _flush(out: IO[Any]) -> None:
+    """Have what was written to this file on the disk before the next step."""
+    out.flush()
+    os.fsync(out.fileno())
+
+
 @contextmanager
 def _at_work(half: Path) -> Iterator[None]:
-    """Hold the lock file of this unfinished folder, opened unshared; ``_Busy`` when another call does."""
+    """Hold the lock file of this unfinished folder, opened unshared; ``_Busy`` when another call does.
+
+    Only a lock file that this call created goes with the handle: one that was there stays.
+    """
     import _winapi
-    open_always, delete_on_close, no_follow = 4, 0x04000000, 0x00200000
+    create_new, delete_on_close, no_follow = 1, 0x04000000, 0x00200000
     try:
-        handle = _winapi.CreateFile(f"{half}.lock", _winapi.GENERIC_WRITE, 0, 0, open_always,
-                                    delete_on_close | no_follow, 0)
+        try:
+            handle = _winapi.CreateFile(f"{half}.lock", _winapi.GENERIC_WRITE, 0, 0, create_new,
+                                        delete_on_close | no_follow, 0)
+        except FileExistsError:
+            try:
+                handle = _winapi.CreateFile(f"{half}.lock", _winapi.GENERIC_WRITE, 0, 0, _winapi.OPEN_EXISTING,
+                                            no_follow, 0)
+            except FileNotFoundError:  # the call that held it ended just now
+                raise _Busy("busy") from None
     except OSError as exc:
         if exc.winerror == _BUSY:
             raise _Busy("busy") from None
@@ -251,15 +300,17 @@ def _drop_half(root: Path, name: str, commit: str) -> None:
     lists = inside - {_APP}
     if lists - {_LIST, _NAMES} or not all(stat.S_ISREG(os.lstat(folder / one).st_mode) for one in lists):
         raise _No("extra_file")
-    files = _files(folder / _APP) if _APP in inside else set[str]()
+    files, folders = _tree(folder / _APP) if _APP in inside else (set[str](), set[str]())
     if any(_private(file) for file in files):
         raise _No("extra_file")
-    if files and files - (_names(folder) if _NAMES in inside else _record(folder, commit).files.keys()):
-        raise _No("extra_file")  # put there by hand
+    if files or folders:
+        ours = _names(folder) if _NAMES in inside else _record(folder, commit).files.keys()
+        if files - ours or folders - _folders(ours):
+            raise _No("extra_file")  # put there by hand
     # Renamed first, which Windows refuses while a file in it is open: it then stays whole.
     gone = root / f".half-{commit}-{secrets.token_hex(4)}"
     os.rename(folder, gone)
-    _clear(gone, files, lists)
+    _clear(gone, files, folders, lists)
 
 
 def _names(folder: Path) -> set[str]:
@@ -270,29 +321,30 @@ def _names(folder: Path) -> set[str]:
     return set(cast("list[str]", names))
 
 
-def _clear(folder: Path, files: AbstractSet[str], lists: AbstractSet[str]) -> None:
+def _clear(folder: Path, files: AbstractSet[str], folders: AbstractSet[str], lists: AbstractSet[str]) -> None:
     """Delete the app folder, and the lists only once it is gone: the next prune still needs them."""
     _plain(folder)
     if not _gone(folder / _APP):
-        _remove(folder / _APP, files)
+        _remove(folder / _APP, files, folders)
     if not _gone(folder / _APP):  # put there again meanwhile
         raise _No("extra_file")
-    _remove(folder, lists)
+    _remove(folder, lists, set())
 
 
-def _remove(folder: Path, files: AbstractSet[str]) -> None:
-    """Delete these files below ``folder``, then the folders; rmdir refuses when anything else is in one."""
-    folders = [(folder, "")]
-    for place, prefix in folders:  # grows on the way: a loop, because a commit may nest deeper than calls can
+def _remove(folder: Path, files: AbstractSet[str], folders: AbstractSet[str]) -> None:
+    """Delete these files below ``folder``, then these folders and itself; rmdir refuses when anything else is in one."""
+    places = [(folder, "")]
+    for place, prefix in places:  # grows on the way: a loop, because a commit may nest deeper than calls can
         _plain(place)
         for name in os.listdir(place):
             info = os.lstat(place / name)
             if stat.S_ISDIR(info.st_mode):
-                folders.append((place / name, f"{prefix}{name}/"))
+                places.append((place / name, f"{prefix}{name}/"))
             elif prefix + name in files and not _linked(info) and info.st_nlink == 1:
                 os.unlink(place / name)
-    for place, _ in reversed(folders):
-        os.rmdir(place)
+    for place, prefix in reversed(places):
+        if not prefix or prefix in folders:
+            os.rmdir(place)
 
 
 def _delete(root: Path, name: str, commit: str, allowed: frozenset[str]) -> None:
@@ -304,14 +356,16 @@ def _delete(root: Path, name: str, commit: str, allowed: frozenset[str]) -> None
             return os.rmdir(folder)
     record = _record(folder, commit)
     inside = set(os.listdir(folder))
-    found = _files(folder / _APP) if _APP in inside else set[str]()
+    found, folders = _tree(folder / _APP) if _APP in inside else (set[str](), set[str]())
     ours = record.files.keys() | allowed
     if inside - {_APP, _LIST} or any(file not in ours and not _bytecode(file) for file in found):
+        raise _No("extra_file")
+    if any(not ("/" + place).endswith("/__pycache__/") for place in folders - _folders(ours)):
         raise _No("extra_file")
     if name == commit:
         folder = root / f".old-{commit}-{secrets.token_hex(4)}"
         os.rename(root / name, folder)
-    _clear(folder, found, {_LIST})
+    _clear(folder, found, folders, {_LIST})
 
 
 def _root(base: object) -> Path:
@@ -350,12 +404,16 @@ def _committed(repo: object, commit: str) -> set[str]:
     peeled = run(repo, "rev-parse", "--verify", "--end-of-options", f"{commit}^{{commit}}")
     if peeled.decode("ascii").strip() != commit:  # the id of a tag
         raise _No("bad_commit")
-    listing = run(repo, "ls-tree", "-r", "-z", "--name-only", "--end-of-options", commit)
-    names = set(listing.decode("utf-8").split("\0")) - {""}
+    listing = run(repo, "ls-tree", "-r", "-z", "--end-of-options", commit)
+    lines = (line.partition("\t") for line in listing.decode("utf-8").split("\0") if line)
+    kinds = {name: kind for kind, _, name in lines}
+    names = set(kinds)
     if any(_private(name) for name in names):
         raise _No("private_path")
     if not all(_inside(name) for name in names):
         raise _No("bad_name")
+    if any(" commit " in kind for kind in kinds.values()):  # another repository: git exports only an empty folder
+        raise _No("incomplete")
     return names
 
 
@@ -388,10 +446,20 @@ def _plain(folder: Path) -> None:
         raise _No("linked")
 
 
+def _folders(files: AbstractSet[str]) -> set[str]:
+    """The folders that these files need, as ``a/b/``."""
+    return {name[:at + 1] for name in files for at, char in enumerate(name) if char == "/"}
+
+
 def _files(top: Path) -> set[str]:
-    """Every file below ``top`` as ``a/b.py``; a link or junction anywhere is refused."""
+    return _tree(top)[0]
+
+
+def _tree(top: Path) -> tuple[set[str], set[str]]:
+    """Every file below ``top`` as ``a/b.py`` and every folder as ``a/``; a link or junction anywhere is refused."""
     _plain(top)
     found: set[str] = set()
+    folders: set[str] = set()
     pending = [""]
     while pending:
         prefix = pending.pop()
@@ -404,7 +472,8 @@ def _files(top: Path) -> set[str]:
                     pending.append(f"{prefix}{entry.name}/")
                 else:
                     found.add(prefix + entry.name)
-    return found
+        folders.update(pending)
+    return found, folders
 
 
 def _sha256(path: Path) -> str:
@@ -437,6 +506,8 @@ def _load(path: Path) -> object:
         info = os.lstat(path)
         if _linked(info):
             raise _No("linked")
+        if not stat.S_ISREG(info.st_mode):
+            raise _No("bad_list")
         with open(path, "rb") as handle:
             if not os.path.samestat(os.fstat(handle.fileno()), info):  # another file, or a link, put in its place
                 raise _No("bad_list")

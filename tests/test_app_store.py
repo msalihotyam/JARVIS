@@ -1,5 +1,6 @@
 """E7STORE1: code copies of commits. Real git and real folders below TEMP; nothing else is opened."""
 import _winapi
+import ctypes
 import json
 import os
 import shutil
@@ -73,6 +74,10 @@ class StoreCase(unittest.TestCase):
 
     def manifest(self, index):
         return self.base / self.commits[index] / "manifest.json"
+
+    def fresh(self):
+        self.base = Path(tempfile.mkdtemp(dir=self.tmp)) / "base"
+        shutil.copytree(self.template, self.base)
 
     def prune(self, active, previous=None, **kw):
         return prune(self.base, active=self.commits[active],
@@ -279,7 +284,9 @@ class PruneTests(StoreCase):
                     mine.parent.mkdir(parents=True, exist_ok=True)
                     mine.write_bytes(b"operator")
                     self.kept(self.base / f".half-{self.commits[3]}-00000000")
-                    mine.unlink()  # without it the same rest goes
+                    mine.unlink()  # without it and its own folders the same rest goes
+                    if "/new/" in place:
+                        shutil.rmtree(mine.parents[1])
                     self.assertEqual(self.prune(3, 2).stuck, ())
                     self.assertEqual(list(self.base.glob(".half-*")), [])
 
@@ -319,10 +326,6 @@ class PruneTests(StoreCase):
         (half / "names.json").write_text(json.dumps([*names, "data/user.db"]), encoding="utf-8")
         self.kept(half)
 
-    def fresh(self):
-        self.base = Path(tempfile.mkdtemp(dir=self.tmp)) / "base"
-        shutil.copytree(self.template, self.base)
-
     def meanwhile(self, change):
         """Call ``change`` with the folder that a deletion has just renamed: after its check, before the first file goes."""
         real = os.rename
@@ -331,6 +334,67 @@ class PruneTests(StoreCase):
             real(old, new)
             change(Path(new))
         return patch.object(app_store.os, "rename", rename)
+
+    def test_neg_lock_file_that_this_process_did_not_create_is_never_deleted(self):
+        for whole in (True, False):
+            for body in (b"operator", b""):
+                with self.subTest(whole=whole, body=body):
+                    self.fresh()
+                    half = self.half(3, whole)
+                    lock = self.base / f"{half.name}.lock"
+                    lock.write_bytes(body)
+                    self.assertEqual(self.prune(3, 2).stuck, ())
+                    self.assertFalse(half.exists())
+                    self.assertEqual(lock.read_bytes(), body)
+                    self.assertEqual(self.prune(3, 2), Pruned((), ()))
+                    self.assertEqual(lock.read_bytes(), body)
+
+    def test_half_copy_whose_lock_goes_away_during_the_look_is_left_for_the_next_prune(self):
+        half = self.half(3, whole=False)
+        with patch("_winapi.CreateFile", side_effect=[FileExistsError(), FileNotFoundError()]):
+            self.assertEqual(self.prune(1, 0).stuck, ())
+        self.assertTrue(half.is_dir())
+        self.prune(1, 0)
+        self.assertFalse(half.exists())
+
+    def test_neg_empty_folder_that_the_list_does_not_name_stays(self):
+        for start in ("copy", "old", "half", "names"):
+            for place in ("app/mine", "app/jarvis/mine", "app/new/deep", "mine", "app/my__pycache__"):
+                with self.subTest(place, start=start):
+                    self.fresh()
+                    index = 3 if start in ("half", "names") else 0
+                    folder = self.base / self.commits[index]
+                    if index:
+                        folder = self.half(3, start == "half")
+                    elif start == "old":
+                        os.rename(folder, self.base / f".old-{self.commits[0]}-00000000")
+                        folder = self.base / f".old-{self.commits[0]}-00000000"
+                    (folder / place).mkdir(parents=True)
+                    before = sorted(folder.rglob("*"))
+                    for _ in range(2):
+                        self.assertIn(self.commits[index], self.prune(3, 2).stuck)
+                        self.assertEqual(sorted(folder.rglob("*")), before)
+                    (folder / place).rmdir()
+                    if place == "app/new/deep":
+                        (folder / "app/new").rmdir()
+                    self.assertEqual(self.prune(3, 2).stuck, ())
+                    self.assertFalse(folder.exists())
+
+    def test_neg_empty_folder_added_after_the_check_stays(self):
+        for half in (True, False):
+            for place in ("app/mine", "app/new/deep", "mine"):
+                with self.subTest(place, half=half):
+                    one, prune_args = self.start(half)
+                    added = []
+
+                    def add(folder, place=place, added=added):
+                        added.append(folder / place)
+                        added[0].mkdir(parents=True, exist_ok=True)
+                    with self.meanwhile(add):
+                        self.assertEqual(self.prune(*prune_args), Pruned((), (one,)))
+                    self.assertTrue(added[0].is_dir())
+                    self.assertEqual(self.prune(*prune_args), Pruned((), (one,)))
+                    self.assertTrue(added[0].is_dir())
 
     def test_file_added_after_the_check_is_never_deleted(self):
         for index, start in ((3, "half"), (3, "names"), (0, "copy")):
@@ -353,7 +417,9 @@ class PruneTests(StoreCase):
                     self.assertEqual(added[0].read_bytes(), b"operator")
                     self.assertEqual(self.prune(active, previous), Pruned((), (self.commits[index],)))
                     self.assertEqual(added[0].read_bytes(), b"operator")
-                    added[0].unlink()  # without it the same rest goes
+                    added[0].unlink()  # without it and its own folders the same rest goes
+                    if "/new/" in place:
+                        shutil.rmtree(added[0].parents[1])
                     self.assertEqual(self.prune(active, previous).stuck, ())
                     self.assertEqual([one for one in os.listdir(self.base) if one.startswith(".")], [])
 
@@ -478,7 +544,7 @@ class PruneTests(StoreCase):
         limit = sys.getrecursionlimit()
         self.addCleanup(sys.setrecursionlimit, limit)
         sys.setrecursionlimit(used + depth - 10)
-        app_store._remove(top, {inner + "x.py"})
+        app_store._remove(top, {inner + "x.py"}, app_store._folders({inner + "x.py"}))
         sys.setrecursionlimit(limit)
         self.assertFalse(top.exists())
 
@@ -821,7 +887,143 @@ class CheckTests(StoreCase):
                          AppCopy(self.commits[0], self.app(0), 1))
 
 
+class Cut(BaseException):
+    """The power is gone."""
+
+
 class MakeTests(StoreCase):
+    def cut_at(self, step, base, one):
+        """Run make_copy until ``step`` and cut the power there: what no fsync reached is empty afterwards."""
+        flushed, owner, name = set(), app_store.os, "rename"
+        if step in ("export", "list"):
+            owner, name = (app_store, "export_commit") if step == "export" else (app_store.json, "dump")
+        real, sync, before = getattr(owner, name), os.fsync, {path for path in base.rglob("*")}
+
+        def point(*args, **kw):
+            last = name != "rename" or Path(args[1]).name == one
+            if step == "before the rename" and last:
+                raise Cut
+            real(*args, **kw)
+            if step != "after the move aside" and last or step == "after the move aside" and not last:
+                raise Cut
+
+        def fsync(number):
+            flushed.add(os.fstat(number).st_ino)
+            sync(number)
+        with patch.object(owner, name, point), patch.object(app_store.os, "fsync", fsync), \
+                patch.object(app_store, "_clear"), self.assertRaises(Cut):
+            make_copy(self.repo, one, base)
+        for path in base.rglob("*"):
+            if path not in before and path.is_file() and b"operator" not in path.read_bytes() \
+                    and path.stat().st_ino not in flushed and ".bad-" not in str(path):
+                path.write_bytes(b"")
+
+    def test_commit_becomes_active_after_a_power_cut_at_any_step(self):
+        one = self.commits[0]
+        for damaged in (False, True):
+            for step in ("export", "list", "before the rename", "after the rename", "after the move aside")[:4 + damaged]:
+                with self.subTest(step, damaged=damaged):
+                    base = Path(tempfile.mkdtemp(dir=self.tmp))
+                    mine = {b"operator 1": base / "mine.txt", b"operator 2": base / "my folder/mine.txt"}
+                    if damaged:
+                        shutil.copytree(self.base / one, base / one)
+                        (base / one / "manifest.json").write_bytes(b"")
+                        mine[b"operator 3"] = base / one / "app/jarvis/mine.txt"
+                    for body, path in mine.items():
+                        path.parent.mkdir(exist_ok=True)
+                        path.write_bytes(body)
+                    self.cut_at(step, base, one)
+                    again = make_copy(self.repo, one, base)
+                    if step == "after the rename":
+                        self.refused("exists", again)
+                    else:
+                        self.assertIsInstance(again, AppCopy)
+                    self.assertEqual(check_copy(base, one), AppCopy(one, base / one / "app", 1))
+                    self.assertEqual(list_copies(base), (check_copy(base, one),))
+                    self.assertEqual(sorted(path.read_bytes() for path in base.rglob("mine.txt")), sorted(mine))
+                    self.assertEqual(prune(base, active=one, previous=None), Pruned((), ()))
+                    self.assertEqual(sorted(path.read_bytes() for path in base.rglob("mine.txt")), sorted(mine))
+
+    def test_copy_with_a_damaged_list_is_moved_aside_whole_and_made_again(self):
+        def folder(path):
+            path.unlink()
+            path.mkdir()
+            (path / "mine.txt").write_bytes(b"operator")
+        for case, damage in {
+            "missing": lambda path: path.unlink(), "empty": lambda path: path.write_bytes(b""),
+            "short": lambda path: path.write_bytes(path.read_bytes()[:-9]), "folder": folder,
+            "zeros": lambda path: path.write_bytes(bytes(path.stat().st_size)),
+            "other commit": lambda path: path.write_bytes((self.base / self.commits[1] / path.name).read_bytes()),
+            "no app": lambda path: os.rename(path.parent / "app", path.parent / "mine"),
+        }.items():
+            with self.subTest(case):
+                self.fresh()
+                one = self.base / self.commits[0]
+                (one / "app/mine.txt").write_bytes(b"operator")
+                damage(one / "manifest.json")
+                inside = {str(path.relative_to(one)): path.is_file() and path.read_bytes() for path in one.rglob("*")}
+                copy = make_copy(self.repo, self.commits[0], self.base)
+                self.assertIsInstance(copy, AppCopy)
+                self.assertEqual(check_copy(self.base, self.commits[0]), copy)
+                (aside,) = self.base.glob(".bad-*")
+                self.assertRegex(aside.name, rf"\A\.bad-{self.commits[0]}-[0-9a-f]{{8}}\Z")
+                self.prune(1, 0)
+                self.assertEqual({str(path.relative_to(aside)): path.is_file() and path.read_bytes()
+                                  for path in aside.rglob("*")}, inside)
+
+    def test_neg_copy_whose_list_cannot_be_read_just_now_is_not_moved(self):
+        with patch.object(app_store, "open", side_effect=PermissionError, create=True):
+            self.refused("exists", make_copy(self.repo, self.commits[0], self.base))
+        self.assertEqual(sorted(os.listdir(self.base)), sorted(self.commits))
+
+    def test_copy_whose_list_the_disk_lost_is_moved_aside_and_made_again(self):
+        listed, real = self.base / self.commits[1] / "manifest.json", open
+        for code in (23, 1117, 1392, 1393):
+            def lost(path, *args, **kw):
+                if Path(path) == listed and not list(self.base.glob(".bad-*")):
+                    raise ctypes.WinError(code)
+                return real(path, *args, **kw)
+            with self.subTest(code), patch.object(app_store, "open", lost, create=True):
+                self.assertIsInstance(make_copy(self.repo, self.commits[1], self.base), AppCopy)
+                [aside] = self.base.glob(".bad-*")
+                self.assertTrue((aside / "app/jarvis/a.py").is_file())
+                shutil.rmtree(aside)
+
+    def test_neg_copy_that_is_finished_during_the_call_is_not_moved(self):
+        base, real = self.tmp / "new", app_store.export_commit
+        base.mkdir()
+
+        def export(repo, commit, dest):
+            real(repo, commit, dest)
+            if not (base / commit).exists():
+                shutil.copytree(self.base / commit, base / commit)
+                (base / commit / "app/mine.txt").write_bytes(b"kept")
+        with patch.object(app_store, "export_commit", export):
+            self.refused("exists", make_copy(self.repo, self.commits[0], base))
+        self.assertEqual(os.listdir(base), [self.commits[0]])
+        self.assertEqual((base / self.commits[0] / "app/mine.txt").read_bytes(), b"kept")
+
+    def test_neg_commit_that_names_another_repository_leaves_nothing_behind(self):
+        repo, base = new_repo(self.tmp / "repo"), self.tmp / "new"
+        base.mkdir()
+        git(repo, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},vendor/lib")
+        git(repo, "commit", "-q", "-m", "x")
+        self.refused("incomplete", make_copy(repo, git(repo, "rev-parse", "HEAD"), base))
+        self.assertEqual(os.listdir(base), [])
+
+    def test_neg_name_that_windows_cannot_create_is_refused_before_anything_is_written(self):
+        repo, base = new_repo(self.tmp / "repo"), self.tmp / "new"
+        base.mkdir()
+        blob = git(repo, "hash-object", "-w", __file__)
+        for name in ("a?b.py", "a*.py", "a|b.py", "a<b", "a>b", 'a"b', "a\x01b", "a/b\tc.py"):
+            with self.subTest(name):
+                git(repo, "read-tree", "--empty")
+                git(repo, "-c", "core.protectNTFS=false", "update-index", "--add", "--cacheinfo", f"100644,{blob},{name}")
+                git(repo, "commit", "-q", "-m", "x")
+                with patch.object(app_store, "export_commit", side_effect=AssertionError("exported")):
+                    self.refused("bad_name", make_copy(repo, git(repo, "rev-parse", "HEAD"), base))
+                self.assertEqual(os.listdir(base), [])
+
     def test_neg_half_made_copy_is_never_listed(self):
         base = self.tmp / "new"
         base.mkdir()
