@@ -802,7 +802,13 @@ Window {
                     anchors.rightMargin: win.t.space_6
                     anchors.verticalCenter: parent.verticalCenter
                     text: "Gördüm"
-                    onClicked: face.alertSeen(alertStrip.alert.id)
+                    property string pressedId: ""   // the alert that stood here at the press (click() presses too)
+                    onPressed: pressedId = alertStrip.alert.id
+                    onClicked: {
+                        if (pressedId === alertStrip.alert.id)   // else another one came in between: nobody has read it
+                            face.alertSeen(pressedId)
+                    }
+                    Keys.onSpacePressed: (event) => event.accepted = event.isAutoRepeat   // a held key is one press
                 }
             }
         }
@@ -987,8 +993,12 @@ Window {
         implicitHeight: win.t.size_control_min
         hoverEnabled: true
         focusPolicy: Qt.StrongFocus
-        Keys.onReturnPressed: click()
-        Keys.onEnterPressed: click()
+        Keys.onReturnPressed: (event) => press(event)
+        Keys.onEnterPressed: (event) => press(event)
+        function press(event) {   // a held key is one press
+            if (!event.isAutoRepeat)
+                click()
+        }
         background: Rectangle {
             radius: win.t.radius_8
             color: ask.down ? win.t.color_pressed : ask.hovered ? win.t.color_hover : win.t.color_surface2

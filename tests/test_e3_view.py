@@ -13,6 +13,7 @@ from unittest import mock
 
 from tests import test_wintray2 as T                                         # first: it sets the Qt platform
 from PySide6.QtCore import QCoreApplication, QEvent, Qt
+from PySide6.QtGui import QKeyEvent
 from PySide6.QtTest import QTest
 
 from jarvis import attn_ledger, attn_plan
@@ -43,6 +44,7 @@ class Service:
 
     def __init__(self, now=None):
         self.now, self.sent, self.lock = now or model(), [], threading.Lock()
+        self.after = model(None)  # the view once the alert is closed
 
     def view(self):
         return self.now
@@ -52,7 +54,7 @@ class Service:
             self.sent.append(dict(d))
             got = port.validate(d, self.now)
             if type(got) is port.Command and got.name == "alert_seen":
-                self.now = model(None)
+                self.now = self.after
             return got
 
     def spoken(self):
@@ -350,6 +352,84 @@ class WindowTests(unittest.TestCase):
         self.settle()
         self.assertFalse(self.item("alertStrip").isVisible())
 
+    def mouse(self, act):
+        act(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, self.at("alertSeen"))
+
+    def key(self, key, down, again=False):
+        """One key event as Windows sends it; again: the key is held and repeats."""
+        kind = QEvent.Type.KeyPress if down else QEvent.Type.KeyRelease
+        QCoreApplication.sendEvent(self.win, QKeyEvent(kind, key, Qt.KeyboardModifier.NoModifier, "", again))
+
+    def focused(self, service):
+        self.open(service)
+        self.win.requestActivate()
+        self.item("alertSeen").forceActiveFocus(Qt.FocusReason.TabFocusReason)
+        self.assertTrue(self.item("alertSeen").property("activeFocus"))
+
+    def swap(self, service, *alerts):
+        """The service shows these one after the other; the window has drawn each of them."""
+        for alert in alerts:
+            service.now = model(alert)
+            self.settle()
+
+    def seen(self, service):
+        self.assertEqual({"alert_seen"}, {"alert_seen"} | {d["name"] for d in service.sent})
+        return [d["alert_id"] for d in service.sent]
+
+    def test_neg_a_click_whose_alert_changed_after_the_press_sends_nothing(self):
+        space = Qt.Key.Key_Space
+        ways = {"mouse": (lambda: self.mouse(QTest.mousePress), lambda: self.mouse(QTest.mouseRelease)),
+                "space": (lambda: self.key(space, True), lambda: self.key(space, False))}
+        for name, (press, release) in ways.items():
+            for between in ((OTHER,), (None, OTHER)):  # replaced at once, or gone first and then another one
+                with self.subTest(name, between=len(between)):
+                    service = Service()
+                    self.focused(service)
+                    press()
+                    self.swap(service, *between)
+                    release()
+                    self.assertEqual([], self.seen(service))
+                    self.assertIsNone(self.face.last_refusal, "dropped in the window, not first tried and refused")
+                    self.assertEqual(OTHER["text"], self.item("alertText").property("text"))
+                    self.press("alertSeen")  # the next press is for the alert that stands there now
+                    self.assertEqual([OTHER["id"]], self.seen(service))
+
+    def test_neg_a_key_that_is_held_closes_only_the_alert_it_was_pressed_on(self):
+        for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            with self.subTest(key.name):
+                service = Service()
+                self.focused(service)
+                self.key(key, True)
+                for _ in range(3):  # Windows repeats a held key as pairs of press and release
+                    self.key(key, True, again=True)
+                    self.key(key, False, again=True)
+                    self.swap(service, OTHER)
+                self.key(key, False)
+                self.assertNotIn(OTHER["id"], self.seen(service))
+                self.assertIn(self.seen(service), ([S.ID], []))
+
+    def test_neg_a_second_input_while_the_mouse_is_down_does_not_use_up_its_press(self):
+        for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            with self.subTest(key.name):
+                service = Service()
+                service.after = model(OTHER)  # closing the first one brings the next one at once
+                self.focused(service)
+                self.mouse(QTest.mousePress)
+                self.key(key, True)
+                self.key(key, False)
+                self.swap(service, OTHER)
+                self.mouse(QTest.mouseRelease)
+                self.assertNotIn(OTHER["id"], self.seen(service))
+
+    def test_every_key_of_the_button_closes_the_alert_that_stands_there(self):
+        for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            with self.subTest(key.name):
+                service = Service()
+                self.focused(service)
+                self.key(key, True)
+                self.key(key, False)
+                self.assertEqual([S.ID], self.seen(service))
+
     def test_the_tray_icon_is_there_while_the_window_is_open(self):
         _show, icon = shell.stow(T.APP, self.win, tray)
         self.addCleanup(icon.hide)
@@ -486,12 +566,20 @@ class MainTests(unittest.TestCase):
     setUp, running = T.InstanceTests.setUp, T.InstanceTests.running
 
     def test_neg_the_real_start_wires_the_shown_icon_in_shadow(self):
-        with mock.patch.object(shell, "wire_alert") as wired:
+        shown, start = mock.Mock(talkAvailable=False), shell.main  # talkAvailable: no real hotkey is taken
+
+        def main(argv):
+            """shell.main; the harness builds no face, so its fake build gets this one."""
+            bare = shell.build
+            with mock.patch.object(shell, "build", lambda *a, **k: (bare(*a, **k)[0], shown)):
+                return start(argv)
+        with mock.patch.object(shell, "wire_alert") as wired, mock.patch.object(shell, "main", main):
             code, win, icon, _err = self.running(lambda _win, icon: icon.hide.assert_not_called())
         self.assertEqual(0, code)
         wired.assert_called_once()
         face, given, module, store = wired.call_args.args  # no fifth: the mode stays the default
-        self.assertEqual((None, icon, tray), (face, given, module))
+        self.assertIs(shown, face, "the face that build made, not None and not another one")
+        self.assertEqual((icon, tray), (given, module))
         self.assertEqual({}, wired.call_args.kwargs)
         self.assertIsInstance(store, shell._OnceStore)
         icon.show.assert_called_once_with()  # the icon is there while the window is open
