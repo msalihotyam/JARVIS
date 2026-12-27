@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_accept_store.FileRefusalTests": 1.0,
+    "tests.test_accept_store.FolderTests": 1.0,
+    "tests.test_accept_store.InputTests": 1.0,
+    "tests.test_accept_store.AnswerTests": 1.0,
+    "tests.test_accept_store.WriterTests": 1.0,
+    "tests.test_accept_store.ForgetTests": 1.0,
+    "tests.test_accept_store.CardTests": 1.0,
+    "tests.test_accept_store.FinishTests": 3.0
+  }
+}
