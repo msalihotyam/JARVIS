@@ -176,7 +176,8 @@ class RuntimeOutputsTest(tbr.Base):
             self.write = write
             reply = self.port().ask(tbr.PACKET)
         self.assertEqual(reply.outputs, ("a.xlsx", "b.xlsx", "d.docx", "e.md"))  # c.xlsx: mismatch, no file
-        self.assertEqual(reply.output_states, ("verified", "unverified", "unknown", "unknown"))
+        # OFFICEOUT1: a .docx is read back too; the stand-in bytes cannot be opened, so it is "unverified"
+        self.assertEqual(reply.output_states, ("verified", "unverified", "unverified", "unknown"))
 
     def test_only_valid_landed_names_survive_at_most_ten(self):
         calls = [("write_output", "refused", "r.md"), ("write_output", "ok", "../x.md"),

@@ -345,7 +345,7 @@ class IsolationTests(unittest.TestCase):
     def test_nothing_in_jarvis_uses_the_pdf_producer_yet(self):
         own = ROOT / "jarvis" / "studio_pdf.py"  # PDFLAND1 lands it unwired
         self.assertTrue(own.is_file())
-        self.assertEqual(naming(ROOT, "studio_pdf", own), [])
+        self.assertEqual(naming(ROOT, "studio_pdf", own), ["jarvis/brain_out.py"])  # OFFICEOUT1: the one user
 
 
 if __name__ == "__main__":

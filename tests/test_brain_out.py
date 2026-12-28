@@ -345,7 +345,7 @@ class PptxTests(Case):
                                     '[{"\\u005aeynep Kurgu":1}]', '{"\\u005aeynepkurgu":1,"\\u005aeynepkurgu":2}',
                                     "Zeynep Kurgu, no json"))
             made = self.producers()
-            self.assertEqual(self.tool('{"title":"Ayse"}', "a.docx")[:2], (False, "written: a.docx"))
+            self.assertEqual(self.tool('{"title":"Ayse"}', "a.docx")[:2], (False, "written: a.docx\ncheck: unverified"))
             self.assertEqual(made.call_count, 1)
 
     def test_neg_a_denied_word_split_over_two_strings_writes_no_file(self):
@@ -400,7 +400,7 @@ class PptxTests(Case):
     def test_ordinary_runs_pass_the_checks(self):
         for text in self.split("Rapor ", "2026-01-05", " tarihli, ", "12", " adet"):
             made = self.producers()
-            self.assertEqual(self.tool(text, "a.docx", self.honey())[:2], (False, "written: a.docx"))
+            self.assertEqual(self.tool(text, "a.docx", self.honey())[:2], (False, "written: a.docx\ncheck: unverified"))
             self.assertEqual(made.call_count, 1)
             (self.root / "a.docx").unlink()
 
@@ -557,8 +557,9 @@ class PptxTests(Case):
         if studio_deps.require("pptx") is not None:
             self.fake()
         error, said, seen = self.tool(json.dumps(DECK))
-        self.assertEqual((error, said), (False, "written: sunum.pptx"))
-        self.assertEqual(seen, [("write_output", "ok", "", "sunum.pptx")])
+        state = "verified" if studio_deps.require("pptx") is None else "unverified"  # OFFICEOUT1: read back
+        self.assertEqual((error, said), (False, "written: sunum.pptx\ncheck: " + state))
+        self.assertEqual(seen, [("write_output", "ok", state, "sunum.pptx")])
         self.assertEqual(self.files(), ["sunum.pptx"])
         data = (self.root / "sunum.pptx").read_bytes()
         self.assertEqual(data[:2], b"PK")
@@ -579,11 +580,171 @@ class PptxTests(Case):
         self.assertEqual(host._names(local.entry_id), ("sunum.pptx",))
 
 
+DOC = {"title": "Rapor", "blocks": [{"type": "paragraph", "text": "Merhaba dünya"},
+                                    {"type": "table", "rows": [["Ay", "Tutar"], ["Ocak", "12"]]}]}
+DOC_LISTING = "1 heading: Rapor\n2 paragraph: Merhaba dünya\n3 table 2x2\n  row 1: [\"Ay\", \"Tutar\"]\n  row 2: [\"Ocak\", \"12\"]"
+DECK_LISTING = ("slide 1 title: Üç aylık özet\n  subtitle: Şube\n"
+                + "\n".join("  text: " + part for part in bo._asked(DECK)))
+
+_QT_PROBE = r'''
+import json, sys, tempfile
+from unittest import mock
+from jarvis import brain_out as bo
+doc = json.dumps({"title": "t", "blocks": [{"type": "paragraph", "text": "a"}]})
+def qt():
+    names = ("jarvis.studio_gui", "jarvis.studio_pdf", "jarvis.pdf_read", "jarvis.pdf_verify")
+    return sorted(m for m in sys.modules if m.split(".")[0] == "PySide6" or m in names)
+made = lambda value: b"PK-made"
+with tempfile.TemporaryDirectory() as tmp:
+    with mock.patch.dict(bo._PRODUCERS, {".docx": made, ".xlsx": made, ".pptx": made}):
+        said = []
+        for n, (kind, text) in enumerate(((".md", "a"), (".csv", "a"), (".docx", doc), (".pptx", doc), (".xlsx", doc))):
+            folder = bo.OutputFolder(tmp + "/out%d" % n)
+            said.append(str(folder.write("a" + kind, kind, text)))
+        before = qt()
+        from jarvis import studio_gui
+        with mock.patch.object(studio_gui, "ensure_app", return_value=studio_gui.Refused("no_display")):
+            got = bo.OutputFolder(tmp + "/pdf").write("a.pdf", ".pdf", doc)
+        print(json.dumps([said[:2], before, qt(), got.code]))
+'''
+
+
+class OfficeOutTests(Case):
+    """OFFICEOUT1: .pdf is a kind, and a new Word, PDF or PowerPoint file is read back before it is named. No test
+    here makes a Qt application or opens a real file: the producer, the application and the readers are stand-ins."""
+
+    def setUp(self):
+        super().setUp()
+        from jarvis import docx_read, pdf_read, pdf_verify, pptx_read, studio_gui, studio_pdf
+        self.docx_read, self.pptx_read, self.pdf_read, self.pdf_verify = docx_read, pptx_read, pdf_read, pdf_verify
+        self.studio_gui, self.studio_pdf = studio_gui, studio_pdf
+
+    def patch(self, target, name, **kw):
+        patcher = mock.patch.object(target, name, **kw)
+        made = patcher.start()
+        self.addCleanup(patcher.stop)
+        return made
+
+    def office(self, kind, listing):
+        """One write of a Word or PowerPoint file whose read-back gives `listing`: (result, state)."""
+        made = mock.Mock(return_value=b"PK-made")
+        reader, name = (self.docx_read, "list_docx") if kind == ".docx" else (self.pptx_read, "list_slides")
+        with mock.patch.dict(bo._PRODUCERS, {kind: made}), mock.patch.dict(bo._OPENERS, {kind: lambda data: data}), \
+                mock.patch.object(reader, name, side_effect=lambda opened: SimpleNamespace(text=listing)):
+            folder = self.folder()
+            got = folder.write("a" + kind, kind, json.dumps(DOC if kind == ".docx" else DECK))
+        self.assertEqual(made.call_count, 1)
+        return got, folder.state
+
+    def pdf(self, read=None, found=None, app=None, made=b"%PDF-made"):
+        """One .pdf write over stand-ins: (result, state, render mock, application mock)."""
+        ensure = self.patch(self.studio_gui, "ensure_app", return_value=object() if app is None else app)
+        render = self.patch(self.studio_pdf, "render_pdf", return_value=made)
+        self.patch(self.pdf_read, "read_pdf", return_value=SimpleNamespace(pages=("Rapor",)) if read is None else read)
+        self.patch(self.pdf_verify, "compare_document",
+                   return_value=self.pdf_verify.MATCH if found is None else found)
+        folder = self.folder()
+        return folder.write("a.pdf", ".pdf", json.dumps(DOC)), folder.state, render, ensure
+
+    # negatives first
+
+    def test_neg_failed_check_writes_no_file(self):
+        for kind, listing, lost in ((".docx", DOC_LISTING.replace("Merhaba dünya", "Merhaba"), "paragraph"),
+                                    (".docx", DOC_LISTING.replace("Ocak", "Şubat"), "cell"),
+                                    (".docx", "", "all"),
+                                    (".pptx", DECK_LISTING.replace("Üç aylık özet", "Özet"), "title"),
+                                    (".pptx", "", "all")):
+            with self.subTest(kind=kind, lost=lost):
+                got, _ = self.office(kind, listing)
+                self.assertEqual(got, bo.Refusal("check_mismatch"))
+                self.assertFalse(self.root.exists())
+        got, _, render, _ = self.pdf(found=self.pdf_verify.MISMATCH)
+        self.assertEqual((got, render.call_count), (bo.Refusal("check_mismatch"), 1))
+        self.assertFalse(self.root.exists())
+
+    def test_neg_pdf_whose_text_reads_back_empty_writes_no_file(self):
+        got, _, render, _ = self.pdf(read=self.pdf_read.Refused("no_text"))
+        self.assertEqual((got, render.call_count), (bo.Refusal("check_mismatch"), 1))
+        self.assertFalse(self.root.exists())
+
+    def test_neg_no_gui_application_gives_a_plain_refusal(self):
+        got, _, render, ensure = self.pdf(app=self.studio_gui.Refused("no_display"))
+        self.assertEqual(got, bo.Refusal("pdf_needs_gui"))
+        self.assertEqual((ensure.call_count, render.call_count), (1, 0))  # nothing is drawn without the application
+        self.assertFalse(self.root.exists())
+        seen, out = [], io.BytesIO()
+        tools = brain_tools.Tools(None, None, None, None, None, writer=self.folder())
+        call = tbt.wcall({"name": "a.pdf", "kind": ".pdf", "text": json.dumps(DOC)})
+        brain_tools.serve(io.BytesIO(tbt.line(tbt.INIT) + tbt.line(call)), out, tools, lambda *a: seen.append(a[:4]))
+        result = json.loads(out.getvalue().split(b"\n")[1])["result"]
+        self.assertEqual((result["isError"], result["content"][0]["text"]), (True, brain_tools.PDF_GUI_REFUSAL))
+        self.assertEqual(seen, [("write_output", "refused", "pdf_needs_gui", "")])
+        self.assertFalse(self.root.exists())
+
+    def test_neg_unknown_kind_still_refused(self):
+        for kind in (".pdfx", ".PDF", "pdf", ".pd", ".pdf ", ".doc", ".ppt", ".exe", "", None, 5):
+            with self.subTest(kind=kind):
+                made = self.patch(self.studio_pdf, "render_pdf", return_value=b"%PDF-made")
+                self.assertEqual(self.folder().write("a.pdf", kind, json.dumps(DOC)), bo.Refusal("bad_kind"))
+                self.assertEqual((made.call_count, self.root.exists()), (0, False))
+
+    def test_neg_missing_pdf_writer_is_the_missing_library(self):
+        got, _, _, _ = self.pdf(made=self.studio_pdf.Refused(studio_deps.PDF_WRITE_MISSING))
+        self.assertEqual(got, bo.Refusal("studio_unavailable"))
+        self.assertFalse(self.root.exists())
+
+    def test_neg_a_pdf_that_cannot_be_read_back_is_unverified_not_checked(self):
+        for read, found in ((self.pdf_read.Refused("bad_pdf"), None), (self.pdf_read.Refused("NO_TEXT"), None),
+                            (None, self.pdf_verify.Refused("too_many"))):
+            with self.subTest(read=read, found=found):
+                got, state, _, _ = self.pdf(read=read, found=found)
+                self.assertEqual((got, state), ("a.pdf", bo.UNVERIFIED))
+                self.assertEqual(self.files(), ["a.pdf"])
+                (self.root / "a.pdf").unlink()
+
+    def test_pdf_written_and_reported_checked(self):
+        got, state, render, _ = self.pdf()
+        self.assertEqual((got, state, render.call_count), ("a.pdf", bo.VERIFIED, 1))
+        self.assertEqual((self.root / "a.pdf").read_bytes(), b"%PDF-made")
+        seen, out = [], io.BytesIO()
+        tools = brain_tools.Tools(None, None, None, None, None, writer=self.folder())
+        call = tbt.wcall({"name": "b.pdf", "kind": ".pdf", "text": json.dumps(DOC)})
+        brain_tools.serve(io.BytesIO(tbt.line(tbt.INIT) + tbt.line(call)), out, tools, lambda *a: seen.append(a[:4]))
+        result = json.loads(out.getvalue().split(b"\n")[1])["result"]
+        self.assertEqual((result["isError"], result["content"][0]["text"]), (False, "written: b.pdf\ncheck: verified"))
+        self.assertEqual(seen, [("write_output", "ok", "verified", "b.pdf")])
+
+    def test_word_and_powerpoint_with_every_asked_text_are_checked(self):
+        for kind, listing in ((".docx", DOC_LISTING), (".pptx", DECK_LISTING)):
+            with self.subTest(kind=kind):
+                self.assertEqual(self.office(kind, listing), ("a" + kind, bo.VERIFIED))
+                self.assertEqual(self.files(), ["a" + kind])
+                (self.root / ("a" + kind)).unlink()
+
+    def test_qt_loads_only_for_pdf(self):
+        ensure = self.patch(self.studio_gui, "ensure_app", return_value=object())
+        render = self.patch(self.studio_pdf, "render_pdf", return_value=b"%PDF-made")
+        read = self.patch(self.pdf_read, "read_pdf", return_value=self.pdf_read.Refused("bad_pdf"))
+        self.office(".docx", DOC_LISTING)
+        self.office(".pptx", DECK_LISTING)
+        self.folder().write("a.md", ".md", "a")
+        self.assertEqual((ensure.call_count, render.call_count, read.call_count), (0, 0, 0))
+        self.folder().write("a.pdf", ".pdf", json.dumps(DOC))
+        self.assertEqual((ensure.call_count, render.call_count, read.call_count), (1, 1, 1))
+        done = subprocess.run([sys.executable, "-c", _QT_PROBE], cwd=REPO, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr[-400:])
+        said, before, after, code = json.loads(done.stdout)
+        self.assertEqual(said, ["a.md", "a.csv"])
+        self.assertEqual(before, [])  # five other kinds written or tried: no Qt, no PDF module
+        self.assertEqual(after, ["jarvis.studio_gui", "jarvis.studio_pdf"])  # asked for a .pdf: still no Qt without it
+        self.assertEqual(code, "pdf_needs_gui")
+
+
 class CapTests(Case):
     def test_default_caps(self):
         self.assertEqual((bo.MAX_TEXT_BYTES, bo.MAX_WRITES, bo.MAX_TOTAL_BYTES, bo.MAX_NAME),
                          (2 * 1024 * 1024, 10, 20 * 1024 * 1024, 100))
-        self.assertEqual(bo.KINDS, (".csv", ".md", ".html", ".svg", ".docx", ".xlsx", ".pptx"))
+        self.assertEqual(bo.KINDS, (".csv", ".md", ".html", ".svg", ".docx", ".xlsx", ".pptx", ".pdf"))
         self.assertTrue(bo.DEFAULT_ROOT.endswith("\\Documents\\JARVIS\\ciktilar"))
         self.assertEqual(bo.DEFAULT_ROOT, os.path.expanduser("~") + "\\Documents\\JARVIS\\ciktilar")
 
@@ -779,13 +940,13 @@ class ReadBackTests(Case):
             self.assertEqual(self.make(self.READ, folder=folder), ("a.xlsx", "unverified"))
         self.assertEqual(folder.write("b.md", ".md", "x"), bo.Refusal("turn_cap"))  # it counted
 
-    def test_docx_never_says_verified(self):
+    def test_docx_that_cannot_be_opened_never_says_verified(self):  # OFFICEOUT1: it is read back now
         folder = self.folder()
         self.assertEqual(folder.state, "")
         self.assertEqual(self.make(self.READ, folder=folder), ("a.xlsx", "verified"))
         with mock.patch.dict(bo._PRODUCERS, {".docx": lambda value: self.DATA}), \
                 mock.patch.object(studio_xlsx, "load_xlsx", side_effect=AssertionError):
-            self.assertEqual((folder.write("a.docx", ".docx", "{}"), folder.state), ("a.docx", ""))
+            self.assertEqual((folder.write("a.docx", ".docx", "{}"), folder.state), ("a.docx", "unverified"))
             self.assertEqual((folder.write("a.md", ".md", "x"), folder.state), ("a.md", ""))
 
     def test_a_refusal_clears_the_state_of_the_write_before(self):
@@ -1540,8 +1701,14 @@ class StaticTests(unittest.TestCase):
                   for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
                   for n in ast.walk(f) if isinstance(n, (ast.Import, ast.ImportFrom))]
         self.assertEqual(nested, [("_produce", "jarvis", ["studio_docx", "studio_pptx", "studio_xlsx"]),
+                                  ("_pdf", "jarvis", ["studio_gui", "studio_pdf"]),  # OFFICEOUT1, and the 5 below
                                   ("_guarded", "jarvis", ["dora_screen"]),  # PPTXWIRE1FIX F1
                                   ("_check", "jarvis", ["studio_xlsx", "xlsx_verify"]),  # XLSXCHECK1
+                                  ("_check_pdf", "jarvis", ["pdf_read", "pdf_verify"]),
+                                  ("_check_text", "jarvis", ["docx_read", "pptx_read"]),
+                                  ("_open", None, ["io"]),
+                                  ("_open", "pptx", ["Presentation"]),
+                                  ("_open", "docx", ["Document"]),
                                   ("_derive", "jarvis", ["studio_xlsx"]),  # XLSXFROM1, and all below
                                   ("_check_edit", "jarvis", ["studio_xlsx", "xlsx_verify"]),
                                   ("sheet_text", "jarvis", ["dora_screen", "studio_xlsx"])])

@@ -687,7 +687,7 @@ class WriteOutputTests(unittest.TestCase):
         self.assertEqual({p["type"] for p in tool["inputSchema"]["properties"].values()}, {"string"})
         self.assertIn("output folder", tool["description"])
         self.assertIn("never overwrites", tool["description"])
-        for word in (".docx", ".xlsx", ".pptx", "strict JSON", "slides", "bullets"):  # STUDIOWIRE1, PPTXWIRE1
+        for word in (".docx", ".xlsx", ".pptx", ".pdf", "strict JSON", "slides", "bullets"):  # STUDIOWIRE1, PPTXWIRE1
             self.assertIn(word, tool["description"])
 
     def test_no_writer_is_no_output_root(self):
@@ -748,6 +748,18 @@ class WriteOutputTests(unittest.TestCase):
                 reply, seen, _ = self.hooked(Writer(bt.Refused(code)))
                 self.assertEqual((reply["result"]["isError"], text_of(reply)), (True, [said]))
                 self.assertEqual(seen, [("write_output", "refused", code, "", D(**self.ARGS))])
+
+    def test_neg_no_gui_application_gives_a_plain_refusal(self):  # OFFICEOUT1
+        self.assertEqual(bt.PDF_GUI_REFUSAL, "PDF dosyası burada hazırlanamıyor, dosya yazılmadı.")
+        for code, said in (("pdf_needs_gui", bt.PDF_GUI_REFUSAL), ("PDF_NEEDS_GUI", "refused: PDF_NEEDS_GUI"),
+                           ("pdf_needs_gui_2", "refused: pdf_needs_gui_2")):
+            with self.subTest(code=code):
+                reply, seen, _ = self.hooked(Writer(bt.Refused(code)))
+                self.assertEqual((reply["result"]["isError"], text_of(reply)), (True, [said]))
+                self.assertEqual(seen, [("write_output", "refused", code, "", D(**self.ARGS))])
+
+    def test_pdf_is_a_studio_kind(self):  # OFFICEOUT1
+        self.assertEqual(bt.STUDIO_KINDS, (".docx", ".xlsx", ".pptx", ".pdf"))
 
     def test_refusal_error_and_bad_results(self):
         class Refusal(NamedTuple):

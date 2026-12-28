@@ -2,9 +2,10 @@
 
 ``OutputFolder(root).write(name, kind, text)`` -> the final file name (str), or ``Refusal(code)``.
 One root, created on the first write. Kinds: .csv .md .html .svg, UTF-8 text written as sent;
-.docx .xlsx (STUDIOWIRE1) .pptx (PPTXWIRE1), where text is strict JSON in the input shape of
-studio_docx.render_docx / studio_xlsx.render_xlsx / studio_pptx.render_pptx and only that producer
-makes the bytes.
+.docx .xlsx (STUDIOWIRE1) .pptx (PPTXWIRE1) .pdf (OFFICEOUT1), where text is strict JSON in the input
+shape of studio_docx.render_docx / studio_xlsx.render_xlsx / studio_pptx.render_pptx /
+studio_pdf.render_pdf (the Word shape) and only that producer makes the bytes. A .pdf needs a GUI
+application in this process: without one it is Refusal("pdf_needs_gui"), and only a .pdf write loads Qt.
 The text size cap holds before the parse, the same cap holds again for the produced bytes,
 and the write and total caps are shared by all kinds; a spent one runs no producer. A studio text
 the outbound text gate (dora_screen) stops is Refusal("security_stop") before the producer runs. A
@@ -14,7 +15,12 @@ An .xlsx is read back before it is named (XLSXCHECK1): the produced bytes are lo
 the book that was asked. Another book -> Refusal("check_mismatch"), nothing written. After the write
 ``OutputFolder.state`` is "verified" (it matched, and the file holds exactly the checked bytes) or
 "unverified" (the check could not run, or the file holds other bytes or cannot be read). It is "" for
-every other kind, for a refusal and before the first write: nothing was checked.
+a text kind, for a refusal and before the first write: nothing was checked.
+A new .docx, .pptx and .pdf is read back the same way (OFFICEOUT1). A .pdf must read back as the asked
+document and no more; one whose text layer is empty or other is Refusal("check_mismatch"). A .docx or
+.pptx is opened and listed, and every asked text must be in the listing (letters and digits compared);
+one missing is Refusal("check_mismatch"). That tells nothing asked is lost, not that nothing else is
+there. A file that cannot be opened or read (no library, a reader refusal) is "unverified".
 ``write(name, ".xlsx", text, source)`` writes an edited copy (XLSXFROM1): source is the bytes of a workbook,
 text the strict JSON list of steps of xlsx_edit.apply_steps, and studio_xlsx.derive_report makes the bytes. The
 copy is a new file like any other; the source is bytes here, so no file of it can be touched. A workbook that
@@ -35,7 +41,7 @@ Every name and size check runs before any file system access. An existing name g
 to ``<final>.<token>.part`` (O_EXCL), then os.replace swaps the part onto our own placeholder.
 Before the swap the placeholder must still be ours (same file id, still empty); if it is not,
 both are left and the next suffix is tried. Nothing is ever deleted, moved away or executed, and
-only an .xlsx just written is opened for reading; a failure or such a race may leave a placeholder
+only a studio file just written is opened for reading; a failure or such a race may leave a placeholder
 or a .part behind (this module has no way to take a file away).
 ``root_refusal(root, forbidden, protected)`` is the start check: the root is never equal to, inside
 or around a forbidden folder (lexical and resolved forms, so a junction cannot hide it), and no
@@ -52,15 +58,16 @@ import uuid
 from dataclasses import dataclass
 
 DEFAULT_ROOT = os.path.expanduser("~") + "\\Documents\\JARVIS\\ciktilar"  # BRAINOUTCHIP1 wires it
-KINDS = (".csv", ".md", ".html", ".svg", ".docx", ".xlsx", ".pptx")
-_STUDIO_KINDS = (".docx", ".xlsx", ".pptx")  # bytes come from a studio producer, imported only on that write
+KINDS = (".csv", ".md", ".html", ".svg", ".docx", ".xlsx", ".pptx", ".pdf")
+_STUDIO_KINDS = (".docx", ".xlsx", ".pptx", ".pdf")  # bytes come from a studio producer, imported only on that write
 _PRODUCERS = {}  # test seam: kind -> render function used in place of the studio producer
+_OPENERS = {}  # test seam: ".docx" / ".pptx" -> function(bytes) giving the open document to list
 MAX_NAME = 100
 MAX_TEXT_BYTES = 2 * 1024 * 1024
 MAX_WRITES = 10  # per turn = per brain_serve process (the CLI spawns one per ask)
 MAX_TOTAL_BYTES = 20 * 1024 * 1024  # per turn
 MAX_SUFFIX = 99
-VERIFIED, UNVERIFIED = "verified", "unverified"  # OutputFolder.state after an .xlsx that landed
+VERIFIED, UNVERIFIED = "verified", "unverified"  # OutputFolder.state after a studio file that landed
 
 _NAME = re.compile("[A-Za-z0-9 ._\\-çğıöşüÇĞİÖŞÜ]{1,%d}" % MAX_NAME)
 _RESERVED = frozenset(["CON", "PRN", "AUX", "NUL"]
@@ -145,8 +152,11 @@ class OutputFolder:
             return Refusal("session_cap")
         if type(self._root) is not str or not self._root:
             return Refusal("no_output_root")
-        state = "" if kind != ".xlsx" else (
-            _check(text, data) if source is None else _check_edit(source, text, data, landed))
+        if kind == ".xlsx":
+            state = _check(text, data) if source is None else _check_edit(source, text, data, landed)
+        else:  # OFFICEOUT1: a new Word, PDF or PowerPoint file is read back before it is named
+            state = _check_pdf(text, data) if kind == ".pdf" else (
+                _check_text(kind, text, data) if kind in _STUDIO_KINDS else "")
         if isinstance(state, Refusal):
             return state
         state, _, reason = state.partition(":")
@@ -232,14 +242,23 @@ def _produce(kind, text):
         return Refusal("bad_json")
     from jarvis import studio_docx, studio_pptx, studio_xlsx  # lazy: only a studio kind's write path loads them
     render = _PRODUCERS.get(kind) or {".docx": studio_docx.render_docx, ".xlsx": studio_xlsx.render_xlsx,
-                                      ".pptx": studio_pptx.render_pptx}[kind]
+                                      ".pptx": studio_pptx.render_pptx, ".pdf": _pdf}[kind]
     out = render(value)
     if type(out) is bytes:
         return out
     reason = getattr(out, "reason", None)
-    if reason == studio_docx.studio_deps.STUDIO_MISSING:
+    if reason in (studio_docx.studio_deps.STUDIO_MISSING, studio_docx.studio_deps.PDF_WRITE_MISSING):
         return Refusal("studio_unavailable")
     return Refusal(reason if type(reason) is str else "render_failed")
+
+
+def _pdf(value):
+    """The PDF producer's answer for a parsed document. Only this function loads the PDF producer and
+    Qt, so no other kind's write does. Without a usable GUI application nothing is rendered."""
+    from jarvis import studio_gui, studio_pdf  # lazy: only a .pdf write loads Qt
+    if isinstance(studio_gui.ensure_app(), studio_gui.Refused):
+        return studio_gui.Refused("pdf_needs_gui")
+    return studio_pdf.render_pdf(value)
 
 
 def _guarded(text):
@@ -308,6 +327,93 @@ def _check(text, data):
         return VERIFIED if found == xlsx_verify.MATCH else UNVERIFIED
     except Exception:  # a check that breaks says nothing about the file
         return UNVERIFIED
+
+
+def _check_pdf(text, data):
+    """VERIFIED when the .pdf bytes read back as the asked document and no more, Refusal when they hold
+    other text or no text at all (a PDF made without fonts has pages and an empty text layer),
+    UNVERIFIED when that could not be told. text is parsed again, as in _check. No file system access."""
+    try:
+        from jarvis import pdf_read, pdf_verify  # lazy, as in _produce
+        read = pdf_read.read_pdf(data)
+        if isinstance(read, pdf_read.Refused):
+            return Refusal("check_mismatch") if read.reason == "no_text" else UNVERIFIED
+        found = pdf_verify.compare_document(json.loads(text), read.pages)
+        if found == pdf_verify.MISMATCH:
+            return Refusal("check_mismatch")
+        return VERIFIED if found == pdf_verify.MATCH else UNVERIFIED
+    except Exception:  # a check that breaks says nothing about the file
+        return UNVERIFIED
+
+
+_ASKED_KEYS = ("title", "subtitle", "blocks", "slides", "text", "runs", "items", "bullets", "left", "right",
+               "rows", "speaker_notes")  # where a Word or PowerPoint document holds the text it shows
+_ROW = re.compile(r"\s+row \d+[^:]*: (\[.*\])\Z")  # a Word table row in the listing: its cells as JSON
+
+
+def _asked(value):
+    """Every text a Word or PowerPoint document asks to show, in no order. The producer took the
+    document, so it is not deep."""
+    if type(value) is str:
+        yield value
+    elif type(value) is list:
+        for item in value:
+            yield from _asked(item)
+    elif type(value) is dict:
+        for key in _ASKED_KEYS:
+            if key in value:
+                yield from _asked(value[key])
+
+
+def _letters(text):
+    """text as its letters and digits only: spacing, marks and escapes differ between asked and read."""
+    return "".join(c for c in text if c.isalnum())
+
+
+def _read_letters(listing):
+    """The letters and digits a listing shows, without the label that starts each of its lines."""
+    out = []
+    for line in listing.split("\n"):
+        row = _ROW.match(line)
+        if row:
+            try:
+                line = " ".join(str(cell) for cell in json.loads(row.group(1)))
+            except ValueError:
+                pass
+        elif not line.startswith("    | "):
+            line = line.partition(": ")[2] or line
+        out.append(_letters(line))
+    return "".join(out)  # a text that runs over lines is asked as one
+
+
+def _check_text(kind, text, data):
+    """VERIFIED when the .docx or .pptx bytes open and read back with every asked text in them, Refusal
+    when one asked text is missing, UNVERIFIED when the file could not be opened or listed. This tells
+    that nothing asked is lost, not that nothing else is there. No file system access."""
+    try:
+        from jarvis import docx_read, pptx_read  # lazy, as in _produce
+        opened = _open(kind, data)
+        listed = docx_read.list_docx(opened) if kind == ".docx" else pptx_read.list_slides(opened)
+        have = _read_letters(listed.text)  # a refused listing has no text: that breaks, so unverified
+        for part in _asked(json.loads(text)):
+            if _letters(part) not in have:
+                return Refusal("check_mismatch")
+        return VERIFIED
+    except Exception:  # a check that breaks says nothing about the file
+        return UNVERIFIED
+
+
+def _open(kind, data):
+    """The open document of .docx or .pptx bytes; raises when the library is missing or refuses them."""
+    load = _OPENERS.get(kind)
+    if load is not None:
+        return load(data)
+    import io  # lazy: only a Word or PowerPoint read-back needs it
+    if kind == ".docx":
+        from docx import Document
+        return Document(io.BytesIO(data))
+    from pptx import Presentation
+    return Presentation(io.BytesIO(data))
 
 
 def _steps(text):
