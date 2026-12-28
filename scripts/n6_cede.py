@@ -57,7 +57,7 @@ from typing import Any, NamedTuple
 from uuid import uuid4
 
 from jarvis import (n6_act_ci, n6_act_clean, n6_act_power, n6_act_push, n6_act_reader, n6_act_seq, n6_cifix,
-                    n6_cleanup, n6_intseq, n6_presence, n6_reader2)
+                    n6_cleanup, n6_intseq, n6_presence, n6_pushgate, n6_reader2)
 from jarvis.n6_act_power import _bad_folder  # pyright: ignore[reportPrivateUsage]
 from jarvis.n6_ci_watch import CiVerdict
 from jarvis.n6_takeover import GROUPS, is_taken_over
@@ -432,7 +432,7 @@ CLAIM_MAX = 4 * KEY_CAP  # bytes of a claim file
 _SEQ_ITEM = re.compile(r"(\S+) ([0-9a-f]{40})")
 PUSH = "push"
 PUSH_REMOTE: object = n6_act_push.PINNED_REMOTE
-PUSH_RUNNER: Callable[[Path], Any] = n6_act_push.pinned_git  # refuses every call to the pinned address today
+PUSH_RUNNER: Callable[..., Any] = n6_act_push.pinned_git  # shut to the pinned address without its switch
 _OWNER = uuid4().hex  # this process
 _PUSH_ITEM = re.compile(rb"([0-9a-f]{40}) ([0-9a-f]{32}) ([ -~]+)")
 
@@ -675,10 +675,20 @@ class _PushClaims:
         return True
 
 
+def _all_signed(desk: Desk, candidate: object, approval_name: object, approval: object, facts: object) -> bool:
+    """Every takeover record, key 1 for this candidate and the facts of key 2 are valid now. The gate asks both
+    keys again, and the rest of key 2 (CI, diff, schema) before the push: that part needs the fetch first."""
+    header = n6_pushgate.key1_refusal(approval_name, approval)[1]  # a refused key 1 has no header
+    return (header is not None and header["sha"] == candidate
+            and n6_pushgate.facts_refusal(facts, header["ci"])[0] is None
+            and all(ceded(group, desk).on is True for group in GROUPS))
+
+
 def _wire_push(desk: Desk, *, root: Path, candidate: object, repo: object, approval_name: object,
                approval: object, author_lane: object, ci_state: Callable[[str, str], object],
                now: Callable[[], object], facts: object) -> Acted:
-    return _push(desk, candidate=candidate, claims=_PushClaims(desk.receipts / PUSH), git=PUSH_RUNNER(root),
+    git = PUSH_RUNNER(root, remote_calls=_all_signed(desk, candidate, approval_name, approval, facts))
+    return _push(desk, candidate=candidate, claims=_PushClaims(desk.receipts / PUSH), git=git,
                  repo=repo, remote=PUSH_REMOTE, approval_name=approval_name, approval=approval,
                  author_lane=author_lane, ci_state=ci_state, now=now, facts=facts)
 

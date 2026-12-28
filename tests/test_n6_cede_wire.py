@@ -26,6 +26,7 @@ from tests import test_n6_act_push as ap
 from tests import test_n6_push_wire as pw
 from tests import test_n6_takeover as tk
 
+LIVE_RUNNER, LIVE_REMOTE = n6_cede.PUSH_RUNNER, n6_cede.PUSH_REMOTE  # what ships, before any test replaces it
 conveyor = tc.conveyor  # the copy the shared setUp builds; `from scripts import conveyor` is another one
 
 setUpModule = tc.setUpModule
@@ -948,6 +949,7 @@ class TempRemote:
         (self.place / "tmp").mkdir()
         self.remote, self.run_git = self.place / "remote.git", sandbox_git(self.place)
         self.rec, self.clones, self.on_clone = ap.Rec(ap.temp_git(self.place)), [], None
+        self.switches = []  # what the hook handed to its runner, one entry for each runner it asked for
         self.origin_url = (0, n6_act_push.PINNED_REMOTE + "\n")  # what the checkout's config says; never called
         self.t = float(at + 3600)
         self.git.main, self.git.origin = self.sha, self.start
@@ -962,11 +964,15 @@ class TempRemote:
         self.patches = (
                   mock.patch.object(tempfile, "tempdir", str(self.place / "tmp")),
                   mock.patch.object(n6_cede, "PUSH_REMOTE", self.remote),
-                  mock.patch.object(n6_cede, "PUSH_RUNNER", lambda _root: self.rec),
+                  mock.patch.object(n6_cede, "PUSH_RUNNER", self.runner),
                   mock.patch.object(n6_act_push, "_OURS", set()))
         for p in self.patches:
             p.start()
             self.addCleanup(p.stop)
+
+    def runner(self, _root, *, remote_calls):
+        self.switches.append(remote_calls)
+        return self.rec
 
     def cmd(self, args, timeout=120):
         if args[:2] == ["git", "clone"]:
@@ -994,6 +1000,7 @@ class TempRemote:
     def assert_n6_pushed_once(self, name):
         self.assertEqual(self.remote_main(), self.sha)
         self.assertEqual(len(self.rec.pushes()), 1)
+        self.assertIs(self.switches[0], True)
         self.assertEqual(self.git.pushes(), [])
         (ev,) = self.ev("push")
         self.assertEqual((ev["sha"], ev["approval"]), (self.sha, name))
@@ -1001,7 +1008,7 @@ class TempRemote:
 
     def assert_conveyor_pushed_once(self):
         self.assertEqual(self.git.pushes(), [tc.push_argv(self.sha, self.start)])
-        self.assertEqual((self.rec.calls, self.clones), ([], []))
+        self.assertEqual((self.rec.calls, self.clones, self.switches), ([], [], []))
         self.assertEqual(self.remote_main(), self.start)
         self.assertEqual(len(self.ev("push")), 1)
 
@@ -1009,9 +1016,8 @@ class TempRemote:
         self.assertEqual((self.rec.pushes(), self.git.pushes()), ([], []))
         self.assertEqual(self.remote_main(), self.start)
 
-
-    def refused_with_r19r20_ceded(self):
-        """Guard c: six signed groups open nothing that a missing or foreign key keeps shut."""
+    def wrong_keys(self):
+        """Every way in which a key is missing or is for something else."""
         def no_key1():
             pass
 
@@ -1035,7 +1041,11 @@ class TempRemote:
 
         def lane_text():
             self.approve().write_text("integration report read, ok\n", encoding="utf-8")
-        for case in (no_key1, red_ci, other_sha, renamed_sha, other_branch, other_train, lane_text):
+        return no_key1, red_ci, other_sha, renamed_sha, other_branch, other_train, lane_text
+
+    def refused_with_r19r20_ceded(self):
+        """Guard c: six signed groups open nothing that a missing or foreign key keeps shut."""
+        for case in self.wrong_keys():
             with self.subTest(case.__name__):
                 self.fresh()
                 self.sign(*tk.GROUPS)
@@ -1045,7 +1055,7 @@ class TempRemote:
                     self.t += 3600
                 self.assert_nobody_pushed()
                 self.assertEqual(self.ev("push"), [])
-                if case is not no_key1:  # and it is said
+                if case.__name__ != "no_key1":  # and it is said
                     self.assertTrue(self.ev("push_blocked") + self.ev("push_refused"))
 
 
@@ -1261,24 +1271,114 @@ class RealPushTests(TempRemote, Wire, tc.Base):
         self.assert_nobody_pushed()
         self.assertEqual(self.reasons(), ["N6: nobody may push now (see the n6_cede row)"])
 
-    def test_neg_the_live_runner_is_still_shut(self):
-        """With the runner that ships, a signed R19R20 pushes nothing, calls no remote and says why."""
-        for url, why in ((n6_act_push.PINNED_REMOTE, "gate error: GitUnavailable"),
-                         ("https://example.invalid/x.git", "origin fetch URL is not exactly the pinned remote")):
-            with self.subTest(url):
-                self.again(*tk.GROUPS)
-                self.origin_url = (0, url + "\n")
-                ran, real = [], n6_act_push.pinned_git(self.place)
+    def live(self):
+        """The runner that ships and the pinned address, with a starter that starts nothing: -> (runner spy, argvs)."""
+        starts = []
 
-                def git(cwd, *args, ran=ran, real=real):
-                    ran.append(args[0])
-                    return real(cwd, *args)
-                with mock.patch.object(n6_cede, "PUSH_REMOTE", n6_act_push.PINNED_REMOTE), \
-                        mock.patch.object(n6_cede, "PUSH_RUNNER", lambda _root, git=git: git):
-                    self.passes()
-                self.assertNotIn("push", ran)
+        def start(argv, _env, _cwd):
+            starts.append(argv)
+            if any("github" in part for part in argv):
+                raise n6_act_push.CheckRefused("spawn_failed")
+            return self.start_local(argv, _env, _cwd)
+
+        real = n6_act_push.resolve_trusted_executable
+        spy = mock.Mock(side_effect=lambda _root, **kw: n6_act_push.pinned_git(self.place, **kw))
+        for p in (mock.patch.object(n6_act_push, "_spawn_owned", start),
+                  mock.patch.object(n6_act_push, "resolve_trusted_executable", lambda name, **how: (
+                      mock.Mock(path=n6_act_push._GH) if name == "gh" else real(name, **how))),
+                  mock.patch.object(n6_cede, "PUSH_REMOTE", n6_act_push.PINNED_REMOTE),
+                  mock.patch.object(n6_cede, "PUSH_RUNNER", spy)):
+            p.start()
+            self.patches += (p,)  # `fresh` stops them
+            self.addCleanup(p.stop)
+        return spy, starts
+
+    start_local = staticmethod(n6_act_push._spawn_owned)
+
+    def test_neg_the_live_runner_is_still_shut(self):
+        """With the runner that ships: fewer than six valid records never reach it, and with a wrong key it starts
+        nothing. (N6CEDEPUSH2 held here that it is shut with all six records too.)"""
+        self.assertIs(LIVE_RUNNER, n6_act_push.pinned_git)
+        self.assertEqual(LIVE_REMOTE, n6_act_push.PINNED_REMOTE)
+        for groups in ((), WIRED, ("R19R20",), *(tuple(g for g in tk.GROUPS if g != gone) for gone in WIRED)):
+            with self.subTest(groups=groups):
+                self.again(*groups)
+                spy, starts = self.live()
+                self.passes()
+                spy.assert_not_called()
+                self.assertEqual(starts, [])
+                self.assert_conveyor_pushed_once()
+        for case in self.wrong_keys():
+            with self.subTest(case.__name__):
+                self.fresh()
+                self.sign(*tk.GROUPS)
+                case()
+                _spy, starts = self.live()
+                self.passes()
+                self.assertEqual(starts, [])
                 self.assert_nobody_pushed()
-                self.assertEqual(set(self.reasons()), {f"N6: refused: {why}"})
+
+    def test_neg_the_live_runner_calls_only_the_pinned_remote(self):
+        """Six records and both keys: the first call out is the fetch from the pinned address; nobody else sends."""
+        self.again(*tk.GROUPS)
+        spy, starts = self.live()
+        self.c.pass_once()
+        self.assertEqual([call.kwargs for call in spy.call_args_list], [{"remote_calls": True}])
+        self.assertEqual([argv[-4:] for argv in starts if any("github" in part for part in argv)],
+                         [["fetch", "--no-tags", n6_act_push.PINNED_REMOTE, "refs/heads/main"]])
+        self.assert_nobody_pushed()
+        self.again(*tk.GROUPS)
+        self.origin_url = (0, "https://example.invalid/x.git\n")
+        _spy, starts = self.live()
+        self.passes()
+        self.assertEqual([argv for argv in starts if any("github" in part or "example" in part for part in argv)], [])
+        self.assert_nobody_pushed()
+        self.assertEqual(set(self.reasons()), {"N6: refused: origin fetch URL is not exactly the pinned remote"})
+
+    def test_neg_the_switch_needs_six_records_and_both_keys(self):
+        """The hook hands in the switch only when all of it is valid in the same call."""
+        self.again(*tk.GROUPS)
+        seen, wire = [], n6_cede.WIRED["R19R20"]
+
+        def hook(desk, **kw):
+            seen.append((desk, kw))
+            return wire(desk, **kw)
+        with mock.patch.dict(n6_cede.WIRED, {"R19R20": hook}):
+            self.c.pass_once()
+        self.assertEqual(self.switches, [True])
+        ((desk, given),) = seen
+        real, facts = n6_cede.ceded, given["facts"]
+        header = given["approval"]
+
+        def switch(**other):
+            """The hook alone, with one thing changed; the push after it is not part of this."""
+            self.switches.clear()
+            with mock.patch.object(n6_cede, "_push", return_value=None):
+                wire(desk, **{**given, **other})
+            (got,) = self.switches
+            return got
+        self.assertIs(switch(), True)
+        for off in tk.GROUPS:
+            for answer in (n6_cede.Ceded(False, "takeover_revoked"), n6_cede.Ceded(1, "ceded")):
+                with self.subTest(off=off, answer=answer), mock.patch.object(
+                        n6_cede, "ceded", lambda g, d, off=off, answer=answer: answer if g == off else real(g, d)):
+                    self.assertIs(switch(), False)
+        other = "9" * 40
+        foreign = header.replace(self.sha.encode() if isinstance(header, bytes) else self.sha,
+                                 other.encode() if isinstance(header, bytes) else other)
+        self.assertNotEqual(foreign, header)
+        name = given["approval_name"].replace(self.sha, other)
+        for told, change in (("no key 1", {"approval": None}), ("empty key 1", {"approval": type(header)()}),
+                             ("lane text", {"approval": type(header)() + header[:9]}),
+                             ("foreign key 1", {"approval": foreign}), ("foreign name", {"approval_name": name}),
+                             ("whole key for another commit", {"approval": foreign, "approval_name": name}),
+                             ("another candidate", {"candidate": other}), ("no facts", {"facts": None}),
+                             ("paused", {"facts": {**facts, "pause": True}}),
+                             ("breaker", {"facts": {**facts, "breaker": True}}),
+                             ("stacked CI", {"facts": {**facts, "ci_scope": "stacked"}}),
+                             ("another branch", {"facts": {**facts, "ci_branch": "ci/p3c"}})):
+            with self.subTest(told):
+                self.assertIs(switch(**change), False)
 
 
 class WirePushTests(TempRemote, Wire, tc.AutopilotBase):

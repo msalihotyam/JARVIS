@@ -1,6 +1,6 @@
 """N6ACTPUSH1: push one two-key candidate to a local temp remote, once per sha.
 
-Not wired: nothing in the app or the scripts calls this. ``n6_pushgate.push_main``
+Its one caller is the conveyor's push hook. ``n6_pushgate.push_main``
 decides everything (both keys, the ancestor rule, CI, the forbidden diff) and
 takes only a local path or the pinned address. This module adds the git runners
 for it and ``act``, which calls it at most once per sha and lets through only the
@@ -28,8 +28,9 @@ What the caller injects into ``act``:
   exactly ``True`` after that, in every process, and exactly ``False`` before.
 - ``facts``: handed to ``push_main`` as they are; see ``n6_pushgate.facts_refusal``.
 - ``git``: a ``Git`` runner: ``temp_git(root)`` for a temporary local remote,
-  ``pinned_git(root)`` for the pinned address (its calls to the remote are still switched
-  off). Both take a whole repository only; a worktree checkout is no valid source or remote.
+  ``pinned_git(root)`` for the pinned address (its calls to the remote run only with the
+  switch of its own). Both take a whole repository only; a worktree checkout is no valid
+  source or remote.
 - ``repo``: one ``act`` call per source clone, because calls in one clone share
   its FETCH_HEAD; who wires this makes a fresh ``git clone --no-local`` for each call.
 - ``remote``: a bare repository our own code just made; one whose folders were
@@ -113,6 +114,16 @@ _PINS = tuple(x for pin in (
     "core.commitGraph=false",
     # A .rev file is a second statement about where objects lie in a pack.
     "pack.readReverseIndex=false") for x in ("-c", pin))
+# The one credential helper of the conveyor's own push on this PC (the user's git config names it for github.com).
+_GH = r"C:\Program Files\GitHub CLI\gh.exe"
+_HELPER = "credential.https://github.com.helper="
+# For the calls to the pinned address alone. No system or user config is read for them, so what the way out
+# needs is said here; an empty helper clears the list, and the empty proxy, header and askpass mean none.
+_WAY_OUT = tuple(x for pin in (
+    "http.followRedirects=false", "http.sslVerify=true", "http.sslBackend=schannel", "http.proxy=",
+    "http.extraHeader=", "http.emptyAuth=false", "core.askPass=", "credential.helper=", _HELPER,
+    f"{_HELPER}!'{_GH}' auth git-credential") for x in ("-c", pin))
+_USER_INFO = re.compile(r"://[^/\s]*@")
 # The shas whose claim this process took or is resolving. Empty after a restart, which is how
 # an abandoned claim is told from our own; claim and mark are one step under the lock.
 _LOCK = threading.Lock()
@@ -147,8 +158,11 @@ class NothingSent(NotPushed):
     """Raised before git is told to push, so act() may release the claim."""
 
 
-def _spawn(root: Path, cwd: Path, args: tuple[str, ...]) -> tuple[int, str]:
-    """One bounded git process tree; raises rather than return a partial answer."""
+def _spawn(root: Path, cwd: Path, args: tuple[str, ...], *, out_to_pinned: bool = False) -> tuple[int, str]:
+    """One bounded git process tree; raises rather than return a partial answer.
+
+    ``out_to_pinned``: https instead of local files, with ``_WAY_OUT`` and no other source of a credential.
+    """
     exe = resolve_trusted_executable("git", workspace=(root,))
     env = trusted_environment(forced={
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -156,8 +170,10 @@ def _spawn(root: Path, cwd: Path, args: tuple[str, ...]) -> tuple[int, str]:
         # A replace ref would show the checks another commit than the one pushed.
         "GIT_NO_REPLACE_OBJECTS": "1",
         # The environment form, because a repository's own config can override protocol.allow.
-        "GIT_ALLOW_PROTOCOL": "file"})
-    argv = [exe.argv0(workspace=(root,)), "--no-pager", *_PINS,
+        "GIT_ALLOW_PROTOCOL": "https" if out_to_pinned else "file",
+        # Below a regular file there is no home folder, so git finds no .netrc with another credential.
+        **({"GCM_INTERACTIVE": "never", "HOME": str(cwd / "HEAD" / "none")} if out_to_pinned else {})})
+    argv = [exe.argv0(workspace=(root,)), "--no-pager", *_PINS, *(_WAY_OUT if out_to_pinned else ()),
             # Below a regular file no hook can exist. Git reads "/dev/null" as <drive>:/dev/null, where one can.
             "-c", f"core.hooksPath={cwd / 'HEAD' / 'none'}", *args]
     popen, job = _spawn_owned(argv, env, cwd)
@@ -263,8 +279,12 @@ def _ask_git(root: Path, found: Path) -> None:
     # Read as a plain file, from no repository: git follows an include as soon as it opens the repository.
     rc, keys = _spawn(root, found, (f"--git-dir={found / 'HEAD' / 'none'}", "config", "--file", str(found / "config"),
                                     "--no-includes", "--name-only", "-z", "--list"))
-    if rc != 0 or any(k and not _CONFIG_KEY.fullmatch(k) for k in keys.split("\0")):
+    if rc != 0:
         raise GitUnavailable("repository config redirects a remote")
+    for key in keys.split("\0"):
+        if key and not _CONFIG_KEY.fullmatch(key):  # the middle part can be an address with user info
+            raise GitUnavailable("repository config redirects a remote: "
+                                 f"{key.partition('.')[0]}.{key.rpartition('.')[2]}")
     # A remote path git does not accept makes it try <path>.git next.
     rc, common = _spawn(root, found, (f"--git-dir={found}", "rev-parse", "--path-format=absolute", "--git-common-dir"))
     if rc != 0 or Path(common).parts != found.parts:
@@ -299,17 +319,47 @@ def _check_packs(root: Path, local: Path, checked: dict[str, list[tuple[str, int
         checked[str(local)] = listing
 
 
-def _push(root: Path, local: Path, remote: Path, sha: str, sent: list[bool]) -> tuple[int, str]:
-    """Push exactly the commit ``sha`` to remote main and believe only what the remote shows after it.
-
-    ``sent`` is filled directly before git is told to push.
-    """
+def _only_a_commit(root: Path, local: Path, sha: str) -> None:
+    """Refuse a push whose sha git could read as a ref name, or that is no commit."""
     at = f"--git-dir={local}"
     rc, refs = _spawn(root, local, (at, "for-each-ref", "--format=%(refname)"))
     if rc != 0 or any(_SHA_RE.fullmatch(name) for name in refs.lower().replace("\n", "/").split("/")):
         raise NothingSent("a ref is named like a commit id")
     if _spawn(root, local, (at, "cat-file", "-t", sha)) != (0, "commit"):
         raise NothingSent("the approved sha is not a commit")
+
+
+def _start_push(root: Path, local: Path, args: tuple[str, ...], sent: list[bool],
+                **way_out: bool) -> tuple[int, str]:
+    """The one start of a push. ``sent`` is filled directly before git is told to push."""
+    sent.append(True)
+    try:
+        return _spawn(root, local, (f"--git-dir={local}", *args), **way_out)
+    except CheckRefused as exc:
+        if exc.code != "spawn_failed":  # the other codes can also come after the process existed
+            raise
+        raise NothingSent("the push process was not created") from exc
+
+
+def _to_pinned(root: Path, local: Path, args: tuple[str, ...], sent: list[bool]) -> tuple[int, str]:
+    """One call to the pinned address. Only ``push_main``'s next ls-remote says what a push did."""
+    gh = resolve_trusted_executable("gh", configured=_GH, workspace=(root,))
+    if gh is None or gh.path.lower() != _GH.lower():  # else another program would be asked for the credential
+        raise GitUnavailable("the credential helper of the conveyor's push is not at its place")
+    if args[0] == "push":
+        _only_a_commit(root, local, args[-1].partition("^")[0])
+        rc, out = _start_push(root, local, args, sent, out_to_pinned=True)
+    else:
+        rc, out = _spawn(root, local, (f"--git-dir={local}", *args), out_to_pinned=True)
+    if _USER_INFO.search(out):
+        raise GitUnavailable("git answered with an address that holds user info")
+    return rc, out
+
+
+def _push(root: Path, local: Path, remote: Path, sha: str, sent: list[bool]) -> tuple[int, str]:
+    """Push exactly the commit ``sha`` to remote main and believe only what the remote shows after it."""
+    _only_a_commit(root, local, sha)
+    at = f"--git-dir={local}"
     look = (at, "ls-remote", str(remote), "refs/heads/main")
     # ls-remote also lists every ref that only ends in this name, and git could move that one instead.
     seen, shown = _spawn(root, local, look)
@@ -322,14 +372,8 @@ def _push(root: Path, local: Path, remote: Path, sha: str, sent: list[bool]) -> 
     # Git drops -c for the receiving side, so the remote's own hooks are switched off there.
     receive = f"git -c core.hooksPath={shlex.quote(str(remote / 'HEAD' / 'none'))} receive-pack"
     # An object expression, never a ref name: git takes a bare sha for a branch of that name first.
-    sent.append(True)
-    try:
-        rc, out = _spawn(root, local, (at, "push", f"--receive-pack={receive}", str(remote),
-                                       f"{sha}^{{commit}}:refs/heads/main"))
-    except CheckRefused as exc:
-        if exc.code != "spawn_failed":  # the other codes can also come after the process existed
-            raise
-        raise NothingSent("the push process was not created") from exc
+    rc, out = _start_push(root, local, ("push", f"--receive-pack={receive}", str(remote),
+                                        f"{sha}^{{commit}}:refs/heads/main"), sent)
     if rc != 0:
         return rc, out
     seen, shown = _spawn(root, local, look)
@@ -354,17 +398,18 @@ def temp_git(root: Path) -> Git:
     return _runner(root, _SHAPES)
 
 
-def pinned_git(root: Path) -> Git:
-    """The runner a live push would use: the calls ``push_main`` makes for ``PINNED_REMOTE``, no other.
+def pinned_git(root: Path, *, remote_calls: bool = False) -> Git:
+    """The runner of the live push: the calls ``push_main`` makes for ``PINNED_REMOTE``, no other.
 
     The source is held to the same rules as in ``temp_git``, and its config is read
     for the gate. The three calls that go to the remote (fetch, ls-remote, push) are refused
-    before any git starts: switching them on is a decision of its own, not made yet.
+    before any git starts, unless the caller hands in ``remote_calls=True``. Only the conveyor's
+    push hook does, once every takeover record and both keys are valid.
     """
-    return _runner(root, _PINNED_SHAPES)
+    return _runner(root, _PINNED_SHAPES, remote_calls=remote_calls is True)
 
 
-def _runner(root: Path, shapes: tuple[tuple[str, ...], ...]) -> Git:
+def _runner(root: Path, shapes: tuple[tuple[str, ...], ...], *, remote_calls: bool = False) -> Git:
     checked: dict[str, list[tuple[str, int, int]]] = {}  # by name: Path keys fold case
 
     def run(cwd: Path, *args: str) -> tuple[int, str]:
@@ -372,15 +417,19 @@ def _runner(root: Path, shapes: tuple[tuple[str, ...], ...]) -> Git:
         try:
             if not _shape_ok(args, shapes):
                 raise GitUnavailable("not a push_main git call")
-            if PINNED_REMOTE in args:
+            pinned = PINNED_REMOTE in args
+            if pinned and not remote_calls:
                 raise GitUnavailable("calls to the pinned remote are not switched on")
             base = _plain(Path(root))
             if _RUNNING_REPO.is_relative_to(base) or base.is_relative_to(_RUNNING_REPO):
                 raise GitUnavailable("the temp root overlaps the running checkout")
             local = _git_dir(base, cwd, source=True)
-            remote = _git_dir(base, Path(args[-2])) if args[0] in ("ls-remote", "fetch", "push") else None
+            remote = (_git_dir(base, Path(args[-2]))
+                      if args[0] in ("ls-remote", "fetch", "push") and not pinned else None)
             _ask_git(base, local)  # the first git start, after every look at both folders
             _check_packs(base, local, checked)
+            if pinned:
+                return _to_pinned(base, local, args, sent)
             if remote:
                 _ask_git(base, remote)
                 # Git would move the ref main points to, and ls-remote would still show main with the commit.

@@ -1551,7 +1551,7 @@ class BoundaryTests(unittest.TestCase):
         names = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
         names |= {f"{n.module}.{a.name}" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
         source = Path(n6_cede.__file__).resolve()
-        push = {"jarvis.n6_act_push"} if source == ROOT / "scripts" / "n6_cede.py" else set[str]()
+        push = {"jarvis.n6_act_push", "jarvis.n6_pushgate"} if source == ROOT / "scripts" / "n6_cede.py" else set[str]()
         self.assertEqual({n for n in names if n.startswith("jarvis")}, push | {
             "jarvis.n6_act_ci", "jarvis.n6_act_clean", "jarvis.n6_act_power", "jarvis.n6_act_reader",
             "jarvis.n6_act_seq", "jarvis.n6_cifix", "jarvis.n6_cleanup", "jarvis.n6_intseq", "jarvis.n6_presence",

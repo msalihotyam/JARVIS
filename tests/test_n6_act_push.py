@@ -1,4 +1,4 @@
-"""N6ACTPUSH1: one two-key push per sha to a local temp remote (not wired)."""
+"""N6ACTPUSH1: one two-key push per sha to a local temp remote; no test here reaches the pinned address."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from jarvis import n6_act_push as m
+from jarvis import n6_act_push as m, trusted_exec
 from jarvis.n6_act_push import Act, act, pinned_git, temp_git
 from jarvis.n6_ffrehearse import GitUnavailable, sandbox_git
 from jarvis.n6_pushgate import Verdict
@@ -2050,7 +2050,11 @@ class RestartTests(RepoCase):
 
 
 class PinnedPushTests(RepoCase):
-    """act with the pinned address. Offline: each call to it goes to the temporary remote instead."""
+    """act with the pinned address. Offline: the process starter is replaced, so no start ever names it.
+
+    ``start`` keeps every start as the runner asked for it. One that names the pinned address is started
+    against ``self.remote`` instead, over local files and without the options of the way out.
+    """
 
     URL = "https://github.com/msalihotyam/JARVIS.git"
     OFF = r"\Acalls to the pinned remote are not switched on\Z"
@@ -2058,17 +2062,51 @@ class PinnedPushTests(RepoCase):
     def setUp(self) -> None:
         super().setUp()
         self.git("config", "remote.origin.url", self.URL)
-        self.runner = pinned_git(self.root)
-        self.rec = Rec(self.offline)
+        self.runner = pinned_git(self.root)  # shut: without the switch
+        self.open = pinned_git(self.root, remote_calls=True)
+        self.rec = Rec(self.open)
+        self.starts: list[tuple[list[str], dict[str, str], Path]] = []
+        self.lost: dict[str, tuple[bool, Exception]] = {}  # git command -> does it run first, what comes back
+        self.real_start = m._spawn_owned
+        self.real_resolve = m.resolve_trusted_executable
+        for name, put in (("_spawn_owned", self.start), ("resolve_trusted_executable", self.resolve)):
+            patch = mock.patch.object(m, name, put)
+            patch.start()
+            self.addCleanup(patch.stop)
 
-    def offline(self, cwd: Path, *args: str) -> tuple[int, str]:
-        """The runner of a live push, but for the three calls it does not make yet: those reach only ``self.remote``."""
-        if args[0] not in ("ls-remote", "fetch", "push"):
-            return self.runner(cwd, *args)
-        with self.assertRaisesRegex(GitUnavailable, self.OFF):  # its form is known, and it still goes nowhere
-            self.runner(cwd, *args)
-        self.assertEqual(args.count(self.URL), 1)
-        return self.g(cwd, *(str(self.remote) if a == self.URL else a for a in args))
+    def resolve(self, name: str, **how: Any) -> Any:
+        """The helper is at its place also on a PC without it; nothing here starts it."""
+        if name != "gh":
+            return self.real_resolve(name, **how)
+        self.assertEqual(how, {"configured": m._GH, "workspace": (self.root,)})
+        return mock.Mock(path=m._GH)
+
+    def start(self, argv: list[str], env: dict[str, str], cwd: Path) -> Any:
+        self.starts.append((list(argv), dict(env), Path(cwd)))
+        if not any("github.com" in part for part in argv):
+            self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "file")
+            return self.real_start(argv, env, cwd)
+        at = 2 + len(m._PINS)
+        self.assertEqual(argv[at:at + len(m._WAY_OUT)], list(m._WAY_OUT))
+        local = [str(self.remote) if part == self.URL else part for part in argv[:at] + argv[at + len(m._WAY_OUT):]]
+        self.assertNotIn("github", " ".join(local).lower())
+        runs, answer = self.lost.get(self.verb(argv), (True, None))
+        if not runs:
+            assert answer is not None
+            raise answer
+        popen, job = self.real_start(local, {**env, "GIT_ALLOW_PROTOCOL": "file"}, cwd)
+        if answer is None:
+            return popen, job
+        popen.communicate(timeout=HANG)
+        m.owned_process._kernel32.CloseHandle(ctypes.c_void_p(job))
+        raise answer
+
+    def verb(self, argv: list[str]) -> str:
+        """The git command of a start: the first word after ``--git-dir=``."""
+        return argv[next(i for i, part in enumerate(argv) if part.startswith("--git-dir=")) + 1]
+
+    def out(self) -> list[tuple[list[str], dict[str, str], Path]]:
+        return [start for start in self.starts if self.URL in start[0]]
 
     def act(self, **over: Any) -> Act:
         return super().act(**{"remote": self.URL, **over})
@@ -2088,9 +2126,9 @@ class PinnedPushTests(RepoCase):
         def fails(land: bool, answer: Any) -> Callable[..., tuple[int, str]]:
             def git(cwd: Path, *args: str) -> tuple[int, str]:
                 if args[0] != "push":
-                    return self.offline(cwd, *args)
+                    return self.open(cwd, *args)
                 if land:
-                    self.offline(cwd, *args)
+                    self.open(cwd, *args)
                 if isinstance(answer, Exception):
                     raise answer
                 return answer
@@ -2133,25 +2171,52 @@ class PinnedPushTests(RepoCase):
     def test_neg_the_live_runner_itself_pushes_nothing(self) -> None:
         got = self.act(git=pinned_git(self.root))
         self.assertEqual((got.outcome, got.sha), ("refused", self.sha))
-        self.assertEqual((self.remote_main(), self.claims.held), (self.base, set()))
+        self.assertEqual((self.remote_main(), self.claims.held, self.out()), (self.base, set(), []))
 
-    def test_neg_the_live_runner_starts_no_git_for_a_remote_call(self) -> None:
+    def shapes(self) -> tuple[tuple[tuple[str, ...], ...], tuple[tuple[str, ...], ...]]:
+        """The three calls to the pinned address, and calls that are none of them."""
         main, spec = "refs/heads/main", self.sha + "^{commit}:refs/heads/main"
         flags = ("--no-follow-tags", "--no-recurse-submodules")
-        off = (("ls-remote", self.URL, main), ("fetch", "--no-tags", self.URL, main), ("push", *flags, self.URL, spec))
+        ours = (("ls-remote", self.URL, main), ("fetch", "--no-tags", self.URL, main), ("push", *flags, self.URL, spec))
         there = str(self.remote)
         foreign = (("ls-remote", there, main), ("fetch", "--no-tags", there, main), ("push", there, f"{self.sha}:{main}"),
                    ("push", *flags, there, spec), ("push", self.URL, spec), ("push", *flags, self.URL, "+" + spec),
                    ("push", *flags, self.URL, f"{self.sha}:{main}"), ("ls-remote", self.URL, "HEAD"),
                    ("fetch", self.URL, main), ("ls-remote", self.URL + "/", main), ("ls-remote", "origin", main),
-                   ("config", "--get-regexp", "."), ("config", "remote.origin.url", there), ("gc",), ())
-        for reason, calls in ((self.OFF, off), (r"\Anot a push_main git call\Z", foreign)):
-            for args in calls:
-                with self.subTest(args=args), mock.patch.object(m, "_spawn_owned") as spawn:
-                    with self.assertRaisesRegex(GitUnavailable, reason) as caught:
-                        self.runner(self.work, *args)
-                    self.assertIs(type(caught.exception), m.NothingSent if args[:1] == ("push",) else GitUnavailable)
-                    spawn.assert_not_called()
+                   ("config", "--get-regexp", "."), ("config", "remote.origin.url", there), ("gc",), (),
+                   ("push", "--force", *flags, self.URL, spec), ("push", *flags, "--tags", self.URL, spec),
+                   ("push", *flags, self.URL, spec, main), ("push", *flags, self.URL, f"{self.sha}^{{commit}}:refs/heads/x"),
+                   ("fetch", "--no-tags", "--upload-pack=x", self.URL, main), ("ls-remote", self.URL, main, main),
+                   *((verb, *flag, url, main) for verb, *flag in (("ls-remote",), ("fetch", "--no-tags")) for url in (
+                       self.URL.replace("https", "http"), self.URL.replace("//", "//u:p@"), self.URL[:-4],
+                       self.URL.replace("github.com", "github.com.example"), self.URL.upper(), self.URL + "\n",
+                       "git@github.com:msalihotyam/JARVIS.git")))
+        return ours, foreign
+
+    def refused_at_once(self, run: Any, args: tuple[str, ...], reason: str) -> None:
+        """Refused before any git starts; a push is told as not sent."""
+        self.starts.clear()
+        with self.subTest(args=args):
+            with self.assertRaisesRegex(GitUnavailable, reason) as caught:
+                run(self.work, *args)
+            self.assertIs(type(caught.exception), m.NothingSent if args[:1] == ("push",) else GitUnavailable)
+            self.assertEqual(self.starts, [])
+
+    def test_neg_pinned_calls_refused_without_switch(self) -> None:
+        shut = [self.runner, *(pinned_git(self.root, remote_calls=almost)  # type: ignore[arg-type]
+                               for almost in (False, None, 1, "True", mock.Mock()))]
+        for run in shut:
+            for args in self.shapes()[0]:
+                self.refused_at_once(run, args, self.OFF)
+        with mock.patch.dict(os.environ, {"REMOTE_CALLS": "1", "JARVIS_N6_REMOTE_CALLS": "1"}):
+            self.refused_at_once(self.runner, self.shapes()[0][0], self.OFF)
+        self.assertRaises(TypeError, pinned_git, self.root, True)  # by its name only
+
+    def test_neg_switch_does_not_open_another_remote(self) -> None:
+        for run in (self.open, self.runner):
+            for args in self.shapes()[1]:
+                self.refused_at_once(run, args, r"\Anot a push_main git call\Z")
+        self.assertEqual(self.remote_main(), self.base)
 
     def test_neg_the_temporary_runner_does_not_take_the_pinned_push(self) -> None:
         run = temp_git(self.root)
@@ -2163,6 +2228,186 @@ class PinnedPushTests(RepoCase):
                 with self.assertRaisesRegex(GitUnavailable, reason):
                     run(self.work, *args)
                 spawn.assert_not_called()
+
+    def test_every_start_is_one_of_the_closed_list(self) -> None:
+        """The whole push: nothing starts beside the replaced starter, and what names the address is exactly this."""
+        popen, begun, own = subprocess.Popen, [], []
+        plain = self.git
+
+        def count(argv: Any, *args: Any, **kw: Any) -> Any:
+            begun.append(argv)
+            return popen(argv, *args, **kw)
+
+        def git(*args: str, cwd: Path | None = None) -> str:
+            own.append(args)  # the test's own look at the repositories
+            return plain(*args, cwd=cwd)
+
+        with mock.patch.object(subprocess, "Popen", count), mock.patch.object(self, "git", git):
+            self.assertEqual(self.act().outcome, "pushed")
+        self.assertEqual(len(begun), len(self.starts) + len(own))
+        self.assertFalse([argv for argv in begun if "github" in " ".join(map(str, argv)).lower()])
+
+        place = self.work / ".git"
+        nowhere, main = place / "HEAD" / "none", "refs/heads/main"
+        way = ["http.followRedirects=false", "http.sslVerify=true", "http.sslBackend=schannel", "http.proxy=",
+               "http.extraHeader=", "http.emptyAuth=false", "core.askPass=", "credential.helper=",
+               "credential.https://github.com.helper=",
+               r"credential.https://github.com.helper=!'C:\Program Files\GitHub CLI\gh.exe' auth git-credential",
+               f"core.hooksPath={nowhere}"]
+        look = ["ls-remote", self.URL, main]
+        want = [["fetch", "--no-tags", self.URL, main], look,
+                ["push", "--no-follow-tags", "--no-recurse-submodules", self.URL, f"{self.sha}^{{commit}}:{main}"], look]
+        self.assertEqual([argv[1:] for argv, _env, _cwd in self.out()],
+                         [["--no-pager", *m._PINS, *(x for pin in way for x in ("-c", pin)), f"--git-dir={place}", *args]
+                          for args in want])
+        local = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0",
+                 "GIT_CEILING_DIRECTORIES": str(self.root), "GIT_NO_REPLACE_OBJECTS": "1", "GIT_ALLOW_PROTOCOL": "file"}
+        far = {**local, "GIT_ALLOW_PROTOCOL": "https", "GCM_INTERACTIVE": "never", "HOME": str(nowhere)}
+        for argv, env, cwd in self.starts:
+            out = self.URL in argv
+            forced = {k: v for k, v in env.items() if k.startswith(("GIT_", "GCM_")) or k == "HOME"}
+            self.assertEqual((forced, cwd), (far if out else local, place))
+            # Names only: a value of this PC never gets into a failure text.
+            self.assertLessEqual({k.upper() for k in env} - set(forced), {*trusted_exec._WINDOWS_BASE, "PATH"})
+            self.assertEqual(Path(argv[0]).name.lower(), "git.exe")
+            self.assertEqual(out, "github" in " ".join(argv).lower())
+            self.assertIn(self.verb(argv), {"fetch", "ls-remote", "push"} if out else
+                          {"config", "rev-parse", "verify-pack", "show", "merge-base", "diff-tree", "ls-tree",
+                           "for-each-ref", "cat-file"})
+
+    def test_neg_poisoned_environment_does_not_reach_a_pinned_call(self) -> None:
+        names = ("HTTPS_PROXY", "ALL_PROXY", "GIT_SSL_NO_VERIFY", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_CONFIG_COUNT",
+                 "GIT_CONFIG_PARAMETERS", "GIT_TRACE_CURL", "GIT_CURL_VERBOSE", "GH_TOKEN", "GH_HOST", "GIT_DIR",
+                 "GH_CONFIG_DIR", "GIT_EXEC_PATH")
+        with mock.patch.dict(os.environ, dict.fromkeys(names, "poison")):
+            self.assertEqual(self.act().outcome, "pushed")
+        self.assertEqual(len(self.out()), 4)
+        self.assertEqual({k.upper() for _argv, env, _cwd in self.starts for k in env} & set(names), set())
+
+    def test_neg_config_that_moves_the_address_is_refused_by_name(self) -> None:
+        secret = "https://user:hunter2@example.invalid/"
+        for key, value, told in ((f"url.{secret}.insteadOf", "https://github.com/", "url.insteadof"),
+                                 (f"url.{secret}.pushInsteadOf", "https://github.com/", "url.pushinsteadof"),
+                                 ("remote.origin.pushurl", secret, "remote.pushurl"),
+                                 ("remote.origin.proxy", secret, "remote.proxy"),
+                                 ("http.proxy", secret, "http.proxy"),
+                                 (f"http.{self.URL}.proxy", secret, "http.proxy"),
+                                 ("http.sslVerify", "false", "http.sslverify"),
+                                 (f"http.{self.URL}.sslVerify", "false", "http.sslverify"),
+                                 (f"http.{self.URL}.extraHeader", "X: hunter2", "http.extraheader"),
+                                 ("http.extraHeader", "X: hunter2", "http.extraheader"),
+                                 ("credential.helper", "!hunter2", "credential.helper"),
+                                 ("include.path", "hunter2", "include.path")):
+            with self.subTest(told=told, key=key.partition(".")[0]):
+                self.git("config", key, value)
+                self.starts.clear()
+                for args in self.shapes()[0]:
+                    with self.assertRaises(GitUnavailable) as caught:
+                        self.open(self.work, *args)
+                    self.assertEqual(str(caught.exception), "repository config redirects a remote: " + told)
+                    self.assertIs(type(caught.exception), m.NothingSent if args[0] == "push" else GitUnavailable)
+                self.claims, self.rec.calls = Claims(), []
+                self.refused_and_free(self.act(), "gate error: GitUnavailable")
+                self.assertEqual(self.out(), [])
+                self.git("config", "--unset", key)
+
+    def test_neg_local_checks_come_before_a_pinned_call(self) -> None:
+        loose = self.work / ".git" / "objects" / "ab"
+        for make, undo, reason in (
+                (loose.mkdir, loose.rmdir, "^loose objects"),
+                (lambda: (self.work / ".git" / "commondir").write_text("x"), (self.work / ".git" / "commondir").unlink,
+                 "not a whole one"),
+                (lambda: (self.work / ".git" / "objects" / "pack" / "x").write_text("x"),
+                 (self.work / ".git" / "objects" / "pack" / "x").unlink, "another file than packs")):
+            make()
+            for args in self.shapes()[0]:
+                with self.subTest(reason=reason, args=args[0]), self.assertRaisesRegex(GitUnavailable, reason):
+                    self.open(self.work, *args)
+            undo()
+        with self.assertRaisesRegex(GitUnavailable, "outside the temp root"):
+            pinned_git(self.outside, remote_calls=True)(self.work, *self.shapes()[0][0])
+        self.assertEqual(self.out(), [])
+
+    def test_neg_no_helper_no_pinned_call(self) -> None:
+        for found in (None, mock.Mock(path=r"C:\elsewhere\gh.exe")):
+            with self.subTest(found=found), mock.patch.object(
+                    m, "resolve_trusted_executable",
+                    lambda name, found=found, **how: found if name == "gh" else self.real_resolve(name, **how)):
+                for args in self.shapes()[0]:
+                    with self.assertRaisesRegex(GitUnavailable, "credential helper .* is not at its place") as caught:
+                        self.open(self.work, *args)
+                    self.assertIs(type(caught.exception), m.NothingSent if args[0] == "push" else GitUnavailable)
+                self.claims, self.rec.calls = Claims(), []
+                self.refused_and_free(self.act(), "gate error: GitUnavailable")
+        self.assertEqual(self.out(), [])
+
+    def test_neg_an_answer_with_user_info_is_not_kept(self) -> None:
+        real, bad = m._spawn, "To https://user:hunter2@github.com/x.git"
+        for verb, outcome in (("fetch", "refused"), ("ls-remote", "refused"), ("push", "unknown")):
+            def answers(*args: Any, verb: str = verb, **kw: Any) -> tuple[int, str]:
+                got = real(*args, **kw)
+                return (got[0], bad) if kw.get("out_to_pinned") and args[2][1] == verb else got
+
+            with self.subTest(verb), mock.patch.object(m, "_spawn", answers):
+                self.git("push", "-q", "-f", str(self.remote), f"{self.base}:refs/heads/main")
+                self.claims = Claims()
+                self.restart()
+                with self.assertRaises(GitUnavailable) as caught:
+                    self.open(self.work, *next(args for args in self.shapes()[0] if args[0] == verb))
+                self.assertEqual(str(caught.exception), "git answered with an address that holds user info")
+                self.git("push", "-q", "-f", str(self.remote), f"{self.base}:refs/heads/main")
+                got = self.act()
+                self.assertEqual(got.outcome, outcome)
+                self.assertNotIn("hunter2", repr(got) + repr(vars(self.claims)))
+
+    def test_neg_a_lost_answer_of_the_push_is_unknown_and_not_repeated(self) -> None:
+        late = subprocess.TimeoutExpired("git", 1)
+        for runs, answer in ((False, late), (True, late), (True, m.CheckRefused("job_failed")), (False, OSError("gone"))):
+            with self.subTest(runs=runs, answer=type(answer).__name__):
+                self.git("push", "-q", "-f", str(self.remote), f"{self.base}:refs/heads/main")
+                self.claims, self.lost = Claims(), {"push": (runs, answer)}
+                self.starts.clear()
+                self.restart()
+                facts = self.facts()
+                got = self.act(facts=facts)
+                self.assertEqual((got.outcome, got.sha), ("unknown", self.sha))
+                self.assertIn("push outcome unknown", got.reason)
+                self.assertEqual(self.remote_main(), self.sha if runs else self.base)
+                self.assertEqual((self.claims.held, self.claims.released), ({self.sha}, []))
+                self.lost = {}
+                self.assertEqual(self.act(facts=facts), Act("refused", "already_claimed", self.sha))
+                self.assertEqual([self.verb(argv) for argv, _env, _cwd in self.out()].count("push"), 1)
+
+    def test_neg_the_remote_alone_says_that_the_push_landed(self) -> None:
+        """Git says 0 for the push, but nothing landed: only the ls-remote after it decides."""
+        real = m._spawn
+
+        def silent(*args: Any, **kw: Any) -> tuple[int, str]:
+            return (0, "") if kw.get("out_to_pinned") and args[2][1] == "push" else real(*args, **kw)
+
+        with mock.patch.object(m, "_spawn", silent):
+            got = self.act()
+        self.assertEqual((got.outcome, self.remote_main()), ("unknown", self.base))
+        self.assertIn("remote main does not show the approved commit", got.reason)
+        self.assertEqual((self.claims.held, self.claims.released), ({self.sha}, []))
+
+    def test_neg_a_push_process_that_was_not_created_sent_nothing(self) -> None:
+        self.lost = {"push": (False, m.CheckRefused("spawn_failed"))}
+        got = self.act()
+        self.assertEqual((got.outcome, self.remote_main()), ("refused", self.base))
+        self.assertEqual((self.claims.held, self.claims.released), (set(), [self.sha]))
+        self.lost = {}
+        self.assertEqual(self.act().outcome, "pushed")
+
+    def test_neg_the_pinned_push_sends_only_the_approved_commit(self) -> None:
+        tree = self.git("rev-parse", self.sha + "^{tree}")
+        push = ("push", *m.push_args(self.URL, tree))
+        with self.assertRaisesRegex(m.NothingSent, "^the approved sha is not a commit$"):
+            self.open(self.work, *push)
+        self.git("update-ref", "refs/heads/" + self.sha, self.base)
+        with self.assertRaisesRegex(m.NothingSent, "^a ref is named like a commit id$"):
+            self.open(self.work, *self.shapes()[0][2])
+        self.assertEqual((self.out(), self.remote_main()), ([], self.base))
 
     def test_the_live_runner_reads_the_source_and_its_config(self) -> None:
         self.assertEqual(self.runner(self.work, "rev-parse", "--verify", "--quiet", self.sha + "^{commit}"),
