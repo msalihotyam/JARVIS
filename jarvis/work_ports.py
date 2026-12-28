@@ -36,7 +36,7 @@ from jarvis import n6_lease, stage_git, write_scope
 from jarvis.notify import NotificationCore
 from jarvis.work_checks import CheckResult, PrecheckResult, run_check as _run_check
 from jarvis.work_evidence import EvidenceReceipt
-from jarvis.work_ledger import EventKind, WorkEvent, WorkStep, event_payload_json
+from jarvis.work_ledger import EventKind, WorkEvent, WorkLedgerError, WorkStep, event_payload_json
 from jarvis.work_regress import RegressionVerdict, TestResult, compare_results, parse_output
 from jarvis.write_stage import Stage, StageError, StageManager
 
@@ -62,7 +62,7 @@ _BRANCH = re.compile(rf"jarvis/({_ID})/({_ID})")
 
 
 def _renewing(port: Any, keep: Callable[[], None]) -> Any:
-    """Wrap a port so the driver lease is renewed before and after each call."""
+    """Wrap a port so the leases of the slice are renewed before and after each call."""
     if port is None:
         return None
 
@@ -76,7 +76,7 @@ def _renewing(port: Any, keep: Callable[[], None]) -> Any:
 
 
 class _Kept:
-    """A worker whose every method call renews the driver lease (F1: long start and collect)."""
+    """A worker whose every method call renews the leases of the slice (F1: long start and collect)."""
 
     def __init__(self, inner: Any, keep: Callable[[], None]) -> None:
         self._inner, self._keep = inner, keep
@@ -250,6 +250,25 @@ def _transact(repo: _Repo, *lines: str) -> None:
     _git(repo, "update-ref", "--no-deref", "--stdin", input=body.encode())
 
 
+def keep_row(store: MemoryStore, name: str, run_id: str, boot_id: str, now: datetime, lease: timedelta) -> None:
+    """Renew the ledger lease of one target, which ends sooner than the driver lease.
+
+    A port call without a time limit (a review) or a machine asleep may outlast it. Then it is claimed again, but
+    only while the latest lease of the target is still ours and ran out by itself; the claim refuses a live one of
+    others. Raises WorkLedgerError for a lost row.
+    """
+    ledger = cast(Any, store)
+    try:
+        ledger.renew_work_lease(name, run_id, boot_id, now=now, lease=lease)
+    except WorkLedgerError:
+        rows = ledger.work_leases(name.replace("\\", "/").upper().casefold())  # the key the store keeps
+        last = rows[-1] if rows else None
+        if (last is None or (last["run_id"], last["boot_id"]) != (run_id, boot_id)
+                or last["expires_at"] <= last["claimed_at"]):
+            raise
+        ledger.claim_work_lease(name, run_id, boot_id, now=now, lease=lease)
+
+
 def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
                 lease_target: str | Sequence[str],
                 run_id: object, boot_id: object, clock: Callable[[], datetime], lease: timedelta,
@@ -320,6 +339,7 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
 
     # The driver lease these ports write under, at most one.
     held: list[n6_lease.Lease] = [] if held_lease is None else [held_lease]
+    rows: list[str] = []  # the targets this slice has leased now: between its claim and its release
 
     def _lease_call(fn: Callable[..., _T], *args: object) -> _T:
         # F5: an unusable lease_dir or lock file is a typed refusal, never a raw OSError.
@@ -364,6 +384,9 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
                 got = _renew()
                 if got is not None:
                     held[0] = got
+                    for name in rows:
+                        with contextlib.suppress(Exception):  # a lost row is told by the release
+                            keep_row(store, name, run_id, boot_id, clock(), lease)
 
     def driver_release() -> None:
         if held_lease is not None:
@@ -395,12 +418,14 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
             with contextlib.suppress(Exception):
                 driver_release()
             raise
+        rows[:] = leased
         if driven is not None:
             return driven
         return claims[0] if len(claims) == 1 else tuple(claims)
 
     def lease_release(step: WorkStep):
         failure: Exception | None = None
+        rows.clear()
         for name in leased:
             try:
                 store.release_work_lease(name, run_id, boot_id, now=clock())

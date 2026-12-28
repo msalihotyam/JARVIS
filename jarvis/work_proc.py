@@ -26,10 +26,12 @@ finish step, always together. Also then nothing live is built or started without
 """
 from __future__ import annotations
 
+import contextlib
 import itertools
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 from collections.abc import Mapping
@@ -37,6 +39,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 from jarvis import job_registry as jr
 from jarvis import n6_lease
@@ -586,6 +589,7 @@ class _Live:
         self._pairs, self._held = pairs, held
         self._reason = self._ports = self._kept = self._job = None
         self._tried = False
+        self._rows = ()  # the leased targets of the slice that runs now
 
     def _say(self, word):
         self._reason = self._reason or "live: " + word  # the first refusal is the cause of the later ones
@@ -636,13 +640,14 @@ class _Live:
             return self._say("closed")
         if mark["size"] != "small":
             return self._say("too_large")
-        if not Path(self._pairs["--delivery-root"]).is_dir():
-            return self._say("root_invalid: delivery_root")
-        from jarvis import work_live_boot, work_live_ports, work_planner
+        from jarvis import work_live_boot, work_live_ports, work_planner, work_ports
         from jarvis.clarify import render_readback
         from jarvis.work_plan import Refusal
 
         plan, brief, root = self._load(run_id)
+        misfit = _finish_misfit(self._pairs, run_id, root)
+        if misfit is not None:
+            return self._say(f"root_invalid: {misfit}")
         known = work_planner.brief_facts(brief, large_forced=False)[1]
         # The mark keeps the size that the intake read before the project folder was made. The folder is there from
         # the first start on, and would make a small job medium. live_ports refuses a folder that is not the run's.
@@ -662,7 +667,13 @@ class _Live:
             return type(marks) is jr.Refused or job in marks  # a file that cannot be read stops, as in _work
 
         def renew_lease():
-            return n6_lease.renew(lease, self._held["held_lease"], DRIVER_TTL_S, time.time()) is not None
+            if n6_lease.renew(lease, self._held["held_lease"], DRIVER_TTL_S, time.time()) is None:
+                return False
+            for name in self._rows:  # these end sooner than a writer session: a lost one raises, and that stops it
+                with contextlib.suppress(sqlite3.Error):  # a busy store is no lost row: the next renewal tells
+                    work_ports.keep_row(self._store(), name, run_id, self._pairs["--boot"], _utc_now(),
+                                        timedelta(seconds=ROW_LEASE_S))
+            return True
 
         got = work_live_ports.live_ports(
             run_id=run_id, plan=plan, brief=render_readback(brief), project_parent=root.parent,
@@ -684,10 +695,12 @@ class _Live:
             return {}
         try:
             from jarvis import work_live_boot, work_live_ports
+            from jarvis.core import _lease_targets
 
             if self._mark(run_id) is None:
                 self._say("closed")
                 return {}
+            self._rows = _lease_targets(self._load(run_id)[0].slices[step.ordinal - 1].targets)  # as core leases them
             got = self._ports(run_id, step)
             if isinstance(got, work_live_ports.Refused):
                 self._say(_live_word(got.reason))
@@ -764,6 +777,25 @@ class _Live:
             return self._store().latest_work_run(self._pairs["--run"]).state.value
         except Exception:  # noqa: BLE001 - a run that cannot be read is not known to be done
             return ""
+
+
+def _finish_misfit(pairs, run_id, root):
+    """The folder that the finish step would refuse, by its own rules, else None: told before a program starts."""
+    from jarvis import work_deliver, work_live_finish
+
+    asked: Any = SimpleNamespace(briefs=Path(pairs["--state"]), deliveries=Path(pairs["--delivery-root"]),
+                                 scratch=Path(pairs["--work-root"]), run_id=run_id)
+    rules = work_live_finish._Live
+    for name, word in (("deliveries", "delivery_root"), ("briefs", "state"), ("scratch", "work_root_invalid")):
+        if rules._folder_refusal(asked, name) is not None:
+            return word
+    try:
+        place = work_deliver._plain(rules._place(asked, str(root)))
+        if root.exists():  # a project folder that is not there yet holds no delivery root
+            work_deliver._outside(root, place)
+    except (work_deliver.DeliverRefused, OSError):
+        return "delivery_root"
+    return None
 
 
 def _utc_now():

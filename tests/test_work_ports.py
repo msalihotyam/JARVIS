@@ -538,6 +538,78 @@ class WiringTests(Base):
         ports.lease_release(self.step)
         self.assertTrue(n6_lease.release(path, lent, now[0].timestamp()))
 
+    # AC2LIVEWIRE1RLFIX F1: the row of a target ends sooner than the driver lease, so both are renewed.
+    def rows(self, names=("project/",), **over):
+        """Ports with a real store, five minutes per row, and the hands of their clock."""
+        now, store = [T0], SQLiteMemoryStore(self.db)
+        lent = n6_lease.acquire(self.home / f"{RUN}.json", "boot-1", RUN, 1800.0, T0.timestamp())
+        ports = self.lend(lambda: now[0], store=store, held_lease=lent, lease_target=names, **over)
+        return ports, store, now
+
+    def test_the_rows_are_renewed_around_each_port_call(self):
+        ports, store, now = self.rows(("Project/A.txt", "other/"), task=lambda *_a: "task")
+        ports.lease_claim(self.step)
+        for _ in range(4):
+            now[0] += timedelta(minutes=4)
+            self.assertEqual("task", ports.task(self.step))
+        for key in ("project/a.txt", "other/"):
+            self.assertEqual(now[0] + timedelta(minutes=5), store.work_leases(key)[-1]["expires_at"])
+        ports.lease_release(self.step)  # sixteen minutes later, and nothing is lost
+
+    def test_a_call_longer_than_the_row_gets_it_back(self):
+        for name, key in (("Project\\Sub/A.txt", "project/sub/a.txt"), ("project/", "project/")):
+            with self.subTest(name):
+                ports, store, now = self.rows(
+                    (name,), task=lambda *_a: now.__setitem__(0, now[0] + timedelta(minutes=20)))
+                ports.lease_claim(self.step)
+                ports.task(self.step)
+                self.assertEqual(now[0] + timedelta(minutes=5), store.work_leases(key)[-1]["expires_at"])
+                ports.lease_release(self.step)
+                (self.home / f"{RUN}.json").unlink()
+
+    def test_neg_a_row_of_another_run_is_never_taken_back(self):
+        def long(*_a):
+            now[0] += timedelta(minutes=20)
+            store.claim_work_lease("project/", "other-run", "boot-1", now=now[0], lease=timedelta(minutes=5))
+        ports, store, now = self.rows(task=long)
+        ports.lease_claim(self.step)
+        ports.task(self.step)
+        self.assertEqual("other-run", store.work_leases("project/")[-1]["run_id"])
+        with self.assertRaises(WorkLedgerError):
+            ports.lease_release(self.step)
+
+    def test_neg_a_row_that_another_run_had_in_between_is_not_taken_back(self):
+        def long(*_a):
+            now[0] += timedelta(minutes=20)
+            store.claim_work_lease("project/", "other-run", "boot-1", now=now[0], lease=timedelta(minutes=5))
+            now[0] += timedelta(minutes=6)
+        ports, store, now = self.rows(task=long)
+        ports.lease_claim(self.step)
+        ports.task(self.step)
+        self.assertEqual("other-run", store.work_leases("project/")[-1]["run_id"])
+
+    def test_neg_a_released_row_is_not_taken_back(self):
+        ports, store, now = self.rows(task=lambda *_a: None)
+        ports.task(self.step)  # before the claim
+        self.assertEqual([], store.work_leases("project/"))
+        ports.lease_claim(self.step)
+        store.release_work_lease("project/", RUN, "boot-1", now=now[0])  # by hand, the ports do not know it
+        ports.task(self.step)
+        self.assertEqual(2, len(store.work_leases("project/")))
+        with self.assertRaises(WorkLedgerError):
+            ports.lease_release(self.step)
+        ports.task(self.step)
+        self.assertEqual(2, len(store.work_leases("project/")))
+
+    def test_neg_no_row_is_renewed_without_the_driver_lease(self):
+        ports, store, now = self.rows(task=lambda *_a: None)
+        ports.lease_claim(self.step)
+        later = (T0 + timedelta(seconds=1801)).timestamp()
+        self.assertIsNotNone(n6_lease.acquire(self.home / f"{RUN}.json", "boot-2", RUN, 1800.0, later))
+        now[0] += timedelta(minutes=1)
+        ports.task(self.step)
+        self.assertEqual(1, len(store.work_leases("project/")))
+
     def test_a_lent_lease_must_be_the_one_of_this_run(self):
         good = n6_lease.Lease("boot-1", RUN, 1, T0.timestamp() + 60)
         self.lend(self.clock, held_lease=good)

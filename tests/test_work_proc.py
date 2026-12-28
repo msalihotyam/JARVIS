@@ -5,6 +5,7 @@ import itertools
 import json
 import os
 import runpy
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -2047,6 +2048,159 @@ class LiveChildTest(tlc.Chain):
                 self.world = {**world, **case.get("world", {})}
                 self.assert_untouched(self.child(roots=case.get("roots", roots)), reason)
                 self.assertTrue(job_sources.end_trial(self.state, tlc.RUN))
+
+    # AC2LIVEWIRE1RLFIX F1/F3: the leases of a slice live as long as its writer and its reviewer.
+    def pass_time(self, seconds):
+        self.seconds += seconds
+        work_proc.datetime.now.return_value += timedelta(seconds=seconds)
+        work_proc.time.time.return_value += seconds
+
+    def long_writer(self, minutes, act=lambda: None):
+        """The writer stays at work for so many minutes of the injected time; ``act`` runs at its start."""
+        waits = 'for _ in range(1200 if todo["hang"] else 0):\n'
+        self.assertIn(waits, tlc.FAKE_CLAUDE)
+        (self.fakes / "claude.py").write_text(tlc.FAKE_CLAUDE.replace(
+            waits, 'for _ in range(1200):\n    if (here / "go").exists():\n        break\n'), "utf-8")
+        passed = []
+
+        def on_sleep():
+            if not self.starts("claude"):
+                return
+            if not passed:
+                act()
+            if len(passed) * 4 >= minutes:
+                self.on_sleep = lambda: None
+                (self.fakes / "go").touch()
+            else:
+                passed.append(self.pass_time(240))
+
+        self.on_sleep = on_sleep
+
+    def test_a_long_writer_session_ends_done_and_delivered(self):
+        self.ready()
+        self.long_writer(28)  # beyond ROW_LEASE_S, inside LIVE_SESSION_S
+        got = self.child()
+        self.assertEqual(("done", None), (got["end"], got.get("reason")))
+        self.assert_delivered()
+        self.assertEqual((1, 1), (len(self.claude.started), len(self.codex.started)))
+        for name in tlc.TARGETS:
+            rows = SQLiteMemoryStore(self.db).work_leases(name.upper().casefold())
+            self.assertGreater(len(rows), 2)
+            self.assertEqual(rows[-1]["claimed_at"], rows[-1]["expires_at"])  # given back at the end
+
+    def test_a_reviewer_slower_than_the_row_lease_ends_done(self):
+        self.ready()
+        real = self.codex.start
+
+        def start(*args):
+            self.pass_time(work_proc.ROW_LEASE_S + 300)
+            return real(*args)
+
+        with mock.patch.object(self.codex, "start", start):
+            got = self.child()
+        self.assertEqual(("done", None), (got["end"], got.get("reason")))
+        self.assert_delivered()
+
+    def assert_writer_stopped(self, got):
+        self.assertEqual("failed", got["end"], got)
+        self.assertEqual(1, len(self.claude.started))
+        self.assertNotIn(self.claude.started[0].poll(), (None, 0))  # killed, not at its own end
+        self.assertEqual([], self.codex.started)
+        self.assert_none_out()
+
+    def test_neg_another_driver_with_the_lease_stops_the_writer(self):
+        self.ready()
+        path, taken = self.root / "leases" / f"{tlc.RUN}.json", []
+        self.long_writer(12, lambda: taken.append(
+            n6_lease.acquire(path, BOOT_B, tlc.RUN, 7200.0, work_proc.time.time.return_value + work_proc.DRIVER_TTL_S + 1)))
+        got = self.child()
+        self.assertIsNotNone(taken[0])
+        self.assert_writer_stopped(got)
+
+    def test_neg_another_run_with_one_target_stops_the_writer(self):
+        self.ready()
+        name = tlc.TARGETS[-1]
+
+        def take():
+            store, now = SQLiteMemoryStore(self.db), work_proc._utc_now()
+            store.release_work_lease(name, tlc.RUN, BOOT, now=now)
+            store.claim_work_lease(name, "other-run", BOOT, now=now, lease=timedelta(minutes=15))
+
+        self.long_writer(12, take)
+        self.assert_writer_stopped(self.child())
+        rows = SQLiteMemoryStore(self.db).work_leases(name.upper().casefold())
+        self.assertEqual("other-run", rows[-1]["run_id"])
+
+    def test_rows_that_ran_out_while_the_machine_slept_come_back(self):
+        self.ready()
+        self.long_writer(4, lambda: self.pass_time(1200))  # beyond ROW_LEASE_S, inside DRIVER_TTL_S
+        got = self.child()
+        self.assertEqual(("done", None), (got["end"], got.get("reason")))
+        self.assert_delivered()
+        self.assertEqual((1, 1), (len(self.claude.started), len(self.codex.started)))
+
+    def test_a_busy_store_does_not_stop_the_writer(self):
+        self.ready()
+        real, refused = SQLiteMemoryStore.renew_work_lease, []
+
+        def busy(store, *args, **kwargs):
+            if self.starts("claude") and not self.starts("codex") and len(refused) < 2:
+                refused.append(args)
+                raise sqlite3.OperationalError("database is locked")
+            return real(store, *args, **kwargs)
+
+        self.long_writer(12)
+        with mock.patch.object(SQLiteMemoryStore, "renew_work_lease", busy):
+            got = self.child()
+        self.assertEqual(2, len(refused))
+        self.assertEqual(("done", None), (got["end"], got.get("reason")))
+        self.assert_delivered()
+
+    # AC2LIVEWIRE1RLFIX F2: what the finish step would refuse is refused before the first program.
+    def test_neg_a_delivery_root_the_finish_would_refuse_starts_no_program(self):
+        self.ready()
+        out, link, file = str(self.out), self.root / "link", self.root / "file"
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), out], check=True, capture_output=True)
+        self.addCleanup(os.rmdir, link)
+        file.write_text("x", "utf-8")
+        forms = {"dots": f"{out}\\..\\{self.out.name}", "prefix": f"\\\\?\\{out}", "ending dot": out + ".",
+                 "share": f"\\\\localhost\\{out[0]}$\\{out[3:]}", "ending space": out + " ", "junction": link,
+                 "file": file, "device": f"\\\\.\\{out}", "stream": out + "::$INDEX_ALLOCATION",
+                 "below a file": file / "x", "short dots": f"{out}\\...", "drive": out[:2] + "\\none\\x"}
+        for name, form in forms.items():
+            with self.subTest(name):
+                self.assert_untouched(self.child(roots={**self.roots, "--delivery-root": form}),
+                                      "live: root_invalid: delivery_root")
+        with self.subTest("a name that Windows keeps"), \
+                mock.patch.object(work_deliver, "_RESERVED", {self.out.name.upper()}):  # as C:\CON, which can exist
+            self.assert_untouched(self.child(), "live: root_invalid: delivery_root")
+        self.asked.assert_not_called()
+
+    def test_neg_a_delivery_root_in_the_project_folder_starts_no_program(self):
+        self.ready()
+        for inside in (self.folder, self.folder / "out"):
+            inside.mkdir()
+            with self.subTest(inside.name):
+                got = self.child(roots={**self.roots, "--delivery-root": inside})
+                self.assertEqual(("failed", "live: root_invalid: delivery_root"), (got["end"], got["reason"]))
+        self.assertEqual([], self.claude.started + self.codex.started)
+
+    def test_neg_a_link_as_the_work_root_or_the_state_has_its_word(self):
+        self.ready()
+        link, pairs = self.root / "link", {**self.roots, "--state": self.root / "briefs"}
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(self.root)], check=True, capture_output=True)
+        self.addCleanup(os.rmdir, link)
+        below = link / Path(self.roots["--work-root"]).name  # the finish uses the real folder of such a one
+        for change, want in (({}, None), ({"--work-root": below}, None), ({"--work-root": link}, "work_root_invalid"),
+                             ({"--state": link}, "state"), ({"--state": link / "briefs"}, "state")):
+            with self.subTest(str(change)):
+                self.assertEqual(want, work_proc._finish_misfit({**pairs, **change}, tlc.RUN, self.folder))
+
+    def test_a_delivery_root_in_another_spelling_still_delivers(self):
+        self.ready()
+        got = self.child(roots={**self.roots, "--delivery-root": str(self.out).upper().replace("\\", "/")})
+        self.assertEqual(("done", None), (got["end"], got.get("reason")))
+        self.assert_delivered()
 
     def test_a_plan_that_is_not_small_is_refused_with_a_small_mark(self):
         self.ready()
