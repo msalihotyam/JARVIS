@@ -42,6 +42,17 @@ that the stuck() probe cannot see. Any held put except queue_full (flow control:
 the worker drains it) counts toward a streak; MAX_FAILS failed puts in a row with
 no accepted put between pass the media as "media_refused", told once. One
 transient failure still holds.
+
+V2TGSILENT1: nothing of the allowed user ends without a word. A forwarded text,
+voice note or file is never his own word: no item, no put, one FORWARDED line.
+An audio file, a video or a round video (the wire refuses the whole update) gets
+one UNSUPPORTED line; nothing is put or downloaded. Each line goes out once per
+update_id, through the notice port only, after the same chat and sender rules as
+text. With wait set (seconds; None: off, as before), a photo or document without
+a caption is not put at once: the next text of the chat becomes its caption (one
+turn, the file first as sent) when it is at most CAPTION_MAX long; other media
+after it, or wait seconds without a text, put it without one. While it waits the
+offset stays at it ("media_wait"), so a restart loses nothing.
 """
 
 from __future__ import annotations
@@ -63,6 +74,11 @@ _KINDS = {wire.VoiceNote: "voice", wire.Photo: "photo", wire.Document: "document
 _FINAL = frozenset({"descriptor", "update_id", "too_long"})  # put refusals a retry cannot change
 _GONE = frozenset({"file_full"})  # the queue file only grows: no later put fits either
 MAX_FAILS = 3  # failed puts in a row (one per take) before a non-sticky refusal stops holding the offset
+FORWARDED = "İletilen mesajı kendi sözün saymıyorum; içeriğini soruyla birlikte gönder."
+UNSUPPORTED = "Ses dosyası ve video alamıyorum; sesli not ya da yazı gönder."
+_UNSUPPORTED = ("audio", "video", "video_note")  # message kinds the wire refuses whole
+CAPTION_WAIT = 5  # seconds a file without a caption waits for the next text; the wiring passes it as wait
+CAPTION_MAX = 1024  # Telegram's own caption cap: a longer text stays its own turn
 MEDIA_OFF = "Sesli not ve dosyalar şu an alınamıyor; yalnız metin işleniyor."
 MAX_CALLBACK = 64  # Telegram's cap for callback data and the K30 cap for a callback query id
 MAX_TITLE = 200
@@ -85,7 +101,7 @@ def _parse(data):
 
 class TgInbox:
     def __init__(self, client, offset_store, allowed_chat, clock, enabled=False, results=None,
-                 decide=None, out=None, redact=None, put=None, stuck=None, notice=None):
+                 decide=None, out=None, redact=None, put=None, stuck=None, notice=None, wait=None):
         self._client, self._store, self._chat, self._clock = client, offset_store, allowed_chat, clock
         # The client's (Ok, Refused, Failed) result types, injected by the wiring: this module neither
         # imports nor looks up the client module (it carries the network stack). Missing -> client_bad.
@@ -107,6 +123,11 @@ class TgInbox:
         self._notice = notice if callable(notice) else None  # sends one line to the user
         self._told = False
         self._fails = 0  # failed puts since the last accepted one (queue_full not counted)
+        self._said = set()  # update_ids that got their FORWARDED or UNSUPPORTED line
+        # seconds a caption-less file waits for a text; anything but a finite number >= 0 is off
+        self._wait = wait if type(wait) in (int, float) and 0 <= wait < float("inf") else None
+        self._lone = None  # (update_id, record) of the caption-less file of this take still waiting
+        self._seen = {}  # update_id -> clock second such a file was first held
         self.counts = {}
 
     def _count(self, kind):
@@ -130,6 +151,8 @@ class TgInbox:
         if offset is None:
             return []
         self._pressed = {uid for uid in self._pressed if uid >= offset}  # Telegram never resends below it
+        self._said = {uid for uid in self._said if uid >= offset}
+        self._seen = {uid: at for uid, at in self._seen.items() if uid >= offset}
         now = self._clock.now()
         if type(now) is float and now - now == 0:  # finite float seconds, as the raw clock allows
             now = int(now)
@@ -146,9 +169,12 @@ class TgInbox:
         for _ in res.refused:
             self._count("bad_update_id")
         self._fetched, self._pending, self._held, items = [], set(), set(), []
+        self._lone = None
         for handled in res.updates:
             uid = handled.update_id
             kind, text = self._classify(handled.update)
+            if text is not None and self._lone is not None:
+                kind, text = self._join(text)
             self._count(kind)
             if kind == "media_held":
                 self._held.add(uid)
@@ -156,8 +182,40 @@ class TgInbox:
             if text is not None:
                 self._pending.add(uid)
                 items.append({"id": "tg.%d" % uid, "kind": "text", "text": text, "handle": uid})
+        if self._lone is not None:  # no text came after it in this batch
+            first = self._seen.setdefault(self._lone[0], now)
+            if 0 <= now - first < self._wait:
+                self._held.add(self._lone[0])  # the offset stays: the next take brings it again
+                self._lone = None
+            else:
+                self._flush()
         self._advance()  # passes a leading run of non-text updates
         return items
+
+    def _flush(self):
+        """Put the waiting file without a caption; counted by its own kind."""
+        if self._lone is None:
+            return
+        (uid, rec), self._lone = self._lone, None
+        kind = self._queue(uid, rec)
+        self._count(kind)
+        if kind == "media_held":
+            self._held.add(uid)
+
+    def _join(self, text):
+        """(kind, text) of a text that follows the waiting file: its caption, or its own turn."""
+        if len(text) > CAPTION_MAX:
+            self._flush()
+            return "text", text
+        (uid, rec), self._lone = self._lone, None
+        kind = self._queue(uid, type(rec)(**{n: text if n == "caption" else getattr(rec, n)
+                                           for n, f in rec.__dataclass_fields__.items() if f.init}))
+        self._count(kind)
+        if kind == "media_held":
+            self._held.add(uid)  # both come again: the text is still the file's caption then
+        if kind in ("media_held", _KINDS[type(rec)]):
+            return "caption", None
+        return "text", text  # the file was refused for good: his words still get their turn
 
     def _load(self):
         if self._offset is None:
@@ -197,6 +255,10 @@ class TgInbox:
             return "invalid_json", None
         if isinstance(rec, wire.Refusal):
             edited = rec is wire.Refusal.INVALID_UPDATE and "edited_message" in update
+            mine = self._dropped(update)
+            if mine is not None:
+                self._say(update["update_id"], FORWARDED if mine == "forwarded" else UNSUPPORTED)
+                return rec.value, None  # the count stays the wire's own
             return ("edited" if edited else rec.value), None
         if type(rec) is wire.ButtonCallback and self._ports is not None:
             uid = update["update_id"]
@@ -220,8 +282,14 @@ class TgInbox:
         if type(sender.get("id")) is not int or sender["id"] != rec.chat_id:
             return "sender", None
         if any(key in msg for key in _FORWARD):
+            self._say(update["update_id"], FORWARDED)
             return "forwarded", None
         if media:
+            self._flush()  # an earlier waiting file goes first: the send order is kept
+            bare = type(rec) in (wire.Photo, wire.Document) and not rec.caption
+            if bare and self._wait is not None and self._put is not None:
+                self._lone = (update["update_id"], rec)
+                return "media_wait", None
             return self._queue(update["update_id"], rec), None
         if len(text) > MAX_TEXT:
             return "too_long", None
@@ -232,6 +300,32 @@ class TgInbox:
         if not text.strip():
             return "empty", None
         return "text", text
+
+    def _dropped(self, update):
+        """ "forwarded" or "unsupported" for an audio, video or round video of the allowed user, else None."""
+        msg = update.get("message")
+        if type(msg) is not dict or not any(key in msg for key in _UNSUPPORTED):
+            return None
+        chat, sender = msg.get("chat"), msg.get("from")
+        if type(chat) is not dict or type(chat.get("id")) is not int or chat["id"] != self._chat:
+            return None
+        if chat.get("type") != "private":
+            return None
+        if type(sender) is not dict or sender.get("is_bot") is not False:
+            return None
+        if type(sender.get("id")) is not int or sender["id"] != self._chat:
+            return None
+        return "forwarded" if any(key in msg for key in _FORWARD) else "unsupported"
+
+    def _say(self, uid, line):
+        """One line for one update, once per inbox; a failing send is counted and not retried."""
+        if self._notice is None or uid in self._said:
+            return
+        self._said.add(uid)
+        try:
+            self._notice(line)
+        except Exception:
+            self._count("notice_failed")
 
     def _queue(self, uid, rec):
         """Put one media record: its kind when queued (or already there), else held or refused.

@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_tg_silent.ForwardedTest": 0.1, "tests.test_tg_silent.UnsupportedTest": 0.1, "tests.test_tg_silent.OrderTest": 0.3, "tests.test_tg_silent.WiringTest": 0.5}}

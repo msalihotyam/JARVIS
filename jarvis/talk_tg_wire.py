@@ -746,7 +746,7 @@ def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=No
     # A queue that did not open would hold every media update: run text-only instead (told once).
     inbox = talk_tg_in.TgInbox(tg, store, chat, clock, enabled=True, put=None if stuck() else queue.put if phone is None else phone.put(queue.put),
                                results=(telegram_client.Ok, telegram_client.Refused, telegram_client.Failed),
-                               stuck=stuck, notice=send)
+                               stuck=stuck, notice=send, wait=talk_tg_in.CAPTION_WAIT)
 
     media = work.MediaSource(queue, OffsetFile(state / MEDIA_TAKEN_NAME), stopped=worker.stopped)
     slot = Background(inbox, store, media, worker, queue, busy=send,
