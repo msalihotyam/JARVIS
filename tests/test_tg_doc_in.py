@@ -2,12 +2,16 @@
 the sender's own file name, and a type the plan does not accept gets its own phone line and no turn.
 Temp dirs, the fake Telegram client of the TGMEDIAWORK1B tests and the TGMEDIAINDEX1 index harness only;
 no network, no live call, no wall clock."""
+import contextlib
 import dataclasses
+import hashlib
 import json
+import os
 import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
+from unittest import mock
 
 from jarvis import talk_attach
 from jarvis import talk_attach_index
@@ -78,6 +82,16 @@ class UnsupportedTypeTest(Base):  # F7, negatives first
         self.assertEqual(items, [])  # no turn for a file nobody read
         self.assertEqual(self.ix.for_entry("in:pc:tg.1"), ())
         self.assertEqual(self.client.seen, [])  # nothing was fetched
+
+    def test_unsupported_type_above_the_size_cap_gets_the_type_line(self):  # FIX3: CDX F4, type before size
+        e = self.run_one(doc(1, size=work.FILE_MAX + 1, mime="application/zip", caption="bak"), ZIP, attach=self.ix)
+        self.assertEqual((e.state, e.reason), ("failed", "mime_not_allowed"))
+        self.assertEqual(self.lines, [work.TYPE_LINE])
+        self.assertEqual(self.take()[0], [])  # no turn
+        self.assertEqual(self.client.seen, [])  # nothing was fetched
+        e = self.run_one(doc(2, size=work.FILE_MAX + 1), PDF, attach=self.ix, queue="big.jsonl")  # negative: a type we take
+        self.assertEqual((e.reason, self.lines), ("size_over_cap", [work.TYPE_LINE, work.SIZE_LINE]))
+        self.assertEqual(self.client.seen, [])
 
     def test_name_that_contradicts_the_type_is_dropped_and_the_turn_stays(self):  # CLREV F4: the type decides
         names = ("rapor.exe", "rapor.txt", "Rapor 12.2026", "rapor.pdf.exe", "rapor.v2", "x.docx", "a.b.c", ".pdf.js")
@@ -169,7 +183,7 @@ class DocumentTurnTest(Base):  # F1
                 self.assertEqual(e.state, "done")
                 self.assertTrue(e.text.startswith("[dosya: %d." % n))
         self.assertEqual(fake.calls, [])
-        self.assertEqual(self.lines, [])
+        self.assertEqual(self.lines, [work.FILE_LINE] * len(cases))  # FIX3: stored, not bound, so the one line each
 
     def test_fits_reads_each_kind(self):
         yes = (("pdf", PDF), ("docx", ZIP), ("xlsx", ZIP), ("pptx", ZIP), ("txt", b""), ("md", "ğüş".encode()),
@@ -188,11 +202,11 @@ class DocumentTurnTest(Base):  # F1
         w = self.worker(attach=fake)
         with open(big, "r+b") as f:
             f.truncate(work.INDEX_MAX + 1)  # a valid head, one byte over the cap
-        self.assertIsNone(w._index(big, "big.pdf", 3, ("big.pdf", "pdf")))
+        self.assertEqual(w._index(big, "big.pdf", 3, ("big.pdf", "pdf")), work.NOT_BOUND)
         self.assertEqual(fake.calls, [])
         with open(big, "r+b") as f:
             f.truncate(work.INDEX_MAX)  # at the cap it is asked
-        self.assertIsNone(w._index(big, "big.pdf", 3, ("big.pdf", "pdf")))
+        self.assertEqual(w._index(big, "big.pdf", 3, ("big.pdf", "pdf")), work.BOUND)
         self.assertEqual([c[0] for c in fake.calls], ["pending", "add", "bind"])
         self.assertEqual(work.INDEX_MAX, talk_attach.DEFAULT_MAX_BYTES)  # CLREV F3: the cap of one attachment
 
@@ -460,11 +474,121 @@ class DocumentTurnTest(Base):  # F1
         self.assertEqual((e.state, self.lines), ("done", []))
         ix = RefusingIx()
         w, e = self.e2e(2, "application/pdf", "rapor.pdf", b"MZ" + bytes(30), attach=ix)  # bytes that are no PDF
-        self.assertEqual((e.state, ix.calls, self.lines), ("done", [], []))
+        self.assertEqual((e.state, ix.calls, self.lines), ("done", [], [work.FILE_LINE]))  # FIX3: not bound, one line
         w, e = self.e2e(3, "application/pdf", "rapor.pdf", PDF, attach=tmi.FakeIx(boom=True))  # a broken index
-        self.assertEqual((e.state, self.lines), ("done", []))
+        self.assertEqual((e.state, self.lines), ("done", [work.FILE_LINE] * 2))  # FIX3: not bound, one line
         w, e = self.e2e(4, "application/zip", "a.zip", ZIP, attach=RefusingIx())  # a refused type keeps its own line
-        self.assertEqual((e.state, self.lines), ("failed", [work.TYPE_LINE]))
+        self.assertEqual((e.state, self.lines), ("failed", [work.FILE_LINE] * 2 + [work.TYPE_LINE]))
+        e = self.run_one(doc(5), PDF, queue="s5.jsonl")  # a worker without an index: the old worker, no line
+        self.assertEqual((e.state, self.lines[2:]), ("done", [work.TYPE_LINE]))
+
+    def forced(self, n, rec, payload, attach, force):
+        """rec through a fresh queue and worker; force(worker, path) is entered around the real _index call.
+        The worker, its entry and what _index answered."""
+        self.q.close()
+        self.q = type(self.q)(self.root / "talk" / "state" / ("t%d.jsonl" % n))
+        self.q.put(n, rec)
+        w = self.worker(tmw.Client(payload), attach=attach)
+        real, got = w._index, []
+
+        def index(path, *a, **k):
+            with force(w, path):
+                got.append(real(path, *a, **k))
+            return got[-1]
+        w._index = index
+        self.assertTrue(w.step())
+        return w, self.q.get(n), got
+
+    @staticmethod
+    def ways():
+        """Every way an item can fail between its download and its bind: (name, index maker, force)."""
+        def boom(*a, **k):
+            raise OSError("index down")
+
+        def good(**over):
+            ix = refusing_ix(takes=lambda name: True)
+            for key, value in over.items():
+                setattr(ix, key, value)
+            return ix
+
+        @contextlib.contextmanager
+        def gone(w, path):
+            os.remove(path)
+            yield
+
+        @contextlib.contextmanager
+        def swapped(w, path):
+            Path(path).write_bytes(Path(path).read_bytes() + b"\n")  # the same kind, other bytes
+            yield
+        calm = lambda w, path: contextlib.nullcontext()  # noqa: E731
+        return (
+            ("stored file gone", good, gone),
+            ("open refused", good, lambda w, path: mock.patch.object(
+                work, "open", create=True, side_effect=PermissionError("locked"))),  # CDX F2
+            ("not the file that was stored", good, lambda w, path: mock.patch.object(work, "_same", return_value=False)),
+            ("outside the media folder", good, lambda w, path: mock.patch.object(w, "_inside", return_value=False)),
+            ("over the cap", good, lambda w, path: mock.patch.multiple(work, INDEX_MAX=3, PHOTO_MAX=3)),
+            ("bytes are not the kind", good, lambda w, path: mock.patch.multiple(
+                work, _fits=lambda kind, data: False, image_header=NS(read_header=lambda data: None, ImageHeader=NS))),
+            ("swapped after the download", good, swapped),  # CDX F3
+            ("old pending record stays", lambda: good(pending=lambda device: (NS(attachment_id="old"),),
+                                                      remove=lambda device, aid: NS(reason="file_changed")), calm),
+            ("pending raises", lambda: good(pending=boom), calm),
+            ("remove raises", lambda: good(pending=lambda device: (NS(attachment_id="old"),), remove=boom), calm),
+            ("for_entry raises", lambda: good(for_entry=boom), calm),
+            ("add refused", refusing_ix, calm),
+            ("add raises", lambda: good(add=boom), calm),
+            ("bind refused", lambda: refusing_ix(takes=lambda name: True, bound=NS(reason="io")), calm),
+            ("bind raises", lambda: good(bind=boom), calm),
+        )
+
+    def test_every_failure_between_download_and_index_gives_exactly_one_line(self):  # FIX3: CDX F1 F2, CLREV F1
+        for n, (name, make, force) in enumerate(self.ways(), 1):
+            with self.subTest(way=name):
+                before = len(self.lines)
+                w, e, got = self.forced(n, doc(n, caption="bak"), PDF, make(), force)
+                self.assertEqual(got, [work.NOT_BOUND])  # closed: never None, never True
+                self.assertEqual((e.state, e.text), ("done", "[dosya: %d.pdf, %d B]\nbak" % (n, len(PDF))))  # the turn stays
+                self.assertEqual((self.lines[before:], w.counts["lines"]), ([work.FILE_LINE], 1))
+                self.assertFalse(w.step())  # not said twice
+                self.assertEqual(len(self.lines), before + 1)
+
+    def test_photo_that_fails_the_same_ways_says_nothing_as_before(self):  # FIX3 negative: a photo as on the parent
+        for n, (name, make, force) in enumerate(self.ways(), 1):
+            with self.subTest(way=name):
+                w, e, got = self.forced(n, tmw.photo(n, size=len(tmi.PNG)), tmi.PNG, make(), force)
+                # a photo has no digest check, so the swapped one (still a picture) is bound as on the parent
+                self.assertEqual(got, [work.BOUND if name == "swapped after the download" else work.NO_TURN_FILE])
+                self.assertEqual((e.state, self.lines, w.counts["lines"]), ("done", [], 0))
+
+    def test_index_answer_is_closed_and_bound_says_nothing(self):  # FIX3 negative: no line for a bound document
+        calm = lambda w, path: contextlib.nullcontext()  # noqa: E731
+        ix = refusing_ix(takes=lambda name: True)
+        w, e, got = self.forced(1, doc(1), PDF, ix, calm)
+        self.assertEqual((got, [c[0] for c in ix.calls], self.lines), ([work.BOUND], ["add", "bind"], []))
+        ix = refusing_ix(takes=lambda name: True)
+        ix.for_entry = lambda turn: (NS(attachment_id="had"),)  # a crash after the bind: the turn has its file
+        w, e, got = self.forced(2, doc(2), PDF, ix, calm)
+        self.assertEqual((got, ix.calls, self.lines), ([work.BOUND], [], []))
+        self.assertEqual({work.BOUND, work.NOT_BOUND, work.NO_TURN_FILE}, {"bound", "not_bound", "no_turn_file"})
+
+    def test_file_swapped_after_the_download_is_never_bound(self):  # FIX3: CDX F3, on the real index
+        @contextlib.contextmanager
+        def swapped(w, path):
+            Path(path).write_bytes(PDF + b"%% baska\n")
+            yield
+        w, e, got = self.forced(1, doc(1), PDF, self.ix, swapped)
+        self.assertEqual((got, e.state, self.lines), ([work.NOT_BOUND], "done", [work.FILE_LINE]))
+        self.assertEqual(self.ix.for_entry("in:pc:tg.1"), ())
+        w, e, got = self.forced(2, doc(2), PDF, self.ix, lambda w, path: contextlib.nullcontext())  # negative: untouched
+        self.assertEqual((got, self.lines), ([work.BOUND], [work.FILE_LINE]))
+        self.assertEqual([r.bytes for r in self.ix.for_entry("in:pc:tg.2")], [len(PDF)])
+        path = self.root / "sink.bin"  # the digest is of the bytes the sink wrote
+        sink = work._Sink(path, 100)
+        sink.write(b"ab")
+        sink.write(b"c")
+        self.assertEqual(sink.digest(), hashlib.sha256(b"abc").digest())
+        sink.discard()
 
     def test_photo_path_is_unchanged(self):
         e = self.run_one(tmw.photo(1, size=len(tmi.PNG)), attach=self.ix)

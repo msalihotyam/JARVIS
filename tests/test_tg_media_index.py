@@ -136,8 +136,9 @@ class IndexTest(Base):
         path = self.root / "p.png"
         path.write_bytes(PNG)
         w = self.worker(attach=self.ix)
-        adversarial.each(self, adversarial.HOSTILE_PATH_PARTS, lambda name: self.assertIsNone(w._index(path, name, 9)))
-        adversarial.each(self, [None, 5, b"x.png", ""], lambda name: self.assertIsNone(w._index(path, name, 9)))
+        closed = (work.BOUND, work.NO_TURN_FILE)  # V2TGDOCIN1FIX3: a photo never answers None, nor NOT_BOUND
+        adversarial.each(self, adversarial.HOSTILE_PATH_PARTS, lambda name: self.assertIn(w._index(path, name, 9), closed))
+        adversarial.each(self, [None, 5, b"x.png", ""], lambda name: self.assertIn(w._index(path, name, 9), closed))
         for r in self.ix.for_entry("in:pc:tg.9"):  # every stored name is a plain file name
             self.assertFalse(set(r"/\:") & set(r.name), r.name)
 

@@ -26,6 +26,7 @@ the worker before anything is closed. No public function raises.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import re
 import stat
@@ -58,6 +59,8 @@ VOICE_FAIL = "[sesli not çevrilemedi]"
 FILE_FAIL = "[dosya alınamadı]"
 SIZE_REASONS = frozenset(("size_over_cap", "duration_over_cap", "too_large"))
 TYPE_REASONS = frozenset(("mime_not_allowed", "mime_name_mismatch"))  # the plan's two type refusals
+# the closed answer of Worker._index for one entry: a document that is not BOUND gets FILE_LINE, in _work only
+BOUND, NOT_BOUND, NO_TURN_FILE = "bound", "not_bound", "no_turn_file"
 _IMAGE = {"png": "png", "jpeg": "jpg", "webp": "webp"}  # read_header's kind -> the index's
 COUNT_KEYS = ("done", "failed", "lines", "line_errors", "move_refused", "errors")
 _REASON_RE = re.compile(r"[a-z0-9_]{1,40}")
@@ -207,6 +210,11 @@ def _plan(entry, plan_download):
     cap = PHOTO_MAX if kind == "photo" else FILE_MAX
     desc["file_size"] = cap if size is None else size
     desc["mime_type"] = "image/jpeg" if kind == "photo" else getattr(rec, "mime_type", None)
+    if kind == "document" and type(size) is int and size > cap:
+        # the type is looked at before the size: an unsupported type above the cap gets the type line and no turn
+        probe = plan_download(dict(desc, file_size=cap), max_bytes=cap)
+        if getattr(probe, "value", None) == "mime_not_allowed":
+            return probe
     own = getattr(rec, "file_name", None)
     if kind == "document" and type(own) is str:
         # the plan checks the name against the type and keeps it as a display hint only
@@ -241,7 +249,7 @@ class _Sink:
 
     def __init__(self, path, cap, stop=None, inside=None):
         self.path, self.cap, self.size, self.over, self.bad = path, cap, 0, False, False
-        self._stop, self._fd = stop, None
+        self._stop, self._fd, self._sha = stop, None, hashlib.sha256()
         try:
             try:
                 st = os.lstat(path)
@@ -269,12 +277,16 @@ class _Sink:
         if self.size > self.cap:
             self.over = True
             raise OSError("over cap")
+        self._sha.update(chunk)  # the digest of what was downloaded: _index binds these bytes and no others
         view = memoryview(chunk)
         while view:
             n = os.write(self._fd, view)
             if type(n) is not int or n <= 0:
                 raise OSError("short write")
             view = view[n:]
+
+    def digest(self):
+        return self._sha.digest()  # of the bytes accepted so far
 
     def discard(self):
         self.close()
@@ -307,6 +319,7 @@ class Worker:
         # is_ok(result), plan(desc, ...) and is_plan(p) come from the wire, the only module that may name the client
         self._q, self._client, self._send, self._stt, self._is_ok = queue, client, send, transcriber, is_ok
         self._attach = attach  # the one AttachIndex of the process (K33), or None: nothing is indexed
+        self._sha = None  # the digest of the last whole download (the one worker thread only)
         self._plan_download, self._is_plan = plan, is_plan
         self._root = Path(root)
         self._rroot = os.path.realpath(self._root)
@@ -500,53 +513,62 @@ class Worker:
             _remove(part)  # the queue never names the .part
             return self._fail(entry, "store")
         own = name if entry.kind == "photo" else _own(plan.name_hint, name, plan.extension)
-        lost = None
-        if self._attach is not None:
-            lost = self._index(final, name, uid, None if entry.kind == "photo" else (own, plan.kind))
+        result = NO_TURN_FILE  # a worker without an index binds nothing and says nothing, as before the index
+        if self._attach is not None and entry.kind == "photo":
+            result = self._index(final, name, uid)
+        elif self._attach is not None:
+            result = self._index(final, name, uid, (own, plan.kind), sha=self._sha)
         label = "[%s: %s, %s]" % ("fotoğraf" if entry.kind == "photo" else "dosya", name, _size(size))  # the line names the stored file
-        return self._done(entry, _with_caption(label, entry), note=FILE_LINE if lost is True else None)
+        # the one place of the one line: a document that is anything but BOUND; a photo never answers NOT_BOUND
+        return self._done(entry, _with_caption(label, entry), note=FILE_LINE if result == NOT_BOUND else None)
 
-    def _index(self, path, name, uid, doc=None):
+    def _index(self, path, name, uid, doc=None, sha=None):
         """Add the stored photo to the index and bind it to "in:pc:tg.<uid>"; the index counts its own refusals.
-        doc is None for a photo, else (own name, allowed kind) of a document. Never raises: on any refusal
-        the item still goes out, unindexed. A document the index refuses under its own name is added once
-        more under the stored one; True when the index was asked and the document is still not bound."""
+        doc is None for a photo, else (own name, allowed kind) of a document; sha is the digest taken at
+        download (None: none was taken). Never raises: on any refusal the item still goes out, unindexed.
+        A document the index refuses under its own name is added once more under the stored one.
+        The answer is closed: BOUND (the turn has its file), else NOT_BOUND for a document and NO_TURN_FILE
+        for a photo, on every return and on every error."""
+        miss = NO_TURN_FILE if doc is None else NOT_BOUND
         try:
             if not _plain(path):
-                return
+                return miss
             cap = PHOTO_MAX if doc is None else INDEX_MAX
             with open(path, "rb") as f:
                 if not (_same(f.fileno(), path) and self._inside(f.fileno(), path)):
-                    return  # a .part swapped for a link before the rename is never read
+                    return miss  # a .part swapped for a link before the rename is never read
                 data = f.read(cap + 1)
             if len(data) > cap:
-                return
+                return miss
             if doc is None:
                 head = image_header.read_header(data)
                 if type(head) is not image_header.ImageHeader:
-                    return
+                    return miss
                 shown = name.rsplit(".", 1)[0] + "." + _IMAGE[head.kind]  # the index matches name to bytes
             else:
                 shown, kind = doc
                 if not _fits(kind, data):
-                    return
+                    return miss
+                if sha is not None and hashlib.sha256(data).digest() != sha:
+                    return miss  # the stored file was swapped after the download: its bytes are never bound
             ix = self._attach
             for stale in ix.pending(TG_DEVICE):  # a crash between add and bind must not ride into this turn
                 if hasattr(ix.remove(TG_DEVICE, stale.attachment_id), "reason"):
-                    return  # refused, so still pending: bind would give it to this turn too
+                    return miss  # refused, so still pending: bind would give it to this turn too
             turn, bound = TG_ENTRY % uid, getattr(ix, "for_entry", None)
             if bound is not None and bound(turn):
-                return  # a crash between bind and the done move: this turn already has its file
+                return BOUND  # a crash between bind and the done move: this turn already has its file
             rec = ix.add(data, shown, TG_DEVICE, TG_DEVICE)
             if doc is not None and shown != name and type(getattr(rec, "attachment_id", None)) is not str:
                 rec = ix.add(data, name, TG_DEVICE, TG_DEVICE)  # the stored name is the plan's safe one
             if type(getattr(rec, "attachment_id", None)) is not str:
-                return None if doc is None else True
+                return miss
             if type(ix.bind(TG_DEVICE, turn)) is not tuple:
                 ix.remove(TG_DEVICE, rec.attachment_id)
-                return None if doc is None else True
+                return miss
+            return BOUND
         except Exception:  # noqa: BLE001
-            return
+            return miss
 
     def _ok(self, result):
         return self._checked(self._is_ok, result)
@@ -589,6 +611,7 @@ class Worker:
     def _fetch(self, plan, path, stop=None):
         """None when path holds the whole file (1..plan.size bytes); else the reason, with no file left."""
         get, down = getattr(self._client, "get_file", None), getattr(self._client, "download", None)
+        self._sha = None  # the digest of this download, for _index; set only when the whole file is at path
         if not callable(get) or not callable(down):
             return "no_client"
         stop = stop or self._stop
@@ -614,6 +637,8 @@ class Worker:
             reason = "empty"
         if reason:
             _remove(path)
+        else:
+            self._sha = sink.digest()
         return reason
 
     def _transcribe(self, entry, path):
