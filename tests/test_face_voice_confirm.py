@@ -4,6 +4,7 @@ Negatives first. Every service here is built by the helpers of tests.test_face_l
 the built-host proof (CK13) uses the Harness of tests.test_face_net_server. No wall clock decides a result."""
 import threading
 import unittest
+from unittest import mock
 
 from jarvis.face.port import LOCAL_DEVICE
 from tests import test_face_local_service as base
@@ -231,8 +232,44 @@ class ReadingTests(_Voice):
         self.assertTrue(fake.entered.wait(10))
         return svc, jobs, fake, settle
 
+    def test_an_ordinary_sentence_during_a_reading_is_his_message_and_keeps_the_question(self):  # FIX2 decision 2
+        for device in (LOCAL_DEVICE, REMOTE):
+            for words in ("merhaba", "evet durdur lütfen", "Bunu yarın konuşalım mı?", "evet durdur?"):
+                svc, jobs, fake, settle = self.gated(device)
+                rows = svc._voice_n
+                self.chat(svc, words, device=device)  # one entry with his text, one answer
+                self.assertEqual((jobs.stops, svc._voice_n, self.pending(svc, device)), ([], rows, ("cancel", "j1")), words)
+                self.assertEqual((self.brain.asked.count(words), svc.view(device).speech["state"]), (1, "stopped"), words)
+                said = [r.text for r in svc.view(device).rows]
+                self.assertEqual([t for t in said if t.startswith(ls._AGAIN_HEAD)], [], words)  # never the "again" row
+                fake.gate.set()
+                settle()
+                self.assertEqual(self.say(svc, "evet durdur", device=device), ls._VOICE_STOPPED, words)  # still there
+                self.chat(svc, "evet durdur", device=device)  # and it runs once
+                self.assertEqual(jobs.stops, ["j1"], words)
+                self.brain.asked.clear()
+
+    def test_an_ordinary_sentence_during_a_reading_keeps_the_dialog_and_a_text_question(self):  # FIX2 decision 2
+        svc, jobs, fake, settle = self.gated(LOCAL_DEVICE)
+        svc._voice_pending[ls._voice_key(LOCAL_DEVICE)] = ("start_text",)
+        svc._starts = dialog = Dialog()
+        self.chat(svc, "merhaba")
+        self.assertEqual((dialog.calls, self.pending(svc), self.brain.asked.count("merhaba")), ([], ("start_text",), 1))
+        fake.gate.set()
+        settle()
+        self.assertEqual(self.say(svc, "Evet."), ls._VOICE_BOTH_ASK.format(vc.ASK_START.text))  # both are still open
+
+    def test_neg_words_that_act_during_a_reading_never_reach_the_inbox(self):  # FIX2: the other half of the rule
+        for words in ("evet durdur", "Evet, yaz.", "evet", "Tamam.", "OLUR!", "iptal", "duraklat", "durum", "yeni iş başlat"):
+            svc, jobs, fake, settle = self.gated(LOCAL_DEVICE)
+            self.assertEqual(self.say(svc, words), ls._VOICE_AGAIN.format("evet durdur"), words)
+            self.assertEqual((jobs.stops, self.asks(svc, LOCAL_DEVICE), self.pending(svc)), ([], [], ("cancel", "j1")), words)
+            self.assertNotIn(words, self.brain.asked)
+            fake.gate.set()
+            settle()
+
     def test_any_words_during_a_reading_keep_the_question(self):  # FIX F4: the one rule
-        for words in ("evet yaz", "evet", "evet durdur lütfen", "tamam", "merhaba"):
+        for words in ("evet yaz", "evet", "tamam"):
             svc, jobs, fake, settle = self.gated(LOCAL_DEVICE)
             rows = svc._voice_n
             self.assertEqual(self.say(svc, words), ls._VOICE_AGAIN.format("evet durdur"), words)
@@ -246,8 +283,14 @@ class ReadingTests(_Voice):
     def test_a_text_question_during_a_reading_is_kept_and_asked_again(self):  # FIX F4, a kind outside the confirms
         svc, jobs, fake, settle = self.gated(LOCAL_DEVICE)
         svc._voice_pending[ls._voice_key(LOCAL_DEVICE)] = ("start_text",)
-        self.assertEqual(self.say(svc, "raporu yaz"), ls._VOICE_AGAIN_ASK.format(vc.ASK_START.text))
-        self.assertEqual((self.pending(svc), "raporu yaz" in self.brain.asked), (("start_text",), False))
+        self.assertEqual(self.say(svc, "Tamam."), ls._VOICE_AGAIN_ASK.format(vc.ASK_START.text))
+        self.assertEqual((self.pending(svc), "Tamam." in self.brain.asked), (("start_text",), False))
+        fake.gate.set()
+        settle()
+        svc, jobs, fake, settle = self.gated(LOCAL_DEVICE)  # a new reading: the first text ends one
+        svc._voice_pending[ls._voice_key(LOCAL_DEVICE)] = ("start_text",)
+        self.chat(svc, "raporu yaz")  # FIX2: plain words are his message during a reading; the question stays
+        self.assertEqual((self.pending(svc), self.brain.asked.count("raporu yaz")), (("start_text",), 1))
         fake.gate.set()
         settle()
         self.assertEqual(self.say(svc, "raporu yaz"), ls._START_ASK.format("raporu yaz"))
@@ -366,6 +409,18 @@ class BuiltTests(unittest.TestCase):
             self.assertEqual(self.sides[side](bare), ls._VOICE_EXACT.format(ls._voice_words(bare), "evet yaz"), side)
             self.assertEqual(self.added(), [n + " işi" for n in ("phone", "nitro", "local")[:("phone", "nitro", "local").index(side)]])
             self.assertEqual(self.sides[side]("evet yaz"), ls._START_LISTED, side)  # the question was kept
+        self.assertEqual(self.added(), ["phone işi", "nitro işi", "local işi"])
+
+    def test_an_ordinary_sentence_during_a_reading_is_a_message_on_every_side(self):  # FIX2 decision 2, built host
+        for side, chat in (("phone", lambda w: self.chat_remote(self.run_, self.h, self.phone, w)),
+                           ("nitro", lambda w: self.chat_remote(self.run_, self.h, self.nitro, w)),
+                           ("local", lambda w: self.chat_local(self.run_, w))):
+            self.sides[side]("yeni iş başlat")
+            self.sides[side](side + " işi")
+            with mock.patch.dict(self.run_.svc._speech, {"phone": "s1"}):  # a reading runs
+                chat("Bunu sonra konuşalım.")  # an entry, never the "again" row; it ends the reading
+            self.assertEqual(self.sides[side]("evet yaz"), ls._START_LISTED, side)  # the question was kept, it runs once
+            chat("evet yaz")
         self.assertEqual(self.added(), ["phone işi", "nitro işi", "local işi"])
 
     def test_every_side_confirms_with_marks_and_capitals(self):

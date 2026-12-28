@@ -1264,8 +1264,14 @@ class LocalService:
         shown = self._dialog_open(key)
         if speaking and (pending is not None or shown):
             # one rule: with any question open, a text during a reading ends the reading and runs nothing; every
-            # open question stays open and is asked again in one row. The next text is judged as without a reading.
-            return self._voice_say(command, _again(pending, shown), pending, key)
+            # open question stays open. Words that would act or answer (a confirm, a bare yes, a command) get the
+            # questions again in one row; FIX2: any other text is his message, one entry and one answer as ever.
+            if self._would_act(command):
+                return self._voice_say(command, _again(pending, shown), pending, key)
+            if pending is not None:
+                with self._vlock:
+                    self._voice_pending[key] = pending
+            return None
         if self._runs is not None:  # AC3WIRE1: before the barge-in rule; an accepted correction ends a reading too
             done = self._correction(command, key, pending)
             if done is not None:
@@ -1312,10 +1318,7 @@ class LocalService:
         if title is not None:
             return self._topic_said(command, title, ("topic",), key)
         try:
-            pane = self._voice_jobs()
-            shown = pane or ({"skipped": 0} if self._jobs is None else {})  # no source: surely no job
-            rows = tuple(_voice_row(i) for part in ("running", "queued", "done") for i in shown.get(part, ()))
-            action = voice_cmd.decide(router_tr.route(command.text), {"jobs": rows, "skipped": shown.get("skipped")})
+            pane, action = self._routed(command)
         except Exception:  # noqa: BLE001 - a raising route or pane never blocks chat
             return None
         if pane is None and self._jobs is not None and type(action) is voice_cmd.StatusText:
@@ -1347,6 +1350,37 @@ class LocalService:
             if pending[0] in _WHICH:
                 return self._which_said(command, pending, key)
         return None  # TopicOpen (no title here), chat, DaySummary without a source: the inbox as today
+
+    def _routed(self, command):
+        """(the jobs pane or None, the router's voice action or None) of a text; it reads and acts on nothing."""
+        pane = self._voice_jobs()
+        shown = pane or ({"skipped": 0} if self._jobs is None else {})  # no source: surely no job
+        rows = tuple(_voice_row(i) for part in ("running", "queued", "done") for i in shown.get(part, ()))
+        return pane, voice_cmd.decide(router_tr.route(command.text), {"jobs": rows, "skipped": shown.get("skipped")})
+
+    def _would_act(self, command):
+        """V2VOICECONFIRM1FIX2: whether a text during a reading is words that would act or answer: a confirm of any
+        kind, a bare yes, a voice command (a topic title and a correction of a running job too). It only reads; a
+        raising route or pane makes it plain words, which run nothing either."""
+        said = _voice_words(command.text)
+        if said in _VOICE_CONFIRMS or said in _BARE_YES:
+            return True
+        try:
+            if _titled_topic(command.text) is not None:
+                return True
+            if self._runs is not None:
+                try:
+                    jobs = self._jobs.jobs()
+                except Exception:  # noqa: BLE001 - as _fix_target: decide refuses None for a correction only
+                    jobs = None
+                got = correction_target.decide(command.text, jobs)
+                if type(got) is not correction_target.Decision or got.action is not correction_target.Action.NORMAL:
+                    return True
+            action = self._routed(command)[1]
+        except Exception:  # noqa: BLE001 - never blocks chat
+            return False
+        kinds = (voice_cmd.ConveyorControl, voice_cmd.Confirm, voice_cmd.Ask, voice_cmd.StatusText)
+        return type(action) in kinds or (type(action) is voice_cmd.DaySummary and self._day_text is not None)
 
     def _day_answer(self):
         """AC9ASK1: the host's day text of now; a fault or no text is the fixed line, never a turn of the brain."""

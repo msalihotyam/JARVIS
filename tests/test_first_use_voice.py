@@ -213,7 +213,7 @@ class SpokenCorrectionTests(Journey):
 
     def test_neg_evet_inside_a_longer_sentence_never_confirms(self):
         svc = self.boot(fls.ONE)
-        for words in ("Evet.", "Evet, düzelt onu.", "Evet, düzelt ama yarın.", "Bence evet, düzelt.", "Düzelt, evet.",
+        for words in ("Evet, düzelt onu.", "Evet, düzelt ama yarın.", "Bence evet, düzelt.", "Düzelt, evet.",
                       "Evet; düzelt.", "Evet: düzelt.", "Hayır, evet, düzelt.", "Evet, düzeltme.", "Düzelt."):
             ask = self.fix_asked(svc)
             self.voice_chat_asked(svc, self.speak(words), ask)  # it is chat, and the question is asked once more
@@ -223,6 +223,16 @@ class SpokenCorrectionTests(Journey):
             self.chat(svc, "Evet, düzelt.")
             self.nothing_done()
 
+    def test_neg_a_bare_evet_never_confirms_and_never_drops_the_question(self):  # V2VOICECONFIRM1FIX F5
+        svc = self.boot(fls.ONE)
+        self.fix_asked(svc)
+        for words in ("Evet.", "evet", "Tamam.", "OLUR!"):
+            self.assertEqual(self.say(svc, words), ls._VOICE_EXACT.format(ls._voice_words(words), "evet düzelt"), words)
+            self.nothing_done()
+            self.assertEqual([p[0] for p in svc._voice_pending.values()], ["fix"], words)  # never dropped
+        self.assertEqual(self.say(svc, "Evet, düzelt."), ls._FIX_LISTED)  # the kept question takes its yes
+        self.assertEqual((self.jobs.stops, self.feed.listed()), (["j1"], ["Düzeltme (j1): Başlığı kısalt."]))
+
     def test_the_question_asked_once_more_still_takes_its_yes(self):
         svc = self.boot(fls.ONE)
         ask = self.fix_asked(svc)
@@ -230,12 +240,22 @@ class SpokenCorrectionTests(Journey):
         self.assertEqual(self.say(svc, "Evet, düzelt."), ls._FIX_LISTED)
         self.assertEqual((self.jobs.stops, self.feed.listed()), (["j1"], ["Düzeltme (j1): Başlığı kısalt."]))
 
-    def test_neg_a_comma_confirms_no_start_and_no_stop(self):
+    def test_a_comma_confirms_a_start_and_a_stop_like_no_comma(self):  # V2VOICECONFIRM1 F3: marks fold for every confirm
         svc = self.boot(fls.ONE)
-        for asks, yes in ((("Yeni iş başlat.", "Raporu yaz"), "Evet, yaz."), (("iptal",), "Evet, durdur."),
-                          (("duraklat",), "Evet, devam.")):
-            for words in asks:
-                self.say(svc, words)
+        for words in ("Yeni iş başlat.", "Raporu yaz"):
+            self.say(svc, words)
+        self.assertEqual(self.say(svc, "Evet, yaz."), ls._START_LISTED)
+        self.assertEqual((self.jobs.stops, self.feed.listed()), ([], ["Raporu yaz"]))
+        self.say(svc, "iptal")
+        self.assertEqual(self.say(svc, "Evet, durdur."), ls._VOICE_STOPPED)
+        self.assertEqual((self.jobs.stops, self.feed.listed()), (["j1"], ["Raporu yaz"]))
+        self.chat(svc, "Evet, durdur.")  # once only
+        self.assertEqual(self.jobs.stops, ["j1"])
+
+    def test_neg_a_comma_confirm_with_nothing_asked_is_chat(self):
+        svc = self.boot(fls.ONE)
+        self.say(svc, "duraklat")  # it pauses at once and asks nothing
+        for yes in ("Evet, devam.", "Evet, yaz.", "Evet, durdur."):
             self.chat(svc, yes)
             self.nothing_done()
 
@@ -304,8 +324,15 @@ class SpokenCorrectionTests(Journey):
         svc = self.boot(*fls.TWO)
         self.say(svc, "İşi düzelt.")
         self.say(svc, "Kısalt.")
-        with mock.patch.dict(svc._speech, {"phone": "s1"}):  # while a reading runs, any text is only the barge-in
+        with mock.patch.dict(svc._speech, {"phone": "s1"}):  # FIX2: an ordinary sentence is his message, the question stays
+            rows = svc._voice_n
             self.chat(svc, "Dur biraz.")
+            self.chat(svc, "Bir dakika, bakıyorum.")
+            self.assertEqual((svc._voice_n, [p[0] for p in svc._voice_pending.values()]), (rows, ["fix_which"]))
+            which = self.say(svc, "Evet.")  # words that would answer run nothing and ask the question again
+            self.assertIn("Rapor, Tablo", which)
+            self.assertTrue(which.startswith(ls._AGAIN_HEAD), which)
+        self.nothing_done()
         self.assertEqual(self.say(svc, "Rapor"), ls._FIX_CONFIRM.format("Rapor", "Düzeltme (j1): Kısalt."))
 
 
