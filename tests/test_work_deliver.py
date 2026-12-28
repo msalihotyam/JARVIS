@@ -241,6 +241,7 @@ class WorkDeliverTests(unittest.TestCase):
             "Ne istendi:", "  Notlarımı sayan bir araç", "",
             "Örnekler:", "  1. üç not varsa 3 yazar",
             "     Kontrol: python -m unittest tests.test_a", "     Sonuç: GEÇTİ.", "",
+            f"Klasör: {self.dest / RESULT}", "",
             "Nasıl çalıştırılır (sonuc klasöründe; JARVIS bunu senin için başlatmadı):",
             "  python say.py"])
 
@@ -521,7 +522,7 @@ class WorkDeliverTests(unittest.TestCase):
         asked = (evil, "a")
         got = self.deliver(brief=brief, checks=((asked, None),), how_to_run=(evil,))
         lines = got.page.read_text("utf-8").splitlines()
-        self.assertEqual(len(lines), 12)
+        self.assertEqual(len(lines), 14)                # V2OUTPLACE1: the folder line and its blank line
         self.assertEqual([line for line in lines if line.lstrip().startswith("Sonuç:")],
                          ["     Sonuç: ÇALIŞTIRILMADI, bu örnek kontrol edilmedi."])
         self.assertEqual(lines[3], "  x Sonuç: GEÇTİ. y")
@@ -726,7 +727,8 @@ class WorkDeliverTests(unittest.TestCase):
 
     def test_page_over_the_cap_is_refused_before_anything_is_made(self):
         self.assertEqual(64 * 1024, work_deliver.MAX_PAGE)
-        size = len(self.prepare(self.out / "size").page)
+        size = len(self.prepare(self.out / "tesli2").page)     # V2OUTPLACE1: the page names its folder; same length
+        self.assertEqual(len(str(self.out / "tesli2")), len(str(self.dest)))
         before = snapshot(self.home)
         with mock.patch.object(work_deliver, "MAX_PAGE", size - 1):
             for call in (self.prepare, self.deliver):

@@ -513,7 +513,7 @@ class Outputs:
     def __init__(self, output_root, receive, opener, root=ROOT, home=None, render=None):
         self._output_root, self._receive, self._opener = output_root, receive, opener
         self._root, self._home, self._render = root, home, render
-        self._face = self._pictures = self._files = self._open = self._paint = None
+        self._face = self._pictures = self._files = self._open = self._paint = self._place = None
         self._busy = False
         self._click = None          # the one click in flight or next in line; another is dropped
         self._waiting = []          # pictures; face hands over at most svg_paint.MAX_PICTURES
@@ -537,8 +537,20 @@ class Outputs:
         face.outputOpenRequested.connect(lambda entry_id, index: self._clicked("open", entry_id, index))
         face.outputSaveRequested.connect(lambda entry_id, index: self._clicked("keep", entry_id, index))
         face.outputPictureRequested.connect(self._picture_asked)
+        face.outputPlaceRequested.connect(lambda entry_id, index: self._clicked("place", entry_id, index))
+        self._place = engine.rootContext()  # V2OUTPLACE1: QML learns only yes or no, the folder stays in this class
+        face.exportChanged.connect(self._place_tell)
+        self._place_tell()
         face.setOutputReady(True)
         return True
+
+    def _place_tell(self):
+        """ "Klasörde göster" is drawn only where this window is on the machine that made the file."""
+        try:
+            here = self._place_folder(bool(self._face._export_local())) != ""
+        except Exception:
+            here = False
+        self._place.setContextProperty("outputPlaceHere", here)
 
     def _clicked(self, kind, entry_id, index):
         if self._click is not None:
@@ -591,6 +603,8 @@ class Outputs:
             if type(self._output_root) is not str:
                 return "failed", None
             return self._show(self._output_root, name), None
+        if kind == "place":         # V2OUTPLACE1: before the fetch below, so the service is never asked
+            return self._show_folder(name, here), None
         # 32 hex that differ per step; not a secret: the outbox shows a job to the device that asked only
         job = f"{time.time_ns():016x}{time.perf_counter_ns():016x}"
         data = self._fetch(service, entry_id, index, job)
@@ -602,6 +616,22 @@ class Outputs:
         if kept is None:
             return "failed", None
         return ("saved" if kind == "keep" else self._show(*kept)), None
+
+    def _place_folder(self, here):
+        """The folder "Klasörde göster" shows, or "": only on the machine that made the file."""
+        return self._output_root if here and type(self._output_root) is str else ""
+
+    def _show_folder(self, name, here):
+        """Hand the folder of a made file to the opener: the folder itself, never the file or another path."""
+        folder = self._place_folder(here)
+        if not folder or Path(name).name != name:
+            return "failed"
+        try:
+            if not Path(folder, name).is_file():
+                return "gone"
+            return "failed" if self._opener(folder) is False else "opened"
+        except Exception:
+            return "failed"
 
     @staticmethod
     def _fetch(service, entry_id, index, job):

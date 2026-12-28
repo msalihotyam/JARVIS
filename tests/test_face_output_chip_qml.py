@@ -576,11 +576,11 @@ class OutputChipSourceTests(unittest.TestCase):
         source = CHIP_QML.read_text(encoding="utf-8")
         code = re.sub(r"//.*", "", source)
         self.assertEqual(re.findall(r"^import .*", source, re.M), ["import QtQuick"])
-        self.assertEqual(re.findall(r'label: "([^"]*)"', code), ["Aç", "İndir"])
+        self.assertEqual(re.findall(r'label: "([^"]*)"', code), ["Aç", "İndir", "Klasörde göster"])
         self.assertLessEqual(set(re.findall(r"\bt\.([a-z]\w+)", code)), set(face_tokens.as_qml_dict()))
         self.assertLessEqual(set(re.findall(r"(?<![\w.#])\d+(?:\.\d+)?", code)), {"0", "1", "2"})
         self.assertNotRegex(code, r"#[0-9A-Fa-f]{3,8}\b|Timer|Animation|Behavior")
-        self.assertEqual(set(re.findall(r"face\.(\w+)\(", code)), {"outputOpen", "outputSave", "outputPictureAsk"})
+        self.assertEqual(set(re.findall(r"face\.(\w+)\(", code)), {"outputOpen", "outputSave", "outputPictureAsk", "outputPlace"})
         self.assertEqual(code.count("Text {"), code.count("textFormat: Text.PlainText"))
 
 

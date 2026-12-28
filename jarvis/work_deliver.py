@@ -129,7 +129,7 @@ def _asked(repo: object, commit: object, dest: object, brief: ProjectBrief, chec
            how_to_run: tuple[str, ...]) -> tuple[Path, Delivered, str]:
     if type(commit) is not str or not _OID.fullmatch(commit):
         raise DeliverRefused("bad_commit", "a full lowercase commit id is needed")
-    text = _page(commit, brief, checks, how_to_run)
+    text = _page(commit, brief, checks, how_to_run, dest)
     source, folder = _plain(repo), _plain(dest)
     return source, Delivered(folder, folder / PAGE, commit), text
 
@@ -297,7 +297,8 @@ def _line(value: object, code: str) -> str:
     return line
 
 
-def _page(commit: str, brief: object, checks: object, how_to_run: object) -> str:
+def _page(commit: str, brief: object, checks: object, how_to_run: object, dest: object) -> str:
+    """The summary page. ``dest`` is the delivery folder: the page names where the result lies."""
     if type(brief) is not ProjectBrief:
         raise DeliverRefused("bad_brief", "not a ProjectBrief")
     examples = getattr(brief, "acceptance_examples", None)
@@ -321,6 +322,7 @@ def _page(commit: str, brief: object, checks: object, how_to_run: object) -> str
         if result is not None:
             _match(requested, result)
         lines.append(f"     Sonuç: {_verdict(example.manual, requested, result)}")
+    lines += ["", f"Klasör: {_plain(dest) / RESULT}"]
     lines += ["", f"Nasıl çalıştırılır ({RESULT} klasöründe; JARVIS bunu senin için başlatmadı):"]
     lines += [f"  {_line(line, 'bad_how_to_run')}" for line in how_to_run]
     return "\n".join(lines) + "\n"

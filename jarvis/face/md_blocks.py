@@ -315,15 +315,21 @@ def _cells(line: str) -> list[str]:
 
 
 def _table(lines: list[str], p: _Parser) -> Block | None:
-    """Header + delimiter row + same-width rows -> table; anything else -> None (paragraph)."""
+    """Header + delimiter row + rows no wider than it -> table; anything else -> None (paragraph).
+
+    A short row is filled with empty cells up to the header width (as ``_csv_table`` does), so
+    one missing cell does not turn the whole table into text; a row wider than the header is
+    still refused, because a cell would have to be dropped to draw it.
+    """
     if len(lines) < 2 or "|" not in lines[0] or "|" not in lines[1]:
         return None
     header, delim = _cells(lines[0]), _cells(lines[1])
     if len(delim) != len(header) or not all(_DELIM_CELL.fullmatch(c) for c in delim):
         return None
     body = [_cells(line) for line in lines[2:]]
-    if any(len(row) != len(header) for row in body):
-        return None  # ragged
+    if any(len(row) > len(header) for row in body):
+        return None  # ragged: a cell too many
+    body = [row + [""] * (len(header) - len(row)) for row in body]
     cols = min(len(header), MAX_TABLE_COLS)
     if cols < len(header) or len(body) > MAX_TABLE_ROWS:
         p.truncated = True

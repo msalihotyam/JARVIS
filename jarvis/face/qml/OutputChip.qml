@@ -17,6 +17,8 @@ Item {
     readonly property bool canSave: live && face.outputAvailable === true && entryId.startsWith("reply:")
         && entryId.trim() !== "reply:" && str("name").trim() !== "" && given("origin") && given("attachmentId")
         && str("kind") === "file" && str("origin") === "" && str("attachmentId") === ""
+    // V2OUTPLACE1: the shell says whether this window is on the machine that made the file; the folder stays there
+    readonly property bool placeHere: typeof outputPlaceHere !== "undefined" && outputPlaceHere === true
     readonly property bool canOpen: canSave && openable(str("name").toLowerCase(), face.outputOpenKinds)
     readonly property real hit: t.size_control_min || 0
     readonly property real pad: t.space_10 || 0
@@ -134,6 +136,12 @@ Item {
                 visible: chip.canSave
                 label: "İndir"
                 onActivated: face.outputSave(chip.entryId, chip.place)
+            }
+            ChipButton {
+                objectName: "outputPlace"
+                visible: chip.canSave && chip.placeHere
+                label: "Klasörde göster"
+                onActivated: face.outputPlace(chip.entryId, chip.place)
             }
         }
     }

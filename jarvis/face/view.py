@@ -486,6 +486,7 @@ class FaceView(QObject):
     outputNoticeChanged = Signal()
     outputOpenRequested = Signal(str, int)  # to the shell: the reply row's id and the chip's index, never a name or path
     outputSaveRequested = Signal(str, int)
+    outputPlaceRequested = Signal(str, int)  # V2OUTPLACE1: "Klasörde göster"; the same two, never a folder
     outputPicturesChanged = Signal()  # CHATFILEWIRE1
     outputPictureRequested = Signal(str, int)  # to the shell, like the two above: a drawing for a row on the screen
     _asideDone = Signal(object)  # worker -> Qt thread (queued): the finishing call of runAside
@@ -2286,6 +2287,11 @@ class FaceView(QObject):
     def outputSave(self, entry_id, index):
         """İndir. None when the shell was asked, else the Refusal recorded."""
         return self._output_ask(self.outputSaveRequested, entry_id, index)
+
+    @Slot(str, int)
+    def outputPlace(self, entry_id, index):
+        """Klasörde göster. None when the shell was asked, else the Refusal recorded."""
+        return self._output_ask(self.outputPlaceRequested, entry_id, index)
 
     def outputResult(self, entry_id, index, code):
         """The shell's answer to one request, on the UI thread: one line under that row's chips, by a known code."""
