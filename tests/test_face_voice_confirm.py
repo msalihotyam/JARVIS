@@ -14,13 +14,20 @@ REMOTE = base.VOICE_REMOTE
 RUNNING = ("j1", "A", "running", True)
 
 
+class Talk:
+    """The dialog of a start object: stage None until its question was shown."""
+
+    def __init__(self, stage="ask"):
+        self.stage = stage
+
+
 class Dialog:
     """A start object stand-in with one open dialog; answer() records each message it is given."""
 
     can_start = True
 
-    def __init__(self, talk=True):
-        self._talk, self.open, self.calls = (object() if talk else None), talk, []
+    def __init__(self, talk=True, stage="ask"):
+        self._talk, self.open, self.calls = (Talk(stage) if talk else None), talk, []
 
     def bind(self, *_a):
         return None
@@ -80,8 +87,13 @@ class WordsTests(unittest.TestCase):
             self.assertEqual(ls._VOICE_CONFIRMS[words], kind)
             first, second = words.split()
             for odd in (words.upper(), f"{first.title()}, {second}.", f"  {first} ,  {second} !", f"...{first}.{second}!!",
-                        f"{first},{second}", f"{first}\t{second}\n", f"{words}?"):
+                        f"{first},{second}", f"{first}\t{second}\n"):
                 self.assertEqual(ls._voice_words(odd), words, odd)
+
+    def test_a_question_mark_is_never_folded_for_a_confirm(self):  # FIX F7
+        for words in ls._VOICE_CONFIRMS:
+            for odd in (f"{words}?", f"{words} ?", f"{words}?!", f"?{words}", words.replace(" ", "? "), f"{words.upper()}?."):
+                self.assertNotIn(ls._voice_words(odd), ls._VOICE_CONFIRMS, odd)
 
     def test_turkish_capitals_fold_to_their_own_small_letters(self):
         self.assertEqual(ls._voice_words("İI"), "iı")
@@ -92,11 +104,38 @@ class ConfirmFormTests(_Voice):
     """F3: the folded form confirms each kind; anything else confirms nothing."""
 
     def test_a_longer_sentence_or_another_word_confirms_nothing(self):
-        for words in ("evet", "tamam", "evet durdur lütfen", "bence evet durdur", "Evet; durdur"):
+        for words in ("evet durdur lütfen", "bence evet durdur", "Evet; durdur", "evet tamam", "olur mu", "evetolur"):
             svc, jobs = self.voice(RUNNING)
             self.assertEqual(self.say(svc, "iptal"), ls._VOICE_ASK_STOP)
             self.chat(svc, words)
             self.assertEqual((jobs.stops, self.pending(svc)), ([], None), words)
+
+    def test_a_question_mark_after_the_confirm_stops_nothing(self):  # FIX F7
+        for device in (LOCAL_DEVICE, REMOTE):
+            svc, jobs = self.voice(RUNNING)
+            self.say(svc, "iptal", device=device)
+            self.chat(svc, "evet durdur?", device=device)
+            self.assertEqual((jobs.stops, self.asks(svc, device)), ([], []))
+
+    def test_a_bare_yes_keeps_the_question_and_names_the_exact_words(self):  # FIX F5
+        for device in (LOCAL_DEVICE, REMOTE):
+            svc, jobs = self.voice(RUNNING)
+            self.say(svc, "iptal", device=device)
+            for bare in ("evet", "tamam", "olur", "Tamam.", " OLUR! ", "Evet,"):
+                said = ls._voice_words(bare)
+                self.assertEqual(self.say(svc, bare, device=device), ls._VOICE_EXACT.format(said, "evet durdur"), bare)
+                self.assertEqual((jobs.stops, self.pending(svc, device)), ([], ("cancel", "j1")), bare)
+            self.assertEqual(self.brain.asked, [])
+            self.assertEqual(self.say(svc, "evet durdur", device=device), ls._VOICE_STOPPED)  # it was never dropped
+            self.assertEqual(jobs.stops, ["j1"])
+
+    def test_a_bare_yes_with_no_question_or_a_text_question_is_not_held(self):  # FIX F5, the other side
+        svc, jobs = self.voice(RUNNING, starts=Dialog(talk=False))
+        for bare in ls._BARE_YES:
+            self.chat(svc, bare)  # nothing waits: plain words
+        self.assertEqual(self.say(svc, "yeni iş başlat"), vc.ASK_START.text)
+        self.assertEqual(self.say(svc, "tamam"), ls._START_ASK.format("tamam"))  # a text question takes it as its text
+        self.assertEqual(jobs.stops, [])
 
     def test_evet_yaz_with_marks_lists_the_start(self):  # F3, the map's own case
         for words in ("Evet, yaz.", "EVET YAZ,", "evet,yaz!"):
@@ -122,31 +161,51 @@ class ConfirmFormTests(_Voice):
 class BothWaitTests(_Voice):
     """F1: a voice question and a start dialog both wait; a bare "evet" answers neither and is told so."""
 
-    def test_evet_without_an_open_dialog_is_chat(self):
-        for starts in (None, Dialog(talk=False), BrokenDialog()):
+    def test_evet_without_a_shown_dialog_names_one_question_only(self):  # FIX F9: stage None is a dialog not asked yet
+        for starts in (None, Dialog(talk=False), BrokenDialog(), Dialog(stage=None)):
             svc, jobs = self.asked_stop(starts)
-            self.chat(svc, "evet")
-            self.assertEqual((jobs.stops, self.pending(svc), getattr(starts, "calls", [])), ([], None, []))
+            self.assertEqual(self.say(svc, "evet"), ls._VOICE_EXACT.format("evet", "evet durdur"))
+            self.assertEqual((jobs.stops, self.pending(svc), getattr(starts, "calls", [])), ([], ("cancel", "j1"), []))
 
-    def test_evet_of_another_device_is_chat(self):
+    def test_evet_of_another_device_names_one_question_only(self):
         fake = Dialog()
-        svc, jobs = self.asked_stop(fake, REMOTE)
-        self.chat(svc, "evet", device=REMOTE)  # the dialog is typed on this computer only
-        self.assertEqual((jobs.stops, fake.calls), ([], []))
+        svc, jobs = self.asked_stop(fake, REMOTE)  # the dialog is typed on this computer only
+        self.assertEqual(self.say(svc, "evet", device=REMOTE), ls._VOICE_EXACT.format("evet", "evet durdur"))
+        self.assertEqual((jobs.stops, fake.calls, self.pending(svc, REMOTE)), ([], [], ("cancel", "j1")))
 
     def test_another_yes_word_is_not_the_bare_evet(self):
         fake = Dialog()
         svc, jobs = self.asked_stop(fake)
-        self.chat(svc, "tamam")
-        self.assertEqual((jobs.stops, fake.calls, self.pending(svc)), ([], [], None))
+        self.assertEqual(self.say(svc, "tamam"), ls._VOICE_EXACT.format("tamam", "evet durdur"))  # not the both-sentence
+        self.assertEqual((jobs.stops, fake.calls, self.pending(svc)), ([], [], ("cancel", "j1")))
 
-    def test_a_question_that_is_no_confirm_takes_evet_as_its_text(self):
+    def test_a_dialog_not_asked_yet_leaves_evet_to_the_text_question(self):  # FIX F9
         fake = Dialog(talk=False)
         svc, _jobs = self.voice(RUNNING, starts=fake)
         self.assertEqual(self.say(svc, "yeni iş başlat"), vc.ASK_START.text)
-        fake._talk = fake.open = object()
+        fake._talk, fake.open = Talk(None), True
         self.assertEqual(self.say(svc, "evet"), ls._START_ASK.format("evet"))
         self.assertEqual(fake.calls, [])
+
+    def test_evet_with_a_text_question_and_a_shown_dialog_names_both(self):  # FIX F6: every kind
+        for stage in ("ask", "readback"):
+            fake = Dialog(talk=False)
+            svc, jobs = self.voice(RUNNING, starts=fake)
+            self.assertEqual(self.say(svc, "yeni iş başlat"), vc.ASK_START.text)
+            fake._talk, fake.open = Talk(stage), True
+            self.assertEqual(self.say(svc, "Evet."), ls._VOICE_BOTH_ASK.format(vc.ASK_START.text), stage)
+            self.assertEqual((jobs.stops, fake.calls, self.brain.asked, self.pending(svc)), ([], [], [], ("start_text",)))
+            self.assertEqual(self.say(svc, "raporu yaz"), ls._START_ASK.format("raporu yaz"))  # the question was kept
+
+    def test_the_both_sentence_knows_every_pending_kind(self):  # FIX F6
+        asked = (("a", "j1"), ("b", "j2"))
+        for pending in (("cancel", "j1"), ("resume",), ("start", "x"), ("fix", "j1", False, "x"), ("topic",), ("change",),
+                        ("start_text",), ("fix_text",), ("fix_which", "x", asked, 2), ("correct", "x", asked, 2)):
+            row = ls._both(pending)
+            self.assertTrue(row.startswith("İki soru bekliyor"), pending)
+            self.assertNotIn("{}", row)
+            named = ls._CONFIRM_SAY.get(pending[0]) or ls._asked(pending)
+            self.assertTrue(named and named in row, pending)
 
     def test_evet_with_a_pending_and_an_open_dialog_reaches_no_inbox(self):  # F1, the map's own case
         fake = Dialog()
@@ -172,12 +231,56 @@ class ReadingTests(_Voice):
         self.assertTrue(fake.entered.wait(10))
         return svc, jobs, fake, settle
 
-    def test_other_words_during_a_reading_stay_the_barge_in(self):
-        for words in ("evet yaz", "evet", "evet durdur lütfen"):  # another kind's confirm, a bare yes, a sentence
+    def test_any_words_during_a_reading_keep_the_question(self):  # FIX F4: the one rule
+        for words in ("evet yaz", "evet", "evet durdur lütfen", "tamam", "merhaba"):
             svc, jobs, fake, settle = self.gated(LOCAL_DEVICE)
             rows = svc._voice_n
-            self.assertRegex(svc.send(text(words)).entry_id, r"^in:pc:", words)
-            self.assertEqual((jobs.stops, svc._voice_n, self.pending(svc)), ([], rows, None), words)
+            self.assertEqual(self.say(svc, words), ls._VOICE_AGAIN.format("evet durdur"), words)
+            self.assertEqual((jobs.stops, svc._voice_n, self.pending(svc)), ([], rows + 1, ("cancel", "j1")), words)
+            self.assertEqual((words in self.brain.asked, svc.view(LOCAL_DEVICE).speech["state"]), (False, "stopped"), words)
+            fake.gate.set()
+            settle()
+            self.assertEqual(self.say(svc, "evet durdur"), ls._VOICE_STOPPED, words)  # judged as if no reading had run
+            self.assertEqual(jobs.stops, ["j1"], words)
+
+    def test_a_text_question_during_a_reading_is_kept_and_asked_again(self):  # FIX F4, a kind outside the confirms
+        svc, jobs, fake, settle = self.gated(LOCAL_DEVICE)
+        svc._voice_pending[ls._voice_key(LOCAL_DEVICE)] = ("start_text",)
+        self.assertEqual(self.say(svc, "raporu yaz"), ls._VOICE_AGAIN_ASK.format(vc.ASK_START.text))
+        self.assertEqual((self.pending(svc), "raporu yaz" in self.brain.asked), (("start_text",), False))
+        fake.gate.set()
+        settle()
+        self.assertEqual(self.say(svc, "raporu yaz"), ls._START_ASK.format("raporu yaz"))
+
+    def test_evet_with_both_questions_during_a_reading_keeps_both(self):  # FIX F4, with a start dialog open
+        for words in ("evet", "evet durdur", "evet yaz"):
+            svc, jobs, fake, settle = self.gated(LOCAL_DEVICE)
+            svc._starts = dialog = Dialog()
+            self.assertEqual(self.say(svc, words), f"{ls._VOICE_AGAIN.format('evet durdur')} {ls._VOICE_AGAIN_DIALOG}")
+            self.assertEqual((jobs.stops, dialog.calls, self.pending(svc)), ([], [], ("cancel", "j1")), words)
+            self.assertNotIn(words, self.brain.asked)
+            fake.gate.set()
+            settle()
+            self.assertEqual(self.say(svc, "evet"), ls._VOICE_BOTH.format("evet durdur"), words)
+
+    def test_evet_for_the_dialog_during_a_reading_is_kept_and_asked_again(self):  # FIX F10
+        svc, jobs, fake, settle = self.gated(LOCAL_DEVICE)
+        svc._voice_pending.clear()
+        svc._starts = dialog = Dialog()
+        self.assertEqual(self.say(svc, "evet"), f"{ls._AGAIN_HEAD} {ls._VOICE_AGAIN_DIALOG}")
+        self.assertEqual((dialog.calls, "evet" in self.brain.asked, svc.view(LOCAL_DEVICE).speech["state"]), ([], False, "stopped"))
+        fake.gate.set()
+        settle()
+        self.assertEqual(self.say(svc, "evet"), ls._ANSWER_TAKEN)
+        self.assertEqual((dialog.calls, "evet" in self.brain.asked), ([("evet", True)], False))
+
+    def test_a_dialog_not_shown_or_of_this_computer_is_no_question_during_a_reading(self):  # FIX F9 / F10 negative
+        for device, dialog in ((LOCAL_DEVICE, Dialog(stage=None)), (LOCAL_DEVICE, Dialog(talk=False)), (REMOTE, Dialog())):
+            svc, jobs, fake, settle = self.gated(device)
+            svc._voice_pending.clear()
+            svc._starts = dialog
+            self.assertRegex(svc.send(text("evet"), device=device).entry_id, r"^in:pc:")  # the plain barge-in
+            self.assertEqual(dialog.calls, [])
             fake.gate.set()
             settle()
 
@@ -255,6 +358,15 @@ class BuiltTests(unittest.TestCase):
             chat("Evet, yaz lütfen.")
             chat("Evet, yaz.")  # the sentence cleared the question
         self.assertEqual(self.added(), [])
+
+    def test_a_bare_yes_keeps_the_question_on_every_side(self):  # FIX F5 / F7 on the built host
+        for side, bare in (("phone", "evet"), ("nitro", "Tamam."), ("local", "OLUR!")):
+            self.sides[side]("yeni iş başlat")
+            self.sides[side](side + " işi")
+            self.assertEqual(self.sides[side](bare), ls._VOICE_EXACT.format(ls._voice_words(bare), "evet yaz"), side)
+            self.assertEqual(self.added(), [n + " işi" for n in ("phone", "nitro", "local")[:("phone", "nitro", "local").index(side)]])
+            self.assertEqual(self.sides[side]("evet yaz"), ls._START_LISTED, side)  # the question was kept
+        self.assertEqual(self.added(), ["phone işi", "nitro işi", "local işi"])
 
     def test_every_side_confirms_with_marks_and_capitals(self):
         for side, words in (("phone", "Evet, yaz."), ("nitro", "EVET YAZ!"), ("local", " evet ,yaz. ")):

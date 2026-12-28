@@ -1152,9 +1152,11 @@ class VoiceCmdTests(Case):
             svc, jobs = self.voice(("j1", "Gizli", "running", True))
             for words in ("iptal", "iptal et", "durum", "iptal"):  # asking again is not a yes
                 self.say(svc, words, device=device)
-            self.assertRegex(svc.send(text("evet"), device=device).entry_id, r"^in:pc:")  # a bare yes is chat
-            self.chat(svc, "evet durdur", device=device)
+            for bare in ls._BARE_YES:  # V2VOICECONFIRM1FIX F5: a bare yes stops nothing and the question stays
+                self.assertEqual(self.say(svc, bare, device=device), ls._VOICE_EXACT.format(bare, "evet durdur"), bare)
+                self.assertNotIn(bare, self.brain.asked)
             self.assertEqual((jobs.stops, self.asks(svc, device)), ([], []))
+            self.assertEqual(svc._voice_pending, {ls._voice_key(device): ("cancel", "j1")})
 
     def test_text_during_reading_is_never_a_command(self):
         for device in (LOCAL_DEVICE, VOICE_REMOTE):
@@ -1165,30 +1167,21 @@ class VoiceCmdTests(Case):
                 read()
                 self.assertTrue(fake.entered.wait(10))
                 rows = svc._voice_n
-                if words == "evet durdur":  # V2VOICECONFIRM1 F2 (decided 28 Dec): not run, not lost: asked once more
-                    self.assertIsNone(svc.send(text(words), device=device).entry_id, words)
-                    self.assertEqual((jobs.stops, self.asks(svc, device), svc._voice_n), ([], [], rows + 1), words)
-                    said = [r for r in svc.view(device).rows if str(r.entry_id).startswith("voice:")]
-                    self.assertEqual(max(said, key=lambda r: int(r.entry_id.partition(":")[2])).text,
-                                     ls._VOICE_AGAIN.format("evet durdur"))
-                    self.assertEqual(svc.view(device).speech["state"], "stopped")  # it was the barge-in too
-                    fake.gate.set()
-                    settle()
-                    self.assertNotIn(words, self.brain.asked)  # the confirm is no chat turn either
-                    self.assertEqual(jobs.stops, [])  # the reading is over and nothing ran by itself
-                    self.assertEqual(self.say(svc, "evet durdur", device=device), ls._VOICE_STOPPED)  # kept, once
-                    self.assertEqual(jobs.stops, ["j1"])
-                    self.chat(svc, "evet durdur", device=device)  # and never twice
-                    self.assertEqual(jobs.stops, ["j1"])
-                    continue
-                self.assertRegex(svc.send(text(words), device=device).entry_id, r"^in:pc:", words)
-                self.assertEqual((jobs.stops, self.asks(svc, device), svc._voice_n), ([], [], rows), words)
-                self.assertEqual(svc.view(device).speech["state"], "stopped")  # it was the barge-in
+                # V2VOICECONFIRM1FIX, the one rule: with a question open no text of a reading runs or is lost
+                self.assertIsNone(svc.send(text(words), device=device).entry_id, words)
+                self.assertEqual((jobs.stops, self.asks(svc, device), svc._voice_n), ([], [], rows + 1), words)
+                said = [r for r in svc.view(device).rows if str(r.entry_id).startswith("voice:")]
+                self.assertEqual(max(said, key=lambda r: int(r.entry_id.partition(":")[2])).text,
+                                 ls._VOICE_AGAIN.format("evet durdur"), words)
+                self.assertEqual(svc.view(device).speech["state"], "stopped")  # it was the barge-in too
                 fake.gate.set()
                 settle()
-                self.assertTrue(until(lambda: words in self.brain.asked), words)
-                self.chat(svc, "evet durdur", device=device)  # the barge-in cleared the pending confirm
-                self.assertEqual(jobs.stops, [])
+                self.assertNotIn(words, self.brain.asked)  # the text is no chat turn either
+                self.assertEqual(jobs.stops, [])  # the reading is over and nothing ran by itself
+                self.assertEqual(self.say(svc, "evet durdur", device=device), ls._VOICE_STOPPED)  # kept, once
+                self.assertEqual(jobs.stops, ["j1"])
+                self.chat(svc, "evet durdur", device=device)  # and never twice
+                self.assertEqual(jobs.stops, ["j1"])
 
     def test_command_ends_a_reading_in_its_done_state(self):
         for device in (LOCAL_DEVICE, VOICE_REMOTE):
@@ -2389,8 +2382,9 @@ class VoiceWireTests(Case):
         svc = self.wired(ONE)
         self.assertEqual(self.say(svc, "yeni iş başlat"), vc.ASK_START.text)
         self.assertEqual(self.say(svc, "raporu yaz"), ls._START_ASK.format("raporu yaz"))
-        self.chat(svc, "evet")  # not the confirm words, and it clears the question
-        self.chat(svc, "evet yaz")  # so these are plain words now
+        for bare in ls._BARE_YES:  # V2VOICECONFIRM1FIX F5: not the confirm words; the question stays and is named
+            self.assertEqual(self.say(svc, bare), ls._VOICE_EXACT.format(bare, "evet yaz"), bare)
+            self.assertEqual((self.feed.listed(), svc._voice_pending[ls._voice_key(LOCAL_DEVICE)]), ([], ("start", "raporu yaz")))
         for other in ("evet durdur", "evet devam", "evet düzelt"):
             self.say(svc, "yeni iş başlat")
             self.say(svc, "raporu yaz")
@@ -2475,11 +2469,9 @@ class VoiceWireTests(Case):
     def test_correct_without_confirm_neither_stops_nor_adds(self):
         svc = self.wired(ONE)
         self.asked_fix(svc)
-        self.chat_asked(svc, "evet", ls._FIX_CONFIRM.format("Rapor", "Düzeltme (j1): başlığı kısalt"))
-        self.assertEqual((self.jobs.stops, self.feed.listed()), ([], []))
-        self.chat(svc, "evet")  # asked once more only: the second one drops the correction
-        self.nothing_done(svc)
-        self.chat(svc, "evet düzelt")
+        for bare in ("evet", "evet", "tamam"):  # V2VOICECONFIRM1FIX F5: however often, the correction stays and nothing runs
+            self.assertEqual(self.say(svc, bare), ls._VOICE_EXACT.format(bare, "evet düzelt"), bare)
+            self.assertEqual((self.jobs.stops, self.feed.listed(), len(svc._voice_pending)), ([], [], 1))
         for other in ("evet durdur", "evet devam", "evet yaz"):
             self.asked_fix(svc)
             self.assertEqual(self.say(svc, other), ls._VOICE_NO_PENDING, other)

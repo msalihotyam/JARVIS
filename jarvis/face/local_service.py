@@ -1250,28 +1250,38 @@ class LocalService:
             return done
 
     def _voice_act(self, command, key):
-        """Under _voice_lock: the answered receipt, or None."""
+        """Under _voice_lock: the answered receipt, or None.
+
+        V2VOICECONFIRM1FIX: no text is sent by itself here: a dictated text also goes into the draft and leaves only
+        by his own press, so a confirm is always his own act, heard echo or not. "speaking" is therefore the synthesis
+        of now and nothing more, and a command carries no mark of typed or microphone.
+        """
         if self._stop.is_set():
             return None  # _send_text refuses it as before
         pending = self._voice_pending.pop(key, None)
+        with self._speak_lock:
+            speaking = bool(self._speech)
+        shown = self._dialog_open(key)
+        if speaking and (pending is not None or shown):
+            # one rule: with any question open, a text during a reading ends the reading and runs nothing; every
+            # open question stays open and is asked again in one row. The next text is judged as without a reading.
+            return self._voice_say(command, _again(pending, shown), pending, key)
         if self._runs is not None:  # AC3WIRE1: before the barge-in rule; an accepted correction ends a reading too
             done = self._correction(command, key, pending)
             if done is not None:
                 return done
         said = _voice_words(command.text)
         kind = _VOICE_CONFIRMS.get(said)  # V2VOICECONFIRM1 F3: one folded form for every confirm; the words stay exact
-        with self._speak_lock:
-            speaking = bool(self._speech)
         if speaking:  # TTSBARGE1 first: while a reading runs, any text is the barge-in, never a command
-            if pending is not None and kind == pending[0]:  # F2: it may be JARVIS's own voice: not run, kept, asked again
-                return self._voice_say(command, _VOICE_AGAIN.format(_CONFIRM_SAY[kind]), pending, key)
             return None
         if pending is None:  # AC7WIRE1: before the router, which reads "iptal" as a word about the running job
             done = self._start_answer(command, key, True)
             if done is not None:
                 return done
-        elif said == "evet" and pending[0] in _CONFIRM_SAY and self._dialog_open(key):  # F1: nobody knows which it answers
-            return self._voice_say(command, _VOICE_BOTH.format(_CONFIRM_SAY[pending[0]]), pending, key)
+        elif said == "evet" and shown:  # F1: nobody knows which it answers; every kind of question (FIX F6)
+            return self._voice_say(command, _both(pending), pending, key)
+        elif said in _BARE_YES and pending[0] in _CONFIRM_SAY:  # FIX F5: never drops it; the exact words once more
+            return self._voice_say(command, _VOICE_EXACT.format(said, _CONFIRM_SAY[pending[0]]), pending, key)
         if kind is not None and (pending is None or pending[0] not in _WHICH):  # there it is an answer like any other
             if pending is None:
                 return None  # nothing asked: plain words for the inbox
@@ -1616,9 +1626,11 @@ class LocalService:
 
     def _dialog_open(self, key):
         """V2VOICECONFIRM1 F1: whether the start dialog of a Kalanlar row waits for an answer typed here as well.
-        The start object has no public question for it: its field is read, never written; anything odd means no."""
+        The start object has no public question for it: its field is read, never written; anything odd means no.
+        FIX F9: it waits only once its question was shown (a stage); a dialog still being prepared asks nothing."""
         try:
-            return key == _voice_key(LOCAL_DEVICE) and getattr(self._starts, "_talk", None) is not None
+            talk = getattr(self._starts, "_talk", None)
+            return key == _voice_key(LOCAL_DEVICE) and talk is not None and getattr(talk, "stage", None) is not None
         except Exception:  # noqa: BLE001 - a broken start object never blocks the chat
             return False
 
@@ -2186,11 +2198,19 @@ class LocalService:
 _VOICE_CONFIRMS = {"evet durdur": "cancel", "evet devam": "resume",
                    "evet yaz": "start", "evet düzelt": "fix", "evet duzelt": "fix"}  # VOICEWIRE1
 _CONFIRM_SAY = {"cancel": "evet durdur", "resume": "evet devam", "start": "evet yaz", "fix": "evet düzelt"}
-_VOICE_AGAIN = "Onay ben konuşurken geldi; sayılmadı. Soru hâlâ açık. Onay için bir kez daha: {}"  # V2VOICECONFIRM1 F2
+_AGAIN_HEAD = "Mesaj ben konuşurken geldi; sayılmadı, hiçbir şey yapılmadı."  # V2VOICECONFIRM1FIX: the one rule
+_VOICE_AGAIN = _AGAIN_HEAD + " Soru hâlâ açık. Onay için bir kez daha: {}"  # V2VOICECONFIRM1 F2
+_VOICE_AGAIN_ASK = _AGAIN_HEAD + " Soru hâlâ açık: {}"
+_VOICE_AGAIN_DIALOG = "Kalanlar işinin sorusu hâlâ açık; yanıtını bir kez daha yaz."
 _VOICE_BOTH = ("İki soru bekliyor: sesli komutun onayı ve Kalanlar işinin sorusu. \"evet\" tek başına hiçbirini "
                "yanıtlamadı. Sesli komut için: {}. İş sorusu ondan sonra \"evet\" ile yanıtlanır.")  # F1
+_VOICE_BOTH_ASK = ("İki soru bekliyor: sesli komutun sorusu ve Kalanlar işinin sorusu. \"evet\" tek başına hiçbirini "
+                   "yanıtlamadı. Önce sesli komutun sorusu: {} İş sorusu ondan sonra \"evet\" ile yanıtlanır.")  # FIX F6
+_BARE_YES = ("evet", "tamam", "olur")  # FIX F5: a yes without the exact words
+_VOICE_EXACT = "\"{}\" tek başına onay değil; hiçbir şey yapılmadı. Soru hâlâ açık. Onay için tam olarak: {}"
 _VOICE_ASKS = {voice_cmd.ASK_TOPIC: ("topic",), voice_cmd.ASK_CHANGE: ("change",),  # question -> what its answer is
                voice_cmd.ASK_START: ("start_text",), voice_cmd.ASK_CORRECT: ("fix_text",)}
+_ASK_TEXT = {kind[0]: ask.text for ask, kind in _VOICE_ASKS.items()}  # the question of a pending kind, to ask it again
 _VOICE_STATE = {label: state for state, label in jobs_view._STATE_TEXT.items()}  # pane label -> registry state
 _RUNNING_LABEL = voice_cmd._STATE_TEXT["running"]
 _CARD_LINE = "Onayını bekleyen bir plan kartı var."  # fixed text: nothing of the job reaches the record
@@ -2249,9 +2269,35 @@ def _voice_key(device):
 
 def _voice_words(text):
     """What was said, in the one form every confirm is compared in (V2VOICECONFIRM1 F3/F8): Turkish capitals folded,
-    comma, full stop and exclamation mark read as blanks, extra blanks and a question mark at either end gone."""
+    comma, full stop and exclamation mark read as blanks, extra blanks gone. A question mark is never folded (FIX F7):
+    "evet durdur?" asks, it confirms nothing."""
     folded = text.replace("İ", "i").replace("I", "ı").casefold()
-    return " ".join("".join(" " if c in ",.!" else c for c in folded).split()).strip(" ?")
+    return " ".join("".join(" " if c in ",.!" else c for c in folded).split())
+
+
+def _asked(pending):
+    """The question of a pending kind outside _CONFIRM_SAY, as it was asked (the names of a _FIX_ASK as of now)."""
+    if pending[0] in _WHICH:
+        return _FIX_ASK.format(", ".join(f"{name} ({word})" if word else name for name, word, _job in _ordered(pending[2])))
+    return _ASK_TEXT.get(pending[0], "")
+
+
+def _again(pending, shown):
+    """V2VOICECONFIRM1FIX: the one row that asks every open question again after a text during a reading."""
+    if pending is None:
+        return f"{_AGAIN_HEAD} {_VOICE_AGAIN_DIALOG}"
+    if pending[0] in _CONFIRM_SAY:
+        text = _VOICE_AGAIN.format(_CONFIRM_SAY[pending[0]])
+    else:
+        text = _VOICE_AGAIN_ASK.format(_asked(pending))
+    return f"{text} {_VOICE_AGAIN_DIALOG}" if shown else text
+
+
+def _both(pending):
+    """F1 / FIX F6: a bare "evet" with a voice question of any kind and a shown dialog question: one row names both."""
+    if pending[0] in _CONFIRM_SAY:
+        return _VOICE_BOTH.format(_CONFIRM_SAY[pending[0]])
+    return _VOICE_BOTH_ASK.format(_asked(pending))
 
 
 def _ordered(asked):
