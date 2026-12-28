@@ -16,14 +16,16 @@ name, which nothing here deletes, and makes it again, so each commit can always 
 a program wrote there) stays and is reported. It renames to ``.old-`` first, which Windows refuses
 while a file in the copy is open, and the next ``prune`` finishes a deletion that was cut off. After
 the rename it unlinks one by one the files that belong to the copy, the lists last, and removes only
-the folders that those files need (and Python's ``__pycache__``) once they are empty. A file or an
-empty folder that somebody else adds stays, and so does its copy, which is reported.
+the folders that those files need (and Python's ``__pycache__`` with bytecode in it) once they are
+empty. A file or an empty folder that somebody else adds stays, and so does its copy, which is reported.
+Only in a ``.old-`` rest does an empty ``__pycache__`` go: the deletion itself leaves one when it is cut off.
 It also removes the ``.half-`` folder of a ``make_copy`` that was cut off. While that call is alive
 it holds a lock file beside the folder open, and ``prune`` leaves such a folder alone. Windows
 removes the lock file together with the handle, also when the process is killed, but only when that
 call created it: one that was there before (a user's file, or left by a power cut) is never deleted.
 Such a folder says in ``names.json``, later in ``manifest.json``, which files belong to it: with
-anything else in it, or with files and no readable list, it stays whole and is reported.
+anything else in it, with files and no readable list, or with one of these two lists that
+``make_copy`` cannot have written there, it stays whole and is reported.
 
 The store survives a crash or a power cut at any line, a file or folder that the user puts there by
 hand, a link or junction that stands there when a call looks, and
@@ -42,6 +44,7 @@ import os
 import re
 import secrets
 import stat
+from bisect import bisect_left
 from collections.abc import Iterator
 from collections.abc import Set as AbstractSet
 from contextlib import contextmanager, suppress
@@ -125,8 +128,10 @@ def make_copy(repo: str | Path, commit: str, base: str | Path) -> AppCopy | Stor
         half = root / f".half-{commit}-{secrets.token_hex(4)}"
         with _at_work(half):  # before the folder is there, so prune never sees it without its lock
             half.mkdir()
+            lists: set[str] = set()  # the ones this call wrote: a list that somebody else put there stays
             try:
                 with open(half / _NAMES, "x", encoding="utf-8", newline="\n") as out:
+                    lists.add(_NAMES)
                     out.write(planned)
                     _flush(out)
                 export_commit(repo, commit, half / _APP)
@@ -140,6 +145,7 @@ def make_copy(repo: str | Path, commit: str, base: str | Path) -> AppCopy | Stor
                 body = {"schema": _SCHEMA, "commit": commit, "order": order, "files": files}
                 _fits(json.dumps(body))
                 with open(half / _LIST, "x", encoding="utf-8", newline="\n") as out:
+                    lists.add(_LIST)
                     json.dump(body, out)
                     _flush(out)
                 os.unlink(half / _NAMES)
@@ -150,7 +156,7 @@ def make_copy(repo: str | Path, commit: str, base: str | Path) -> AppCopy | Stor
                 os.rename(half, root / commit)  # on Windows this never replaces an existing target
             except BaseException:
                 with suppress(_No, *_FAILURES):  # only this call's own unfinished folder
-                    _clear(half, names, _folders(names), {_LIST, _NAMES})
+                    _clear(half, names, _folders(names), lists)
                 raise
         return AppCopy(commit, root / commit / _APP, order)
     except _No as no:
@@ -254,8 +260,24 @@ def _listed(root: Path, commit: str) -> bool:
     except (_No, FileNotFoundError):
         return False
     except OSError as exc:
-        return exc.winerror not in _LOST
+        return (exc.winerror or _why(root / commit / _LIST)) not in _LOST
     return True
+
+
+def _why(path: Path) -> int:
+    """The Windows error that reading this list gives, 0 for none: ``open`` and ``read`` keep only an errno,
+    and there a list that the disk lost looks like one that another program holds."""
+    import _winapi
+    share_all, no_follow = 7, 0x00200000
+    try:
+        handle = _winapi.CreateFile(str(path), _winapi.GENERIC_READ, share_all, 0, _winapi.OPEN_EXISTING, no_follow, 0)
+        try:
+            _winapi.ReadFile(handle, _MAX_LIST + 1)
+        finally:
+            _winapi.CloseHandle(handle)
+    except OSError as exc:
+        return exc.winerror or 0
+    return 0
 
 
 def _flush(out: IO[Any]) -> None:
@@ -303,22 +325,41 @@ def _drop_half(root: Path, name: str, commit: str) -> None:
     files, folders = _tree(folder / _APP) if _APP in inside else (set[str](), set[str]())
     if any(_private(file) for file in files):
         raise _No("extra_file")
-    if files or folders:
-        ours = _names(folder) if _NAMES in inside else _record(folder, commit).files.keys()
-        if files - ours or folders - _folders(ours):
-            raise _No("extra_file")  # put there by hand
+    ours = _planned(folder, commit, inside)
+    if files - ours or _unneeded(folders, ours):
+        raise _No("extra_file")  # put there by hand
     # Renamed first, which Windows refuses while a file in it is open: it then stays whole.
     gone = root / f".half-{commit}-{secrets.token_hex(4)}"
     os.rename(folder, gone)
     _clear(gone, files, folders, lists)
 
 
-def _names(folder: Path) -> set[str]:
-    """The files that ``make_copy`` was going to write into this unfinished folder."""
+def _planned(folder: Path, commit: str, inside: AbstractSet[str]) -> AbstractSet[str]:
+    """The files that ``make_copy`` was going to write into this unfinished folder.
+
+    Refused when a list in it is not one that ``make_copy`` wrote, whole or cut off: it was put there by hand.
+    """
+    if _NAMES not in inside:
+        return _record(folder, commit).files.keys() if _LIST in inside else set()
+    raw = _raw(folder / _NAMES)
+    if inside == {_NAMES} and not raw.strip(b"\0"):  # cut off before its text was on the disk
+        return set()
     names = _load(folder / _NAMES)
     if type(names) is not list or not all(type(name) is str for name in cast("list[object]", names)):
         raise _No("bad_list")
-    return set(cast("list[str]", names))
+    ours = set(cast("list[str]", names))
+    if raw != json.dumps(sorted(ours)).encode() or not all(_inside(name) and not _private(name) for name in ours):
+        raise _No("bad_list")
+    if _LIST in inside:  # maybe cut off, so only its start is sure; after a power cut the rest can be zeros
+        head = b'{"schema": %d, "commit": "%s", "order": ' % (_SCHEMA, commit.encode())
+        body = _raw(folder / _LIST)
+        if not re.fullmatch(rb"\0*|" + re.escape(head) + rb"[\0 -~]*", body):
+            raise _No("bad_list")
+        with suppress(ValueError, RecursionError):  # cut off
+            json.loads(body)
+            if _record(folder, commit).files.keys() != ours:  # whole, so it has to be right
+                raise _No("bad_list")
+    return ours
 
 
 def _clear(folder: Path, files: AbstractSet[str], folders: AbstractSet[str], lists: AbstractSet[str]) -> None:
@@ -360,7 +401,9 @@ def _delete(root: Path, name: str, commit: str, allowed: frozenset[str]) -> None
     ours = record.files.keys() | allowed
     if inside - {_APP, _LIST} or any(file not in ours and not _bytecode(file) for file in found):
         raise _No("extra_file")
-    if any(not ("/" + place).endswith("/__pycache__/") for place in folders - _folders(ours)):
+    if any(not ("/" + place).endswith("/__pycache__/") for place in _unneeded(folders, ours)):
+        raise _No("extra_file")
+    if name == commit and _unneeded(folders, ours | found):  # an empty __pycache__ that no deletion left
         raise _No("extra_file")
     if name == commit:
         folder = root / f".old-{commit}-{secrets.token_hex(4)}"
@@ -451,6 +494,12 @@ def _folders(files: AbstractSet[str]) -> set[str]:
     return {name[:at + 1] for name in files for at, char in enumerate(name) if char == "/"}
 
 
+def _unneeded(folders: AbstractSet[str], files: AbstractSet[str]) -> list[str]:
+    """The ``folders`` that none of these files is in. A list may name a very deep file: its folders are never built."""
+    names = sorted(files)
+    return [place for place in folders if not "".join(names[(at := bisect_left(names, place)):at + 1]).startswith(place)]
+
+
 def _files(top: Path) -> set[str]:
     return _tree(top)[0]
 
@@ -470,9 +519,9 @@ def _tree(top: Path) -> tuple[set[str], set[str]]:
                     raise _No("linked")
                 if stat.S_ISDIR(info.st_mode):
                     pending.append(f"{prefix}{entry.name}/")
+                    folders.add(pending[-1])
                 else:
                     found.add(prefix + entry.name)
-        folders.update(pending)
     return found, folders
 
 
@@ -501,7 +550,15 @@ def _fits(text: str) -> str:
 
 
 def _load(path: Path) -> object:
-    """The JSON in one of our two lists, read from the very file that was looked at."""
+    """The JSON in one of our two lists."""
+    try:
+        return json.loads(_raw(path).decode("utf-8"), object_pairs_hook=_pairs)
+    except (ValueError, RecursionError):
+        raise _No("bad_list") from None
+
+
+def _raw(path: Path) -> bytes:
+    """What one of our two lists holds, read from the very file that was looked at."""
     try:
         info = os.lstat(path)
         if _linked(info):
@@ -516,7 +573,4 @@ def _load(path: Path) -> object:
         raise _No("bad_list") from None
     if len(raw) > _MAX_LIST:
         raise _No("bad_list")
-    try:
-        return json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs)
-    except (ValueError, RecursionError):
-        raise _No("bad_list") from None
+    return raw

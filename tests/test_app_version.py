@@ -116,12 +116,13 @@ class ReadCommitTests(Base):
 
     def test_file_name_outside_the_copy_names_no_commit(self):
         good = {"schema": 1, "commit": A, "order": 1}
-        for name in ("jarvis/a.py", ".github/x.yml", "docs/çalışma notu.md", "a..b/c...d"):
+        for name in ("jarvis/a.py", ".github/x.yml", "docs/çalışma notu.md", "a..b/c...d", "a\xa0b"):
             with self.subTest(name):
                 self.commit_is(A, self.stored(body=json.dumps({**good, "files": {name: "0" * 64}}).encode()))
         for name in ("", ".", "..", "/", "../outside", "a/../b", "a/..", "./a", "/a", "a/", "a//b", "C:/a", "C:a", "a\\b",
                      "..\\outside", "a.py:stream", "a\0b", "a. ", "a /b", "a./b", ".. /b",
-                     "a?b", "a*", "a|b", "a<b", "a>b", 'a"b', "a\x01b", "a\tb", "a\nb", "a\x1fb", "d?/a.py"):
+                     "a?b", "a*", "a|b", "a<b", "a>b", 'a"b', "a\x01b", "a\tb", "a\nb", "a\x1fb", "d?/a.py",
+                     "a\x7fb", "a\x80b", "a\x85b", "a\x9fb"):
             with self.subTest(name):
                 files = {"jarvis/a.py": "0" * 64, name: "0" * 64}
                 self.unknown("copy list", self.stored(body=json.dumps({**good, "files": files}).encode()))

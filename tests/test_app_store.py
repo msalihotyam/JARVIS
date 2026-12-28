@@ -2,16 +2,20 @@
 import _winapi
 import ctypes
 import json
+import msvcrt
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import mock_open, patch
+from unittest.mock import MagicMock, Mock, mock_open, patch
 
-from jarvis import app_store
+from jarvis import app_release, app_store
 from jarvis.app_store import AppCopy, Pruned, StoreRefused, check_copy, list_copies, make_copy, prune
 
 ABSENT = "f" * 40
@@ -204,13 +208,13 @@ class PruneTests(StoreCase):
     def test_neg_copy_with_a_foreign_file_is_kept_and_reported(self):
         for place in ("app/data/user.db", "app/jarvis/__pycache__/notes.txt", "app/loose.pyc", "beside.txt"):
             with self.subTest(place):
+                self.fresh()
                 foreign = self.base / self.commits[0] / place
                 foreign.parent.mkdir(exist_ok=True)
                 foreign.write_bytes(b"operator")
                 self.assertEqual(self.prune(3, 2), Pruned((), (self.commits[0],)))
                 self.assertEqual(foreign.read_bytes(), b"operator")
                 self.assertEqual(self.listed(), [3, 2, 1, 0])
-                foreign.unlink()
 
     def test_neg_unknown_active_deletes_nothing(self):
         for active in (ABSENT, "", None, self.commits[3].upper(), "../x"):
@@ -302,11 +306,76 @@ class PruneTests(StoreCase):
         (half / "manifest.json").write_bytes(b"{")
         self.kept(half)
 
+    def test_neg_list_that_somebody_put_into_a_half_copy_is_kept(self):
+        other = (self.base / self.commits[1] / "manifest.json").read_bytes()
+        good = (self.base / self.commits[3] / "manifest.json").read_bytes()
+        text, zeros, rows = b"my own notes\n", bytes(40), b'["app/a.py"'
+        for case, start, lists in (
+            ("both", "empty", {"manifest.json": text, "names.json": text}),
+            ("manifest", "empty", {"manifest.json": text}), ("names", "empty", {"names.json": text}),
+            ("both with an empty app", "app", {"manifest.json": text, "names.json": text}),
+            ("names with an empty app", "app", {"names.json": text}),
+            ("JSON that is no list of names", "empty", {"names.json": b'{"mine": 1}'}),
+            ("cut JSON", "empty", {"names.json": rows}),
+            ("an empty manifest", "empty", {"manifest.json": b""}),
+            ("zeros and then text", "empty", {"names.json": zeros + text}),
+            ("another commit's manifest", "empty", {"manifest.json": other}),
+            ("text beside good names", "names", {"manifest.json": text}),
+            ("another commit's manifest beside good names", "names", {"manifest.json": other}),
+            ("text after zeros beside good names", "names", {"manifest.json": zeros + text}),
+            ("JSON beside good names", "names", {"manifest.json": b'{"mine": 1}'}),
+            ("text beside a good manifest", "half", {"names.json": text}),
+            ("empty names beside a good manifest", "half", {"names.json": b""}),
+            ("a list of notes", "empty", {"names.json": b'["Call Anna: 5pm", "What is this?"]'}),
+            ("a list of notes with an empty app", "app", {"names.json": b'["Call Anna: 5pm"]'}),
+            ("a path outside", "empty", {"names.json": b'["../a.py"]'}),
+            ("a private path", "empty", {"names.json": b'["data/a.txt"]'}),
+            ("an empty name", "empty", {"names.json": b'["", "a.py"]'}),
+            ("names on lines of their own", "empty", {"names.json": b'[\n "a.py"\n]'}),
+            ("names in another order", "empty", {"names.json": b'["b.py", "a.py"]'}),
+            ("a name twice", "empty", {"names.json": b'["a.py", "a.py"]'}),
+            ("good manifest with a note", "names", {"manifest.json": good[:-1] + b', "note": "keep me"}'}),
+            ("good manifest with words for its order", "names", {"manifest.json": re.sub(rb'"order": \d+', b'"order": "mine"', good)}),
+            ("good manifest with a field twice", "names", {"manifest.json": good[:-1] + b', "order": 1}'}),
+            ("good manifest of other names", "names", {"manifest.json": good[:-2] + b', "z.py": "' + b"0" * 64 + b'"}}'}),
+        ):
+            with self.subTest(case):
+                self.fresh()
+                half = self.base / f".half-{self.commits[3]}-00000000"
+                if start in ("names", "half"):
+                    self.half(3, start == "half")
+                else:
+                    (half / "app" if start == "app" else half).mkdir(parents=True)
+                for name, body in lists.items():
+                    (half / name).write_bytes(body)
+                self.kept(half)
+                self.kept(half)
+
+    def test_half_copy_cut_off_while_a_list_was_written_goes(self):
+        whole = (self.base / self.commits[3] / "manifest.json").read_bytes()
+        for case, start, lists in (
+            ("nothing yet", "empty", {}), ("names not on the disk", "empty", {"names.json": b""}),
+            ("names as zeros", "empty", {"names.json": bytes(90)}), ("names only", "empty", {"names.json": b'["a.py"]'}),
+            ("manifest not on the disk", "names", {"manifest.json": b""}),
+            ("manifest as zeros", "names", {"manifest.json": bytes(90)}),
+            ("manifest cut", "names", {"manifest.json": whole[:-30]}),
+            ("manifest cut and zeros", "names", {"manifest.json": whole[:-30] + bytes(30)}),
+            ("manifest whole", "names", {"manifest.json": whole}),
+        ):
+            with self.subTest(case):
+                self.fresh()
+                half = self.base / f".half-{self.commits[3]}-00000000"
+                self.half(3, whole=False) if start == "names" else half.mkdir()
+                for name, body in lists.items():
+                    (half / name).write_bytes(body)
+                self.assertEqual(self.prune(3, 2).stuck, ())
+                self.assertEqual(list(self.base.glob(".half-*")), [])
+
     def test_neg_half_copy_with_an_oversized_list_of_names_is_kept(self):
         half = self.half(3, whole=False)
         cap = 10 + max(path.stat().st_size for path in self.base.glob("*/manifest.json"))
         names = half / "names.json"
-        names.write_bytes(names.read_bytes()[:-1] + b" " * cap + b"]")
+        names.write_text(json.dumps(sorted([*json.loads(names.read_bytes()), "z" * cap])), encoding="utf-8")
         with patch.object(app_store, "_MAX_LIST", cap):
             self.kept(half)
         self.assertEqual(self.prune(3, 2).stuck, ())
@@ -323,7 +392,7 @@ class PruneTests(StoreCase):
         (half / "app/data").mkdir()
         (half / "app/data/user.db").write_bytes(b"operator")
         names = json.loads((half / "names.json").read_bytes())
-        (half / "names.json").write_text(json.dumps([*names, "data/user.db"]), encoding="utf-8")
+        (half / "names.json").write_text(json.dumps(sorted([*names, "data/user.db"])), encoding="utf-8")
         self.kept(half)
 
     def meanwhile(self, change):
@@ -379,6 +448,30 @@ class PruneTests(StoreCase):
                         (folder / "app/new").rmdir()
                     self.assertEqual(self.prune(3, 2).stuck, ())
                     self.assertFalse(folder.exists())
+
+    def test_neg_empty_pycache_that_somebody_added_stays(self):
+        for place in ("app/__pycache__", "app/jarvis/__pycache__", "app/mine/__pycache__"):
+            with self.subTest(place):
+                self.fresh()
+                (self.base / self.commits[0] / place).mkdir(parents=True)
+                for _ in range(2):
+                    self.assertEqual(self.prune(3, 2).stuck, (self.commits[0],))
+                    self.assertTrue((self.base / self.commits[0] / place).is_dir())
+                    self.assertEqual(self.listed(), [3, 2, 1, 0])
+
+    def test_empty_pycache_that_a_cut_off_deletion_left_goes(self):
+        rest = self.base / f".old-{self.commits[0]}-00000000"
+        os.rename(self.base / self.commits[0], rest)
+        (rest / "app/jarvis/__pycache__").mkdir()
+        self.assertEqual(self.prune(3, 2).stuck, ())
+        self.assertFalse(rest.exists())
+
+    def test_very_deep_name_in_a_list_costs_no_memory_for_its_folders(self):
+        deep = {"x/" * 3000 + "y"}
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        self.assertEqual(sorted(app_store._unneeded({"x/", "x/x/", "x/z/", "w/", "y/"}, deep)), ["w/", "x/z/", "y/"])
+        self.assertLess(tracemalloc.get_traced_memory()[1], 1_000_000)  # every prefix would be 9 MB
 
     def test_neg_empty_folder_added_after_the_check_stays(self):
         for half in (True, False):
@@ -588,12 +681,13 @@ class PruneTests(StoreCase):
         half = self.half(3, whole=False)
         names = half / "names.json"
         cap = 10 + max(path.stat().st_size for path in self.base.glob("*/manifest.json"))
-        good = names.read_bytes()
+        good = names.read_bytes()[:-1] + b', "'  # one more name, up to the limit
+        good = good.ljust(cap - 2, b"z") + b'"]'
         with patch.object(app_store, "_MAX_LIST", cap):
             for tail in (b" ", b"x"):
-                names.write_bytes(good.ljust(cap) + tail)
+                names.write_bytes(good + tail)
                 self.kept(half)
-            names.write_bytes(good.ljust(cap))  # exactly the limit
+            names.write_bytes(good)  # exactly the limit
             self.assertEqual(self.prune(3, 2).stuck, ())
 
     def test_neg_list_of_names_exchanged_before_it_is_opened_is_refused(self):
@@ -897,7 +991,7 @@ class MakeTests(StoreCase):
         flushed, owner, name = set(), app_store.os, "rename"
         if step in ("export", "list"):
             owner, name = (app_store, "export_commit") if step == "export" else (app_store.json, "dump")
-        real, sync, before = getattr(owner, name), os.fsync, {path for path in base.rglob("*")}
+        real, sync, before = getattr(owner, name), os.fsync, {path.stat().st_ino for path in base.rglob("*")}
 
         def point(*args, **kw):
             last = name != "rename" or Path(args[1]).name == one
@@ -914,8 +1008,7 @@ class MakeTests(StoreCase):
                 patch.object(app_store, "_clear"), self.assertRaises(Cut):
             make_copy(self.repo, one, base)
         for path in base.rglob("*"):
-            if path not in before and path.is_file() and b"operator" not in path.read_bytes() \
-                    and path.stat().st_ino not in flushed and ".bad-" not in str(path):
+            if path.is_file() and b"operator" not in path.read_bytes() and path.stat().st_ino not in before | flushed:
                 path.write_bytes(b"")
 
     def test_commit_becomes_active_after_a_power_cut_at_any_step(self):
@@ -933,6 +1026,14 @@ class MakeTests(StoreCase):
                         path.parent.mkdir(exist_ok=True)
                         path.write_bytes(body)
                     self.cut_at(step, base, one)
+                    started = base.with_name(base.name + "-started")  # the same rest, met by a start of the app
+                    shutil.copytree(base, started)
+                    switch = self.tmp / f"{started.name}.json"
+                    ready = app_release.newest(self.repo, started, switch, one, wait=0)
+                    self.assertEqual(ready, app_release.Ready(one, started / one / "app", None, None))
+                    self.assertEqual(json.loads(switch.read_bytes())["active"], one)
+                    self.assertEqual(check_copy(started, one), AppCopy(one, started / one / "app", 1))
+                    self.assertEqual(sorted(path.read_bytes() for path in started.rglob("mine.txt")), sorted(mine))
                     again = make_copy(self.repo, one, base)
                     if step == "after the rename":
                         self.refused("exists", again)
@@ -976,18 +1077,64 @@ class MakeTests(StoreCase):
             self.refused("exists", make_copy(self.repo, self.commits[0], self.base))
         self.assertEqual(sorted(os.listdir(self.base)), sorted(self.commits))
 
+    def lost(self, call, code):
+        """The disk cannot give back the list of commit 1: Python's own calls say only an errno, as they really do."""
+        listed, python, windows = self.base / self.commits[1] / "manifest.json", open, _winapi.CreateFile
+        error = PermissionError(13, "Permission denied") if code in (5, 23, 32, 33) else OSError(22, "Invalid argument")
+
+        def opens(path, *args, **kw):
+            if Path(path) != listed or not listed.exists() or list(self.base.glob(".bad-*")):
+                return python(path, *args, **kw)
+            if call == "open":
+                raise error
+            handle = python(path, *args, **kw)
+            self.addCleanup(handle.close)
+            return MagicMock(wraps=handle, __enter__=lambda me: me, __exit__=lambda me, *_: handle.close(),
+                             read=Mock(side_effect=error))
+
+        def creates(path, *args):
+            if Path(path) == listed and call == "open":
+                raise ctypes.WinError(code)
+            return windows(path, *args)
+        return (patch.object(app_store, "open", opens, create=True), patch.object(_winapi, "CreateFile", creates),
+                patch.object(_winapi, "ReadFile", side_effect=ctypes.WinError(code) if call == "read" else None))
+
     def test_copy_whose_list_the_disk_lost_is_moved_aside_and_made_again(self):
-        listed, real = self.base / self.commits[1] / "manifest.json", open
-        for code in (23, 1117, 1392, 1393):
-            def lost(path, *args, **kw):
-                if Path(path) == listed and not list(self.base.glob(".bad-*")):
-                    raise ctypes.WinError(code)
-                return real(path, *args, **kw)
-            with self.subTest(code), patch.object(app_store, "open", lost, create=True):
-                self.assertIsInstance(make_copy(self.repo, self.commits[1], self.base), AppCopy)
-                [aside] = self.base.glob(".bad-*")
-                self.assertTrue((aside / "app/jarvis/a.py").is_file())
-                shutil.rmtree(aside)
+        for call in ("open", "read"):
+            for code in (23, 1117, 1392, 1393):
+                python, creates, reads = self.lost(call, code)
+                with self.subTest(code, call=call), python, creates, reads:
+                    self.assertIsInstance(make_copy(self.repo, self.commits[1], self.base), AppCopy)
+                    [aside] = self.base.glob(".bad-*")
+                    self.assertTrue((aside / "app/jarvis/a.py").is_file())
+                    self.assertTrue((aside / "manifest.json").is_file())
+                    shutil.rmtree(aside)
+
+    def test_neg_copy_whose_list_the_disk_did_not_lose_is_not_moved(self):
+        for call in ("open", "read"):
+            for code in (5, 21, 32, 33, 1006, 0):  # denied, not ready, shared, locked, volume gone; 0: it works again
+                python, creates, reads = self.lost(call, code)
+                if not code:
+                    creates = reads = nullcontext()
+                with self.subTest(code, call=call), python, creates, reads:
+                    self.refused("exists", make_copy(self.repo, self.commits[1], self.base))
+                self.assertEqual(sorted(os.listdir(self.base)), sorted(self.commits))
+
+    def test_neg_copy_whose_list_another_program_locks_is_not_moved(self):
+        listed = self.base / self.commits[1] / "manifest.json"
+        with open(listed, "r+b") as other:
+            msvcrt.locking(other.fileno(), msvcrt.LK_NBLCK, 10)
+            try:
+                with self.assertRaises(OSError) as raised, open(listed, "rb") as handle:
+                    handle.read()
+                self.assertEqual((raised.exception.errno, raised.exception.winerror), (13, None))
+                self.assertEqual(app_store._why(listed), 33)
+                self.refused("exists", make_copy(self.repo, self.commits[1], self.base))
+            finally:
+                other.seek(0)
+                msvcrt.locking(other.fileno(), msvcrt.LK_UNLCK, 10)
+        self.assertEqual(app_store._why(listed), 0)
+        self.assertEqual(sorted(os.listdir(self.base)), sorted(self.commits))
 
     def test_neg_copy_that_is_finished_during_the_call_is_not_moved(self):
         base, real = self.tmp / "new", app_store.export_commit
@@ -1015,7 +1162,7 @@ class MakeTests(StoreCase):
         repo, base = new_repo(self.tmp / "repo"), self.tmp / "new"
         base.mkdir()
         blob = git(repo, "hash-object", "-w", __file__)
-        for name in ("a?b.py", "a*.py", "a|b.py", "a<b", "a>b", 'a"b', "a\x01b", "a/b\tc.py"):
+        for name in ("a?b.py", "a*.py", "a|b.py", "a<b", "a>b", 'a"b', "a\x01b", "a/b\tc.py", "a\x7fb", "a\x85b"):
             with self.subTest(name):
                 git(repo, "read-tree", "--empty")
                 git(repo, "-c", "core.protectNTFS=false", "update-index", "--add", "--cacheinfo", f"100644,{blob},{name}")
@@ -1080,6 +1227,21 @@ class MakeTests(StoreCase):
         with patch.object(app_store.os, "rename", fails):
             self.refused("copy_failed", make_copy(self.repo, self.commits[0], base))
         (mine,) = base.rglob("mine.txt")
+        self.assertEqual(mine.read_bytes(), b"operator")
+
+    def test_neg_failed_copy_keeps_a_list_that_somebody_added(self):
+        base, real = self.tmp / "new", app_store.export_commit
+        base.mkdir()
+
+        def adds(repo, commit, target):
+            real(repo, commit, target)
+            (Path(target).parent / "manifest.json").write_bytes(b"operator")
+        with patch.object(app_store, "export_commit", adds):
+            self.refused("copy_failed", make_copy(self.repo, self.commits[0], base))
+        (mine,) = base.rglob("manifest.json")
+        self.assertEqual(mine.read_bytes(), b"operator")
+        make_copy(self.repo, self.commits[1], base)
+        self.assertEqual(prune(base, active=self.commits[1], previous=None), Pruned((), (self.commits[0],)))
         self.assertEqual(mine.read_bytes(), b"operator")
 
     def test_neg_finished_copy_leaves_a_folder_at_its_old_name_alone(self):
