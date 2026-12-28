@@ -16,6 +16,7 @@ Popup {
     property real wantY: 0
     readonly property bool canExport: block.t === "table" && face.exportAvailable === true
     readonly property bool canPicture: (block.t === "table" || block.t === "chart") && face.exportAvailable === true
+    readonly property bool showExport: block.t === "table"   // V2NOTICETEXT1: greyed, with the reason, where it cannot save
     property var block: ({})
     signal exportAsked(string entryId, int blockIndex)
     signal pictureAsked(string entryId, int blockIndex, string kind)
@@ -58,7 +59,7 @@ Popup {
     x: Math.max(t.space_6, Math.min(wantX, parent.width - width - t.space_6))
     y: Math.max(t.space_6, Math.min(wantY, parent.height - height - t.space_6))
     width: t.size_attach_menu_w
-    height: copyEntry.height * (1 + (canExport ? 1 : 0) + (canPicture ? 2 : 0)) + 2 * t.space_6
+    height: copyEntry.height * (1 + (showExport ? 1 : 0) + (canPicture ? 2 : 0)) + 2 * t.space_6
     padding: 0
     modal: true                                         // a click outside only closes it
     dim: false
@@ -92,9 +93,10 @@ Popup {
         Entry {
             id: exportEntry
             objectName: "blockMenuExport"
-            visible: menu.canExport
+            visible: menu.showExport
+            enabled: menu.canExport
             y: copyEntry.y + copyEntry.height
-            text: qsTr("Excel olarak indir")
+            text: menu.canExport ? qsTr("Excel olarak indir") : qsTr("Excel: yalnız ana PC'de")
             onClicked: menu.pickExport()
             KeyNavigation.up: copyEntry
             KeyNavigation.down: pngEntry
@@ -103,7 +105,7 @@ Popup {
             id: pngEntry
             objectName: "blockMenuPng"
             visible: menu.canPicture
-            y: menu.canExport ? exportEntry.y + exportEntry.height : exportEntry.y
+            y: menu.showExport ? exportEntry.y + exportEntry.height : exportEntry.y
             text: qsTr("PNG olarak indir")
             onClicked: menu.pickPicture("png")
             KeyNavigation.up: menu.canExport ? exportEntry : copyEntry
@@ -135,7 +137,7 @@ Popup {
         Keys.onEnterPressed: click()
         Accessible.role: Accessible.MenuItem
         Accessible.name: text
-        HoverHandler { cursorShape: Qt.PointingHandCursor }
+        HoverHandler { cursorShape: entry.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
         background: Item {
             Rectangle {
                 anchors.fill: parent
@@ -152,7 +154,8 @@ Popup {
             verticalAlignment: Text.AlignVCenter
             text: entry.text
             textFormat: Text.PlainText
-            color: entry.hovered || entry.visualFocus ? menu.t.color_text1 : menu.t.color_text2
+            color: !entry.enabled ? menu.t.color_text3
+                 : entry.hovered || entry.visualFocus ? menu.t.color_text1 : menu.t.color_text2
             font.pixelSize: menu.t.type_control_size
         }
     }

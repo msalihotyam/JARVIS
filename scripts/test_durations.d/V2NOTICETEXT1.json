@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_face_notice_text.NoticeTextTests": 1.0, "tests.test_face_notice_text.FailedSaveAndAttachTests": 1.0, "tests.test_face_notice_text.NoticeWindowTests": 4.0, "tests.test_face_notice_text.RemoteMenuTests": 6.0}}

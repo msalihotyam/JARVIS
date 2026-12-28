@@ -446,8 +446,17 @@ class MenuTests(WindowCase):
         self.shut(self.menu)
         self.face.setConnection("remote", "10.0.0.5")
         self.open_menu()
-        self.assertEqual(self.names(), ["blockMenuCopy"])
-        self.assertLess(self.menu.property("height"), tall)                  # no gap where the entry was
+        # V2NOTICETEXT1: the menu keeps the entry, greyed, with the reason; it still saves nothing there
+        self.assertEqual(self.names(), ["blockMenuCopy", "blockMenuExport"])
+        greyed = self.shown("blockMenuExport")[0]
+        self.assertIs(greyed.property("enabled"), False)
+        self.assertIn("yalnız ana PC'de", greyed.property("text"))
+        self.assertEqual([n for n in ("blockMenuPng", "blockMenuJpg") if self.shown(n)], [])
+        self.assertLess(self.menu.property("height"), tall)                  # no gap where the picture entries were
+        self.click(self.at(greyed))
+        self.settle()
+        self.assertTrue(self.menu.property("visible"))                       # a greyed entry does nothing
+        self.assertFalse(self.win.findChild(QObject, "exportDialog").property("visible"))
         self.shut(self.menu)
         self.open_view()
         self.assertEqual(self.names(), ["blockViewCopy"])
@@ -470,10 +479,14 @@ class MenuTests(WindowCase):
                 opener()
                 self.assertTrue(self.shown(entry))
                 self.face.setConnection("remote", "10.0.0.5")
-                self.until(lambda: not self.shown(entry))
+                if entry == "blockMenuExport":                               # V2NOTICETEXT1: greyed, not gone
+                    self.until(lambda: self.shown(entry) and self.shown(entry)[0].property("enabled") is False)
+                    self.assertIn("yalnız ana PC'de", self.shown(entry)[0].property("text"))
+                else:
+                    self.until(lambda: not self.shown(entry))
                 self.assertTrue(box().property("visible"))
                 self.face.setConnection("local", "")
-                self.until(lambda: self.shown(entry))
+                self.until(lambda: self.shown(entry) and self.shown(entry)[0].property("enabled") is True)
                 self.shut(box())
 
     def test_right_click_menu_copies_the_table_with_tabs(self):

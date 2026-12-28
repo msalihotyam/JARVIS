@@ -1021,8 +1021,8 @@ Window {
         nameFilters: ["Markdown (*.md)"]
         defaultSuffix: "md"
         selectedNameFilter.onIndexChanged: if (blockIndex >= 0) defaultSuffix = selectedNameFilter.index === 1 ? "csv" : "xlsx"
-        onAccepted: win.notice = picture !== "" ? face.pictureSave(selectedFile.toString())
-                                                : face.exportSave(entryId, blockIndex, selectedFile.toString())
+        onAccepted: win.notice = face.noticeText(picture !== "" ? face.pictureSave(selectedFile.toString())
+                                                                : face.exportSave(entryId, blockIndex, selectedFile.toString()))
         onRejected: face.pictureDrop()
     }
     FileDialog {                                    // FILEATT1: Python reads and checks the picked file
@@ -1031,7 +1031,7 @@ Window {
         fileMode: FileDialog.OpenFile
         options: FileDialog.DontResolveSymlinks
         nameFilters: ["Dosyalar (*.txt *.md *.csv *.json *.xlsx *.docx *.png *.jpg *.pdf *.webp)"]
-        onAccepted: win.notice = face.attachFile(selectedFile.toString())
+        onAccepted: win.notice = face.noticeText(face.attachFile(selectedFile.toString()))
     }
 
     component PopMotion: NumberAnimation {

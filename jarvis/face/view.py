@@ -1876,6 +1876,53 @@ class FaceView(QObject):
         except Exception:
             return self._refuse("internal").reason
 
+    # V2NOTICETEXT1: what exportSave, pictureSave and attachFile return is a code; the line under the window is a
+    # sentence. The window asks noticeText for it; the raw code is never shown.
+    _NOTICE_PLAIN = ("kaydedildi", "eklendi", _EXCEL_FAILED)   # already sentences: shown as they are
+    _NOTICE_FAILED = "İşlem yapılamadı"
+    _NOTICE_TEXTS = {
+        "export_local_only": "Kaydetme yalnız ana PC'de yapılır",
+        "export_not_local": "Buraya kaydedilemez; bu bilgisayardaki bir klasörü seç",
+        "export_bad_kind": "Bu dosya türüyle kaydedilemez; önerilen uzantıyı kullan",
+        "export_unavailable": "Kaydetme şu an kullanılamıyor",
+        "export_write_failed": "Dosya yazılamadı",
+        "export_busy": "Dosya başka bir programda açık; kapatıp yeniden dene",
+        "export_bad_text": "Kaydedilecek içerik okunamadı",
+        "export_bad_path": "Dosya yolu geçersiz",
+        "export_protected": "Bu klasöre kaydedilemez; başka bir klasör seç",
+        "export_not_a_file": "Bu ad bir klasöre ait; başka bir ad seç",
+        "bad_entry": "Kaydedilecek yanıt bulunamadı",
+        "unknown_entry": "Bu yanıt artık ekranda yok",
+        "not_table": "Burada kaydedilecek tablo yok",
+        "empty_table": "Tablo boş, kaydedilmedi",
+        "empty": "Yanıt boş, kaydedilmedi",
+        "not_available": "Dosya ekleme şu an kullanılamıyor",
+        "unavailable": "Dosya ekleme şu an kullanılamıyor",
+        "busy": "Bir dosya ekleniyor; bitince yeniden dene",
+        "file_not_local": "Yalnız bu bilgisayardaki bir dosya eklenebilir",
+        "file_attach_failed": "Dosya eklenemedi",
+        "upload_failed": "Dosya gönderilemedi",
+        "file_bad_path": "Dosya yolu geçersiz",
+        "file_protected": "Bu dosya korunan bir klasörde, eklenmedi",
+        "file_kind": "Bu dosya türü eklenemez",
+        "file_not_a_file": "Bu bir dosya değil",
+        "file_linked": "Kısayol ya da bağlantı eklenemez; dosyanın kendisini seç",
+        "file_too_big": "Dosya çok büyük, eklenmedi",
+        "too_big": "Dosya çok büyük, eklenmedi",
+        "file_empty": "Dosya boş, eklenmedi",
+        "file_read_failed": "Dosya okunamadı",
+        "internal": "Beklenmeyen bir hata oldu; yeniden dene",
+    }
+
+    @Slot(str, result=str)
+    def noticeText(self, code):
+        """The sentence for a save or attach result; a code the table does not know gets the general sentence."""
+        if type(code) is not str:
+            return self._NOTICE_FAILED
+        if code in self._NOTICE_PLAIN:
+            return code
+        return self._NOTICE_TEXTS.get(code, self._NOTICE_FAILED)
+
     def _dialog_path(self, url):
         """The save dialog's file:// URL as a path, or a Refusal; only a local window saves."""
         if not self._export_local():

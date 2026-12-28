@@ -535,7 +535,8 @@ class ExportWindowTests(unittest.TestCase):
                 dialog.setProperty("selectedFile", QUrl.fromLocalFile(os.path.join(tempfile.gettempdir(), typed)))
                 QMetaObject.invokeMethod(dialog, "accepted")
                 self.assertEqual([saved] if saved else [], writes)
-                self.assertEqual("kaydedildi" if saved else "export_bad_kind", self.win.property("notice"))
+                self.assertEqual("kaydedildi" if saved else "Bu dosya türüyle kaydedilemez; önerilen uzantıyı kullan",
+                                 self.win.property("notice"))   # V2NOTICETEXT1: the sentence, not "export_bad_kind"
         QMetaObject.invokeMethod(dialog, "close")
 
     def test_refused_table_is_said_in_the_window(self):
