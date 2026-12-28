@@ -17,10 +17,13 @@ from jarvis import telegram_wire as wire
 from tests import adversarial
 from tests import test_talk_tg_media_work as tmw
 from tests import test_tg_media_index as tmi
+from tests.test_talk_attach import office
 from tests.test_talk_attach_index import Clock
 
 PDF = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
 ZIP = b"PK\x03\x04" + bytes(26)
+JPEG = b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00\xff\xd9"
+WEBP = b"RIFF" + (22).to_bytes(4, "little") + b"WEBPVP8X" + (10).to_bytes(4, "little") + bytes(4) + b"\x01\0\0\0\0\0"
 DEV = "telegram"
 OWN = "Şirket Özeti 2026.pdf"
 
@@ -35,6 +38,21 @@ def parsed(**document):
     message = dict(json.loads(fixture.read_text(encoding="utf-8"))["document"]["message"])
     message["document"] = dict(message["document"], **document)
     return wire.parse_update(json.dumps({"message": message}).encode(), frozenset({-42}))
+
+
+def refusing_ix(takes=lambda name: False, bound=()):
+    """An index fake that takes only the names takes() allows; bound is what bind answers."""
+    calls = []
+
+    def add(data, name, origin, device):
+        calls.append(("add", name))
+        return NS(attachment_id="new") if takes(name) else NS(reason="unsupported_extension")
+    return NS(calls=calls, add=add, pending=lambda device: (), for_entry=lambda turn: (),
+              bind=lambda device, turn: calls.append(("bind", turn)) or bound,
+              remove=lambda device, aid: calls.append(("remove", aid)) or NS())
+
+
+RefusingIx = refusing_ix  # a function, so no new test class
 
 
 class Base(tmi.Base):
@@ -218,9 +236,14 @@ class DocumentTurnTest(Base):  # F1
         self.assertEqual(work._own("a.pdf", "1.pdf", ".pdf"), "a.pdf")
         self.assertEqual(work._own("A.PDF", "1.pdf", ".pdf"), "A.PDF")
         self.assertEqual(work._own("not", "1.pdf", ".pdf"), "not.pdf")
-        self.assertEqual(work._own("foto.jpeg", "1.jpg", ".jpg"), "foto.jpeg")  # CLREV F5: jpeg already names a jpg
-        self.assertEqual(work._own("FOTO.JPEG", "1.jpg", ".jpg"), "FOTO.JPEG")
+        self.assertEqual(work._own("foto.jpeg", "1.jpg", ".jpg"), "foto.jpg")  # CLREV-FIX F1: the store knows only jpg
+        self.assertEqual(work._own("FOTO.JPEG", "1.jpg", ".jpg"), "FOTO.jpg")
+        self.assertEqual(work._own("foto.Jpeg", "1.jpg", ".jpg"), "foto.jpg")
+        self.assertEqual(work._own(".jpeg", "1.jpg", ".jpg"), ".jpg")
+        self.assertEqual(work._own("a.jpeg.jpeg", "1.jpg", ".jpg"), "a.jpeg.jpg")  # only the ending
+        self.assertEqual(work._own("jpeg", "1.jpg", ".jpg"), "jpeg.jpg")  # no dot, no ending
         self.assertEqual(work._own("foto.jpg", "1.jpg", ".jpg"), "foto.jpg")
+        self.assertEqual(work._own("FOTO.JPG", "1.jpg", ".jpg"), "FOTO.JPG")
         self.assertEqual(work._own("foto.jpeg", "1.png", ".png"), "foto.jpeg.png")  # only its own kind's ending
         self.assertEqual(work._own("a.jpeg", "1.pdf", ".pdf"), "a.jpeg.pdf")
         for odd in (None, "", 5, b"a.pdf", ["a.pdf"]):
@@ -335,6 +358,113 @@ class DocumentTurnTest(Base):  # F1
                 e = self.run_named(doc(n, size=len(payload), mime=mime), name, payload, attach=self.ix)
                 self.assertEqual(e.state, "done")
                 self.assertEqual([(r.kind, r.name) for r in self.ix.for_entry("in:pc:tg.%d" % n)], [(kind, name)])
+
+    def e2e(self, n, mime, name, payload, attach=None):
+        """One document update through the wire parser, a fresh queue file and the worker; the worker and its entry."""
+        self.q.close()
+        self.q = type(self.q)(self.root / "talk" / "state" / ("e%d.jsonl" % n))
+        self.q.put(n, parsed(file_name=name, file_size=len(payload), mime_type=mime))
+        w = self.worker(tmw.Client(payload), attach=self.ix if attach is None else attach)
+        self.assertTrue(w.step())
+        return w, self.q.get(n)
+
+    def test_every_kind_the_index_takes_is_bound_end_to_end(self):  # CLREV-FIX F1: update -> queue -> worker -> index
+        ooxml = "application/vnd.openxmlformats-officedocument."
+        cases = (("application/pdf", PDF, "pdf", ("a.pdf", "A.PDF", "a.Pdf")),
+                 ("text/plain", b"merhaba", "txt", ("a.txt", "A.TXT")),
+                 ("text/markdown", b"# a\n", "md", ("a.md", "A.MD")),
+                 ("text/csv", b"a,b\n1,2\n", "csv", ("a.csv", "A.CSV")),
+                 ("application/json", b'{"a": 1}', "json", ("a.json", "A.JSON")),
+                 ("image/png", tmi.PNG, "png", ("a.png", "A.PNG")),
+                 ("image/jpeg", JPEG, "jpg", ("foto.jpg", "FOTO.JPG", "foto.jpeg", "FOTO.JPEG", "foto.Jpeg", ".jpeg")),
+                 ("image/webp", WEBP, "webp", ("a.webp", "A.WEBP")),
+                 (ooxml + "spreadsheetml.sheet", office("xlsx"), "xlsx", ("a.xlsx", "A.XLSX")),
+                 (ooxml + "wordprocessingml.document", office("docx"), "docx", ("a.docx", "A.DOCX")),
+                 (ooxml + "presentationml.presentation", office("pptx"), "pptx", ("a.pptx", "A.PPTX")))
+        self.assertEqual({c[2] for c in cases}, set(talk_attach._ALLOWED_KINDS))  # every kind, none forgotten
+        n = 0
+        for mime, payload, kind, names in cases:
+            for name in names:
+                n += 1
+                with self.subTest(name=name):
+                    w, e = self.e2e(n, mime, name, payload)
+                    self.assertEqual(e.state, "done")
+                    got = [(r.kind, r.name) for r in self.ix.for_entry("in:pc:tg.%d" % n)]
+                    self.assertEqual([k for k, _ in got], [kind])
+                    if name.lower().endswith(".jpeg") and len(name) > 5:
+                        self.assertEqual(got[0][1], name[:-5] + ".jpg")  # the store knows a JPEG only as jpg
+                    elif name != ".jpeg":
+                        self.assertEqual(got[0][1], name)
+                    self.assertEqual((self.lines, w.counts["lines"]), ([], 0))
+        self.assertEqual(self.ix.pending(DEV), ())
+
+    def test_name_the_index_refuses_falls_back_to_the_stored_one(self):  # CLREV-FIX F2: once more, stored name
+        for n, name in enumerate((".pdf", "\ufdfa" * 100 + ".pdf", "..pdf", " .pdf"), 1):
+            with self.subTest(name=name[-6:]):
+                w, e = self.e2e(n, "application/pdf", name, PDF)
+                self.assertEqual(e.state, "done")
+                stored = [p.name for p in (self.root / "data" / "tg_media").iterdir() if p.name.startswith("%d" % n)]
+                self.assertEqual(len(stored), 1)
+                got = [(r.kind, r.name) for r in self.ix.for_entry("in:pc:tg.%d" % n)]
+                self.assertEqual(len(got), 1)  # never lost from its turn
+                self.assertEqual(got[0][0], "pdf")
+                # " .pdf" is taken at once: the index itself names a blank stem "attachment"
+                self.assertEqual(got[0][1], "attachment.pdf" if name == " .pdf" else stored[0])
+                self.assertEqual((self.lines, w.counts["lines"]), ([], 0))
+        self.assertEqual([r.name for r in self.ix.for_entry("in:pc:tg.1")],
+                         [p.name for p in (self.root / "data" / "tg_media").iterdir() if p.name.startswith("1")])
+
+    def test_document_the_index_never_takes_gets_one_line(self):  # CLREV-FIX F2: never silence
+        ix = RefusingIx()
+        w, e = self.e2e(1, "application/pdf", "rapor.pdf", PDF, attach=ix)
+        stored = [p.name for p in (self.root / "data" / "tg_media").iterdir()]
+        self.assertEqual(ix.calls, [("add", "rapor.pdf"), ("add", stored[0])])  # own name, then once the stored one
+        self.assertNotEqual(stored[0], "rapor.pdf")
+        self.assertEqual((e.state, e.text), ("done", "[dosya: %s, %d B]\ndocument" % (stored[0], len(PDF))))  # the turn stays
+        self.assertEqual((self.lines, w.counts["lines"], w.counts["done"]), ([work.FILE_LINE], 1, 1))
+        self.assertFalse(w.step())  # no second line on a later step
+        self.assertEqual(self.lines, [work.FILE_LINE])
+        self.assertEqual(self.take()[0], [{"id": "tg.1", "kind": "text", "text": e.text}])
+
+    def test_own_name_refused_and_stored_name_taken_is_no_line(self):  # negative: the fallback is enough
+        ix = RefusingIx(takes=lambda name: name != "rapor.pdf")
+        w, e = self.e2e(1, "application/pdf", "rapor.pdf", PDF, attach=ix)
+        self.assertEqual([c[0] for c in ix.calls], ["add", "add", "bind"])
+        self.assertEqual((e.state, self.lines, w.counts["lines"]), ("done", [], 0))
+
+    def test_document_without_an_own_name_is_added_only_once(self):  # negative: no second add under the same name
+        ix = RefusingIx()
+        w, e = self.e2e(1, "application/pdf", None, PDF, attach=ix)
+        self.assertEqual(ix.calls, [("add", "1.pdf")])
+        self.assertEqual((e.state, self.lines), ("done", [work.FILE_LINE]))
+
+    def test_document_the_index_cannot_bind_gets_the_line_and_is_removed(self):
+        ix = RefusingIx(takes=lambda name: True, bound=NS(reason="io"))
+        w, e = self.e2e(1, "application/pdf", "rapor.pdf", PDF, attach=ix)
+        self.assertEqual([c[0] for c in ix.calls], ["add", "bind", "remove"])  # taken at once: no second add
+        self.assertEqual((e.state, self.lines), ("done", [work.FILE_LINE]))
+
+    def test_line_that_cannot_be_sent_never_stops_the_document(self):
+        def down(text):
+            raise OSError("phone down")
+        self.q.put(1, parsed(file_name="rapor.pdf", file_size=len(PDF)))
+        w = self.worker(tmw.Client(PDF), attach=RefusingIx())
+        w._send = down
+        self.assertTrue(w.step())
+        self.assertEqual(self.q.get(1).state, "done")
+        self.assertEqual((w.counts["lines"], w.counts["line_errors"]), (0, 1))
+        self.assertFalse(w.step())  # not replayed
+
+    def test_silent_paths_stay_silent(self):  # negatives: nothing else changes
+        e = self.run_one(tmw.photo(1, size=len(tmi.PNG)), attach=RefusingIx())  # a photo the index refuses
+        self.assertEqual((e.state, self.lines), ("done", []))
+        ix = RefusingIx()
+        w, e = self.e2e(2, "application/pdf", "rapor.pdf", b"MZ" + bytes(30), attach=ix)  # bytes that are no PDF
+        self.assertEqual((e.state, ix.calls, self.lines), ("done", [], []))
+        w, e = self.e2e(3, "application/pdf", "rapor.pdf", PDF, attach=tmi.FakeIx(boom=True))  # a broken index
+        self.assertEqual((e.state, self.lines), ("done", []))
+        w, e = self.e2e(4, "application/zip", "a.zip", ZIP, attach=RefusingIx())  # a refused type keeps its own line
+        self.assertEqual((e.state, self.lines), ("failed", [work.TYPE_LINE]))
 
     def test_photo_path_is_unchanged(self):
         e = self.run_one(tmw.photo(1, size=len(tmi.PNG)), attach=self.ix)

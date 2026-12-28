@@ -45,7 +45,6 @@ WAIT_SECONDS = 30 * 60  # the longest a voice message waits for the engine to ta
 PHOTO_MAX = 10 * 1024 * 1024
 FILE_MAX = 20 * 1024 * 1024
 INDEX_MAX = 20 * 1024 * 1024  # the cap of one attachment at the PC: a larger document is stored, not indexed
-_SAME_ENDING = {".jpg": (".jpg", ".jpeg")}  # the endings that already name a plan extension's kind
 MAX_TEXT = 4000  # the queue's done-text cap
 _CUT = " … [kesildi]"  # ends a text that did not fit: a cut one must not read as the whole
 MEDIA_DIR = ("data", "tg_media")
@@ -188,7 +187,9 @@ def _own(hint, stored, ext):
     """The sender's own file name ending in the plan's extension, or the stored name when there is none."""
     if type(hint) is not str or not hint:
         return stored
-    return hint if hint.lower().endswith(_SAME_ENDING.get(ext, (ext,))) else hint + ext
+    if ext == ".jpg" and hint[-5:].lower() == ".jpeg":
+        return hint[:-5] + ext  # the attachment store knows a JPEG only as jpg
+    return hint if hint.lower().endswith(ext) else hint + ext
 
 
 def _plan(entry, plan_download):
@@ -499,15 +500,17 @@ class Worker:
             _remove(part)  # the queue never names the .part
             return self._fail(entry, "store")
         own = name if entry.kind == "photo" else _own(plan.name_hint, name, plan.extension)
+        lost = None
         if self._attach is not None:
-            self._index(final, name, uid, None if entry.kind == "photo" else (own, plan.kind))
+            lost = self._index(final, name, uid, None if entry.kind == "photo" else (own, plan.kind))
         label = "[%s: %s, %s]" % ("fotoğraf" if entry.kind == "photo" else "dosya", name, _size(size))  # the line names the stored file
-        return self._done(entry, _with_caption(label, entry))
+        return self._done(entry, _with_caption(label, entry), note=FILE_LINE if lost is True else None)
 
     def _index(self, path, name, uid, doc=None):
         """Add the stored photo to the index and bind it to "in:pc:tg.<uid>"; the index counts its own refusals.
         doc is None for a photo, else (own name, allowed kind) of a document. Never raises: on any refusal
-        the item still goes out, unindexed."""
+        the item still goes out, unindexed. A document the index refuses under its own name is added once
+        more under the stored one; True when the index was asked and the document is still not bound."""
         try:
             if not _plain(path):
                 return
@@ -535,8 +538,13 @@ class Worker:
             if bound is not None and bound(turn):
                 return  # a crash between bind and the done move: this turn already has its file
             rec = ix.add(data, shown, TG_DEVICE, TG_DEVICE)
-            if type(getattr(rec, "attachment_id", None)) is str and type(ix.bind(TG_DEVICE, turn)) is not tuple:
+            if doc is not None and shown != name and type(getattr(rec, "attachment_id", None)) is not str:
+                rec = ix.add(data, name, TG_DEVICE, TG_DEVICE)  # the stored name is the plan's safe one
+            if type(getattr(rec, "attachment_id", None)) is not str:
+                return None if doc is None else True
+            if type(ix.bind(TG_DEVICE, turn)) is not tuple:
                 ix.remove(TG_DEVICE, rec.attachment_id)
+                return None if doc is None else True
         except Exception:  # noqa: BLE001
             return
 
@@ -668,7 +676,9 @@ class Worker:
                 except Exception:  # noqa: BLE001
                     pass
 
-    def _done(self, entry, text, path=None):
+    def _done(self, entry, text, path=None, note=None):
+        """Move to done; note is one phone line sent only once the queue accepted done (a document that
+        went out without its attachment)."""
         if self._stopped(entry, path):
             return None
         got = self._q.move(entry.update_id, "done", text=_clip(text))
@@ -678,6 +688,12 @@ class Worker:
             _remove(path)
         self.counts["done"] += 1
         self._end(entry.update_id, True)
+        if note is not None:
+            try:
+                self._send(note)
+                self.counts["lines"] += 1
+            except Exception:  # noqa: BLE001 - the turn already went out; the line is not replayed
+                self.counts["line_errors"] += 1
         return None
 
     def _fail(self, entry, reason, path=None):

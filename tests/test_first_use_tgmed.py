@@ -12,6 +12,7 @@ from jarvis import talk_attach_index, talk_tg_in, telegram_client
 from jarvis import talk_tg_media_work as work
 from jarvis.talk_tg_media_queue import MediaQueue
 from jarvis.talk_tg_wire import MEDIA_TAKEN_NAME, OFFSET_NAME, QUEUE_NAME, OffsetFile
+from tests.test_talk_attach import office
 from tests.test_talk_attach_index import Clock
 from tests.test_talk_tg_wire import no_socket
 from tests.test_tg_media_index import PNG
@@ -184,9 +185,12 @@ class GoodWayTest(Base):
 
     def test_a_pdf_and_an_xlsx_arrive_whole_under_their_own_ending(self):
         self.phone.document(1, b"%PDF-1.7 fatura", "application/pdf", "fatura.pdf", caption="özetle")
-        self.phone.document(2, b"PK\x03\x04 tablo", XLSX, "tablo.xlsx")
-        self.assertEqual(self.journey(), ["[dosya: 1_fatura.pdf, 15 B]\nözetle", "[dosya: 2_tablo.xlsx, 10 B]"])
-        self.assertEqual(self.stored(), {"1_fatura.pdf": b"%PDF-1.7 fatura", "2_tablo.xlsx": b"PK\x03\x04 tablo"})
+        table = office("xlsx")  # a real workbook: one the attachment store cannot take now gets the file line
+        self.phone.document(2, table, XLSX, "tablo.xlsx")
+        self.assertEqual(self.journey(), ["[dosya: 1_fatura.pdf, 15 B]\nözetle", "[dosya: 2_tablo.xlsx, %d B]" % len(table)])
+        self.assertEqual(self.stored(), {"1_fatura.pdf": b"%PDF-1.7 fatura", "2_tablo.xlsx": table})
+        self.assertEqual([[r.name for r in self.index.for_entry("in:pc:tg.%d" % n)] for n in (1, 2)],
+                         [["fatura.pdf"], ["tablo.xlsx"]])
         self.assertEqual(self.phone.lines, [])
 
     def test_two_files_in_one_message_are_two_items_and_the_caption_stays(self):
