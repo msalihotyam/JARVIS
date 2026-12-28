@@ -210,8 +210,9 @@ def _plan(entry, plan_download):
     cap = PHOTO_MAX if kind == "photo" else FILE_MAX
     desc["file_size"] = cap if size is None else size
     desc["mime_type"] = "image/jpeg" if kind == "photo" else getattr(rec, "mime_type", None)
-    if kind == "document" and type(size) is int and size > cap:
-        # the type is looked at before the size: an unsupported type above the cap gets the type line and no turn
+    if kind == "document" and size is not None and not (type(size) is int and 1 <= size <= cap):
+        # the type is looked at before the size, whatever size is stated: every size that can be refused as a
+        # size (0, above the cap, no int) is asked with the cap first, so an unsupported type gets the type line
         probe = plan_download(dict(desc, file_size=cap), max_bytes=cap)
         if getattr(probe, "value", None) == "mime_not_allowed":
             return probe
@@ -501,6 +502,9 @@ class Worker:
                 self.counts["move_refused"] += 1
                 return _remove(path)
             return self._transcribe(entry, path)
+        # the start, before anything is asked or called: a document is not bound until its bytes are (no index,
+        # no store folder and every other path end in the one line by themselves); a photo needs no line
+        result = NO_TURN_FILE if entry.kind == "photo" else NOT_BOUND
         name = safe_name(plan.name_hint, uid, plan.extension)
         final, part = self._media / name, self._media / (name + ".part")
         reason = self._fetch(plan, part, stop)
@@ -513,13 +517,11 @@ class Worker:
             _remove(part)  # the queue never names the .part
             return self._fail(entry, "store")
         own = name if entry.kind == "photo" else _own(plan.name_hint, name, plan.extension)
-        result = NO_TURN_FILE  # a worker without an index binds nothing and says nothing, as before the index
-        if self._attach is not None and entry.kind == "photo":
-            result = self._index(final, name, uid)
-        elif self._attach is not None:
-            result = self._index(final, name, uid, (own, plan.kind), sha=self._sha)
+        doc = None if entry.kind == "photo" else (own, plan.kind)
+        if self._attach is not None and self._index(final, name, uid, doc, sha=None if doc is None else self._sha) == BOUND:
+            result = BOUND  # the one place that has bound the bytes
         label = "[%s: %s, %s]" % ("fotoğraf" if entry.kind == "photo" else "dosya", name, _size(size))  # the line names the stored file
-        # the one place of the one line: a document that is anything but BOUND; a photo never answers NOT_BOUND
+        # the one place of the one line: a document that is anything but BOUND; a photo never starts at NOT_BOUND
         return self._done(entry, _with_caption(label, entry), note=FILE_LINE if result == NOT_BOUND else None)
 
     def _index(self, path, name, uid, doc=None, sha=None):

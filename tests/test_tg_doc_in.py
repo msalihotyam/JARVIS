@@ -93,6 +93,23 @@ class UnsupportedTypeTest(Base):  # F7, negatives first
         self.assertEqual((e.reason, self.lines), ("size_over_cap", [work.TYPE_LINE, work.SIZE_LINE]))
         self.assertEqual(self.client.seen, [])
 
+    def test_unsupported_type_gets_the_type_line_whatever_size_is_stated(self):  # FIX4: CLREV F1, no size condition
+        sizes = (0, 1, work.FILE_MAX, work.FILE_MAX + 1, 2 ** 53 + 1, None)
+        for n, size in enumerate(sizes, 1):
+            with self.subTest(size=size):
+                before = len(self.lines)
+                rec = doc(n, size=size, mime="application/zip", caption="bak")
+                e = self.run_one(rec, ZIP, attach=self.ix, queue="z%d.jsonl" % n)
+                self.assertEqual((e.state, e.reason), ("failed", "mime_not_allowed"))
+                self.assertEqual(self.lines[before:], [work.TYPE_LINE])
+                self.assertEqual(self.take()[0], [])  # no turn
+                self.assertEqual(self.client.seen, [])  # nothing was fetched
+        self.lines.clear()
+        e = self.run_one(doc(20, size=0, caption="bak"), PDF, attach=self.ix, queue="p.jsonl")  # negative: a type we take
+        self.assertEqual((e.state, e.reason, self.lines), ("failed", "size_invalid", [work.FILE_LINE]))
+        self.assertEqual([i["id"] for i in self.take()[0]], ["tg.20"])  # the size refusal keeps its turn
+        self.assertEqual(self.client.seen, [])
+
     def test_name_that_contradicts_the_type_is_dropped_and_the_turn_stays(self):  # CLREV F4: the type decides
         names = ("rapor.exe", "rapor.txt", "Rapor 12.2026", "rapor.pdf.exe", "rapor.v2", "x.docx", "a.b.c", ".pdf.js")
         for n, name in enumerate(names, 1):
@@ -479,8 +496,39 @@ class DocumentTurnTest(Base):  # F1
         self.assertEqual((e.state, self.lines), ("done", [work.FILE_LINE] * 2))  # FIX3: not bound, one line
         w, e = self.e2e(4, "application/zip", "a.zip", ZIP, attach=RefusingIx())  # a refused type keeps its own line
         self.assertEqual((e.state, self.lines), ("failed", [work.FILE_LINE] * 2 + [work.TYPE_LINE]))
-        e = self.run_one(doc(5), PDF, queue="s5.jsonl")  # a worker without an index: the old worker, no line
+        e = self.run_one(tmw.photo(5, size=len(tmi.PNG)), queue="s5.jsonl")  # a photo and no index: silent as before
         self.assertEqual((e.state, self.lines[2:]), ("done", [work.TYPE_LINE]))
+        e = self.run_one(doc(6), PDF, queue="s6.jsonl")  # FIX4: a document and no index is not bound, one line
+        self.assertEqual((e.state, self.lines[2:]), ("done", [work.TYPE_LINE, work.FILE_LINE]))
+
+    def test_document_of_a_worker_without_an_index_gets_exactly_one_line(self):  # FIX4: CDX F1
+        w = self.worker(tmw.Client(PDF))  # attach=None, as the service passes when the store folder cannot be made
+        self.q.put(1, doc(1, caption="bak"))
+        self.assertTrue(w.step())
+        e = self.q.get(1)
+        self.assertEqual((e.state, e.text), ("done", "[dosya: 1.pdf, %d B]\nbak" % len(PDF)))  # the turn stays
+        self.assertEqual((self.lines, w.counts["lines"]), ([work.FILE_LINE], 1))
+        self.assertFalse(w.step())  # not said twice
+        self.assertEqual(self.lines, [work.FILE_LINE])
+        self.assertEqual(self.take()[0], [{"id": "tg.1", "kind": "text", "text": e.text}])
+
+    def test_only_bound_keeps_a_document_silent(self):  # FIX4: the result starts as not bound, whatever is answered
+        for n, odd in enumerate((None, True, "", "BOUND", work.NO_TURN_FILE, work.NOT_BOUND, 1), 1):
+            with self.subTest(odd=odd):
+                before = len(self.lines)
+                self.q.close()
+                self.q = type(self.q)(self.root / "talk" / "state" / ("o%d.jsonl" % n))
+                self.q.put(n, doc(n))
+                w = self.worker(tmw.Client(PDF), attach=refusing_ix(takes=lambda name: True))
+                w._index = lambda *a, **k: odd  # a path nobody thought of
+                self.assertTrue(w.step())
+                self.assertEqual((self.q.get(n).state, self.lines[before:]), ("done", [work.FILE_LINE]))
+        self.lines.clear()
+        self.q.put(9, tmw.photo(9, size=len(tmi.PNG)))  # negative: a photo says nothing on the same answers
+        w = self.worker(tmw.Client(tmi.PNG), attach=refusing_ix(takes=lambda name: True))
+        w._index = lambda *a, **k: None
+        self.assertTrue(w.step())
+        self.assertEqual((self.q.get(9).state, self.lines), ("done", []))
 
     def forced(self, n, rec, payload, attach, force):
         """rec through a fresh queue and worker; force(worker, path) is entered around the real _index call.
