@@ -619,6 +619,9 @@ def word_stand_in(doc):
                 line = _el(table, _W + "tr")
                 for cell in row:
                     paragraph(_el(line, _W + "tc"), [cell])
+        elif "items" in block:
+            for item in block["items"]:
+                paragraph(body, [item["text"]])
         else:
             paragraph(body, [run["text"] for run in block["runs"]] if "runs" in block else [block["text"]])
     return SimpleNamespace(element=SimpleNamespace(body=body),
@@ -687,6 +690,51 @@ PDF_DOC = {"title": "Rapor", "blocks": [{"type": "paragraph", "text": "Merhaba"}
 NOTED_DECK = dict(DECK, slides=[dict(DECK["slides"][0], speaker_notes="Not: önce satış"), DECK["slides"][1]])
 DOC_LISTING = docx_read.list_docx(word_stand_in(DOC)).text  # what the real readers print for the two documents
 DECK_LISTING = pptx_read.list_slides(deck_stand_in(DECK)).text
+ODD = "a\nb\x0bc\x85d\u2028e\u2029f\rg\th\x1ci | j\\k [l]"  # breaks and the signs the readers write their own way
+
+
+def _doc(*blocks):
+    """A Word document of paragraphs (a str) and tables (a list of rows)."""
+    return {"title": "Rapor", "blocks": [{"type": "paragraph", "text": block} if type(block) is str
+                                         else {"type": "table", "rows": block} for block in blocks]}
+
+
+def _deck(*blocks):
+    """A PowerPoint document of the same blocks as _doc: one bullet for each str, the bullets side by side on
+    one slide, and one table slide for each list of rows."""
+    slides = []
+    for block in blocks:
+        if type(block) is not str:
+            slides.append({"type": "table", "title": "Sayılar", "rows": block})
+        elif slides and slides[-1]["type"] == "bullets":
+            slides[-1]["bullets"].append({"text": block, "level": 0})
+        else:
+            slides.append({"type": "bullets", "title": "Gündem", "bullets": [{"text": block, "level": 0}]})
+    return dict(DECK, slides=slides)
+
+
+KIRA = [["Kira", "5000"], ["Su", "500"]]
+# name -> (asked, held) in the shape both _doc and _deck take: texts and tables. The held file lost something asked.
+LOST = {
+    "cell emptied": ([KIRA], [[["Kira", "5000"], ["Su", ""]]]),
+    "amounts swapped between rows": ([KIRA], [[["Kira", "500"], ["Su", "5000"]]]),
+    "one of two equal rows": ([[["Su", "500"], ["Su", "500"]]], [[["Su", "500"], ["Kira", "1"]]]),
+    "one of two equal texts": (["Su", "Su"], ["Su", "x"]),
+    "one of three equal texts": (["Su", "Su", "Su"], ["Su", "Su"]),
+    "short text inside a longer one": (["Su"], ["Suat"]),
+    "text inside a cell text": (["Kira"], ["x", KIRA]),
+    "cells swapped in a row": ([KIRA], [[["5000", "Kira"], ["Su", "500"]]]),
+    "rows in another order": ([KIRA], [[["Su", "500"], ["Kira", "5000"]]]),
+    "a row lost between two": ([[["a", "1"], ["b", "2"], ["a", "1"]]], [[["a", "1"], ["a", "1"], ["b", "3"]]]),
+    "text moved from a cell to a text": ([KIRA], ["500", [["Kira", "5000"], ["Su", "x"]]]),
+    "text moved from a text to a cell": (["Not", KIRA], ["x", [["Kira", "5000"], ["Su", "500"], ["Not", ""]]]),
+    "one text split in two": (["Bir iki"], ["Bir", "iki"]),
+    "two texts joined": (["Bir", "iki"], ["Bir iki"]),
+    "one cell split in two": ([[["a | b", ""]]], [[["a", "b"]]]),
+    "two cells joined": ([[["a", "b"]]], [[["a | b", ""]]]),
+    "a cell with a backslash split": ([[["a\\ | b", ""]]], [[["a\\", "b"]]]),
+    "a row cut short": ([[["a", "b", "c"]]], [[["a", "b", ""]]]),
+}
 
 _QT_PROBE = r'''
 import json, sys, tempfile
@@ -933,6 +981,121 @@ class OfficeOutTests(Case):
                 self.assertFalse(self.files())
                 self.assertEqual(self.real(".docx", dict(DOC, **{key: ""})), ("a.docx", bo.VERIFIED))
                 (self.root / "a.docx").unlink()
+
+    # OFFICEOUT1FIX2: whole texts with counts and cell places, no reader-made word counts as asked text
+
+    def test_neg_word_that_lost_a_text_a_count_or_a_cell_place_writes_no_file(self):
+        for name, (asked, held) in LOST.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.real(".docx", _doc(*asked), _doc(*held)), (bo.Refusal("check_mismatch"), ""))
+                self.assertFalse(self.root.exists())
+
+    def test_neg_powerpoint_that_lost_a_text_a_count_or_a_cell_place_writes_no_file(self):
+        for name, (asked, held) in LOST.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.real(".pptx", _deck(*asked), _deck(*held)), (bo.Refusal("check_mismatch"), ""))
+                self.assertFalse(self.root.exists())
+
+    def test_neg_word_text_equal_to_a_word_the_reader_prints_is_not_found_in_it(self):
+        self.assertIn("[3] table, 2 rows", DOC_LISTING)  # the reader's own words stand in the listing
+        for word in ("table", "1", "2", "row 1", "row", "paragraph", "rows", "table, 2 rows", "[3]", "Ay",
+                     '["Ay", "Tutar"]', "Rapor Merhaba dünya", "paragraph: Merhaba dünya"):
+            with self.subTest(word=word):
+                asked = dict(DOC, blocks=DOC["blocks"] + [{"type": "paragraph", "text": word}])
+                self.assertEqual(self.real(".docx", asked, DOC), (bo.Refusal("check_mismatch"), ""))
+                self.assertFalse(self.root.exists())
+
+    def test_neg_powerpoint_text_equal_to_a_word_the_reader_prints_is_not_found_in_it(self):
+        self.assertIn("3.1 table, 2 rows\n3.1 row 1: ay | adet", DECK_LISTING)  # the reader's own words
+        for word in ("table", "1", "2", "row 1", "text", "slide 2", "rows", "slide", "ay | adet", "ay", "2.1",
+                     "Satış İade", "text: Satış"):
+            with self.subTest(word=word):
+                asked = json.loads(json.dumps(DECK))
+                asked["slides"][0]["bullets"].append({"text": word, "level": 0})
+                self.assertEqual(self.real(".pptx", asked, DECK), (bo.Refusal("check_mismatch"), ""))
+                self.assertFalse(self.root.exists())
+
+    def test_neg_text_that_looks_like_a_row_line_is_not_a_table_row(self):
+        for kind, asked, held in (
+                (".docx", _doc(KIRA), _doc('row 1: ["Kira", "5000"]', '  row 2: ["Su", "500"]')),
+                (".docx", _doc(KIRA), _doc('x\n row 1: ["Kira", "5000"]\n row 2: ["Su", "500"]')),
+                (".docx", _doc(KIRA), _doc('x\n[3] table, 2 rows\n  row 1: ["Kira", "5000"]\n  row 2: ["Su", "500"]')),
+                (".pptx", _deck(KIRA), _deck("2.2 row 1: Kira | 5000", "2.3 row 2: Su | 500")),
+                (".pptx", _deck(KIRA), _deck("row 1: Kira | 5000", "Kira | 5000", "Su | 500")),
+                (".pptx", _deck("Su"), _deck("x\n2.3 text: Su", "2.3 text: Su"))):
+            with self.subTest(kind=kind, held=held):
+                self.assertEqual(self.real(kind, asked, held), (bo.Refusal("check_mismatch"), ""))
+                self.assertFalse(self.root.exists())
+
+    def test_neg_powerpoint_notes_or_subtitle_with_a_lost_line_writes_no_file(self):
+        noted = json.loads(json.dumps(NOTED_DECK))
+        noted["slides"][0]["speaker_notes"] = "Not: önce satış\nsonra iade"
+        for asked, held in ((noted, NOTED_DECK), (dict(DECK, subtitle="Şube\nİzmir"), DECK),
+                            (dict(DECK, subtitle="Satış"), dict(DECK, subtitle="x"))):  # "Satış" is a bullet, once
+            with self.subTest(asked=asked):
+                self.assertEqual(self.real(".pptx", asked, held), (bo.Refusal("check_mismatch"), ""))
+                self.assertFalse(self.root.exists())
+
+    def test_a_listing_with_a_line_that_cannot_be_compared_is_never_said_checked(self):
+        for kind, listing, more, want in (
+                (".docx", DOC_LISTING, "\n! skipped: 2 lines", bo.UNVERIFIED),
+                (".docx", DOC_LISTING, "\nand more", bo.UNVERIFIED),
+                (".docx", DOC_LISTING, "\n[4] picture", bo.UNVERIFIED),
+                (".docx", DOC_LISTING, "\n[4] paragraph: a [deleted] b", bo.UNVERIFIED),
+                (".docx", DOC_LISTING, "\n[4] paragraph: a \\[b\\] \\\\ c", bo.VERIFIED),
+                (".docx", DOC_LISTING, "\n[4] empty paragraph", bo.VERIFIED),
+                (".pptx", DECK_LISTING, "\n3.3 skipped: text in an unexpected place", bo.UNVERIFIED),
+                (".pptx", DECK_LISTING, "\nslide 4 (hidden): Gizli", bo.UNVERIFIED),
+                (".pptx", DECK_LISTING, "\nand more", bo.UNVERIFIED),
+                (".pptx", DECK_LISTING, '\n3.3 skipped: picture "logo"', bo.VERIFIED)):
+            with self.subTest(kind=kind, more=more):
+                self.assertEqual(self.office(kind, listing + more), ("a" + kind, want))
+                (self.root / ("a" + kind)).unlink()
+                lost = (listing + more).replace("Ocak", "Mart")  # a lost text is refused first, whatever else stands
+                self.assertEqual(self.office(kind, lost), (bo.Refusal("check_mismatch"), ""))
+                self.assertFalse(self.files())
+
+    def test_an_asked_block_or_slide_of_an_unknown_type_is_never_said_checked(self):
+        # the file holds everything the comparer knows how to ask for: only the unknown entry stands in the way
+        for kind, asked, held in (
+                (".docx", dict(_doc(), blocks=[{"type": "quote", "text": "Söz"}]), _doc()),
+                (".pptx", dict(DECK, slides=[{"type": "chart", "title": "Akış"}]),
+                 dict(DECK, slides=[{"type": "picture", "title": "Akış"}]))):
+            with self.subTest(kind=kind):
+                self.assertEqual(self.real(kind, asked, held), ("a" + kind, bo.UNVERIFIED))
+                self.assertEqual(self.real(kind, held), ("a (2)" + kind, bo.VERIFIED))
+                for made in self.files():
+                    (self.root / made).unlink()
+
+    def test_word_and_powerpoint_with_equal_odd_or_empty_texts_are_checked(self):
+        equal = ["Su", "Su", [["Su", "500"], ["Su", "500"], ["", ""]], "Su"]
+        for name, asked, held in (
+                ("equal texts and rows", equal, equal),
+                ("more of a text than asked", ["Su", "Su"], ["Su", "Su", "Su", KIRA]),
+                ("a repeated header row", [KIRA], [[["Kira", "5000"], ["x", "y"], ["Kira", "5000"], ["Su", "500"]]]),
+                ("reader words as texts", ["table", "1", "row 1", "text", "notes", "[2] paragraph: x", "! skipped"],
+                 None),
+                ("row lines as texts", ['row 1: ["a"]', "2.2 row 1: a | b", "slide 3: x", "| a |", "\\"], None),
+                ("odd signs", [ODD, [[ODD, "a | b"], ["\\", "[x]"]], ODD], None),
+                ("spacing", ["  a   b ", [[" x ", "y  z"]]], ["a b", [["x", "y z"]]]),
+                ("short rows", [[["a", "b", "c"], ["d"], []]], [[["a", "b", "c"], ["d", "", ""], ["", "", ""]]])):
+            for kind, build in ((".docx", _doc), (".pptx", _deck)):
+                with self.subTest(name=name, kind=kind):
+                    got = self.real(kind, build(*asked), build(*(asked if held is None else held)))
+                    self.assertEqual(got, ("a" + kind, bo.VERIFIED))
+                    (self.root / ("a" + kind)).unlink()
+
+    def test_word_list_items_and_powerpoint_notes_of_more_lines_are_checked(self):
+        items = {"title": "Rapor", "blocks": [{"type": "heading", "text": "Liste", "level": 1}, {"type": "list", "items": [
+            {"text": "bir", "level": 0}, {"text": "bir", "level": 1}, {"text": "iki", "level": 0}]}]}
+        self.assertEqual(self.real(".docx", items), ("a.docx", bo.VERIFIED))
+        (self.root / "a.docx").unlink()
+        lost = json.loads(json.dumps(items))
+        del lost["blocks"][1]["items"][1]
+        self.assertEqual(self.real(".docx", items, lost), (bo.Refusal("check_mismatch"), ""))
+        noted = json.loads(json.dumps(NOTED_DECK))
+        noted["slides"][0]["speaker_notes"] = "Not: önce satış\nsonra iade"
+        self.assertEqual(self.real(".pptx", noted), ("a.pptx", bo.VERIFIED))
 
     def test_qt_loads_only_for_pdf(self):
         ensure = self.patch(self.studio_gui, "ensure_app", return_value=object())
@@ -1203,6 +1366,23 @@ class ReadBackTests(Case):
             self.assertEqual((self.files(), folder.state), ([], ""))
         else:
             self.assertEqual((got, folder.state), ("g.xlsx", "verified"))
+
+    def test_neg_real_workbook_with_a_lost_row_writes_no_file_real_reader_and_comparer(self):
+        """OFFICEOUT1FIX2: the real producer writes the book without its last row, the real reader and the real
+        comparer see it. In-body branch, never a skip: without openpyxl the producer refuses."""
+        rows = [["ad", "sayı"], ["Kira", 5000], ["Su", 500]]
+        for name, held in (("row", rows[:2]), ("cell", rows[:2] + [["Su", None]]), ("amount", rows[:2] + [["Su", 501]])):
+            with self.subTest(lost=name):
+                render = mock.Mock(side_effect=lambda book: studio_xlsx.render_xlsx(
+                    {"sheets": [dict(book["sheets"][0], rows=held)]}))
+                folder = self.folder()
+                with mock.patch.dict(bo._PRODUCERS, {".xlsx": render}):
+                    got = folder.write("g.xlsx", ".xlsx", json.dumps({"sheets": [
+                        {"name": "Gider", "header": True, "rows": rows}]}))
+                self.assertEqual(render.call_count, 1)
+                if got != bo.Refusal("studio_unavailable"):
+                    self.assertEqual(got, bo.Refusal("check_mismatch"))
+                self.assertEqual((self.files(), folder.state), ([], ""))
 
 
 class EditTests(Case):

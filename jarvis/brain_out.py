@@ -347,68 +347,167 @@ def _check_pdf(text, data):
         return UNVERIFIED
 
 
-_ASKED_KEYS = ("title", "subtitle", "blocks", "slides", "text", "runs", "items", "bullets", "left", "right",
-               "rows", "speaker_notes")  # where a Word or PowerPoint document holds the text it shows
-_ROW = re.compile(r"\s+row \d+[^:]*: (\[.*\])\Z")  # a Word table row in the listing: its cells as JSON
-
-
-def _asked(value):
-    """Every text a Word or PowerPoint document asks to show, in no order. The producer took the
-    document, so it is not deep."""
-    if type(value) is str:
-        yield value
-    elif type(value) is list:
-        for item in value:
-            yield from _asked(item)
-    elif type(value) is dict:
-        for key in _ASKED_KEYS:
-            if key in value:
-                yield from _asked(value[key])
-
-
-def _letters(text):
-    """text as its letters and digits only: spacing, marks and escapes differ between asked and read."""
-    return "".join(c for c in text if c.isalnum())
-
-
-_MORE = "  | "  # how docx_read starts the second and later lines of one paragraph
 _UNLISTED = ("page_header", "page_footer")  # asked Word text that the listing does not show
+_GAPS = re.compile(r"[\s\x00-\x1f\x7f-\x9f]+")  # spacing and line breaks, which differ between asked and read
+_BREAK = re.compile("[\\n\\x85\\u2028\\u2029]")
+_WORD_ITEM = re.compile(r"\[\d+\] (.*)", re.S)  # one numbered paragraph or table of a Word listing
+_WORD_ROW = re.compile(r"  row \d+: (\[.*\])")  # a Word table row without a mark: its cells as JSON
+_TABLE = re.compile(r"table, \d+ rows?")
+_SLIDE = re.compile(r"slide \d+(?:, no title|: (.*))", re.S)
+_SLIDE_TEXT = re.compile(r"\d+\.\d+ (?:text(?:, level \d+)?|notes|notes text, level \d+): (.*)", re.S)
+_SLIDE_ROW = re.compile(r"\d+\.\d+ (?:notes )?row \d+: (.*)", re.S)
+_SLIDE_OTHER = re.compile(r"\d+\.\d+ (?:(?:notes )?table, \d+ rows?|skipped: picture(?: \".*\")?)", re.S)
+_CELL_PARTS = re.compile(r"\\.| \| |.", re.S)  # a sign behind a backslash, the gap between two cells, a sign
 
 
-def _read_letters(listing):
-    """The letters and digits a listing shows, without the label that starts each of its lines."""
-    out = []
+def _flat(text):
+    """text with every run of spacing as one space and none at its ends. Not a str: that breaks (TypeError)."""
+    return _GAPS.sub(" ", text).strip()
+
+
+def _unslashed(text):
+    """(text without the Word reader's backslashes, False when a bracket of the reader's own stands in it)."""
+    out, sure, chars = [], True, iter(text)
+    for char in chars:
+        if char == "\\":
+            char = next(chars, "")
+        elif char in "[]":
+            sure = False
+        out.append(char)
+    return "".join(out), sure
+
+
+def _word_read(listing):
+    """(texts, table rows, sure) of a Word listing: each paragraph as one whole text, each table row as its
+    cells in place. sure is False when a line or a mark stands in it that is not text of the document."""
+    texts, rows, sure, more = [], [], True, False
     for line in listing.split("\n"):
-        row = None if line.startswith(_MORE) else _ROW.match(line)
-        if line.startswith(_MORE):
-            line = line[len(_MORE):]  # all of it is document text, a ": " or a "row 1:" in it too
+        item, row = _WORD_ITEM.fullmatch(line), _WORD_ROW.fullmatch(line)
+        if more and line.startswith("  | "):  # the next line of the paragraph above: all of it is its text
+            texts[-1] += "\n" + line[4:]
+            continue
+        more = False
+        if row:
+            rows.append([_flat(cell) for cell in json.loads(row.group(1))])  # the pattern lets only a list in
+        elif item and ": " in item.group(1) and not _TABLE.fullmatch(item.group(1)):
+            texts.append(item.group(1).partition(": ")[2])
+            more = True
+        elif item:
+            sure = sure and (item.group(1).startswith("empty ") or bool(_TABLE.fullmatch(item.group(1))))
+        elif line:
+            sure = sure and line.startswith("! ") and not line.startswith("! skipped")
+    for at, text in enumerate(texts):
+        texts[at], known = _unslashed(text)
+        sure = sure and known
+    for cells in rows:
+        for at, cell in enumerate(cells):
+            cells[at], known = _unslashed(cell)
+            sure = sure and known
+    return texts, rows, sure
+
+
+def _deck_read(listing):
+    """(texts, table rows, sure) of a PowerPoint listing, as _word_read gives them for Word."""
+    texts, rows, sure = [], [], True
+    for line in listing.split("\n"):
+        slide, text, row = _SLIDE.fullmatch(line), _SLIDE_TEXT.fullmatch(line), _SLIDE_ROW.fullmatch(line)
+        if text or (slide and slide.group(1) is not None):
+            texts.append((text or slide).group(1))
         elif row:
-            try:
-                line = " ".join(str(cell) for cell in json.loads(row.group(1)))
-            except ValueError:
-                pass
+            cells = [""]
+            for part in _CELL_PARTS.findall(row.group(1)):
+                if part == " | ":
+                    cells.append("")
+                else:
+                    cells[-1] += part[-1]
+            rows.append(cells)
+        elif line and not slide:
+            sure = sure and bool(_SLIDE_OTHER.fullmatch(line))
+    return texts, rows, sure
+
+
+def _shown(part):
+    """The text of one paragraph, heading, list item or bullet as asked: its text, or its runs as one text."""
+    if type(part) is str:
+        return part
+    return "".join(run["text"] for run in part["runs"]) if "runs" in part else part["text"]
+
+
+def _grid(rows):
+    """The asked rows of one table as the producer writes them: each as wide as the widest."""
+    width = max(len(row) for row in rows)
+    return [list(row) + [""] * (width - len(row)) for row in rows]
+
+
+def _word_asked(doc):
+    """(whole texts, [], table rows) a Word document asks to show. An unknown block breaks."""
+    texts, rows = [doc["title"]], []
+    for block in doc["blocks"]:
+        if block["type"] == "table":
+            rows += _grid(block["rows"])
+        elif block["type"] == "list":
+            texts += [_shown(item) for item in block["items"]]
+        elif block["type"] in ("heading", "paragraph"):
+            texts.append(_shown(block))
         else:
-            line = line.partition(": ")[2] or line
-        out.append(_letters(line))
-    return "".join(out)  # a text that runs over lines is asked as one
+            raise ValueError("type")
+    return texts, [], rows
+
+
+def _deck_asked(deck):
+    """(whole texts, texts the producer may write as one paragraph per line, table rows) of a PowerPoint
+    document. An unknown slide breaks."""
+    texts, loose, rows = [deck["title"]], [deck.get("subtitle", "")], []
+    for slide in deck["slides"]:
+        texts.append(slide["title"])
+        loose.append(slide.get("speaker_notes", ""))
+        if slide["type"] == "bullets":
+            texts += [_shown(bullet) for bullet in slide["bullets"]]
+        elif slide["type"] == "columns":
+            texts += [_shown(bullet) for bullet in slide["left"] + slide["right"]]
+        elif slide["type"] == "table":
+            rows += _grid(slide["rows"])
+        elif slide["type"] != "picture":
+            raise ValueError("type")
+    return texts, loose, rows
+
+
+def _take(have, text):
+    """True when the whole text was read once more than taken so far; an asked text of no signs is not shown."""
+    text = _flat(text)
+    if text and have.get(text, 0) < 1:
+        return False
+    have[text] = have.get(text, 0) - 1
+    return True
 
 
 def _check_text(kind, text, data):
-    """VERIFIED when the .docx or .pptx bytes open and read back with every asked text in them, Refusal
-    when one asked text is missing, UNVERIFIED when the file could not be opened or listed, or when a .docx
-    was asked with a page header or footer, which the listing does not show. This tells
-    that nothing asked is lost, not that nothing else is there. No file system access."""
+    """VERIFIED when the .docx or .pptx bytes open and read back with every asked text in them: each as a
+    whole text of its own, as many times as it was asked, and each table row with its cells in their places,
+    the rows in the asked order. Refusal when one is missing. UNVERIFIED when the file could not be opened or
+    listed, when the listing holds a line or a mark that cannot be compared so, or when a .docx was asked with
+    a page header or footer, which the listing does not show. This tells that nothing asked is lost, not that
+    nothing else is there. No file system access."""
     try:
         from jarvis import docx_read, pptx_read  # lazy, as in _produce
-        opened = _open(kind, data)
-        listed = docx_read.list_docx(opened) if kind == ".docx" else pptx_read.list_slides(opened)
-        have = _read_letters(listed.text)  # a refused listing has no text: that breaks, so unverified
+        opened, word = _open(kind, data), kind == ".docx"
+        listed = docx_read.list_docx(opened) if word else pptx_read.list_slides(opened)
+        texts, rows, sure = (_word_read if word else _deck_read)(listed.text)  # a refused listing has no text
         asked = json.loads(text)
-        for part in _asked(asked):
-            if _letters(part) not in have:
+        whole, loose, cells = (_word_asked if word else _deck_asked)(asked)
+        have = {}
+        for part in texts:
+            have[_flat(part)] = have.get(_flat(part), 0) + 1
+        if not all([_take(have, part) for part in whole]):
+            return Refusal("check_mismatch")
+        for part in loose:  # found whole, or else every line of it as a text of its own
+            if not _take(have, part) and not all([_take(have, line) for line in _BREAK.split(part)]):
                 return Refusal("check_mismatch")
-        if kind == ".docx" and isinstance(asked, dict) and any(asked.get(key) for key in _UNLISTED):
-            return UNVERIFIED  # a page header or footer was asked and is not read back
+        left = iter([[_flat(cell) for cell in row] for row in rows])
+        if not all([_flat(cell) for cell in row] in left for row in cells):
+            return Refusal("check_mismatch")
+        if not sure or (word and any(asked.get(key) for key in _UNLISTED)):
+            return UNVERIFIED  # something in the file is not read back as text: it is not said checked
         return VERIFIED
     except Exception:  # a check that breaks says nothing about the file
         return UNVERIFIED
