@@ -26,6 +26,7 @@ import importlib
 import json
 import os
 import re
+import sqlite3
 import tempfile
 import time
 import types
@@ -250,23 +251,27 @@ def _transact(repo: _Repo, *lines: str) -> None:
     _git(repo, "update-ref", "--no-deref", "--stdin", input=body.encode())
 
 
-def keep_row(store: MemoryStore, name: str, run_id: str, boot_id: str, now: datetime, lease: timedelta) -> None:
+def keep_row(store: MemoryStore, name: str, run_id: str, boot_id: str, clock: Callable[[], datetime],
+             lease: timedelta) -> None:
     """Renew the ledger lease of one target, which ends sooner than the driver lease.
 
-    A port call without a time limit (a review) or a machine asleep may outlast it. Then it is claimed again, but
-    only while the latest lease of the target is still ours and ran out by itself; the claim refuses a live one of
-    others. Raises WorkLedgerError for a lost row.
+    A port call without a time limit (a review) or a machine asleep may outlast it. Then the store takes it again,
+    unless another run had an overlapping target in between. A busy store is waited for only while our last stored
+    row is still live. Raises WorkLedgerError for a lost row.
     """
     ledger = cast(Any, store)
     try:
-        ledger.renew_work_lease(name, run_id, boot_id, now=now, lease=lease)
-    except WorkLedgerError:
-        rows = ledger.work_leases(name.replace("\\", "/").upper().casefold())  # the key the store keeps
+        ledger.keep_work_lease(name, run_id, boot_id, now=clock(), lease=lease)
+    except sqlite3.Error as exc:
+        rows: list[dict[str, Any]]
+        try:
+            rows = ledger.work_leases(name.replace("\\", "/").upper().casefold())  # the key the store keeps
+        except sqlite3.Error:
+            rows = []  # it cannot be shown to be ours
         last = rows[-1] if rows else None
         if (last is None or (last["run_id"], last["boot_id"]) != (run_id, boot_id)
-                or last["expires_at"] <= last["claimed_at"]):
-            raise
-        ledger.claim_work_lease(name, run_id, boot_id, now=now, lease=lease)
+                or last["expires_at"] <= clock()):  # read again: the wait took time
+            raise WorkLedgerError("work lease ran out while the store was busy") from exc
 
 
 def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
@@ -340,6 +345,7 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
     # The driver lease these ports write under, at most one.
     held: list[n6_lease.Lease] = [] if held_lease is None else [held_lease]
     rows: list[str] = []  # the targets this slice has leased now: between its claim and its release
+    lost: list[str] = []  # those of them another run may have had since: no fenced write of this slice after that
 
     def _lease_call(fn: Callable[..., _T], *args: object) -> _T:
         # F5: an unusable lease_dir or lock file is a typed refusal, never a raw OSError.
@@ -385,8 +391,10 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
                 if got is not None:
                     held[0] = got
                     for name in rows:
-                        with contextlib.suppress(Exception):  # a lost row is told by the release
-                            keep_row(store, name, run_id, boot_id, clock(), lease)
+                        try:
+                            keep_row(store, name, run_id, boot_id, clock, lease)
+                        except Exception:  # noqa: BLE001 - told by the next fenced write, whatever it was
+                            lost.append(name)
 
     def driver_release() -> None:
         if held_lease is not None:
@@ -419,6 +427,7 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
                 driver_release()
             raise
         rows[:] = leased
+        lost.clear()
         if driven is not None:
             return driven
         return claims[0] if len(claims) == 1 else tuple(claims)
@@ -439,6 +448,8 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
             raise failure
 
     def lease_fenced(held_lease: n6_lease.Lease, write: Callable[[], object]) -> bool:
+        if lost:
+            return False
         started: list[bool] = []
 
         def run() -> object:

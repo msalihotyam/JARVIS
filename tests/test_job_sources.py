@@ -1254,6 +1254,84 @@ class TrialMarkTest(Base):
             with self.subTest(live=bad):
                 self.assertEqual(self.runs(live=bad).start(self.RUN), src.Refused("bad argument"))
 
+    def test_neg_the_mark_ends_when_a_start_begins_no_job(self):
+        closed = self.runs()
+        closed.close_all()
+        unregistered = mock.patch.object(self.sources, "begin", return_value=None)
+        for word, runs, patch in (("not_available", self.runs(available=lambda: False), contextlib.nullcontext()),
+                                  ("closed", closed, contextlib.nullcontext()),
+                                  ("no_jobs", self.runs(), unregistered)):
+            with self.subTest(word=word), patch:
+                self.assertIsNone(self.write())
+                self.assertEqual(runs.start(self.OTHER), src.Refused(word))
+                self.assertTrue(self.mark.exists())  # the refusal of another job leaves it
+                self.assertEqual(runs.start(self.RUN), src.Refused(word))
+                self.assertFalse(self.mark.exists())
+                self.assertIsNone(self.write(self.OTHER))  # the next job may have one
+                src.end_trial(self.state, self.OTHER)
+        self.assertEqual(self.sent, [])
+
+    def test_neg_a_refused_second_start_leaves_the_mark_of_the_live_run(self):
+        ready = [True]
+        runs = self.runs(available=lambda: ready[0])
+        self.assertIsNone(self.write())
+        self.assertIs(type(runs.start(self.RUN)), str)
+        self.assertEqual(runs.start(self.RUN), src.Refused("busy"))
+        self.assertTrue(self.mark.exists())
+        ready[0] = False
+        self.assertEqual(runs.start(self.RUN), src.Refused("not_available"))
+        self.assertTrue(self.mark.exists())
+
+    def test_neg_a_mark_that_cannot_be_removed_refuses_the_next_live_start(self):
+        roots = tuple(self.dir / name for name in "swd")
+        runs, held = self.runs(live=roots), [9]
+        real = src.end_trial
+
+        def end_trial(state, run_id):
+            held[0] -= 1
+            return False if held[0] >= 0 else real(state, run_id)
+        with mock.patch.object(src, "end_trial", end_trial):
+            self.assertIsNone(self.write())
+            self.ended(runs, "done")
+            self.assertTrue(self.mark.exists())
+            self.assertEqual(runs.start(self.RUN, "Tarif defteri"), src.Refused("spawn_failed"))
+            self.assertEqual(len(self.sent), 1)  # no second child
+            shown = [r for r in self.sources.jobs() if src.LIVE_WHY["trial_left"] in r.title]
+            self.assertEqual([r.state for r in shown], ["failed"])
+            self.assertIs(type(runs.start(self.OTHER)), str)  # the mark is not for this one
+            held[0] = 0
+            self.assertIs(type(runs.start(self.RUN)), str)  # removable again
+            self.assertFalse(self.mark.exists())
+
+    def test_neg_a_mark_that_opens_but_cannot_be_read_is_not_told_as_removed(self):
+        runs, real = self.runs(live=tuple(self.dir / name for name in "swd")), open
+        self.assertIsNone(self.write())
+
+        def torn(path, *args, **kwargs):
+            got = real(path, *args, **kwargs)
+            if str(path) != str(self.mark):
+                return got
+            got.close()
+            held = mock.MagicMock()
+            held.__enter__.return_value.read.side_effect = OSError("a read fault")
+            return held
+        with mock.patch.object(src, "open", torn, create=True):
+            self.assertIs(src.end_trial(self.state, self.RUN), False)
+            self.ended(runs, "done")
+            self.assertEqual(runs.start(self.RUN), src.Refused("spawn_failed"))
+        self.assertTrue(self.mark.exists())
+
+    def test_a_mark_is_tried_a_second_time(self):
+        real, tries = src.end_trial, []
+
+        def end_trial(state, run_id):
+            tries.append(run_id)
+            return len(tries) > 1 and real(state, run_id)
+        with mock.patch.object(src, "end_trial", end_trial):
+            self.assertIsNone(self.write())
+            self.ended(self.runs(), "done")
+        self.assertEqual((len(tries), self.mark.exists()), (2, False))
+
 
 TR = timezone(timedelta(hours=3))
 

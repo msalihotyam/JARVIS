@@ -509,6 +509,7 @@ class _Fixed:
     revisions: int
     wall_s: float
     slot: Path
+    stopped: Callable[[], bool]
 
 
 def _links(stage: Stage) -> list[str]:
@@ -544,6 +545,8 @@ class LivePorts:
             part = self._slice(run_id, step)
             own = cast(WorkStep, step)
             checks = self._checks(part)
+            if self._stopped():  # not in _alone: the budget question asks that too, and a stop is no spent budget
+                raise _Stop("stopped")
             self._alone(own)
             review = self._review_port(own, part, checks)
         except _Stop as stop:
@@ -643,10 +646,19 @@ class LivePorts:
             held = limits.get(tuple(argv))
             if held is None:
                 raise work_checks.CheckRefused("check_unknown", "not a check of this slice")
+            if self._stopped():
+                raise work_checks.CheckRefused("stopped", "live work may not go on")
             return work_checks.run_check(argv, stage=stage, jarvis_repo=jarvis_repo,
                                          timeout_s=held[0], output_cap=held[1])
 
         return run_check
+
+    def _stopped(self) -> bool:
+        """The stop poll of the writer, asked before every other program too; no clear answer stops."""
+        try:
+            return self._fixed.stopped() is not False
+        except Exception:
+            return True
 
     def _alone(self, step: WorkStep) -> None:
         """At most one running slice: first the running place, then the ledger over all open runs."""
@@ -741,6 +753,8 @@ class LivePorts:
             held = self._reviews.get(step.key)
             if held is None:
                 def session(live: Callable[[], bool]) -> None:
+                    if self._stopped():  # the last question before the reviewer starts
+                        raise WorkerRefused("stopped")
                     _mark(fixed.slot, step.run_id, live)
 
                 worker = _Reviewer(fixed.reviewer, session)
@@ -880,7 +894,8 @@ def live_ports(
         run_id=run_id, plan=plan, brief=brief, store=store, usage=usage, manager=manager, target=target,
         fixtures=manifest, writer=writer, reviewer=reviewer, now=now, sleep=sleep,
         sessions=sessions, calls=plan.budgets.model_calls,
-        revisions=min(MAX_REVISIONS, plan.budgets.revisions_per_slice), wall_s=wall_s, slot=slot))
+        revisions=min(MAX_REVISIONS, plan.budgets.revisions_per_slice), wall_s=wall_s, slot=slot,
+        stopped=stop_requested))
 
 
 def _plan(plan: Plan, folder: str) -> None:

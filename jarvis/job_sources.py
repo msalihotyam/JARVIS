@@ -775,10 +775,17 @@ def _report_json(path, cap=REPORT_CAP):
     try:
         with open(path, "rb") as f:
             raw = f.read(cap + 1)
-        if len(raw) > cap:
-            return None
+    except (OSError, TypeError, ValueError):
+        return None
+    return _json_of(raw, cap)
+
+
+def _json_of(raw, cap):
+    if len(raw) > cap:
+        return None
+    try:
         return json.loads(raw.decode("utf-8"), object_pairs_hook=jr._no_dupes)
-    except (OSError, TypeError, ValueError, RecursionError):
+    except (TypeError, ValueError, RecursionError):
         return None
 
 
@@ -818,11 +825,11 @@ def _trial(state):
     """The mark in the state folder; None when there is none or the file is no mark. OSError: it is there, unread."""
     path = Path(state) / TRIAL_FILE
     try:
-        with open(path, "rb"):
-            pass
+        with open(path, "rb") as f:
+            raw = f.read(REPORT_CAP + 1)
     except FileNotFoundError:
         return None
-    got = _report_json(path)
+    got = _json_of(raw, REPORT_CAP)
     return got if _trial_ok(got) else None
 
 
@@ -873,6 +880,7 @@ def end_trial(state, run_id):
 LIVE = "live: "  # before the word with which the child ends a run it did not do; work_proc writes it
 LIVE_WHY = {
     "closed": "Gerçek çalıştırma henüz kapalı",
+    "trial_left": "Önceki işin çalıştırma izni kaldırılamadı",
     "root_invalid": "Gerçek çalıştırmanın klasörleri geçersiz",
     "no_finish": "Teslim adımı yok, iş başlatılmadı",
     "too_large": "Şimdilik yalnız küçük işler gerçekten çalışır",
@@ -1020,6 +1028,7 @@ class WorkRuns:
         self._lock, self._halt, self._live, self._closed, self._bad = threading.Lock(), threading.Event(), {}, False, None
         self._watchers = []  # (run id, thread) of each watcher that may still write its job's end
         self._starting = None  # the run id whose start() holds _lock
+        self._marked = set()  # run ids whose ended job left a trial mark that could not be removed
         self._unclosed = False  # a child's close failed; it stays set, for a second close of that child says nothing
         try:
             self._db, self._leases = Path(root).joinpath(*WORK_DB), Path(root) / "build" / "work_leases"
@@ -1076,29 +1085,49 @@ class WorkRuns:
             return Refused("spawn_failed")
         return proc
 
+    def _end_mark(self, run_id):
+        """The trial mark ends with its job. One that cannot be removed, also at a second try, is kept in mind: start asks."""
+        if end_trial(self._state, run_id) or end_trial(self._state, run_id):
+            self._marked.discard(run_id)
+            return True
+        self._marked.add(run_id)
+        return False
+
+    def _not_begun(self, run_id):
+        """Under _lock: a start in which no job began ends its mark too, but never that of a live run."""
+        if run_id not in self._live:
+            self._end_mark(run_id)
+
     def start(self, run_id, shown=None):
         """Start run_id in its own child: the job id, or a typed refusal (one live child per run id). shown: the row's title."""
         if type(run_id) is not str or not _RUN_ID.fullmatch(run_id):
             return Refused("bad run id")
-        if self._bad is not None:
+        if self._bad is not None and self._bad != "no_jobs":
             return Refused(self._bad)
-        if not self._ready():
-            return Refused("not_available")
+        if self._bad is not None or not self._ready():
+            with self._lock:
+                self._not_begun(run_id)
+            return Refused("not_available" if self._bad is None else self._bad)
         with self._lock, self._launching(run_id):
             if self._closed:
+                self._not_begun(run_id)
                 return Refused("closed")
             if run_id in self._live:
                 return Refused("busy")
             job_id = self._sources.begin("work_run", run_id, stoppable=True, shown=shown)
             if type(job_id) is not str:
+                self._not_begun(run_id)
                 return Refused("no_jobs")
+            if self._roots and run_id in self._marked and not self._end_mark(run_id):
+                self._sources.end(job_id, False, live_why(LIVE + "trial_left"))  # the old mark would open this job
+                return Refused("spawn_failed")  # a word with a text at every caller; the row says why
             report = self._reports / f"{job_id}.json"
             # the folder correct() writes to and the file detail() reads; work_proc refuses any other pair
             proc = self._spawn("run", report, ("--run", run_id, "--job", job_id, "--inbox", str(self._reports),
                                                "--snapshot", str(snapshot_path(self._reports, job_id)), *self._usage,
                                                *self._roots))
             if type(proc) is Refused:
-                end_trial(self._state, run_id)
+                self._end_mark(run_id)
                 self._sources.end(job_id, False)
                 return proc
             self._live[run_id] = (job_id, proc)
@@ -1109,7 +1138,7 @@ class WorkRuns:
             except Exception:  # noqa: BLE001
                 self._shut(proc)
                 self._live.pop(run_id, None)
-                end_trial(self._state, run_id)
+                self._end_mark(run_id)
                 self._sources.end(job_id, False)
                 return Refused("spawn_failed")
         return job_id
@@ -1122,7 +1151,7 @@ class WorkRuns:
             pass
         self._shut(proc)
         got = _take(report)
-        end_trial(self._state, run_id)  # the mark ends with its job, also when the child died
+        self._end_mark(run_id)  # the mark ends with its job, also when the child died
         try:
             snapshot_path(self._reports, job_id).unlink(missing_ok=True)
         except OSError:

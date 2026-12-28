@@ -26,12 +26,10 @@ finish step, always together. Also then nothing live is built or started without
 """
 from __future__ import annotations
 
-import contextlib
 import itertools
 import json
 import os
 import re
-import sqlite3
 import sys
 import time
 from collections.abc import Mapping
@@ -190,7 +188,10 @@ def main(argv, *, drive=None, steps=None, inbox=None, snapshot=None, redact=None
     except Exception:  # noqa: BLE001 - the child never raises; the report says how it ended
         end, runs = "failed", []
     if live is not None:
-        end = live.end(end, notes)
+        try:
+            end = live.end(end, notes)
+        except Exception:  # noqa: BLE001 - as above, also for a live that is none
+            end = "failed"
     _report(pairs["--report"], end, runs, notes)
     return 0 if end == "done" else 1
 
@@ -588,6 +589,7 @@ class _Live:
         self.budget = None
         self._pairs, self._held = pairs, held
         self._reason = self._ports = self._kept = self._job = None
+        self._pinned = None  # the hash of the plan that _load read: the ports and the finish work by that plan
         self._tried = False
         self._rows = ()  # the leased targets of the slice that runs now
 
@@ -602,12 +604,25 @@ class _Live:
         return self._kept
 
     def _mark(self, run_id):
-        """The trial mark of this run and of the plan that is bound to it now, else None. Read again at every use."""
+        """The one rule "may live work go on": the trial mark of this run, of this boot and of the plan that is bound
+        to it now and that the ports were built from, else None. Read again at every use, never kept."""
         from jarvis import job_sources
 
         mark = job_sources.read_trial(Path(self._pairs["--state"]), self._pairs["--boot"], run_id)
         bound = _latest(SimpleNamespace(memory=self._store()), run_id, "plan")
-        return mark if mark is not None and mark["plan_hash"] == bound["plan_hash"] else None
+        if mark is None or mark["plan_hash"] != bound["plan_hash"]:
+            return None
+        return mark if self._pinned in (None, mark["plan_hash"]) else None
+
+    def _open(self, run_id):
+        """``_mark`` for a poll: False, with its word, also when the mark or the ledger cannot be read."""
+        try:
+            if self._mark(run_id) is not None:
+                return True
+        except Exception:  # noqa: BLE001 - not known to be open is closed
+            pass
+        self._say("closed")
+        return False
 
     def _load(self, run_id):
         """(plan, brief, project folder) of the run. Raises when the brief is not there whole."""
@@ -622,6 +637,7 @@ class _Live:
             brief = replace(brief, target_location=work_intake._real_target(brief.target_location))
             bound = _latest(SimpleNamespace(memory=self._store()), run_id, "plan")
             self._job = Plan.from_dict(bound["plan"]), brief, Path(bound["project_root"])
+            self._pinned = bound["plan_hash"]
         return self._job
 
     def prepare(self, run_id):
@@ -664,15 +680,16 @@ class _Live:
 
         def stop_requested():
             marks = stops.load()
-            return type(marks) is jr.Refused or job in marks  # a file that cannot be read stops, as in _work
+            if type(marks) is jr.Refused or job in marks:  # a file that cannot be read stops, as in _work
+                return True
+            return not self._open(run_id)
 
         def renew_lease():
             if n6_lease.renew(lease, self._held["held_lease"], DRIVER_TTL_S, time.time()) is None:
                 return False
             for name in self._rows:  # these end sooner than a writer session: a lost one raises, and that stops it
-                with contextlib.suppress(sqlite3.Error):  # a busy store is no lost row: the next renewal tells
-                    work_ports.keep_row(self._store(), name, run_id, self._pairs["--boot"], _utc_now(),
-                                        timedelta(seconds=ROW_LEASE_S))
+                work_ports.keep_row(self._store(), name, run_id, self._pairs["--boot"], _utc_now,
+                                    timedelta(seconds=ROW_LEASE_S))
             return True
 
         got = work_live_ports.live_ports(
@@ -734,12 +751,16 @@ class _Live:
             return notifier.notify(run_id, point, dedupe_key, seq=free if seq is None else seq, at=_utc_now(),
                                    step_key=step_key)
 
+        def told(seconds=0.0):  # asked before each check of the program and before the claim
+            word = None if halt is None else halt(seconds)
+            return word if word is not None or self._open(run_id) else "closed"
+
         plan, brief, root = self._load(run_id)
         state = Path(self._pairs["--state"])
         got = work_live_finish.finish(
             core, run_id, briefs=state, deliveries=Path(self._pairs["--delivery-root"]),
             scratch=Path(self._pairs["--work-root"]), boot_id=self._pairs["--boot"], clock=_utc_now, notify=notify,
-            how_to_run=_how_to_run(plan, brief), answer=answer, halt=halt)
+            how_to_run=_how_to_run(plan, brief), answer=answer, halt=told)
         if isinstance(got, Refusal):
             folder = f": {root.name}-teslim-{run_id}" if got.code == "delivery_unknown" else ""
             self._say(got.code + folder)
@@ -765,7 +786,7 @@ class _Live:
         if end == "done" and state == "done":
             return end
         old = notes.get("reason")
-        if end == "failed" and self._reason is not None:
+        if self._reason is not None and (end == "failed" or self._reason == "live: closed"):  # also of a slice at rest
             notes["reason"] = self._reason
         elif end == "done" or type(old) is not str or not old.startswith("live: "):
             word = "needs_input" if end == "done" and state == "accepting" else _RUN_WORDS.get(state, "unfinished")

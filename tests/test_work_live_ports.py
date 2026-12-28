@@ -880,6 +880,52 @@ class WorkerTests(_Case):
         self.ports(held)
         self.assertIs(held.review_of(step()), first)
 
+    # AC2LIVEWIRE1RLFIX2 F1: asked again right before each program, not only by the writer's poll.
+    def told_to_stop(self):
+        """Live ports that were made while the work might go on, and the ways of saying that it may not."""
+        self.halt = lambda: False
+        return self.live(stop_requested=lambda: self.halt())
+
+    HALTS = (lambda: True, lambda: None, lambda: 1 / 0)
+
+    def test_neg_a_stop_before_the_review_starts_no_reviewer(self):
+        for halt in self.HALTS:
+            with self.subTest(halt.__code__.co_consts):
+                held = self.told_to_stop()
+                ports = self.ports(held)
+                stage = Stage(**{field.name: None for field in dataclasses.fields(Stage)} | {"path": self.root / "copy"})
+                stage.path.mkdir(exist_ok=True)
+                judge(held.review_of(step()), stage)
+                self.store.add()
+                self.halt = halt
+                self.assertNotEqual(ports["review"](stage, DIFF).outcome, "accepted")
+                self.assertEqual(self.reviews.starts, [])
+
+    def test_neg_a_stop_before_a_test_run_runs_nothing(self):
+        for halt in self.HALTS:
+            with self.subTest(halt.__code__.co_consts):
+                run_check = self.ports(self.told_to_stop())["run_check"]
+                self.halt = halt
+                with patch.object(work_live_ports.work_checks, "run_check") as ran, \
+                        self.assertRaises(work_live_ports.work_checks.CheckRefused) as caught:
+                    run_check(list(plan().checks[0].argv), stage=self.root)
+                self.assertIn("stopped", str(caught.exception))
+                ran.assert_not_called()
+
+    def test_neg_a_stop_before_the_step_gives_no_ports(self):
+        for halt in self.HALTS:
+            with self.subTest(halt.__code__.co_consts):
+                held = self.told_to_stop()
+                self.halt = halt
+                self.assertRefused("stopped", held(RUN, step()))
+
+    def test_neg_a_stop_is_not_told_as_a_spent_budget(self):
+        for halt in self.HALTS:
+            with self.subTest(halt.__code__.co_consts):
+                ports = self.ports(self.told_to_stop())
+                self.halt = halt
+                self.assertIs(ports["budget_exhausted"](), False)
+
     def test_reviewer_without_a_stage_starts_nothing(self):
         reviewer = work_live_ports._Reviewer(lambda profile, stage: self.fail("made"))
         for call in (lambda: reviewer.start("x"), lambda: reviewer.status("x"), lambda: reviewer.stop("x"),

@@ -5,6 +5,7 @@ import inspect
 import json
 import os
 import shutil
+import sqlite3
 import stat
 import subprocess
 import tempfile
@@ -587,6 +588,91 @@ class WiringTests(Base):
         ports.lease_claim(self.step)
         ports.task(self.step)
         self.assertEqual("other-run", store.work_leases("project/")[-1]["run_id"])
+
+    def anew(self):
+        """An empty store and no driver lease for the next form."""
+        (self.home / f"{RUN}.json").unlink()
+        self.db = Path(self.db).with_name(f"next-{Path(self.db).name}")
+
+    def lost(self, ports, store, claim, key, there=False):
+        """The row counts as lost: no new row of ours, and the next fenced write is refused before it is made."""
+        rows, wrote = len(store.work_leases(key)), []
+        self.assertIs(ports.lease_fenced(claim, lambda: wrote.append(1)), False)
+        self.assertEqual(([], rows), (wrote, len(store.work_leases(key))))
+        if not there:  # the ledger says so too
+            with self.assertRaises(WorkLedgerError):
+                ports.lease_release(self.step)
+
+    def test_neg_an_overlapping_target_another_run_had_in_between_loses_the_row(self):
+        for name, key, theirs in (("project/", "project/", "project/a.txt"),
+                                  ("Project/Sub/a.txt", "project/sub/a.txt", "project/sub/")):
+            for back in (True, False):
+                def long(*_a):
+                    now[0] += timedelta(minutes=20)
+                    store.claim_work_lease(theirs, "other-run", "boot-1", now=now[0], lease=timedelta(minutes=5))
+                    if back:
+                        store.release_work_lease(theirs, "other-run", "boot-1", now=now[0])
+                with self.subTest(theirs=theirs, given_back=back):
+                    ports, store, now = self.rows((name,), task=long)
+                    claim = ports.lease_claim(self.step)
+                    ports.task(self.step)
+                    self.assertEqual(2, len(store.work_leases(key)))  # the claim, and once before the call
+                    self.lost(ports, store, claim, key)
+                self.anew()
+
+    def test_neg_a_claim_and_release_of_another_run_right_before_ours_is_seen(self):
+        ports, store, now = self.rows(task=lambda *_a: now.__setitem__(0, now[0] + timedelta(minutes=20)))
+        claim, real = ports.lease_claim(self.step), SQLiteMemoryStore._work_write
+
+        def between(this):  # the last moment before the write lock is ours
+            if now[0] == T0:  # our row is live still
+                return real(this)
+            with mock.patch.object(SQLiteMemoryStore, "_work_write", real):
+                store.claim_work_lease("project/a.txt", "other-run", "boot-1", now=now[0], lease=timedelta(minutes=5))
+                store.release_work_lease("project/a.txt", "other-run", "boot-1", now=now[0])
+            return real(this)
+        with mock.patch.object(SQLiteMemoryStore, "_work_write", between):
+            ports.task(self.step)
+        self.assertEqual(2, len(store.work_leases("project/")))
+        self.assertEqual(2, len(store.work_leases("project/a.txt")))
+        self.lost(ports, store, claim, "project/")
+
+    def test_a_busy_store_is_waited_for_only_while_the_last_row_is_live(self):
+        for minutes, live in ((4, True), (5, False), (20, False)):
+            with self.subTest(minutes=minutes):
+                ports, store, now = self.rows(
+                    task=lambda *_a: now.__setitem__(0, now[0] + timedelta(minutes=minutes)))
+                claim = ports.lease_claim(self.step)
+                with mock.patch.object(SQLiteMemoryStore, "keep_work_lease",
+                                       side_effect=sqlite3.OperationalError("database is locked")):
+                    ports.task(self.step)
+                if live:
+                    self.assertIs(ports.lease_fenced(claim, lambda: None), True)
+                    ports.lease_release(self.step)
+                else:
+                    self.lost(ports, store, claim, "project/")
+            self.anew()
+
+    def test_neg_a_row_that_runs_out_during_the_wait_for_the_store_is_lost(self):
+        called = []
+        ports, store, now = self.rows(task=lambda *_a: called.append(1))
+        claim = ports.lease_claim(self.step)
+
+        def waited(*_a, **_k):
+            if called:  # the row is live when the last wait begins, not when it ends
+                now[0] += timedelta(minutes=5)
+            raise sqlite3.OperationalError("database is locked")
+        with mock.patch.object(SQLiteMemoryStore, "keep_work_lease", waited):
+            ports.task(self.step)
+        self.lost(ports, store, claim, "project/")
+
+    def test_neg_a_store_that_cannot_even_be_read_loses_the_row(self):
+        ports, store, _now = self.rows(task=lambda *_a: None)
+        claim, locked = ports.lease_claim(self.step), sqlite3.OperationalError("database is locked")
+        with mock.patch.object(SQLiteMemoryStore, "keep_work_lease", side_effect=locked), \
+                mock.patch.object(SQLiteMemoryStore, "work_leases", side_effect=locked):
+            ports.task(self.step)
+        self.lost(ports, store, claim, "project/", there=True)
 
     def test_neg_a_released_row_is_not_taken_back(self):
         ports, store, now = self.rows(task=lambda *_a: None)

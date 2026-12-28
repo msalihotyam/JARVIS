@@ -18,8 +18,9 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from jarvis import (job_registry as jr, job_sources, n6_lease, owned_process, work_card, work_deliver, work_finish,
-                    work_inbox, work_live_boot, work_ports, work_proc, work_provider)
+from jarvis import (job_registry as jr, job_sources, n6_lease, owned_process, work_card, work_checks, work_deliver, work_finish,
+                    work_inbox, work_live_boot, work_live_finish, work_live_ports, work_ports, work_proc,
+                    work_provider)
 from jarvis.clarify import MAX_EXAMPLES, AcceptanceExample
 from jarvis.contracts import MAX_JOB_LEASE
 from jarvis.core import AgentCore
@@ -2087,6 +2088,9 @@ class LiveChildTest(tlc.Chain):
             rows = SQLiteMemoryStore(self.db).work_leases(name.upper().casefold())
             self.assertGreater(len(rows), 2)
             self.assertEqual(rows[-1]["claimed_at"], rows[-1]["expires_at"])  # given back at the end
+            for earlier, later in zip(rows, rows[1:]):  # no moment at which another run could have had it
+                if earlier["claimed_at"] != earlier["expires_at"]:  # not given back by us
+                    self.assertLess(later["claimed_at"], earlier["expires_at"])
 
     def test_a_reviewer_slower_than_the_row_lease_ends_done(self):
         self.ready()
@@ -2141,7 +2145,7 @@ class LiveChildTest(tlc.Chain):
 
     def test_a_busy_store_does_not_stop_the_writer(self):
         self.ready()
-        real, refused = SQLiteMemoryStore.renew_work_lease, []
+        real, refused = SQLiteMemoryStore.keep_work_lease, []
 
         def busy(store, *args, **kwargs):
             if self.starts("claude") and not self.starts("codex") and len(refused) < 2:
@@ -2150,11 +2154,130 @@ class LiveChildTest(tlc.Chain):
             return real(store, *args, **kwargs)
 
         self.long_writer(12)
-        with mock.patch.object(SQLiteMemoryStore, "renew_work_lease", busy):
+        with mock.patch.object(SQLiteMemoryStore, "keep_work_lease", busy):
             got = self.child()
         self.assertEqual(2, len(refused))
         self.assertEqual(("done", None), (got["end"], got.get("reason")))
         self.assert_delivered()
+
+    def test_neg_a_busy_store_stops_the_writer_once_the_last_row_ran_out(self):
+        self.ready()
+        real, refused = SQLiteMemoryStore.keep_work_lease, []
+
+        def busy(store, *args, **kwargs):
+            if self.starts("claude"):
+                refused.append(work_proc._utc_now())
+                raise sqlite3.OperationalError("database is locked")
+            return real(store, *args, **kwargs)
+
+        self.long_writer(28)
+        begun = work_proc._utc_now()
+        with mock.patch.object(SQLiteMemoryStore, "keep_work_lease", busy):
+            self.assert_writer_stopped(self.child())
+        self.assertGreater(len(refused), 1)  # waited for first
+        self.assertLessEqual((refused[-1] - begun).total_seconds(), work_proc.ROW_LEASE_S + 300)
+
+    # AC2LIVEWIRE1RLFIX2 F1/F9: live work goes on only while the mark of this run, boot and pinned plan is there.
+    def unmark(self):
+        (self.state / job_sources.TRIAL_FILE).unlink(missing_ok=True)
+
+    def assert_closed_in_the_writer(self, act):
+        self.ready()
+        self.long_writer(12, act)
+        got = self.child()
+        self.assert_writer_stopped(got)
+        self.assertEqual("live: closed", got["reason"])
+        told = [json.loads(e.payload_json) for e in SQLiteMemoryStore(self.db).work_events(tlc.RUN)]
+        self.assertNotIn("blocked:budget", json.dumps(told))  # a closed mark is no spent budget
+
+    def test_neg_a_mark_that_goes_away_stops_the_writer(self):
+        self.assert_closed_in_the_writer(self.unmark)
+
+    def test_neg_the_mark_of_another_run_stops_the_writer(self):
+        self.assert_closed_in_the_writer(lambda: (self.unmark(), self.mark(run="work_run-2-1")))
+
+    def test_neg_the_mark_of_another_boot_stops_the_writer(self):
+        self.assert_closed_in_the_writer(lambda: (self.unmark(), self.mark(boot=BOOT_B)))
+
+    def test_neg_a_plan_bound_again_with_its_own_mark_stops_the_writer(self):
+        other, real = NS(plan_hash="0" * 64), work_proc._latest
+
+        def latest(core, run_id, kind):
+            got = real(core, run_id, kind)
+            return {**got, "plan_hash": other.plan_hash} if kind == "plan" else got
+
+        def rebind():
+            self.unmark()
+            self.assertIsNone(self.mark(plan=other))
+            patcher = mock.patch.object(work_proc, "_latest", latest)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        self.assert_closed_in_the_writer(rebind)
+
+    def test_neg_a_mark_that_cannot_be_read_stops_the_writer(self):
+        def torn():
+            patcher = mock.patch.object(job_sources, "read_trial", side_effect=OSError)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        self.assert_closed_in_the_writer(torn)
+
+    def test_neg_no_reviewer_starts_without_the_mark(self):
+        self.ready()
+        real, aimed = work_live_ports._Reviewer.aim, []
+
+        def aim(this, stage):
+            aimed.append(stage)
+            self.unmark()  # the last moment before the session
+            return real(this, stage)
+
+        with mock.patch.object(work_live_ports._Reviewer, "aim", aim):
+            got = self.child()
+        self.assertEqual(1, len(aimed))
+        self.assertEqual(("failed", "live: closed"), (got["end"], got["reason"]))
+        self.assertEqual((1, 0), (len(self.claude.started), len(self.codex.started)))
+        self.assert_none_out()
+
+    def test_neg_no_test_run_starts_without_the_mark(self):
+        self.ready()
+        real, ran = work_checks.run_check, []
+
+        def run_check(*args, **kwargs):
+            ran.append(args)
+            self.unmark()
+            return real(*args, **kwargs)
+
+        with mock.patch.object(work_checks, "run_check", run_check):
+            got = self.child()
+        self.assertEqual(1, len(ran))
+        self.assertEqual(("failed", "live: closed"), (got["end"], got["reason"]))
+        self.assertEqual([], self.codex.started)
+        self.assert_none_out()
+
+    def test_neg_nothing_is_delivered_when_the_mark_goes_away_in_the_finish(self):
+        self.ready()
+        real, ran = work_live_finish.run_check, []
+
+        def run_check(*args, **kwargs):
+            ran.append(args)
+            try:
+                return real(*args, **kwargs)
+            finally:
+                self.unmark()  # after the last check, before the claim
+
+        with mock.patch.object(work_live_finish, "run_check", run_check):
+            got = self.child()
+        self.assertEqual(1, len(ran))
+        self.assertEqual(("failed", "live: closed"), (got["end"], got["reason"]))
+        self.assert_none_out()
+
+    # AC2LIVEWIRE1RLFIX2 F12
+    def test_neg_a_live_that_is_none_ends_failed_and_is_told(self):
+        for wrong in (False, 0, object()):
+            with self.subTest(repr(wrong)[:20]):
+                self.assertEqual("failed", self.child(lambda parts: parts.update(live=wrong))["end"])
+                self.assertEqual([], self.claude.started + self.codex.started)
 
     # AC2LIVEWIRE1RLFIX F2: what the finish step would refuse is refused before the first program.
     def test_neg_a_delivery_root_the_finish_would_refuse_starts_no_program(self):
@@ -2247,6 +2370,7 @@ class LiveChildTest(tlc.Chain):
                  ("done", "paused", None, None, "failed", "live: paused"),
                  ("done", "", None, None, "failed", "live: unfinished"),
                  ("failed", "building", "closed", None, "failed", "live: closed"),
+                 ("done", "paused", "closed", None, "failed", "live: closed"),
                  ("failed", "", None, "live: no_finish", "failed", "live: no_finish"),
                  ("failed", "", None, "slices", "failed", "live: unfinished: slices"),
                  ("interrupted", "building", "closed", None, "interrupted", None))

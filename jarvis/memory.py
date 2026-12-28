@@ -12239,6 +12239,37 @@ class SQLiteMemoryStore:
             self._work_lease_held(connection, key, run_id, boot_id, moment)
             return self._work_lease_insert(connection, key, run_id, boot_id, moment, until)
 
+    def keep_work_lease(
+        self, target: str, run_id: str, boot_id: str, *, now: datetime, lease: timedelta
+    ) -> dict[str, Any]:
+        """Renew ``target``, or take it again when our own last lease only ran out.
+
+        Look and write are one immediate transaction. Refused when our last row
+        is missing or released, and when another run holds an overlapping target
+        now or had one after that row, given back or not.
+        """
+        key = self._work_lease_key(target)
+        moment = self._work_lease_args(run_id, boot_id, now)
+        until = self._work_lease_until(lease, moment)
+        with self._work_write() as connection:
+            last = connection.execute(
+                "SELECT * FROM work_lease WHERE target = ? ORDER BY lease_id DESC LIMIT 1", (key,)
+            ).fetchone()
+            if (last is None or (last["run_id"], last["boot_id"]) != (run_id, boot_id)
+                    or last["claimed_at"] == last["expires_at"]):
+                raise WorkLedgerError("work lease is not held by this run")
+            # asked also while our row looks live: the caller's clock was read before the wait for the store
+            others = connection.execute(
+                "SELECT * FROM work_lease WHERE run_id != ? AND (lease_id > ? OR lease_id IN "
+                "(SELECT MAX(lease_id) FROM work_lease GROUP BY target))",
+                (run_id, last["lease_id"]),
+            ).fetchall()
+            for row in others:
+                if ((row["lease_id"] > last["lease_id"] or self._work_lease_live(row, boot_id, moment))
+                        and self._work_lease_overlaps(key, self._work_lease_fold(row["target"]))):
+                    raise WorkLedgerError("work lease target was taken by another run")
+            return self._work_lease_insert(connection, key, run_id, boot_id, moment, until)
+
     def release_work_lease(self, target: str, run_id: str, boot_id: str, *, now: datetime) -> None:
         """End a live lease now; only its holder may."""
         key = self._work_lease_key(target)
