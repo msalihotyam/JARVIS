@@ -630,7 +630,8 @@ def word_stand_in(doc):
 
 def deck_stand_in(deck):
     """The open PowerPoint file that holds `deck`, as far as the real reader looks at it: a title slide, then one
-    slide for each entry with its title, its bullets or its table, and its notes page when it has speaker notes."""
+    slide for each entry with its title, its bullets or its table, and its notes page when it has speaker notes.
+    The subtitle and the notes are one paragraph for each line cut at "\\n", as the producer's library writes them."""
     def page(tag, shapes, rows=()):
         root = ElementTree.Element(_P + tag)
         tree = _el(_el(root, _P + "cSld"), _P + "spTree")
@@ -672,9 +673,9 @@ def deck_stand_in(deck):
 
     def slide(shapes, rows=(), notes=None):
         return SimpleNamespace(element=page("sld", shapes, rows), has_notes_slide=notes is not None,
-                               notes_slide=SimpleNamespace(element=page("notes", [("body", [notes or ""])])))
+                               notes_slide=SimpleNamespace(element=page("notes", [("body", (notes or "").split("\n"))])))
 
-    slides = [slide([("ctrTitle", [deck["title"]]), ("subTitle", [deck["subtitle"]])])]
+    slides = [slide([("ctrTitle", [deck["title"]]), ("subTitle", deck["subtitle"].split("\n"))])]
     for entry in deck["slides"]:
         bullets = [bullet["text"] for bullet in entry.get("bullets", ())]
         slides.append(slide([("title", [entry["title"]])] + ([("body", bullets)] if bullets else []),
@@ -711,6 +712,22 @@ def _deck(*blocks):
         else:
             slides.append({"type": "bullets", "title": "Gündem", "bullets": [{"text": block, "level": 0}]})
     return dict(DECK, slides=slides)
+
+
+def _cut(deck, *pages):
+    """`deck` as the file holds it when its table slide is cut over slides, each of `pages` the rows of one: the
+    producer writes the slide title on every page, and the notes on the first page only. The header row that it
+    repeats is written in `pages`."""
+    slides = []
+    for slide in deck["slides"]:
+        if slide["type"] != "table":
+            slides.append(slide)
+            continue
+        for number, rows in enumerate(pages):
+            slides.append(dict(slide, rows=rows))
+            if number:
+                slides[-1].pop("speaker_notes", None)
+    return dict(deck, slides=slides)
 
 
 KIRA = [["Kira", "5000"], ["Su", "500"]]
@@ -1096,6 +1113,109 @@ class OfficeOutTests(Case):
         noted = json.loads(json.dumps(NOTED_DECK))
         noted["slides"][0]["speaker_notes"] = "Not: önce satış\nsonra iade"
         self.assertEqual(self.real(".pptx", noted), ("a.pptx", bo.VERIFIED))
+
+    # OFFICEOUT1FIX3: a table cut over slides repeats its title and header row; the held decks are shaped as
+    # the producer's pages
+
+    def cut_deck(self, rows, header, *more, bullets=("Satış", "Sayılar")):
+        """A deck of a bullets slide, a table slide "Sayılar" with notes, and `more` slides."""
+        table = {"type": "table", "title": "Sayılar", "rows": rows, "speaker_notes": "Not"}
+        if header is not None:
+            table["header"] = header
+        first = {"type": "bullets", "title": "Gündem", "bullets": [{"text": text, "level": 0} for text in bullets]}
+        return dict(DECK, slides=[first, table, *more])
+
+    def test_neg_a_text_lost_beside_a_cut_powerpoint_table_writes_no_file(self):
+        head, a, b, c = ["ay", "adet"], ["Ocak", "5"], ["Şubat", "6"], ["Mart", "7"]
+        named = {"type": "bullets", "title": "Sayılar", "bullets": [{"text": "x", "level": 0}]}
+        for name, asked, held in (
+                ("a bullet equal to the title, header true, two pages",
+                 self.cut_deck([head, a, b], True), _cut(self.cut_deck(None, True, bullets=["Satış"]), [head, a], [head, b])),
+                ("a bullet equal to the title, header true, three pages",
+                 self.cut_deck([head, a, b, c], True),
+                 _cut(self.cut_deck(None, True, bullets=["Satış"]), [head, a], [head, b], [head, c])),
+                ("a bullet equal to the title, header false", self.cut_deck([head, a, b], False),
+                 _cut(self.cut_deck(None, False, bullets=["Satış"]), [head, a], [b])),
+                ("a bullet equal to the title, no header key", self.cut_deck([head, a, b], None),
+                 _cut(self.cut_deck(None, None, bullets=["Satış"]), [head, a], [b])),
+                ("two bullets equal to the title, three pages",
+                 self.cut_deck([head, a, b, c], True, bullets=["Sayılar", "Sayılar"]),
+                 _cut(self.cut_deck(None, True, bullets=[]), [head, a], [head, b], [head, c])),
+                ("the title of the next slide equal to the table's", self.cut_deck([head, a, b], True, named),
+                 _cut(self.cut_deck(None, True, dict(named, title="y")), [head, a], [head, b])),
+                ("a data row equal to the header, last on page one", self.cut_deck([head, a, head, b], True),
+                 _cut(self.cut_deck(None, True), [head, a], [head, b])),
+                ("a data row equal to the header, first on page two", self.cut_deck([head, head, a, b], True),
+                 _cut(self.cut_deck(None, True), [head], [head, a, b])),
+                ("a data row equal to the header, three pages", self.cut_deck([head, a, head, b, c], True),
+                 _cut(self.cut_deck(None, True), [head, a], [head, b], [head, c])),
+                ("a row of a further page", self.cut_deck([head, a, b, c], True),
+                 _cut(self.cut_deck(None, True), [head, a], [head, c])),
+                ("the header row itself", self.cut_deck([head, a, b], True), _cut(self.cut_deck(None, True), [a], [b])),
+                ("the notes of the first page", self.cut_deck([head, a, b], True),
+                 _cut(dict(DECK, slides=[{"type": "table", "title": "Sayılar", "rows": [], "header": True}]),
+                      [head, a], [head, b]))):
+            with self.subTest(lost=name):
+                self.assertEqual(self.real(".pptx", asked, held), (bo.Refusal("check_mismatch"), ""))
+                self.assertFalse(self.root.exists())
+
+    def test_a_whole_powerpoint_table_cut_over_slides_is_checked(self):
+        head, a, b, c = ["ay", "adet"], ["Ocak", "5"], ["Şubat", "6"], ["Mart", "7"]
+        named = {"type": "bullets", "title": "Sayılar", "bullets": [{"text": "x", "level": 0}]}
+        for name, asked, pages in (
+                ("header true, two pages", self.cut_deck([head, a, b], True), ([head, a], [head, b])),
+                ("header true, three pages", self.cut_deck([head, a, b, c], True), ([head, a], [head, b], [head, c])),
+                ("header false", self.cut_deck([head, a, b, c], False), ([head, a], [b], [c])),
+                ("no header key", self.cut_deck([head, a, b], None), ([head, a], [b])),
+                ("one page", self.cut_deck([head, a, b], True), ([head, a, b],)),
+                ("a data row equal to the header", self.cut_deck([head, a, head, b], True), ([head, a], [head, head, b])),
+                ("header false, a page that starts with the first row", self.cut_deck([a, b, a, c], False),
+                 ([a, b], [a, c])),
+                ("a header of odd spacing and a short row", self.cut_deck([[" ay ", "adet  x"], ["Ocak"], b], True),
+                 ([["ay", "adet x"], ["Ocak", ""]], [["ay", "adet x"], b])),
+                ("a bullets slide of the same title after it", self.cut_deck([head, a, b], True, named),
+                 ([head, a], [head, b])),
+                ("no bullet equal to the title", self.cut_deck([head, a, b], True, bullets=["Satış"]),
+                 ([head, a], [head, b]))):
+            with self.subTest(name=name):
+                self.assertEqual(self.real(".pptx", asked, _cut(asked, *pages)), ("a.pptx", bo.VERIFIED))
+                (self.root / "a.pptx").unlink()
+
+    def test_two_asked_powerpoint_tables_of_one_title_with_more_pages_are_never_said_checked(self):
+        head, a, b, c = ["ay", "adet"], ["Ocak", "5"], ["Şubat", "6"], ["Mart", "7"]
+        first, second = self.cut_deck([head, a, b], True)["slides"][:2]
+        other = dict(second, rows=[head, c])
+        other.pop("speaker_notes")
+        asked = dict(DECK, slides=[first, second, other])
+        self.assertEqual(self.real(".pptx", asked), ("a.pptx", bo.VERIFIED))
+        (self.root / "a.pptx").unlink()
+        pages = [dict(second, rows=[head, a]), dict(other, rows=[head, b]), other]
+        self.assertEqual(self.real(".pptx", asked, dict(DECK, slides=[first] + pages)), ("a.pptx", bo.UNVERIFIED))
+        (self.root / "a.pptx").unlink()
+        lost = dict(first, bullets=first["bullets"][:1])  # the bullet "Sayılar" is lost: a page title stands for it
+        self.assertEqual(self.real(".pptx", asked, dict(DECK, slides=[lost] + pages)), ("a.pptx", bo.UNVERIFIED))
+        (self.root / "a.pptx").unlink()
+        self.assertEqual(self.real(".pptx", asked, dict(DECK, slides=[lost, second, other])),
+                         (bo.Refusal("check_mismatch"), ""))
+
+    def test_powerpoint_notes_and_subtitle_of_mixed_line_breaks_are_checked(self):
+        for text in ("a\nb\u2028c", "a\nb\x85c", "a\u2029b\nc\nd", "a\nb", "a\u2028b", "a\x85b\u2029c"):
+            for place, asked in (("notes", dict(DECK, slides=[dict(DECK["slides"][0], speaker_notes=text)])),
+                                 ("subtitle", dict(DECK, subtitle=text))):
+                with self.subTest(text=text, place=place):
+                    self.assertEqual(self.real(".pptx", asked), ("a.pptx", bo.VERIFIED))
+                    (self.root / "a.pptx").unlink()
+
+    def test_neg_powerpoint_notes_or_subtitle_of_mixed_line_breaks_with_a_lost_line_writes_no_file(self):
+        for text, held in (("a\nb\u2028c", "a\nb"), ("a\nb\u2028c", "a"), ("a\nb\x85c", "b\x85c"), ("a\nb\x85c", "a\nc"),
+                           ("a\na\u2028b", "a\u2028b"), ("Satış\nb\u2028c", "x\nb\u2028c")):  # "Satış" is a bullet, once
+            for place, key, base in (("notes", "speaker_notes", DECK["slides"][0]), ("subtitle", "subtitle", DECK)):
+                asked, lost = dict(base, **{key: text}), dict(base, **{key: held})
+                if place == "notes":
+                    asked, lost = dict(DECK, slides=[asked, DECK["slides"][1]]), dict(DECK, slides=[lost, DECK["slides"][1]])
+                with self.subTest(text=text, held=held, place=place):
+                    self.assertEqual(self.real(".pptx", asked, lost), (bo.Refusal("check_mismatch"), ""))
+                    self.assertFalse(self.root.exists())
 
     def test_qt_loads_only_for_pdf(self):
         ensure = self.patch(self.studio_gui, "ensure_app", return_value=object())

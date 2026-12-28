@@ -18,9 +18,10 @@ the book that was asked. Another book -> Refusal("check_mismatch"), nothing writ
 a text kind, for a refusal and before the first write: nothing was checked.
 A new .docx, .pptx and .pdf is read back the same way (OFFICEOUT1). A .pdf must read back as the asked
 document and no more; one whose text layer is empty or other is Refusal("check_mismatch"). A .docx or
-.pptx is opened and listed, and every asked text must be in the listing (letters and digits compared);
-one missing is Refusal("check_mismatch"). That tells nothing asked is lost, not that nothing else is
-there. A file that cannot be opened or read (no library, a reader refusal) is "unverified", and so is a
+.pptx is opened and listed, and every asked text must be in the listing as a whole text of its own, as many
+times as it was asked, each table row with its cells in their places (spacing aside; a slide title or header
+row that a cut table repeats on its further pages is counted once); one missing is
+Refusal("check_mismatch"). That tells nothing asked is lost, not that nothing else is there. A file that cannot be opened or read (no library, a reader refusal) is "unverified", and so is a
 .docx with an asked page header or footer: the listing does not show them (OFFICEOUT1FIX).
 ``write(name, ".xlsx", text, source)`` writes an edited copy (XLSXFROM1): source is the bytes of a workbook,
 text the strict JSON list of steps of xlsx_edit.apply_steps, and studio_xlsx.derive_report makes the bytes. The
@@ -407,12 +408,15 @@ def _word_read(listing):
 
 
 def _deck_read(listing):
-    """(texts, table rows, sure) of a PowerPoint listing, as _word_read gives them for Word."""
-    texts, rows, sure = [], [], True
+    """(slides, sure) of a PowerPoint listing: each slide as [its title or None, its other texts, its table
+    rows], the texts and rows as _word_read gives them for Word. Lines before the first slide are a slide."""
+    slides, sure = [], True
     for line in listing.split("\n"):
         slide, text, row = _SLIDE.fullmatch(line), _SLIDE_TEXT.fullmatch(line), _SLIDE_ROW.fullmatch(line)
-        if text or (slide and slide.group(1) is not None):
-            texts.append((text or slide).group(1))
+        if slide or not slides:
+            slides.append([slide.group(1) if slide else None, [], []])
+        if text:
+            slides[-1][1].append(text.group(1))
         elif row:
             cells = [""]
             for part in _CELL_PARTS.findall(row.group(1)):
@@ -420,9 +424,41 @@ def _deck_read(listing):
                     cells.append("")
                 else:
                     cells[-1] += part[-1]
-            rows.append(cells)
+            slides[-1][2].append(cells)
         elif line and not slide:
             sure = sure and bool(_SLIDE_OTHER.fullmatch(line))
+    return slides, sure
+
+
+def _deck_fold(slides, sure, asked):
+    """(texts, table rows, sure) of the read slides, the pages of a cut table counted as the one asked slide.
+    The producer cuts a long table over slides and writes the slide title on every page, and with header the
+    first row too: such a copy is not another text of the file, so it is left out and never stands for another
+    asked text. The pages of an asked table slide are the read slides in its place that hold a table under its
+    title. Two or more asked table slides in a row with one title and more pages than slides: whose page a copy
+    is cannot be told, nothing is left out and sure is False. Only ever leaves out, so nothing lost is found."""
+    extra, at, index = {}, 1, 0  # read slide number -> the header row its table repeats, or None
+    while index < len(asked):
+        slide, twins, pages = asked[index], 1, 0
+        if slide["type"] == "table":
+            name = _flat(slide["title"])
+            while asked[index + twins:] and asked[index + twins]["type"] == "table" \
+                    and _flat(asked[index + twins]["title"]) == name:
+                twins += 1
+            while slides[at + pages:] and slides[at + pages][2] and _flat(slides[at + pages][0] or "") == name:
+                pages += 1
+            if twins == 1:
+                head = [_flat(cell) for cell in _grid(slide["rows"])[0]] if slide.get("header") is True else None
+                extra.update((number, head) for number in range(at + 1, at + pages))
+            elif pages > twins:
+                sure = False
+        at, index = at + max(pages, twins), index + twins
+    texts, rows = [], []
+    for number, (title, others, table) in enumerate(slides):
+        if number in extra and table and [_flat(cell) for cell in table[0]] == extra[number]:
+            table = table[1:]
+        texts += others if title is None or number in extra else [title] + others
+        rows += table
     return texts, rows, sure
 
 
@@ -492,8 +528,11 @@ def _check_text(kind, text, data):
         from jarvis import docx_read, pptx_read  # lazy, as in _produce
         opened, word = _open(kind, data), kind == ".docx"
         listed = docx_read.list_docx(opened) if word else pptx_read.list_slides(opened)
-        texts, rows, sure = (_word_read if word else _deck_read)(listed.text)  # a refused listing has no text
         asked = json.loads(text)
+        if word:
+            texts, rows, sure = _word_read(listed.text)  # a refused listing has no text
+        else:
+            texts, rows, sure = _deck_fold(*_deck_read(listed.text), asked["slides"])
         whole, loose, cells = (_word_asked if word else _deck_asked)(asked)
         have = {}
         for part in texts:
@@ -501,8 +540,15 @@ def _check_text(kind, text, data):
         if not all([_take(have, part) for part in whole]):
             return Refusal("check_mismatch")
         for part in loose:  # found whole, or else every line of it as a text of its own
-            if not _take(have, part) and not all([_take(have, line) for line in _BREAK.split(part)]):
+            if _take(have, part):
+                continue
+            for lines in (part.split("\n"), _BREAK.split(part)):  # the producer makes a paragraph at "\n" only
+                trial = dict(have)  # a way that fails has taken nothing
+                if all([_take(trial, line) for line in lines]):
+                    break
+            else:
                 return Refusal("check_mismatch")
+            have = trial
         left = iter([[_flat(cell) for cell in row] for row in rows])
         if not all([_flat(cell) for cell in row] in left for row in cells):
             return Refusal("check_mismatch")
