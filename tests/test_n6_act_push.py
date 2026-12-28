@@ -2300,7 +2300,8 @@ class NotWiredTests(unittest.TestCase):
         files = [p for d in ("jarvis", "scripts") for p in (ROOT / d).rglob("*.py")]
         self.assertIn(own, files)
         self.assertEqual([str(p) for p in files if p != own
-                          and "n6_act_push" in p.read_text(encoding="utf-8", errors="replace")], [])
+                          and "n6_act_push" in p.read_text(encoding="utf-8", errors="replace")],
+                         [str(ROOT / "scripts" / "n6_cede.py")])
 
     def test_module_imports_only_these(self) -> None:
         source = Path(m.__file__).read_text(encoding="utf-8")

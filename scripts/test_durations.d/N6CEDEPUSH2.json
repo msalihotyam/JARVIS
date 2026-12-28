@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_n6_cede.PushClaimsTests": 0.5,
+    "tests.test_n6_cede_wire.RealPushTests": 120.0,
+    "tests.test_n6_cede_wire.WirePushTests": 25.0
+  }
+}

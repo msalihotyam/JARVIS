@@ -1,7 +1,7 @@
 # pyright: strict
 """N6CEDECORE1: who acts for a group, N6 or the conveyor, and exactly one of them per event key.
 
-scripts/conveyor.py calls this at five sites (``decide``); the push is not one of them. ``ceded`` answers on
+scripts/conveyor.py calls this at six sites (``decide``); the push to main is the last. ``ceded`` answers on
 only when the group's takeover record is valid now, Phase 3 is signed now and nothing went wrong.
 ``one_of`` chooses once per (group, key), writes the choice to an exclusive receipt and only then
 runs that one side. ``ADAPTERS`` turns the conveyor's values into the parameters of the act modules.
@@ -29,11 +29,14 @@ Who frees what such a crash left: no one by itself, and no length of time does. 
 - R31: the claim is per lane and main sha; it no longer counts when main moves. ``reopen`` drops one whose
   lane certainly did not start; after a restart the conveyor asks ``open_claims`` which are left;
 - R26: ``reader/`` holds one receipt per report, by its bytes; a rewritten report is free;
-- R10 and R21: the next presence change or cleanup retry is a new key.
+- R10 and R21: the next presence change or cleanup retry is a new key;
+- R19R20: ``push/`` holds one claim per candidate sha, for good once its push was sent. A person looks at
+  the remote main first, then deletes ``<sha>.claim`` (and ``<sha>.settled``).
 Until then each question is answered by an event with its reason ("already_claimed" and the like).
 
-No process, network or git call is made here. Every path, clock, act and event function comes in
-through ``Desk`` and the arguments; ``desk_at`` binds them to one checkout. The push gate is not touched.
+No process, network or git call is made in this file. Every path, clock, act and event function comes in
+through ``Desk`` and the arguments; ``desk_at`` binds them to one checkout. The push itself is in
+jarvis/n6_act_push.py, behind the two-key gate and with a git runner of its own.
 ``Desk.phase3`` must be the phase3_open of ``scripts.n6_phase3_gate``: the same file imported as plain
 ``n6_phase3_gate`` has a Phase3 type of its own, which is no signature here.
 """
@@ -53,16 +56,14 @@ from pathlib import Path
 from typing import Any, NamedTuple
 from uuid import uuid4
 
-from jarvis import (n6_act_ci, n6_act_clean, n6_act_power, n6_act_reader, n6_act_seq, n6_cifix, n6_cleanup,
-                    n6_intseq, n6_presence, n6_reader2)
+from jarvis import (n6_act_ci, n6_act_clean, n6_act_power, n6_act_push, n6_act_reader, n6_act_seq, n6_cifix,
+                    n6_cleanup, n6_intseq, n6_presence, n6_reader2)
 from jarvis.n6_act_power import _bad_folder  # pyright: ignore[reportPrivateUsage]
 from jarvis.n6_ci_watch import CiVerdict
 from jarvis.n6_takeover import GROUPS, is_taken_over
 from scripts.n6_phase3_gate import Phase3, phase3_open
 
-NOT_WIRED = {
-    "R19R20": "not wired here: push stays with the two-key gate",
-}
+NOT_WIRED: dict[str, str] = {}
 KEY_CAP = 500
 MEMORY_CAP = 1000
 # the only reasons of n6_cifix that pass a red run back to the conveyor, whose own fix needs no test ids
@@ -406,9 +407,20 @@ def _read(desk: Desk, *, report: object, judge: Callable[[object], object],
                   f"{res.outcome}: {res.reason}", res)
 
 
+def _push(desk: Desk, *, candidate: object, claims: object, git: Any, repo: object, remote: object,
+          approval_name: object, approval: object, author_lane: object,
+          ci_state: Callable[[str, str], object], now: Callable[[], object], facts: object) -> Acted:
+    """R19R20: the gate inside the act module checks both keys. What it does not know stays unknown (None)."""
+    res = n6_act_push.act(candidate, _yes(desk), claims, git=git, repo=repo, remote=remote,
+                          approval_name=approval_name, approval=approval, author_lane=author_lane,
+                          ci_state=ci_state, now=now, facts=facts)
+    return _acted(res.outcome == "pushed", res.outcome in ("refused", "nothing"),
+                  f"{res.outcome}: {res.reason}", res)
+
+
 # group -> adapter(desk, **the act module's values); with NOT_WIRED it names every group once
 ADAPTERS: dict[str, Callable[..., Acted]] = {"R17R18": _ci, "R21": _clean, "R31": _seq, "R26": _read,
-                                             "R10": _power}
+                                             "R10": _power, "R19R20": _push}
 
 
 # --- the conveyor's side: one desk per checkout, one key form, one builder per group ---
@@ -418,6 +430,28 @@ SEQ = "seq"
 ALREADY = "already_claimed"  # _wire_seq's word for a claim that exists
 CLAIM_MAX = 4 * KEY_CAP  # bytes of a claim file
 _SEQ_ITEM = re.compile(r"(\S+) ([0-9a-f]{40})")
+PUSH = "push"
+PUSH_REMOTE: object = n6_act_push.PINNED_REMOTE
+PUSH_RUNNER: Callable[[Path], Any] = n6_act_push.pinned_git  # refuses every call to the pinned address today
+_OWNER = uuid4().hex  # this process
+_PUSH_ITEM = re.compile(rb"([0-9a-f]{40}) ([0-9a-f]{32}) ([ -~]+)")
+
+
+def _new_file(path: Path, text: str) -> bool:
+    """One atomic step: True made the file, False it was there. A failed write takes its own file away again."""
+    try:
+        handle = open(path, "x", encoding="utf-8")  # noqa: SIM115 - the claim: one atomic step
+    except FileExistsError:
+        return False
+    identity = None
+    try:
+        with handle:
+            identity = _identity(path)
+            handle.write(text)
+    except BaseException:  # not held, so nothing starts on it: this call's own file goes again
+        _release(_Claim("", path, identity))
+        raise
+    return True
 
 
 class Claims:
@@ -435,20 +469,7 @@ class Claims:
         return self._folder / (hashlib.sha256(item.encode()).hexdigest() + ".claim")
 
     def claim(self, item: str) -> bool:
-        path = self._path(item)
-        try:
-            handle = open(path, "x", encoding="utf-8")  # noqa: SIM115 - the claim: one atomic step
-        except FileExistsError:
-            return False
-        identity = None
-        try:
-            with handle:
-                identity = _identity(path)
-                handle.write(item)
-        except BaseException:  # not held, so nothing starts on it: this call's own file goes again
-            _release(_Claim("", path, identity))
-            raise
-        return True
+        return _new_file(self._path(item), item)
 
     def release(self, item: str) -> None:
         self._path(item).unlink()
@@ -476,7 +497,7 @@ def desk_at(root: Path, clock: Callable[[], float], event: Callable[..., object]
                                            phase3 / "signature.json"))
     if desk.records.is_dir():
         with contextlib.suppress(OSError):  # one_of then finds no folder: the conveyor acts, N6 does not
-            for name in ("ci", SEQ, "reader", "power"):
+            for name in ("ci", SEQ, "reader", "power", PUSH):
                 (receipts / name).mkdir(parents=True, exist_ok=True)
     return desk
 
@@ -596,8 +617,74 @@ def _wire_power(desk: Desk, *, presence: str, was: str, pace: Mapping[str, Any],
                   receipts=desk.receipts / "power", now=desk.now().timestamp(), max_age_s=APPROVAL_AGE_S)
 
 
+class _PushClaims:
+    """n6_act_push's claims on disk: ``<sha>.claim`` is "sha owner remote", ``<sha>.settled`` is the sha.
+    A file that cannot be read exactly raises or counts as held: it never frees a push."""
+
+    def __init__(self, folder: Path) -> None:
+        self._folder = folder
+
+    def _path(self, sha: object, suffix: str) -> Path:
+        if type(sha) is not str or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise ValueError("push claim is not a sha")
+        if why := _bad_folder(self._folder):
+            raise OSError(why)
+        return self._folder / (sha + suffix)
+
+    def _read(self, sha: str) -> tuple[str, str | None] | None:
+        """(owner, remote) of the claim on ``sha``; None when the file holds anything else or is not there."""
+        try:
+            with open(self._path(sha, ".claim"), "rb") as handle:
+                raw = handle.read(CLAIM_MAX + 1)
+        except FileNotFoundError:
+            return None
+        item = _PUSH_ITEM.fullmatch(raw)
+        if len(raw) > CLAIM_MAX or item is None or item[1].decode() != sha:
+            return None
+        remote = item[3].decode()
+        return item[2].decode(), None if remote == "-" else remote
+
+    def claim(self, sha: str, remote: object) -> bool:
+        usable = type(remote) is str and len(remote) <= KEY_CAP and re.fullmatch(r"[ -~]+", remote)
+        return _new_file(self._path(sha, ".claim"), f"{sha} {_OWNER} {remote if usable else '-'}")
+
+    def release(self, sha: str) -> None:
+        self._path(sha, ".claim").unlink()
+
+    def remote_of(self, sha: str) -> str | None:
+        held = self._read(sha)
+        return held[1] if held else None
+
+    def adopt(self, sha: str, remote: object) -> bool:
+        """Only this process's own claim: whether another process has ended is not provable here."""
+        held = self._read(sha)
+        return held is not None and held[1] is not None and held == (_OWNER, remote)
+
+    def settle(self, sha: str) -> None:
+        if not _new_file(self._path(sha, ".settled"), sha):
+            self.settled(sha)  # there already: raises unless it is a right one
+
+    def settled(self, sha: str) -> bool:
+        try:
+            with open(self._path(sha, ".settled"), "rb") as handle:
+                raw = handle.read(len(sha) + 1)
+        except FileNotFoundError:
+            return False
+        if raw != sha.encode():
+            raise ValueError("settled file not usable")
+        return True
+
+
+def _wire_push(desk: Desk, *, root: Path, candidate: object, repo: object, approval_name: object,
+               approval: object, author_lane: object, ci_state: Callable[[str, str], object],
+               now: Callable[[], object], facts: object) -> Acted:
+    return _push(desk, candidate=candidate, claims=_PushClaims(desk.receipts / PUSH), git=PUSH_RUNNER(root),
+                 repo=repo, remote=PUSH_REMOTE, approval_name=approval_name, approval=approval,
+                 author_lane=author_lane, ci_state=ci_state, now=now, facts=facts)
+
+
 WIRED: dict[str, Callable[..., Acted]] = {"R17R18": _wire_ci, "R21": _wire_clean, "R31": _wire_seq,
-                                          "R26": _wire_read, "R10": _wire_power}
+                                          "R26": _wire_read, "R10": _wire_power, "R19R20": _wire_push}
 
 
 def decide(group: str, desk: Desk, key: object, conveyor_act: Callable[[], object],

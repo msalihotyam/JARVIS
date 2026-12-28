@@ -35,6 +35,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -2643,6 +2644,7 @@ class Conveyor:
         self.idle_unknown_logged = False
         self.presence = "present"  # never persisted: a restart starts present
         self.cede_n = itertools.count()  # N6CEDEWIRE1: see cede()
+        self.push_sent = set()  # N6CEDEPUSH2: the shas this process started its own git push for
         self.int_open = None  # N6CEDEWIRE1: (INT, main) N6 chose and that has not started yet; see int_choice()
         self.int_pending = []  # (INT, main) whose claim must go and could not be removed yet; see int_release()
         self.int_taken = set()  # (INT, main) whose claim is there: not offered to N6 again
@@ -10923,11 +10925,7 @@ class Conveyor:
                     asked = True
                     self.push_range[f.name] = self.push_paths  # push_end's page
                     self.push_held[f.name] = (h, judged, url)  # push_end's records, with or without the file
-                    # ^{commit}: a bare sha would push a branch or tag of that name instead of the commit
-                    rc, out = self.cmd(["git", "push", f"--force-with-lease=refs/heads/main:{self.push_facts['main']}",
-                                        "origin", f"{sha}^{{commit}}:refs/heads/main"])
-                    if rc != 0:
-                        why = f"git push rc={rc}: {out.strip()[-200:]}"
+                    why = self.push_send(f, judged, sha)
             except Exception as e:  # a git/gh timeout etc.: blocked, never pushed
                 why = f"check error: {type(e).__name__}"
             if why:
@@ -11101,6 +11099,78 @@ class Conveyor:
                 self.event("n6_receipt_none", sha=sha, reason=f"{type(e).__name__}: {e}"[:200])
         except Exception:  # noqa: BLE001 - nor does an event log that cannot be written
             return
+
+    def push_send(self, f, judged, sha):
+        """N6CEDEPUSH2: one push of the checked sha, by N6 when R19R20 is taken over and by the conveyor
+        otherwise. None: it is pushed; else why not. Raises what the conveyor's own push raises."""
+        trouble = []
+
+        def send():
+            held = self.n6_push_claim(sha)
+            if held:
+                return held
+            self.push_sent.add(sha)
+            # ^{commit}: a bare sha would push a branch or tag of that name instead of the commit
+            rc, out = self.cmd(["git", "push", f"--force-with-lease=refs/heads/main:{self.push_facts['main']}",
+                                "origin", f"{sha}^{{commit}}:refs/heads/main"])
+            return f"git push rc={rc}: {out.strip()[-200:]}" if rc != 0 else None
+
+        with contextlib.ExitStack() as temp:
+            def facts():
+                try:
+                    return self.n6_push_facts(f, judged, sha, temp)
+                except Exception as e:
+                    trouble.append(f"{type(e).__name__}: {e}"[:200])
+                    raise
+            who, answer = self.cede("R19R20", (sha, self.now(), next(self.cede_n)), send, facts)
+        if who == "conveyor":
+            return answer
+        if who == "nobody":
+            return "N6: nobody may push now (see the n6_cede row)"
+        if trouble:
+            return f"N6: nothing sent: {trouble[0]}"
+        if answer is None:
+            return "N6: no result, it may be pushed (see the n6_cede row)"
+        return None if answer.happened is True else f"N6: {answer.detail}"
+
+    def n6_push_claim(self, sha):
+        """Why the conveyor must not send a sha N6 has claimed, also when the takeover is gone again. None: free."""
+        try:
+            os.lstat(self.root / "build" / "n6" / "cede" / "push" / f"{sha}.claim")
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            return f"N6's push claim cannot be read: {type(e).__name__}"
+        return "N6 holds a claim on this push: look at origin/main, then delete build/n6/cede/push/<sha>.claim"
+
+    def n6_push_facts(self, f, judged, sha, temp):
+        """What N6's push takes, with a fresh clone in a folder that ``temp`` removes. Raises: nothing is sent."""
+        if sha in self.push_sent:
+            raise RuntimeError("the conveyor sent this commit itself, outcome unknown: "
+                               "look at origin/main, then restart the conveyor")
+        if str(ROOT) not in sys.path:
+            sys.path.append(str(ROOT))
+        from jarvis.n6_pushfacts import _authors, key1_refusal
+        now = self.push_facts
+        start, authors = _authors(self.root, now["train"], now["main"])
+        header = key1_refusal(f.name, judged)[1]
+        author = header["lane"] if header and header["lane"] in authors else authors[0]
+        folder = Path(temp.enter_context(tempfile.TemporaryDirectory(
+            prefix="jarvis-n6push-", ignore_cleanup_errors=True))).resolve()
+        repo = folder / "repo"
+        # By commit: local main follows only after the push. N6 takes no --no-tags (its config key is refused).
+        rc, out = self.cmd(["git", "clone", "--no-local", "--no-checkout", f"--revision={sha}",
+                            str(self.root), str(repo)], 600)
+        if rc == 0:  # N6 refuses an origin that is not the pinned address: the clone names this checkout's own
+            rc, out = self.cmd(["git", "config", "--get", "remote.origin.url"])
+        if rc == 0:
+            rc, out = self.cmd(["git", "-C", str(repo), "config", "remote.origin.url", out.strip()])
+        if rc != 0:
+            raise RuntimeError(f"git clone rc={rc}: {out.strip()[-120:]}")
+        return {"root": folder, "candidate": sha, "repo": repo, "approval_name": f.name, "approval": judged,
+                "author_lane": author, "ci_state": lambda s, branch: self.ci_runs(branch, s)[0], "now": self.now,
+                "facts": {"train_start": start, "pause": now["pause"], "breaker": now["breaker"],
+                          "ci_scope": now["ci_scope"], "ci_branch": now["ci_branch"]}}
 
     def to_done(self, f, suffix=""):
         """Move an approval to build/approvals/done/<name><suffix>, never over an earlier record. None, or

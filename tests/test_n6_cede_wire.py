@@ -1,4 +1,4 @@
-"""N6CEDEWIRE1: the five places of scripts/conveyor.py that ask scripts/n6_cede.py who acts.
+"""N6CEDEWIRE1: the six places of scripts/conveyor.py that ask scripts/n6_cede.py who acts.
 
 Every test runs the conveyor of tests.test_conveyor (temp root, fake claude and git, own clock). Takeover
 records and gate files are written under that temp root; the signed Phase 3 is a patch, nothing else is."""
@@ -8,17 +8,22 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 import unittest
 from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from jarvis import n6_presence as presence, n6_reader
+from jarvis import n6_act_push, n6_presence as presence, n6_reader
+from jarvis.n6_ffrehearse import sandbox_git
 from scripts import n6_cede
 from scripts.n6_phase3_gate import Phase3
 from tests import test_conveyor as tc
+from tests import test_n6_act_push as ap
+from tests import test_n6_push_wire as pw
 from tests import test_n6_takeover as tk
 
 conveyor = tc.conveyor  # the copy the shared setUp builds; `from scripts import conveyor` is another one
@@ -882,10 +887,405 @@ class WireTests(Wire, tc.Base):
         back.assert_not_called()
 
 
-class WirePushTests(Wire, tc.AutopilotBase):
+REPOS = []  # the folder with the two repositories every TempRemote test copies, made once
+
+
+def repos():
+    """src (its main and the bare remote.git's main are the start, the candidate is on another branch, as before
+    the conveyor's fast-forward) and remote.git."""
+    if not REPOS:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        unittest.addModuleCleanup(REPOS.clear)
+        unittest.addModuleCleanup(tmp.cleanup)
+        place = Path(tmp.name).resolve()
+        run = sandbox_git(place)
+
+        def git(cwd, *args):
+            rc, out = run(cwd, *args)
+            if rc != 0:
+                raise AssertionError(f"git {args}: rc={rc} {out[-80:]}")
+            return out.strip()
+        src, remote = place / "src", place / "remote.git"
+        (src / "jarvis").mkdir(parents=True)
+        git(place, "init", "-q", "--bare", "-b", "main", str(remote))
+        git(src, "init", "-q", "-b", "main")
+        for name, text in (("memory.py", "x = 1\nSCHEMA_VERSION = 10\n"), ("core.py", "y = 1\n")):
+            (src / "jarvis" / name).write_text(text, encoding="utf-8")
+            git(src, "add", "-A")
+            git(src, "commit", "-q", "-m", f"docs: {name}")
+            if name == "memory.py":
+                git(src, "push", "-q", str(remote), "main:refs/heads/main")
+                git(src, "checkout", "-q", "-b", "integration")
+        git(remote, "repack", "-adkq")
+        REPOS.append((place, git(src, "rev-parse", "HEAD~1"), git(src, "rev-parse", "HEAD"),
+                      int(git(src, "show", "-s", "--format=%ct", "HEAD"))))
+    return REPOS[0]
+
+
+class TempRemote:
+    """Mixed in next to Wire: N6's own push goes to a real bare repository in TEMP and to nothing else.
+    The conveyor's push stays an argv of the fake git (``self.git``)."""
+
+    patches = ()
+
+    def fresh(self):
+        """The same start once more in one test: a fresh root and a fresh remote."""
+        for p in reversed(self.patches):
+            p.stop()
+        self.tearDown()
+        self.setUp()
+        self.temp_remote()
+
+    def temp_remote(self):
+        for p in reversed(self.patches):
+            p.stop()
+        made, self.start, self.sha, at = repos()
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.place = Path(tmp.name).resolve()
+        for name in ("src", "remote.git"):
+            shutil.copytree(made / name, self.place / name)
+        (self.place / "tmp").mkdir()
+        self.remote, self.run_git = self.place / "remote.git", sandbox_git(self.place)
+        self.rec, self.clones, self.on_clone = ap.Rec(ap.temp_git(self.place)), [], None
+        self.origin_url = (0, n6_act_push.PINNED_REMOTE + "\n")  # what the checkout's config says; never called
+        self.t = float(at + 3600)
+        self.git.main, self.git.origin = self.sha, self.start
+        self.git.memory = {self.start: tc.SCHEMA, self.sha: tc.SCHEMA}
+        self.git.runs[0]["headSha"] = self.sha
+        pw.answer_facts(self.git, at)
+        self.c.cmd = self.cmd
+        (self.base / "lanes.json").write_text(json.dumps({pw.TRAIN: {
+            "id": "", "name": pw.TRAIN, "status": "GREEN", "finished": True,
+            "ci": {"sha": self.sha, "branch": "ci/p2b", "state": "success"}}}), encoding="utf-8")
+        pw.manifest(self.root, "AUTHOR1", start=self.start)
+        self.patches = (
+                  mock.patch.object(tempfile, "tempdir", str(self.place / "tmp")),
+                  mock.patch.object(n6_cede, "PUSH_REMOTE", self.remote),
+                  mock.patch.object(n6_cede, "PUSH_RUNNER", lambda _root: self.rec),
+                  mock.patch.object(n6_act_push, "_OURS", set()))
+        for p in self.patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def cmd(self, args, timeout=120):
+        if args[:2] == ["git", "clone"]:
+            self.clones.append(args)
+            if self.on_clone:
+                self.on_clone()
+            return self.run_git(self.place, *[str(self.place / "src") if a == str(self.root) else a for a in args[1:]])
+        if args == ["git", "config", "--get", "remote.origin.url"]:
+            return self.origin_url
+        if args[:2] == ["git", "-C"]:  # the clone's own config
+            return self.run_git(Path(args[2]), *args[3:])
+        if args[:2] == ["git", "fetch"] and self.rec.pushes():
+            self.git.origin = self.remote_main()
+        return self.git(args, timeout)
+
+    def remote_main(self):
+        rc, out = self.run_git(self.remote, "rev-parse", "refs/heads/main")
+        self.assertEqual(rc, 0)
+        return out.strip()
+
+    def approve(self, sha=None, ci="ci/p2b", lane="INT1"):
+        return conveyor.write_key1(self.root / "build" / "approvals", sha or self.sha, ci, lane, "conveyor",
+                                   ("ci",), now=self.t - 60)
+
+    def assert_n6_pushed_once(self, name):
+        self.assertEqual(self.remote_main(), self.sha)
+        self.assertEqual(len(self.rec.pushes()), 1)
+        self.assertEqual(self.git.pushes(), [])
+        (ev,) = self.ev("push")
+        self.assertEqual((ev["sha"], ev["approval"]), (self.sha, name))
+        self.assertTrue((self.root / "build" / "approvals" / "done" / name).is_file())
+
+    def assert_conveyor_pushed_once(self):
+        self.assertEqual(self.git.pushes(), [tc.push_argv(self.sha, self.start)])
+        self.assertEqual((self.rec.calls, self.clones), ([], []))
+        self.assertEqual(self.remote_main(), self.start)
+        self.assertEqual(len(self.ev("push")), 1)
+
+    def assert_nobody_pushed(self):
+        self.assertEqual((self.rec.pushes(), self.git.pushes()), ([], []))
+        self.assertEqual(self.remote_main(), self.start)
+
+
+    def refused_with_r19r20_ceded(self):
+        """Guard c: six signed groups open nothing that a missing or foreign key keeps shut."""
+        def no_key1():
+            pass
+
+        def red_ci():
+            self.git.runs[0]["conclusion"] = "failure"
+            self.approve()
+
+        def other_sha():
+            self.approve(sha=self.start)
+
+        def renamed_sha():  # the name is right, the key inside is for the other commit
+            other = self.approve(sha=self.start)
+            other.rename(other.with_name(other.name.replace(self.start, self.sha)))
+
+        def other_branch():
+            self.approve(ci="ci/p3c")
+
+        def other_train():
+            pw.manifest(self.root, "AUTHOR1", start="9" * 40)
+            self.approve()
+
+        def lane_text():
+            self.approve().write_text("integration report read, ok\n", encoding="utf-8")
+        for case in (no_key1, red_ci, other_sha, renamed_sha, other_branch, other_train, lane_text):
+            with self.subTest(case.__name__):
+                self.fresh()
+                self.sign(*tk.GROUPS)
+                case()
+                for _ in range(3):
+                    self.c.pass_once()
+                    self.t += 3600
+                self.assert_nobody_pushed()
+                self.assertEqual(self.ev("push"), [])
+                if case is not no_key1:  # and it is said
+                    self.assertTrue(self.ev("push_blocked") + self.ev("push_refused"))
+
+
+class RealPushTests(TempRemote, Wire, tc.Base):
+    """N6CEDEPUSH2: who pushes the two-key commit, with a real push into a temp remote on N6's side."""
+
+    def setUp(self):
+        super().setUp()
+        self.temp_remote()
+
+    def test_r19r20_ceded_pushes_once_to_temp_remote(self):
+        self.sign(*tk.GROUPS)
+        name = self.approve().name
+        self.c.pass_once()
+        self.assert_n6_pushed_once(name)
+        for _ in range(3):  # and never again
+            self.t += 3600
+            self.c.pass_once()
+        self.assert_n6_pushed_once(name)
+        self.assertEqual(list((self.place / "tmp").iterdir()), [])  # the clone is gone
+
+    def again(self, *groups):
+        self.fresh()
+        self.sign(*groups)
+        return self.approve().name
+
+    def passes(self, n=3):
+        for _ in range(n):
+            self.c.pass_once()
+            self.t += 3600
+
+    def reasons(self):
+        return [e["reason"] for e in self.ev("push_blocked")]
+
+    def claim(self):
+        return self.n6 / "cede" / "push" / f"{self.sha}.claim"
+
+    def test_neg_r19r20_no_record_conveyor_pushes(self):
+        for groups in ((), WIRED, ("R19R20",)):
+            with self.subTest(groups=groups):
+                self.again(*groups)
+                self.passes()
+                self.assert_conveyor_pushed_once()
+                self.assertEqual([w for g, w in self.turns() if g == "R19R20" and w != "conveyor"], [])
+
+    def test_neg_r19r20_missing_earlier_group_conveyor_pushes(self):
+        for missing in WIRED:
+            with self.subTest(missing=missing):
+                self.again(*(g for g in tk.GROUPS if g != missing))
+                self.passes()
+                self.assert_conveyor_pushed_once()
+
+    def test_neg_a_damaged_record_leaves_the_push_to_the_conveyor(self):
+        def good(rec):
+            return json.dumps(rec).encode()
+        for name, change in (
+                ("empty", lambda _r: b""), ("cut", lambda r: good(r)[:-9]), ("not utf-8", lambda r: b"\xff" + good(r)),
+                ("too big", lambda r: good(r) + b" " * 2_000_000), ("list", lambda r: good([r])),
+                ("foreign group", lambda r: good(r | {"group": "R10"})),
+                ("foreign gate", lambda r: good(r | {"gate_sha256": "0" * 64})),
+                ("foreign signer", lambda r: good(r | {"approved_by": "INT1"})),
+                ("revoked", lambda r: good(r | {"revoked": True})), ("gone", None)):
+            with self.subTest(name):
+                self.again(*tk.GROUPS)
+                path = self.n6 / "takeover" / "R19R20.json"
+                if change is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(change(json.loads(path.read_bytes())))
+                self.passes()
+                self.assert_conveyor_pushed_once()
+
+    def test_neg_r19r20_ceded_still_two_key(self):
+        self.refused_with_r19r20_ceded()
+
+    def test_neg_ci_red_after_the_conveyors_look_is_refused_by_n6(self):
+        """N6 asks for the CI state itself: the conveyor's answer from before the clone does not count."""
+        self.sign(*tk.GROUPS)
+        self.approve()
+        self.on_clone = lambda: self.git.runs[0].update(conclusion="failure")
+        self.c.pass_once()
+        self.assertEqual(len(self.clones), 1)
+        self.assert_nobody_pushed()
+        (why,) = self.reasons()
+        self.assertTrue(why.startswith("N6: refused: "), why)
+
+    def new_process(self):
+        n6_act_push._OURS.clear()
+        self.addCleanup(setattr, n6_cede, "_OWNER", n6_cede._OWNER)
+        n6_cede._OWNER = "f" * 32
+
+    def test_neg_unknown_outcome_is_not_repeated(self):
+        def lost(after):
+            """The push raises before or after it reached the remote: the caller cannot tell."""
+            real = self.rec.git
+
+            def git(cwd, *args):
+                if args[0] != "push":
+                    return real(cwd, *args)
+                if after:
+                    real(cwd, *args)
+                raise TimeoutError("push")
+            self.rec.git = git
+        for after in (False, True):
+            for then in ("same process", "both"):  # both: a new process, and the takeover record is gone
+                with self.subTest(after=after, then=then):
+                    self.again(*tk.GROUPS)
+                    lost(after)
+                    self.c.pass_once()
+                    self.assertEqual(len(self.rec.pushes()), 1)
+                    self.assertTrue(self.claim().is_file())
+                    kept = [json.loads(p.read_bytes()) for p in (self.n6 / "cede").glob("*.json")]
+                    self.assertEqual([r["who"] for r in kept if r["group"] == "R19R20"], ["n6"])  # unknown: not released
+                    if not after:
+                        self.assertEqual(self.reasons(), ["N6: unknown: push outcome unknown: TimeoutError"])
+                    if then == "both":
+                        self.new_process()
+                        (self.n6 / "takeover" / "R19R20.json").unlink()
+                    self.t += 3600
+                    self.passes()
+                    self.assertEqual((len(self.rec.pushes()), self.git.pushes()), (1, []))
+                    self.assertEqual(self.remote_main(), self.sha if after else self.start)
+                    self.assertEqual(len(self.ev("push")), 1 if after else 0)  # what origin/main shows is recorded
+                    if not after:  # and every later look says so again
+                        self.assertGreater(len(self.reasons()), 1)
+                        self.assertTrue(self.claim().is_file())
+
+    def test_neg_a_store_that_raises_after_the_push_does_not_repeat_it(self):
+        for method in ("settle", "settled"):
+            with self.subTest(method):
+                self.again(*tk.GROUPS)
+                with mock.patch.object(n6_cede._PushClaims, method, side_effect=OSError("disk")):
+                    self.passes()
+                self.passes()
+                self.assertEqual((len(self.rec.pushes()), self.git.pushes()), (1, []))
+                self.assertEqual(self.remote_main(), self.sha)
+                self.assertEqual(len(self.ev("push")), 1)
+
+    def test_neg_an_act_that_raises_keeps_the_push_unknown(self):
+        self.sign(*tk.GROUPS)
+        self.approve()
+        with mock.patch.object(n6_act_push, "act", side_effect=RuntimeError("bug")) as act:
+            self.c.pass_once()
+        act.assert_called_once()
+        self.assertEqual(self.reasons(), ["N6: no result, it may be pushed (see the n6_cede row)"])
+        self.assert_nobody_pushed()
+
+    def test_neg_never_both_push(self):
+        def second_caller():
+            """Another process claims this sha between the conveyor's check and N6's act."""
+            with mock.patch.object(n6_cede, "_OWNER", "e" * 32):
+                self.assertTrue(n6_cede._PushClaims(self.claim().parent).claim(self.sha, str(self.remote)))
+        with self.subTest("a second caller between check and act"):
+            self.again(*tk.GROUPS)
+            self.on_clone = second_caller
+            self.c.pass_once()
+            self.on_clone = None
+            self.t += 3600
+            self.passes()
+            self.assert_nobody_pushed()
+            self.assertIn("claim", self.reasons()[0])
+        with self.subTest("the claim of N6 outlives its record"):
+            self.again()
+            self.claim().parent.mkdir(parents=True)
+            second_caller()
+            self.passes()
+            self.assert_nobody_pushed()
+            self.assertIn("N6 holds a claim on this push", self.reasons()[0])
+        with self.subTest("a claim that cannot be looked at"):
+            self.again()
+            real = os.lstat
+
+            def lstat(path, **kw):
+                if str(path).endswith(".claim"):
+                    raise PermissionError("held")
+                return real(path, **kw)
+            with mock.patch.object(os, "lstat", lstat):
+                self.passes()
+            self.assert_nobody_pushed()
+            self.assertIn("N6's push claim cannot be read: PermissionError", self.reasons()[0])
+        with self.subTest("the conveyor's own push has no known outcome, then the group is signed"):
+            self.again(*WIRED)
+            self.git.raise_on = ("git", "push")
+            self.c.pass_once()
+            self.git.raise_on = None
+            self.assertEqual(len(self.git.pushes()), 1)
+            self.sign(*tk.GROUPS)
+            self.t += 3600
+            self.passes()
+            self.assertEqual((len(self.git.pushes()), self.rec.pushes(), self.clones), (1, [], []))
+            self.assertIn("the conveyor sent this commit itself, outcome unknown", self.reasons()[-1])
+
+    def test_neg_a_failed_clone_sends_nothing_and_says_so(self):
+        self.sign(*tk.GROUPS)
+        self.approve()
+        real = self.run_git
+        with mock.patch.object(self, "run_git", lambda cwd, *a: (128, "fatal: no") if a[0] == "clone" else real(cwd, *a)):
+            self.c.pass_once()
+        self.assert_nobody_pushed()
+        self.assertEqual(self.rec.calls, [])
+        self.assertEqual(self.reasons(), ["N6: nothing sent: RuntimeError: git clone rc=128: fatal: no"])
+        self.again(*tk.GROUPS)
+        self.origin_url = (1, "")  # a checkout without an origin
+        self.c.pass_once()
+        self.assert_nobody_pushed()
+        self.assertEqual(self.reasons(), ["N6: nothing sent: RuntimeError: git clone rc=1: "])
+
+    def test_neg_nobody_is_said_in_the_push_row(self):
+        self.sign(*tk.GROUPS)
+        self.approve()
+        with mock.patch.object(n6_cede, "decide", return_value=n6_cede.Turn("nobody", "no_receipt")):
+            self.c.pass_once()
+        self.assert_nobody_pushed()
+        self.assertEqual(self.reasons(), ["N6: nobody may push now (see the n6_cede row)"])
+
+    def test_neg_the_live_runner_is_still_shut(self):
+        """With the runner that ships, a signed R19R20 pushes nothing, calls no remote and says why."""
+        for url, why in ((n6_act_push.PINNED_REMOTE, "gate error: GitUnavailable"),
+                         ("https://example.invalid/x.git", "origin fetch URL is not exactly the pinned remote")):
+            with self.subTest(url):
+                self.again(*tk.GROUPS)
+                self.origin_url = (0, url + "\n")
+                ran, real = [], n6_act_push.pinned_git(self.place)
+
+                def git(cwd, *args, ran=ran, real=real):
+                    ran.append(args[0])
+                    return real(cwd, *args)
+                with mock.patch.object(n6_cede, "PUSH_REMOTE", n6_act_push.PINNED_REMOTE), \
+                        mock.patch.object(n6_cede, "PUSH_RUNNER", lambda _root, git=git: git):
+                    self.passes()
+                self.assertNotIn("push", ran)
+                self.assert_nobody_pushed()
+                self.assertEqual(set(self.reasons()), {f"N6: refused: {why}"})
+
+
+class WirePushTests(TempRemote, Wire, tc.AutopilotBase):
 
     def test_neg_main_push_still_two_key(self):
-        """Every group signed, R19R20 too: no key 1 = no push, a lane-shaped key 1 is refused."""
+        """Every group signed, R19R20 too: no key 1 = no push, a lane-shaped key 1 is refused; so is a red
+        CI, a key for another sha and a key for another train."""
         self.sign(*tk.GROUPS)
         self.c.pass_once()
         self.assertEqual(self.git.pushes(), [])
@@ -898,14 +1298,23 @@ class WirePushTests(Wire, tc.AutopilotBase):
         self.assertTrue((d / "done" / f"{name}.refused").is_file())
         (ev,) = self.ev("push_refused")
         self.assertIn("not a KEY1 v1 header", ev["reason"])
-        self.assertNotIn("R19R20", n6_cede.WIRED)
+        self.assertIn("R19R20", n6_cede.WIRED)
+        self.refused_with_r19r20_ceded()
 
     def test_ceded_groups_leave_the_keyed_push_to_the_conveyor(self):
-        self.sign(*tk.GROUPS)
+        """Five signed groups: the conveyor pushes. Six: N6 pushes once and the conveyor does not."""
+        self.sign(*WIRED)
         self.int_lane()
         self.finish("INT9", "GREEN", tc.GREEN)
         self.assertEqual(self.approvals(), [f"done/push-{tc.MAIN}-p2b"])
         self.assertEqual(self.git.pushes(), [tc.push_argv(tc.MAIN)])
+        self.fresh()
+        self.sign(*tk.GROUPS)
+        name = self.approve().name
+        for _ in range(3):
+            self.c.pass_once()
+            self.t += 3600
+        self.assert_n6_pushed_once(name)
 
     def real_red_ci(self, log=(0, f"ERROR: test_one ({TID})\n")):
         """R17R18 end to end: INT1 pushes its ci branch, GitHub says failure, the pass reads that itself."""

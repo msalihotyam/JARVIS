@@ -161,9 +161,11 @@ class CededTests(Base):
 
     def test_neg_groups_not_wired_stay_with_the_conveyor(self):
         self.assertTrue(self.ask("R26").on)  # even with a valid record
-        for group, why in NOT_WIRED.items():
-            self.assertIn("not wired here", why)
-            self.assert_kept(why, group)
+        self.assertEqual(NOT_WIRED, {})  # N6CEDEPUSH2: the push was the last one
+        with mock.patch.dict(NOT_WIRED, {"R19R20": "not wired here: a test"}):
+            for group, why in NOT_WIRED.items():
+                self.assertIn("not wired here", why)
+                self.assert_kept(why, group)
 
     def test_unc_records_refused(self):
         """Even a look at such a path would use the network, so the takeover reader never gets it."""
@@ -936,7 +938,7 @@ class DeskTests(unittest.TestCase):
         (n6 / "takeover").mkdir(parents=True)
         desk = self.at()
         self.assertEqual((desk.records, desk.gates, desk.receipts), (n6 / "takeover", n6 / "gates", n6 / "cede"))
-        self.assertEqual(sorted(p.name for p in desk.receipts.iterdir()), ["ci", "power", "reader", "seq"])
+        self.assertEqual(sorted(p.name for p in desk.receipts.iterdir()), ["ci", "power", "push", "reader", "seq"])
         self.assertEqual(desk.now(), datetime.fromtimestamp(1_000, UTC))
         self.assertIs(desk.phase3().on, False)
 
@@ -992,6 +994,111 @@ class DeskTests(unittest.TestCase):
                     self.assertRaises(OSError):
                 n6_cede.Claims(folder).claim("x")
             opened.assert_not_called()
+
+
+class PushClaimsTests(unittest.TestCase):
+    """The claims of the push on disk: a file that is not exactly right never frees a push."""
+
+    SHA, OTHER, REMOTE = "a" * 40, "b" * 40, "C:/temp/remote.git"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name).resolve() / "push"
+        self.folder.mkdir()
+        self.claims = n6_cede._PushClaims(self.folder)
+
+    def file(self, suffix=".claim"):
+        return self.folder / (self.SHA + suffix)
+
+    def test_a_claim_is_taken_once_and_names_its_owner_and_remote(self):
+        self.assertIs(self.claims.claim(self.SHA, self.REMOTE), True)
+        raw = self.file().read_bytes()
+        self.assertEqual(raw, f"{self.SHA} {n6_cede._OWNER} {self.REMOTE}".encode())
+        self.assertIs(self.claims.claim(self.SHA, "x"), False)
+        self.assertIs(n6_cede._PushClaims(self.folder).claim(self.SHA, "x"), False)
+        self.assertEqual(self.file().read_bytes(), raw)
+        self.assertEqual(self.claims.remote_of(self.SHA), self.REMOTE)
+        self.claims.release(self.SHA)
+        self.assertIs(self.claims.claim(self.SHA, self.REMOTE), True)
+
+    def test_neg_two_callers_at_once_take_one_claim(self):
+        start, won = threading.Barrier(8), []
+
+        def take():
+            start.wait()
+            won.append(n6_cede._PushClaims(self.folder).claim(self.SHA, self.REMOTE))
+
+        threads = [threading.Thread(target=take) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(sorted(won), [False] * 7 + [True])
+
+    def test_neg_only_an_exact_sha_names_a_file(self):
+        class Text(str):
+            pass
+
+        for sha in ("", "a" * 39, "A" * 40, "a" * 40 + "\n", "../" + "a" * 37, None, 7, b"a" * 40, Text("a" * 40)):
+            for call in (lambda s: self.claims.claim(s, "x"), self.claims.release, self.claims.remote_of,
+                         self.claims.settle, self.claims.settled, lambda s: self.claims.adopt(s, "x")):
+                with self.subTest(sha=repr(sha)[:50]), self.assertRaisesRegex(ValueError, "push claim is not a sha"):
+                    call(sha)
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_neg_a_folder_that_is_not_usable_holds_everything(self):
+        with mock.patch.object(n6_cede, "_bad_folder", return_value="folder is a link"):
+            for call in (lambda: self.claims.claim(self.SHA, "x"), lambda: self.claims.settled(self.SHA),
+                         lambda: self.claims.remote_of(self.SHA)):
+                with self.assertRaisesRegex(OSError, "folder is a link"):
+                    call()
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_neg_a_remote_that_does_not_fit_is_kept_as_unknown(self):
+        for remote in (None, 7, "", "a\nb", "\u0131", "x" * (n6_cede.KEY_CAP + 1)):
+            with self.subTest(remote=repr(remote)[:40]):
+                self.assertIs(self.claims.claim(self.SHA, remote), True)
+                self.assertTrue(self.file().read_bytes().endswith(b" -"))
+                self.assertIsNone(self.claims.remote_of(self.SHA))
+                self.assertIs(self.claims.adopt(self.SHA, remote), False)
+                self.claims.release(self.SHA)
+
+    def test_neg_a_damaged_claim_names_no_remote_and_stays_held(self):
+        owner, big = n6_cede._OWNER, "x" * (n6_cede.CLAIM_MAX + 5)
+        for text in ("", self.SHA, f"{self.OTHER} {owner} r", f"{self.SHA} {owner} r\n", f"{self.SHA} {owner} ",
+                     f"{self.SHA} {owner[:-1]} r", f"{self.SHA} {owner} \u0131", f"{self.SHA} {owner} {big}"):
+            with self.subTest(text=text[-30:]):
+                self.file().write_bytes(text.encode())
+                self.assertIsNone(self.claims.remote_of(self.SHA))
+                self.assertIs(self.claims.adopt(self.SHA, "r"), False)
+                self.assertIs(self.claims.claim(self.SHA, "r"), False)
+
+    def test_neg_only_this_process_and_the_same_remote_adopt(self):
+        self.assertIs(self.claims.adopt(self.SHA, "r"), False)  # no claim at all
+        self.claims.claim(self.SHA, "r")
+        self.assertIs(self.claims.adopt(self.SHA, "r"), True)
+        for remote in ("s", None, ""):
+            self.assertIs(self.claims.adopt(self.SHA, remote), False)
+        with mock.patch.object(n6_cede, "_OWNER", "0" * 32):  # another process, or this one after a restart
+            self.assertIs(self.claims.adopt(self.SHA, "r"), False)
+
+    def test_neg_settled_is_said_only_by_the_exact_file(self):
+        self.assertIs(self.claims.settled(self.SHA), False)
+        self.claims.settle(self.SHA)
+        self.claims.settle(self.SHA)  # a second time is no error
+        self.assertIs(self.claims.settled(self.SHA), True)
+        self.assertIs(self.claims.settled(self.OTHER), False)
+        for raw in (b"", self.OTHER.encode(), self.SHA.encode() + b"\n"):
+            self.file(".settled").write_bytes(raw)
+            for call in (self.claims.settle, self.claims.settled):
+                with self.subTest(raw=raw[-4:]), self.assertRaisesRegex(ValueError, "settled file not usable"):
+                    call(self.SHA)
+            self.assertEqual(self.file(".settled").read_bytes(), raw)
+
+    def test_neg_a_claim_that_cannot_be_written_is_no_claim(self):
+        with mock.patch.object(n6_cede, "_identity", side_effect=OSError("disk")), self.assertRaises(OSError):
+            self.claims.claim(self.SHA, "r")
 
 
 class BuilderTests(Base):
@@ -1443,7 +1550,9 @@ class BoundaryTests(unittest.TestCase):
         tree = ast.parse(Path(n6_cede.__file__).read_text(encoding="utf-8"))
         names = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
         names |= {f"{n.module}.{a.name}" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
-        self.assertEqual({n for n in names if n.startswith("jarvis")}, {
+        source = Path(n6_cede.__file__).resolve()
+        push = {"jarvis.n6_act_push"} if source == ROOT / "scripts" / "n6_cede.py" else set[str]()
+        self.assertEqual({n for n in names if n.startswith("jarvis")}, push | {
             "jarvis.n6_act_ci", "jarvis.n6_act_clean", "jarvis.n6_act_power", "jarvis.n6_act_reader",
             "jarvis.n6_act_seq", "jarvis.n6_cifix", "jarvis.n6_cleanup", "jarvis.n6_intseq", "jarvis.n6_presence",
             "jarvis.n6_reader2", "jarvis.n6_act_power._bad_folder", "jarvis.n6_ci_watch.CiVerdict",
