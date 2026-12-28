@@ -6,10 +6,10 @@ from jarvis import clarify
 from jarvis.face import port, service_host, wire
 from tests import test_face_service_host as host
 from tests import test_start_chain as chain
-from tests.test_face_service_host import NO_BRIEF, READBACK, DialogBox, said_by_dialog, until
+from tests.test_face_service_host import NO_BRIEF, READBACK, said_by_dialog, until
 
 DOUBT, LAPSED = service_host.DOUBT_ASK, service_host.LAPSED_NOTE
-OTHER, MAYBE = "Bugün ne yaptın?", "bugün hava nasıl"
+OTHER, MAYBE, FIX = "Bugün ne yaptın?", "bugün hava nasıl", "platform Linux mu olsun acaba"
 QUESTION, CHAT = "Hangi platform?", "Sence bu iyi bir fikir mi?"
 
 
@@ -28,7 +28,8 @@ class DialogCase(host.StartCase):
         return starts, box
 
     def told(self, note):
-        return sum(call.args[1:] == (0, note) for call in self.spawned.call_args_list)
+        self.assertFalse([call for call in self.spawned.call_args_list if call.args[1:] == (0, note)])  # F3: no thread says it
+        return self.said.count(note)
 
     def sent(self, box):
         """What reached the dialog's turns after the press."""
@@ -37,12 +38,11 @@ class DialogCase(host.StartCase):
     def doubt(self, starts, text=MAYBE):
         before = self.told(DOUBT)
         self.assertIsNone(self.say(starts, text))
-        self.assertEqual((self.told(DOUBT), starts._talk.held), (before + 1, text))
-        self.assertTrue(until(lambda: self.said.count(DOUBT) == before + 1), self.said)
+        self.assertEqual((self.told(DOUBT), starts._talk.doubts[-1]), (before + 1, text))  # asked before answer() came back
 
-    def lapse(self, stage="questions", *more):
+    def lapse(self, stage="questions", *more, **kw):
         now = [0.0]
-        starts, box = self.at(stage, *more, clock=lambda: now[0])
+        starts, box = self.at(stage, *more, clock=lambda: now[0], **kw)
         now[0] += 8 * 3600  # a night of sleep on the service clock
         self.ended(starts, "soru yanıtlanmadı")
         return starts, box, now
@@ -98,14 +98,75 @@ class OtherSubjectTest(DialogCase):
         self.asked(starts, "readback")
         self.assertEqual((self.rows, self.intake.calls if hasattr(self.intake, "calls") else []), ([], []))
 
-    def test_neg_any_other_text_ends_the_doubt(self):
+    def test_neg_another_text_never_ends_the_doubt(self):
         starts, box = self.at("questions", said_by_dialog("Kim kullanacak?"))
         self.doubt(starts)
         self.assertIsNone(self.say(starts, "Linux", word=True))  # the window offers every text as a word first
-        self.assertIsNone(starts._talk.held)
-        self.assertEqual(self.say(starts, "evet"), "taken")  # a yes much later is an answer of its own
+        for word in (True, False):
+            self.assertIsNone(self.say(starts, OTHER, word=word))
+        self.assertEqual(starts._talk.doubts, [MAYBE])
+        self.assertEqual(self.say(starts, "evet"), "taken")  # a yes much later still answers the open question about it
         self.asked(starts, "questions")
-        self.assertEqual(self.sent(box), ["evet"])
+        self.assertEqual(self.sent(box), [MAYBE])
+
+    def test_neg_an_unrelated_message_never_drops_a_held_correction(self):
+        starts, box = self.at("readback", said_by_dialog(*READBACK))  # CDX F2, in the order of the finding
+        talk = starts._talk
+        self.doubt(starts, FIX)
+        for word in (True, False):
+            self.assertIsNone(self.say(starts, OTHER, word=word))
+        self.assertEqual((talk.doubts, talk.stage, self.sent(box)), ([FIX], "readback", []))
+        self.assertEqual(self.say(starts, "evet", word=True), "taken")
+        self.assertFalse(talk.approves)  # the old read-back is not approved: the correction goes in
+        self.assertTrue(until(lambda: self.sent(box) == [FIX]), box.texts)
+        self.asked(starts, "readback")  # he sees the read-back again first
+        self.assertEqual((talk.doubts, talk.approves, self.rows), ([], False, []))
+
+    def test_neg_two_held_texts_are_answered_oldest_first_and_approve_nothing(self):
+        starts, box = self.at("readback", said_by_dialog(*READBACK))
+        talk = starts._talk
+        self.doubt(starts, FIX)
+        self.assertIsNone(self.say(starts, OTHER))
+        self.doubt(starts)
+        self.assertEqual(talk.doubts, [FIX, MAYBE])
+        self.assertEqual(self.say(starts, "evet", word=True), "taken")  # answers the question about FIX only
+        self.assertTrue(until(lambda: self.sent(box) == [FIX]), box.texts)
+        self.asked(starts, "readback")
+        self.assertEqual((talk.doubts, talk.approves), ([MAYBE], False))
+        self.assertEqual(self.say(starts, "hayır", word=True), "taken")  # MAYBE was another subject
+        self.assertEqual((talk.doubts, talk.approves, talk.stage, self.sent(box), self.told(DOUBT)), ([], False, "readback", [FIX], 2))
+        self.assertEqual(self.say(starts, "evet", word=True), "taken")  # nothing is held: the read-back he saw last takes its yes
+        self.assertTrue(talk.approves)
+
+    def test_neg_a_yes_with_a_question_mark_is_doubt_and_no_yes(self):
+        starts, box = self.at("readback", said_by_dialog(*READBACK))  # CDX F1: "evet?", "evet!?" and forms it did not name
+        talk = starts._talk
+        for text in ("evet?", "evet!?", "evet ?", "tamam?", "Evet!?", "hayır?"):
+            with self.subTest(text=text):
+                self.assertIsNone(self.say(starts, text, word=True))
+                self.doubt(starts, text)
+                self.assertEqual((talk.stage, talk.approves, self.sent(box)), ("readback", False, []))
+        for text in ("evet？", "Evet ❓", "tamam ❔\ufe0f"):  # CDX F6: another subject, as with "?"
+            with self.subTest(text=text):
+                for word in (True, False):
+                    self.assertIsNone(self.say(starts, text, word=word))
+                self.assertEqual((talk.stage, talk.approves, self.sent(box), len(talk.doubts)), ("readback", False, [], 6))
+
+    def test_neg_a_yes_with_a_question_mark_still_answers_the_first_question(self):
+        starts, box = self.at("ask", said_by_dialog(QUESTION))
+        self.assertEqual(self.say(starts, "evet?", word=True), "taken")  # "is the dialog wanted?": nothing is approved by it
+        self.asked(starts, "questions")
+        self.assertEqual((self.sent(box), self.told(DOUBT)), (["evet?"], 0))
+
+    def test_neg_a_reply_after_the_time_ran_out_is_not_taken(self):
+        here = threading.current_thread()  # CDX F5: only the thread that answers has seen the night pass, the poll has not
+        starts, box = self.at("readback", clock=lambda: 8 * 3600.0 if threading.current_thread() is here else 0.0)
+        talk = starts._talk
+        self.assertIsNone(self.say(starts, "evet", word=True))
+        self.assertEqual((talk.approves, talk.stage, self.told(LAPSED), starts._lapsed), (False, None, 1, False))
+        self.ended(starts, "soru yanıtlanmadı")
+        self.assertIsNone(self.say(starts, "evet"))
+        self.assertEqual((self.sent(box), self.told(LAPSED)), ([], 1))
 
     def test_neg_a_held_text_is_still_screened(self):
         starts, box = self.at("questions")
@@ -137,8 +198,9 @@ class OtherSubjectTest(DialogCase):
 
     def test_the_kind_of_a_text(self):
         long = "a" * 100_000
-        for text, kind in (("", None), ("Windows", None), ("Windows.", None), ("kimse yok", None), ("？", None),
-                           (long, None), ("?", "other"), (" ? ", "other"), ("tamam mı?", "other"), (long + "?", "other"),
+        for text, kind in (("", None), ("Windows", None), ("Windows.", None), ("kimse yok", None), ("？", "other"),
+                           ("olur mu﹖", "other"), ("ne ❓", "other"), ("ne ❔\ufe0f", "other"), ("ne؟", "other"), ("a？b", "doubt"),
+                           ("\ufe0f", None), (long, None), ("?", "other"), (" ? ", "other"), ("tamam mı?", "other"), (long + "?", "other"),
                            ("a?b", "doubt"), ("?a", "doubt"), ("nasıl.", "doubt"), ("NASIL", "doubt"), ("MI", "doubt"),
                            ("olur Mİ", "doubt"), ("neden\tböyle\n", "doubt"), (long + " mi", "doubt")):
             with self.subTest(text=text[:20]):
@@ -192,6 +254,24 @@ class OtherSubjectTest(DialogCase):
         self.assertEqual(sorted(got), ["taken", "wait"])
         self.assertTrue(until(lambda: self.sent(box) == [MAYBE]), box.texts)
 
+    def test_two_doubtful_texts_at_once_are_both_held(self):
+        starts, box = self.at("readback", said_by_dialog(*READBACK))
+        talk, barrier = starts._talk, threading.Barrier(2)
+
+        def text(said):
+            barrier.wait(10)
+            self.say(starts, said)
+        threads = [threading.Thread(target=text, args=(said,)) for said in (FIX, MAYBE)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual((sorted(talk.doubts), self.told(DOUBT), talk.approves), (sorted([FIX, MAYBE]), 2, False))
+        first, second = talk.doubts
+        self.assertEqual(self.say(starts, "evet", word=True), "taken")
+        self.assertTrue(until(lambda: self.sent(box) == [first]), box.texts)
+        self.assertEqual((talk.doubts, talk.approves), ([second], False))
+
 
 class LapsedTest(DialogCase):
     """F9: a question that ran out of time while nobody was there says so on the next text, once."""
@@ -236,6 +316,31 @@ class LapsedTest(DialogCase):
         self.assertTrue(starts._lapsed)
         self.assertIsNone(self.say(starts, "merhaba"))
         self.assertEqual(self.told(LAPSED), 1)
+
+    def test_neg_a_start_of_a_row_with_a_brief_keeps_the_note(self):
+        starts, _box, _now = self.lapse()  # CDX F12: a valid row, and no dialog opens for it
+        self.assertIsNone(starts.start(host.ITEM, "İş"))
+        self.assertEqual((starts._talk, starts._lapsed), (None, True))
+        self.assertIsNone(self.say(starts, "merhaba"))
+        self.assertEqual(self.told(LAPSED), 1)
+
+    def test_neg_a_dialog_that_could_not_begin_keeps_the_note(self):
+        starts, _box, _now = self.lapse()  # CDX F11
+        with mock.patch.object(starts, "_spawn", return_value=host.job_sources.Refused("not_available")):
+            self.refused(starts.start(NO_BRIEF, "Tarif defteri"), "not_available")
+        self.assertEqual((starts._talk, starts._lapsed, NO_BRIEF in starts._busy), (None, True, False))
+        self.assertIsNone(self.say(starts, "merhaba"))
+        self.assertEqual(self.told(LAPSED), 1)
+
+    def test_neg_a_note_the_window_did_not_show_is_still_owed(self):
+        hidden = [LAPSED]  # CDX F10
+        starts, _box, _now = self.lapse(say=lambda text: text not in hidden and self.keep(text))
+        self.assertIsNone(self.say(starts, "merhaba"))
+        self.assertEqual((self.told(LAPSED), starts._lapsed), (0, True))
+        hidden.clear()
+        for word in (True, False):
+            self.assertIsNone(self.say(starts, "merhaba", word=word))
+        self.assertEqual((self.told(LAPSED), starts._lapsed), (1, False))
 
     def test_neg_a_stopped_service_says_nothing(self):
         starts, _box = self.at("questions")
@@ -317,3 +422,18 @@ class WindowTest(chain.ChainCase):
         self.phone(CHAT, "evet", "hayır")
         self.shown("pong", 3)  # a phone's text is chat: the dialog belongs to this computer's window
         self.assertEqual((len(self.kids.turns), self.host._starts._talk.stage, self.host._starts._talk.held), (2, "questions", MAYBE))
+
+    def test_neg_an_unrelated_message_never_drops_a_held_correction(self):
+        self.to_readback()  # CDX F2 in the order of the finding, from this computer's window and from a phone
+        talk, turns = self.host._starts._talk, len(self.kids.turns)
+        self.say(MAYBE)
+        self.shown(DOUBT)
+        self.say(CHAT)
+        self.shown("pong")
+        self.phone(CHAT)
+        self.shown("pong", 2)
+        self.assertEqual((len(self.kids.turns), talk.doubts, talk.stage), (turns, [MAYBE], "readback"))
+        self.say("evet")
+        self.assertTrue(until(lambda: self.kids.turns[-1] == MAYBE), self.kids.turns)
+        self.stage("readback")  # the read-back comes again and needs its own yes
+        self.assertEqual((talk.approves, self.briefs(), self.kids.intakes, self.view().open_cards), (False, [], [], frozenset()))

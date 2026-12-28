@@ -228,12 +228,13 @@ LAPSED_NOTE = ("Açık proje sorusu yanıt beklerken süresi dolduğu için kapa
                "İstersen işi Kalanlar'dan yeniden başlat.")  # said once, on the first text after a question ran out of time
 _ASKING = frozenset("mı mi mu mü mısın misin musun müsün mıyım miyim muyum müyüm mıyız miyiz nasıl neden niye niçin kim kime "
                     "nerede nereye kaç hangi".split())  # a word of these without a "?" at the end: maybe his own question
+_MARKS = {**dict.fromkeys(map(ord, "？﹖❓❔؟"), "?"), 0xFE0F: None}  # V2DIALOGTEXT1FIX F6: every question mark reads as "?"
 
 
 def _subject(text):
     """V2DIALOGTEXT1: "other" for a text that ends with a question mark (his own question: it goes to the chat), "doubt" for one
     that holds a question mark or a question word elsewhere, None for a plain answer."""
-    words = " ".join(text.replace("İ", "i").replace("I", "ı").lower().split())
+    words = " ".join(text.translate(_MARKS).replace("İ", "i").replace("I", "ı").lower().split())
     if words.endswith("?"):
         return "other"
     return "doubt" if "?" in words or not _ASKING.isdisjoint(word.strip(".!,;:") for word in words.split()) else None
@@ -245,7 +246,12 @@ class _Talk:
     def __init__(self):
         self.stage, self.said, self.approves, self.ends, self.ready = None, None, False, False, threading.Event()
         self.mark = None  # job_sources.start_mark of the read-back on screen: the one thing an "evet" approves
-        self.held = None  # V2DIALOGTEXT1: the text DOUBT_ASK was asked for; only a yes makes it the answer
+        self.doubts, self.began = [], 0.0  # the texts DOUBT_ASK was asked for, oldest first; when the open question began
+
+    @property
+    def held(self):
+        """V2DIALOGTEXT1FIX F2: the oldest text DOUBT_ASK still asks about; only a yes makes it the answer, nothing drops it."""
+        return self.doubts[0] if self.doubts else None
 
 
 _LOST = ("timeout", "no_report", "tasks_incomplete", "failed")  # an approve child may end so after it wrote the yes
@@ -346,6 +352,7 @@ class WorkStarts:
             self._titles[f"item-{item_id}"] = " ".join(title.split())[:80] or "İş"
             kept, unsure = self._kept.pop(item_id, None), self._unsure.get(item_id)
             talk = self._talk = _Talk() if ask else self._talk
+            lapsed = self._lapsed
             self._lapsed = self._lapsed and not ask  # a new dialog is open: the old one is no longer what a text could mean
         if ask:
             no = self._spawn(self._dialog, item_id, brief, talk, title)
@@ -359,7 +366,7 @@ class WorkStarts:
             with self._lock:
                 self._busy.discard(item_id)
                 if ask:
-                    self._talk = None
+                    self._talk, self._lapsed = None, lapsed
                 if kept is not None:
                     self._kept[item_id] = kept
         return no
@@ -371,8 +378,10 @@ class WorkStarts:
             return None
         yes, stop = clarify.parse_yes_no(text), clarify.parse_cancel(text)
         note = self._taken(text, word, screen, yes, stop)
-        if note in (DOUBT_ASK, LAPSED_NOTE):  # said by another thread, outside the lock: the caller may hold the window's own
-            self._spawn(self._tell, 0, note)
+        if note in (DOUBT_ASK, LAPSED_NOTE):  # said here, before the next text can come, and outside the lock of this class
+            if self._tell(0, note) is not True and note == LAPSED_NOTE:
+                with self._lock:  # not shown: it is still owed, unless a new dialog is what a text means now
+                    self._lapsed = self._talk is None and not self._closed
             return None
         return note
 
@@ -385,8 +394,12 @@ class WorkStarts:
             if talk is None:  # V2DIALOGTEXT1 F9: the question ended while nobody was there; he is told once, on this text
                 lapsed, self._lapsed = self._lapsed, False
                 return LAPSED_NOTE if lapsed else None
-            held, talk.held = talk.held, None  # any next text ends the doubt: only a yes or a no right after it answers it
-            if word and yes is None and not stop:
+            if talk.stage is not None and self._clock() - talk.began > ANSWER_WAIT_S:  # the time ran out before the poll saw it
+                self._talk = talk.stage = None
+                talk.ready.set()
+                return LAPSED_NOTE
+            asks = yes is not None and not stop and talk.stage != "ask" and "?" in text.translate(_MARKS)  # "evet?": no yes
+            if word and (yes is None or asks) and not stop:
                 return None
             if talk.stage is None:
                 return "wait"
@@ -394,16 +407,17 @@ class WorkStarts:
                 self._talk = talk.stage = None
                 talk.ready.set()
                 return None
-            if held is not None and yes is not None and not stop:  # the answer to DOUBT_ASK, never to the read-back
+            if talk.doubts and yes is not None and not asks and not stop:  # the answer to the oldest DOUBT_ASK, never to
+                held = talk.doubts.pop(0)  # the read-back: while a text is held, an "evet" approves nothing
                 if yes == "no":
                     return "taken"  # it was another subject: the question stays open
                 text, yes = held, None
-            elif yes is None and not stop:  # V2DIALOGTEXT1 F4: questions and read-back take only what is meant for them
-                kind = _subject(text)
+            elif (yes is None or asks) and not stop:  # V2DIALOGTEXT1 F4: questions and read-back take only what is meant for them
+                kind = "doubt" if asks else _subject(text)
                 if kind == "other":
                     return None
                 if kind == "doubt":
-                    talk.held = text
+                    talk.doubts.append(text)  # another text never answers or replaces it
                     return DOUBT_ASK
             if screen(text) is not True:
                 if talk.stage == "readback":  # it was meant to change the shown brief: a later "evet" must not approve that one
@@ -547,11 +561,10 @@ class WorkStarts:
         """The next message for the open question; None when it was closed or nobody answered in time."""
         with self._lock:
             talk.ready.clear()
-            talk.said, talk.stage = None, stage
-        began = self._clock()
+            talk.said, talk.stage, talk.began = None, stage, self._clock()
         while not talk.ready.wait(0.1):
             with self._lock:  # an answer and the end of the time cannot both win
-                if talk.stage is not None and (self._halt.is_set() or self._clock() - began > ANSWER_WAIT_S):
+                if talk.stage is not None and (self._halt.is_set() or self._clock() - talk.began > ANSWER_WAIT_S):
                     self._lapsed = not self._halt.is_set()  # the time ran out (a night of sleep): the next text is told so
                     self._talk = talk.stage = None
                     return None
