@@ -20,7 +20,8 @@ A new .docx, .pptx and .pdf is read back the same way (OFFICEOUT1). A .pdf must 
 document and no more; one whose text layer is empty or other is Refusal("check_mismatch"). A .docx or
 .pptx is opened and listed, and every asked text must be in the listing (letters and digits compared);
 one missing is Refusal("check_mismatch"). That tells nothing asked is lost, not that nothing else is
-there. A file that cannot be opened or read (no library, a reader refusal) is "unverified".
+there. A file that cannot be opened or read (no library, a reader refusal) is "unverified", and so is a
+.docx with an asked page header or footer: the listing does not show them (OFFICEOUT1FIX).
 ``write(name, ".xlsx", text, source)`` writes an edited copy (XLSXFROM1): source is the bytes of a workbook,
 text the strict JSON list of steps of xlsx_edit.apply_steps, and studio_xlsx.derive_report makes the bytes. The
 copy is a new file like any other; the source is bytes here, so no file of it can be touched. A workbook that
@@ -338,7 +339,7 @@ def _check_pdf(text, data):
         read = pdf_read.read_pdf(data)
         if isinstance(read, pdf_read.Refused):
             return Refusal("check_mismatch") if read.reason == "no_text" else UNVERIFIED
-        found = pdf_verify.compare_document(json.loads(text), read.pages)
+        found = pdf_verify.compare_document(json.loads(text), list(read.pages))  # it takes a list, not the tuple
         if found == pdf_verify.MISMATCH:
             return Refusal("check_mismatch")
         return VERIFIED if found == pdf_verify.MATCH else UNVERIFIED
@@ -370,17 +371,23 @@ def _letters(text):
     return "".join(c for c in text if c.isalnum())
 
 
+_MORE = "  | "  # how docx_read starts the second and later lines of one paragraph
+_UNLISTED = ("page_header", "page_footer")  # asked Word text that the listing does not show
+
+
 def _read_letters(listing):
     """The letters and digits a listing shows, without the label that starts each of its lines."""
     out = []
     for line in listing.split("\n"):
-        row = _ROW.match(line)
-        if row:
+        row = None if line.startswith(_MORE) else _ROW.match(line)
+        if line.startswith(_MORE):
+            line = line[len(_MORE):]  # all of it is document text, a ": " or a "row 1:" in it too
+        elif row:
             try:
                 line = " ".join(str(cell) for cell in json.loads(row.group(1)))
             except ValueError:
                 pass
-        elif not line.startswith("    | "):
+        else:
             line = line.partition(": ")[2] or line
         out.append(_letters(line))
     return "".join(out)  # a text that runs over lines is asked as one
@@ -388,16 +395,20 @@ def _read_letters(listing):
 
 def _check_text(kind, text, data):
     """VERIFIED when the .docx or .pptx bytes open and read back with every asked text in them, Refusal
-    when one asked text is missing, UNVERIFIED when the file could not be opened or listed. This tells
+    when one asked text is missing, UNVERIFIED when the file could not be opened or listed, or when a .docx
+    was asked with a page header or footer, which the listing does not show. This tells
     that nothing asked is lost, not that nothing else is there. No file system access."""
     try:
         from jarvis import docx_read, pptx_read  # lazy, as in _produce
         opened = _open(kind, data)
         listed = docx_read.list_docx(opened) if kind == ".docx" else pptx_read.list_slides(opened)
         have = _read_letters(listed.text)  # a refused listing has no text: that breaks, so unverified
-        for part in _asked(json.loads(text)):
+        asked = json.loads(text)
+        for part in _asked(asked):
             if _letters(part) not in have:
                 return Refusal("check_mismatch")
+        if kind == ".docx" and isinstance(asked, dict) and any(asked.get(key) for key in _UNLISTED):
+            return UNVERIFIED  # a page header or footer was asked and is not read back
         return VERIFIED
     except Exception:  # a check that breaks says nothing about the file
         return UNVERIFIED

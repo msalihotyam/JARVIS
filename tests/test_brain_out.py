@@ -15,11 +15,14 @@ from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from xml.etree import ElementTree
 
 from jarvis import brain_out as bo
-from jarvis import brain_port, brain_tools, dora_screen, studio_deps, studio_pptx, studio_xlsx, xlsx_verify
+from jarvis import (brain_port, brain_tools, docx_read, dora_screen, pptx_read, studio_deps, studio_pptx, studio_xlsx,
+                    xlsx_verify)
 from tests import test_brain_out_chip as tboc
 from tests import test_brain_tools as tbt
+from tests import test_pdf_read as tpr
 from tests.adversarial import HOSTILE_JSON, HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
 from tests.test_studio_xlsx import editable_bytes
 
@@ -582,9 +585,108 @@ class PptxTests(Case):
 
 DOC = {"title": "Rapor", "blocks": [{"type": "paragraph", "text": "Merhaba dünya"},
                                     {"type": "table", "rows": [["Ay", "Tutar"], ["Ocak", "12"]]}]}
-DOC_LISTING = "1 heading: Rapor\n2 paragraph: Merhaba dünya\n3 table 2x2\n  row 1: [\"Ay\", \"Tutar\"]\n  row 2: [\"Ocak\", \"12\"]"
-DECK_LISTING = ("slide 1 title: Üç aylık özet\n  subtitle: Şube\n"
-                + "\n".join("  text: " + part for part in bo._asked(DECK)))
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+_P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+
+
+def _el(parent, tag, text=None, **attrs):
+    node = ElementTree.SubElement(parent, tag, attrs)
+    node.text = text
+    return node
+
+
+def word_stand_in(doc):
+    """The open Word file that holds `doc`, as far as the real reader looks at it: the body and the styles of the
+    file format, built here because the library is not on every PC. One w:p for the title and for each paragraph
+    with a w:br for each "\\n", one w:tbl for a table. The listing is the reader's own, never typed."""
+    def paragraph(parent, texts):
+        made = _el(parent, _W + "p")
+        for text in texts:
+            run = _el(made, _W + "r")
+            for number, line in enumerate(text.split("\n")):
+                if number:
+                    _el(run, _W + "br")
+                if line:
+                    _el(run, _W + "t", line)
+
+    body = ElementTree.Element(_W + "body")
+    paragraph(body, [doc["title"]])
+    for block in doc["blocks"]:
+        if "rows" in block:
+            table = _el(body, _W + "tbl")
+            for row in block["rows"]:
+                line = _el(table, _W + "tr")
+                for cell in row:
+                    paragraph(_el(line, _W + "tc"), [cell])
+        else:
+            paragraph(body, [run["text"] for run in block["runs"]] if "runs" in block else [block["text"]])
+    return SimpleNamespace(element=SimpleNamespace(body=body),
+                           styles=SimpleNamespace(element=ElementTree.Element(_W + "styles")))
+
+
+def deck_stand_in(deck):
+    """The open PowerPoint file that holds `deck`, as far as the real reader looks at it: a title slide, then one
+    slide for each entry with its title, its bullets or its table, and its notes page when it has speaker notes."""
+    def page(tag, shapes, rows=()):
+        root = ElementTree.Element(_P + tag)
+        tree = _el(_el(root, _P + "cSld"), _P + "spTree")
+        group = _el(tree, _P + "nvGrpSpPr")
+        _el(group, _P + "cNvPr", id="1", name="")
+        _el(group, _P + "cNvGrpSpPr")
+        _el(group, _P + "nvPr")
+        _el(tree, _P + "grpSpPr")
+        for number, (kind, texts) in enumerate(shapes, 2):
+            shape = _el(tree, _P + "sp")
+            names = _el(shape, _P + "nvSpPr")
+            _el(names, _P + "cNvPr", id=str(number), name=kind)
+            _el(names, _P + "cNvSpPr")
+            _el(_el(names, _P + "nvPr"), _P + "ph", type=kind)
+            _el(shape, _P + "spPr")
+            body = _el(shape, _P + "txBody")
+            _el(body, _A + "bodyPr")
+            for text in texts:
+                _el(_el(_el(body, _A + "p"), _A + "r"), _A + "t", text)
+        if rows:
+            frame = _el(tree, _P + "graphicFrame")
+            names = _el(frame, _P + "nvGraphicFramePr")
+            _el(names, _P + "cNvPr", id="9", name="table")
+            _el(names, _P + "cNvGraphicFramePr")
+            _el(names, _P + "nvPr")
+            _el(frame, _P + "xfrm")
+            data = _el(_el(frame, _A + "graphic"), _A + "graphicData",
+                       uri="http://schemas.openxmlformats.org/drawingml/2006/table")
+            table = _el(data, _A + "tbl")
+            _el(table, _A + "tblPr")
+            _el(table, _A + "tblGrid")
+            for row in rows:
+                line = _el(table, _A + "tr")
+                for cell in row:
+                    body = _el(_el(line, _A + "tc"), _A + "txBody")
+                    _el(body, _A + "bodyPr")
+                    _el(_el(_el(body, _A + "p"), _A + "r"), _A + "t", cell)
+        return root
+
+    def slide(shapes, rows=(), notes=None):
+        return SimpleNamespace(element=page("sld", shapes, rows), has_notes_slide=notes is not None,
+                               notes_slide=SimpleNamespace(element=page("notes", [("body", [notes or ""])])))
+
+    slides = [slide([("ctrTitle", [deck["title"]]), ("subTitle", [deck["subtitle"]])])]
+    for entry in deck["slides"]:
+        bullets = [bullet["text"] for bullet in entry.get("bullets", ())]
+        slides.append(slide([("title", [entry["title"]])] + ([("body", bullets)] if bullets else []),
+                            entry.get("rows", ()), entry.get("speaker_notes")))
+    root = ElementTree.Element(_P + "presentation")
+    ids = _el(root, _P + "sldIdLst")
+    for number in range(len(slides)):
+        _el(ids, _P + "sldId", id=str(256 + number))
+    return SimpleNamespace(element=root, slides=slides)
+
+
+PDF_DOC = {"title": "Rapor", "blocks": [{"type": "paragraph", "text": "Merhaba"}]}
+NOTED_DECK = dict(DECK, slides=[dict(DECK["slides"][0], speaker_notes="Not: önce satış"), DECK["slides"][1]])
+DOC_LISTING = docx_read.list_docx(word_stand_in(DOC)).text  # what the real readers print for the two documents
+DECK_LISTING = pptx_read.list_slides(deck_stand_in(DECK)).text
 
 _QT_PROBE = r'''
 import json, sys, tempfile
@@ -611,7 +713,8 @@ with tempfile.TemporaryDirectory() as tmp:
 
 class OfficeOutTests(Case):
     """OFFICEOUT1: .pdf is a kind, and a new Word, PDF or PowerPoint file is read back before it is named. No test
-    here makes a Qt application or opens a real file: the producer, the application and the readers are stand-ins."""
+    here makes a Qt application or opens a real file: the producer and the application are stand-ins. The tests
+    after the OFFICEOUT1FIX line run the real readers and the real comparer on what the file format holds."""
 
     def setUp(self):
         super().setUp()
@@ -720,6 +823,116 @@ class OfficeOutTests(Case):
                 self.assertEqual(self.office(kind, listing), ("a" + kind, bo.VERIFIED))
                 self.assertEqual(self.files(), ["a" + kind])
                 (self.root / ("a" + kind)).unlink()
+
+    # OFFICEOUT1FIX: the real reader and the real comparer, nothing between them and the check
+
+    def real(self, kind, asked, held=None):
+        """One write of a Word or PowerPoint file that holds `held` (the asked document when not given), listed by
+        the real reader: (result, state). Only the producer and the opening of the bytes are stand-ins."""
+        build = word_stand_in if kind == ".docx" else deck_stand_in
+        opened = build(asked if held is None else held)
+        with mock.patch.dict(bo._PRODUCERS, {kind: lambda value: b"PK-made"}), \
+                mock.patch.dict(bo._OPENERS, {kind: lambda data: opened}):
+            folder = self.folder()
+            return folder.write("a" + kind, kind, json.dumps(asked)), folder.state
+
+    def real_pdf(self, *pages, asked=None):
+        """One .pdf write whose bytes are a real PDF with one page for each text, read back by the real reader and
+        compared by the real comparer: (result, state). Only the drawing of the PDF is a stand-in."""
+        self.patch(self.studio_gui, "ensure_app", return_value=object())
+        self.patch(self.studio_pdf, "render_pdf", return_value=tpr.pdf(*(tpr.show(page) for page in pages)))
+        folder = self.folder()
+        return folder.write("a.pdf", ".pdf", json.dumps(PDF_DOC if asked is None else asked)), folder.state
+
+    def test_neg_word_with_a_lost_line_writes_no_file_real_reader(self):
+        lost = {"title": "Rapor", "blocks": [DOC["blocks"][0], {"type": "table", "rows": [["Ay", "Tutar"]]}]}
+        second = {"title": "Rapor", "blocks": [{"type": "paragraph", "text": "Intro\nNote: buy milk"}]}
+        for asked, held in ((DOC, lost), (DOC, {"title": "Rapor", "blocks": DOC["blocks"][1:]}),
+                            (second, {"title": "Rapor", "blocks": [{"type": "paragraph", "text": "Intro"}]}),
+                            (second, {"title": "Rapor", "blocks": [{"type": "paragraph", "text": "Intro\nbuy milk"}]})):
+            with self.subTest(held=held):
+                self.assertEqual(self.real(".docx", asked, held), (bo.Refusal("check_mismatch"), ""))
+                self.assertFalse(self.root.exists())
+
+    def test_neg_powerpoint_with_a_lost_line_writes_no_file_real_reader(self):
+        for lost in ("bullet", "cell", "notes"):
+            held = json.loads(json.dumps(NOTED_DECK))
+            if lost == "bullet":
+                del held["slides"][0]["bullets"][1]
+            elif lost == "cell":
+                held["slides"][1]["rows"][1][0] = "Mart"
+            else:
+                del held["slides"][0]["speaker_notes"]
+            with self.subTest(lost=lost):
+                self.assertEqual(self.real(".pptx", NOTED_DECK, held), (bo.Refusal("check_mismatch"), ""))
+                self.assertFalse(self.root.exists())
+
+    def test_neg_pdf_with_other_text_writes_no_file_real_reader_and_comparer(self):
+        for pages in ((b"Rapor",), (b"Rapor Baska",), (b"Baska bir metin",), (b"Rapor Merhaba", b"Fazla")):
+            with self.subTest(pages=pages):
+                self.assertEqual(self.real_pdf(*pages), (bo.Refusal("check_mismatch"), ""))
+                self.assertFalse(self.root.exists())
+
+    def test_neg_pdf_pages_as_the_reader_gives_them_reach_the_real_comparer(self):
+        self.patch(self.studio_gui, "ensure_app", return_value=object())
+        self.patch(self.studio_pdf, "render_pdf", return_value=b"%PDF-made")
+        for pages, want in ((("Rapor\nBaska",), (bo.Refusal("check_mismatch"), "")),
+                            (("Rapor\nMerhaba",), ("a.pdf", bo.VERIFIED)),
+                            (("Rapor", "Merhaba"), ("a.pdf", bo.VERIFIED))):
+            with self.subTest(pages=pages):
+                read = self.pdf_read.PdfText(page_count=len(pages), pages=pages, no_text_pages=())
+                self.assertIsInstance(read.pages, tuple)  # the form read_pdf answers in
+                with mock.patch.object(self.pdf_read, "read_pdf", return_value=read):
+                    folder = self.folder()
+                    got = folder.write("a.pdf", ".pdf", json.dumps(PDF_DOC))
+                self.assertEqual((got, folder.state), want)
+                self.assertEqual(self.files(), ["a.pdf"] if got == "a.pdf" else [])
+                if got == "a.pdf":
+                    (self.root / "a.pdf").unlink()
+
+    def test_pdf_read_back_by_the_real_reader_and_comparer_is_checked(self):
+        for pages in ((b"Rapor Merhaba",), (b"Rapor", b"Merhaba")):
+            with self.subTest(pages=pages):
+                self.assertEqual(self.real_pdf(*pages), ("a.pdf", bo.VERIFIED))
+                self.assertEqual(self.files(), ["a.pdf"])
+                (self.root / "a.pdf").unlink()
+
+    def test_word_and_powerpoint_listed_by_the_real_reader_are_checked(self):
+        for kind, asked in ((".docx", DOC), (".pptx", DECK), (".pptx", NOTED_DECK)):
+            with self.subTest(kind=kind):
+                self.assertEqual(self.real(kind, asked), ("a" + kind, bo.VERIFIED))
+                self.assertEqual(self.files(), ["a" + kind])
+                (self.root / ("a" + kind)).unlink()
+
+    def test_word_paragraph_of_more_lines_is_written(self):
+        for block in ({"type": "paragraph", "text": "Intro\nNote: buy milk"},
+                      {"type": "paragraph", "text": "Adres:\nTel: 5\nKat: 3"},
+                      {"type": "paragraph", "text": "a\r\nSaat: 10.30 olur"},
+                      {"type": "paragraph", "runs": [{"text": "Bir\n"}, {"text": "Not: iki"}]},
+                      {"type": "paragraph", "text": 'x\nrow 1: ["a"]'},
+                      {"type": "paragraph", "text": "a\u2028Not: b"},
+                      {"type": "paragraph", "text": "Merhaba: dunya"},
+                      {"type": "paragraph", "text": "Intro\nbuy milk"}):
+            with self.subTest(block=block):
+                asked = {"title": "Rapor", "blocks": [block]}
+                listing = docx_read.list_docx(word_stand_in(asked)).text
+                self.assertEqual("\n  | " in listing, block.get("text") != "Merhaba: dunya")  # the reader's own form
+                self.assertEqual(self.real(".docx", asked), ("a.docx", bo.VERIFIED))
+                self.assertEqual(self.files(), ["a.docx"])
+                (self.root / "a.docx").unlink()
+
+    def test_word_page_header_or_footer_is_never_said_checked(self):
+        for key in ("page_header", "page_footer"):
+            with self.subTest(key=key):
+                asked = dict(DOC, **{key: "Gizli"})
+                self.assertEqual(self.real(".docx", asked, DOC), ("a.docx", bo.UNVERIFIED))  # the reader lists neither
+                self.assertEqual(self.files(), ["a.docx"])
+                (self.root / "a.docx").unlink()
+                lost = {"title": "Rapor", "blocks": DOC["blocks"][1:]}
+                self.assertEqual(self.real(".docx", asked, lost), (bo.Refusal("check_mismatch"), ""))
+                self.assertFalse(self.files())
+                self.assertEqual(self.real(".docx", dict(DOC, **{key: ""})), ("a.docx", bo.VERIFIED))
+                (self.root / "a.docx").unlink()
 
     def test_qt_loads_only_for_pdf(self):
         ensure = self.patch(self.studio_gui, "ensure_app", return_value=object())
