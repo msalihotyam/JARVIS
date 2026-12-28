@@ -1258,18 +1258,20 @@ class LocalService:
             done = self._correction(command, key, pending)
             if done is not None:
                 return done
+        said = _voice_words(command.text)
+        kind = _VOICE_CONFIRMS.get(said)  # V2VOICECONFIRM1 F3: one folded form for every confirm; the words stay exact
         with self._speak_lock:
             speaking = bool(self._speech)
         if speaking:  # TTSBARGE1 first: while a reading runs, any text is the barge-in, never a command
+            if pending is not None and kind == pending[0]:  # F2: it may be JARVIS's own voice: not run, kept, asked again
+                return self._voice_say(command, _VOICE_AGAIN.format(_CONFIRM_SAY[kind]), pending, key)
             return None
-        said = _voice_words(command.text)
         if pending is None:  # AC7WIRE1: before the router, which reads "iptal" as a word about the running job
             done = self._start_answer(command, key, True)
             if done is not None:
                 return done
-        kind = _VOICE_CONFIRMS.get(said.lstrip(" .!?"))
-        if kind is None and _VOICE_CONFIRMS.get(_voice_words(command.text.replace(",", " ")).lstrip(" .!?")) == "fix":
-            kind = "fix"  # VOICEUSE1: dictation writes "Evet, düzelt."; the other confirms keep their exact form
+        elif said == "evet" and pending[0] in _CONFIRM_SAY and self._dialog_open(key):  # F1: nobody knows which it answers
+            return self._voice_say(command, _VOICE_BOTH.format(_CONFIRM_SAY[pending[0]]), pending, key)
         if kind is not None and (pending is None or pending[0] not in _WHICH):  # there it is an answer like any other
             if pending is None:
                 return None  # nothing asked: plain words for the inbox
@@ -1611,6 +1613,14 @@ class LocalService:
             return False
         seen, whole = self.view(LOCAL_DEVICE), _readable(text)
         return type(seen) is ViewModel and any(r.entry_id == row_id and r.text == whole for r in seen.rows)
+
+    def _dialog_open(self, key):
+        """V2VOICECONFIRM1 F1: whether the start dialog of a Kalanlar row waits for an answer typed here as well.
+        The start object has no public question for it: its field is read, never written; anything odd means no."""
+        try:
+            return key == _voice_key(LOCAL_DEVICE) and getattr(self._starts, "_talk", None) is not None
+        except Exception:  # noqa: BLE001 - a broken start object never blocks the chat
+            return False
 
     def _start_answer(self, command, key, word):
         """AC7WIRE1: a message typed here may answer the open dialog of a Kalanlar row; None: it is not for the dialog."""
@@ -2175,6 +2185,10 @@ class LocalService:
 # VOICECMD3: fixed reply lines; the confirm words; pane label -> registry state for voice_cmd
 _VOICE_CONFIRMS = {"evet durdur": "cancel", "evet devam": "resume",
                    "evet yaz": "start", "evet düzelt": "fix", "evet duzelt": "fix"}  # VOICEWIRE1
+_CONFIRM_SAY = {"cancel": "evet durdur", "resume": "evet devam", "start": "evet yaz", "fix": "evet düzelt"}
+_VOICE_AGAIN = "Onay ben konuşurken geldi; sayılmadı. Soru hâlâ açık. Onay için bir kez daha: {}"  # V2VOICECONFIRM1 F2
+_VOICE_BOTH = ("İki soru bekliyor: sesli komutun onayı ve Kalanlar işinin sorusu. \"evet\" tek başına hiçbirini "
+               "yanıtlamadı. Sesli komut için: {}. İş sorusu ondan sonra \"evet\" ile yanıtlanır.")  # F1
 _VOICE_ASKS = {voice_cmd.ASK_TOPIC: ("topic",), voice_cmd.ASK_CHANGE: ("change",),  # question -> what its answer is
                voice_cmd.ASK_START: ("start_text",), voice_cmd.ASK_CORRECT: ("fix_text",)}
 _VOICE_STATE = {label: state for state, label in jobs_view._STATE_TEXT.items()}  # pane label -> registry state
@@ -2234,8 +2248,10 @@ def _voice_key(device):
 
 
 def _voice_words(text):
-    """What was said or a listed topic title, in the one form both are compared in."""
-    return " ".join(text.casefold().split()).rstrip(" .!?")
+    """What was said, in the one form every confirm is compared in (V2VOICECONFIRM1 F3/F8): Turkish capitals folded,
+    comma, full stop and exclamation mark read as blanks, extra blanks and a question mark at either end gone."""
+    folded = text.replace("İ", "i").replace("I", "ı").casefold()
+    return " ".join("".join(" " if c in ",.!" else c for c in folded).split()).strip(" ?")
 
 
 def _ordered(asked):

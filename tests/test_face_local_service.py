@@ -1165,6 +1165,22 @@ class VoiceCmdTests(Case):
                 read()
                 self.assertTrue(fake.entered.wait(10))
                 rows = svc._voice_n
+                if words == "evet durdur":  # V2VOICECONFIRM1 F2 (decided 28 Dec): not run, not lost: asked once more
+                    self.assertIsNone(svc.send(text(words), device=device).entry_id, words)
+                    self.assertEqual((jobs.stops, self.asks(svc, device), svc._voice_n), ([], [], rows + 1), words)
+                    said = [r for r in svc.view(device).rows if str(r.entry_id).startswith("voice:")]
+                    self.assertEqual(max(said, key=lambda r: int(r.entry_id.partition(":")[2])).text,
+                                     ls._VOICE_AGAIN.format("evet durdur"))
+                    self.assertEqual(svc.view(device).speech["state"], "stopped")  # it was the barge-in too
+                    fake.gate.set()
+                    settle()
+                    self.assertNotIn(words, self.brain.asked)  # the confirm is no chat turn either
+                    self.assertEqual(jobs.stops, [])  # the reading is over and nothing ran by itself
+                    self.assertEqual(self.say(svc, "evet durdur", device=device), ls._VOICE_STOPPED)  # kept, once
+                    self.assertEqual(jobs.stops, ["j1"])
+                    self.chat(svc, "evet durdur", device=device)  # and never twice
+                    self.assertEqual(jobs.stops, ["j1"])
+                    continue
                 self.assertRegex(svc.send(text(words), device=device).entry_id, r"^in:pc:", words)
                 self.assertEqual((jobs.stops, self.asks(svc, device), svc._voice_n), ([], [], rows), words)
                 self.assertEqual(svc.view(device).speech["state"], "stopped")  # it was the barge-in

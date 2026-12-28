@@ -1,0 +1,10 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_face_voice_confirm.WordsTests": 1.0,
+  "tests.test_face_voice_confirm.ConfirmFormTests": 1.0,
+  "tests.test_face_voice_confirm.BothWaitTests": 1.0,
+  "tests.test_face_voice_confirm.ReadingTests": 1.0,
+  "tests.test_face_voice_confirm.BuiltTests": 1.0
+ }
+}
