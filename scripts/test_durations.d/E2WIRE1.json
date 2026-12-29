@@ -1,0 +1,7 @@
+{"version": 1, "classes": {
+  "tests.test_face_wire.HoloWireTests": 0.1,
+  "tests.test_face_local_service.HoloCardTests": 0.5,
+  "tests.test_face_host_parity.HoloCardSetupTests": 0.3,
+  "tests.test_face_view.HoloViewTests": 0.3,
+  "tests.test_face_view.HoloWindowTests": 3.0
+}}

@@ -103,6 +103,7 @@ OVER = {
                        "parent: win.railFits ? panel : drawer.contentItem",
                        "parent: win.paneFits ? panel : drawer.contentItem",
                        "parent: paneScroll", "BlockView {", "parent: readingSlot", "BlockMenu {", "parent: panel",
+                       "parent: readingSlot",              # the card: test_neg_the_open_card_never_lies_over_the_button
                        "FileDialog {", "FileDialog {"],    # windows of their own
     "Header.qml": ["Popup {", "parent: brainChip"],        # the brain menu
     "IconButton.qml": ["ToolTip.visible: area.containsMouse"],
@@ -819,6 +820,28 @@ class WindowTests(unittest.TestCase):
                     self.assertNotIn("alert_seen", [d["name"] for d in service.sent], point)
                     QMetaObject.invokeMethod(files, "close")
                 act("close")
+
+    def test_neg_the_open_card_never_lies_over_the_button(self):
+        """The card is no popup: it stays in the reading room, so the alert keeps its button in every window."""
+        for area in ((0, 0, 640, 400), shell2.AREAS[0]):
+            with self.subTest(area):
+                service = Attaching()
+                self.asked(service, area)
+                service.now = model()
+                object.__setattr__(service.now, "holo", {"kind": "text", "title": "rapor.md", "text": "satır\n\n" * 400})
+                self.settle()
+                self.assertTrue(shell2.wait_until(lambda: self.item("holoRoot").property("shown"), shell2.CHECK_FLOOR_MS))
+                card, button = box(self.item("holoRoot")), box(self.item("alertSeen"))
+                self.assertGreater(min(card.width(), card.height()), 10)
+                self.assertFalse(card.intersects(button), (card, button))
+                service.sent.clear()
+                self.stand()
+                for point in places(card):
+                    if point.y() < card.bottom() - 2 and not box(self.item("holoClose")).contains(QPointF(point)):
+                        QTest.mouseClick(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
+                self.assertEqual([], service.sent)
+                self.press("alertSeen")
+                self.assertEqual(["alert_seen"], [d["name"] for d in service.sent])
 
     def child(self, name):
         """A dialog is no item: found by its object name among all objects of the window."""

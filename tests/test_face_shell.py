@@ -1507,6 +1507,11 @@ class HttpService:
 
     def send(self, command):
         self.sent.append(command)
+        if command["name"] != "output_get":  # E2WIRE1RL: any other command, through the same door
+            from jarvis.face import wire
+            body = wire.encode_command(shell.view.port.Command(**command))
+            _status, answer = self.run.h.ask(self.run.net.req("POST", "/command", body, key=self.key), self.peer)
+            return wire.decode_command_response(answer)[0] or shell.view.port.Command(**command)
         reason = self.run.post(command["entry_id"], command["index"], command["job"], self.key, self.peer)
         return shell.view.port.Refusal(reason) if reason else shell.view.port.Command(**command)
 

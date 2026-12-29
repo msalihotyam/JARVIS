@@ -79,6 +79,29 @@ Window {
     property bool ctlReady: false                          // WINCTL1: set once by Python; the tray asks only then
     property string ctlAsk: ""                             // the tray's way to ask: "stop" or "restart"
     onCtlAskChanged: if (ctlAsk !== "") { const cmd = ctlAsk; ctlAsk = ""; askCtl(cmd) }
+    // SETTINGS1: the tray's "Ayarlar" puts the settings page in the place of the talk, a second one takes it away.
+    // The reader is only hidden meanwhile and the bar below stays: the talk comes back where it was, with the draft.
+    property bool settingsAsk: false
+    onSettingsAskChanged: if (settingsAsk) { settingsAsk = false; askSettings() }
+    property bool settingsOpen: false
+    // no code and no key focus outlive the page: a closed page gets no Enter, the bar's field takes the keyboard
+    onSettingsOpenChanged: { face.settingsShown(settingsOpen); if (!settingsOpen) toField(composer) }
+    function toField(item) {
+        if (item.objectName === "composerText") { item.forceActiveFocus(); return true }
+        for (var i = 0; i < item.children.length; i++) if (toField(item.children[i])) return true
+        return false
+    }
+    readonly property bool unpaired: face.settings.unpaired === true
+    onUnpairedChanged: if (unpaired) settingsOpen = false
+    function askSettings() {
+        stay()
+        if (shellState === "ring") go(lastPanel)
+        if (animating) settle()
+        blockMenu.close()
+        blockView.close()
+        drawer.close()
+        settingsOpen = !unpaired && !settingsOpen            // not paired: the pairing screen stands there already
+    }
     signal ctlConfirmed(string cmd)                        // Evet, once per question
     onActiveChanged: active ? stay() : ctlPopup.close()    // focus loss is Vazgeç
     // WINCTL3: Vazgeç puts the window back. The tray shows a hidden window and asks in one go, so what the window
@@ -360,6 +383,7 @@ Window {
             snap()
         if (!quitting && unseen() && !quietMic())          // WINTRAY2D: the taskbar and every other way to hide
             Qt.callLater(showNormal)
+        if (unseen()) settingsOpen = false
         if (unseen() && animating)                         // nothing runs unseen
             settle()
         if (back) {
@@ -732,12 +756,12 @@ Window {
             id: readingSlot
             opacity: win.ink
             anchors.top: header.bottom
-            anchors.bottom: alertStrip.top
+            anchors.bottom: restartStrip.top
             anchors.horizontalCenter: middle.horizontalCenter
             width: Math.min(middle.width - 2, win.t.size_reader_width - 2)
             ReadingView {
                 id: reading
-                visible: face.serviceOff !== true
+                visible: face.serviceOff !== true && !win.settingsOpen && !win.unpaired
                 anchors.fill: parent
                 axisWidth: win.bar
                 topGap: win.full ? win.t.space_20 : win.t.space_16
@@ -745,20 +769,71 @@ Window {
         }
 
         ServiceOff {
-            visible: face.serviceOff === true  // LOCALOFF1: in place of the reader while no service answers
+            visible: face.serviceOff === true && !win.settingsOpen  // LOCALOFF1: in place of the reader while no service answers
             anchors.fill: readingSlot
             opacity: win.ink
+        }
+        PairScreen {
+            visible: win.unpaired                           // SETTINGS1: until this PC is paired
+            anchors.fill: readingSlot
+            opacity: win.ink
+        }
+        SettingsPage {
+            id: settingsPage
+            visible: win.settingsOpen
+            anchors.fill: readingSlot
+            opacity: win.ink
+            // the bar's own Esc goes first: two enabled Esc shortcuts fire neither
+            escTaken: composer.takesEsc && (composer.listening || composer.transcribing || composer.reviewing
+                                            || face.speaking === true)
+            onCloseAsked: win.settingsOpen = false
         }
         Text {
             id: copyNotice
             objectName: "copyNotice"
             visible: win.notice !== ""
-            anchors.bottom: alertStrip.top
+            anchors.bottom: restartStrip.top
             anchors.horizontalCenter: middle.horizontalCenter
             text: win.notice
             textFormat: Text.PlainText
             color: win.t.color_text2
             font.pixelSize: win.t.type_small_size
+        }
+        Item {                                             // SETTINGS1FIX2: a pairing without pictures says so over the talk until he closes it
+            id: restartStrip
+            readonly property var note: face.notices && face.notices.restart ? face.notices.restart : null
+            visible: note !== null && !win.unpaired
+            opacity: win.ink
+            anchors.bottom: alertStrip.top
+            anchors.horizontalCenter: middle.horizontalCenter
+            width: win.bar
+            height: visible ? Math.max(restartBar.implicitHeight, restartClose.implicitHeight) : 0
+            NoticeBar {
+                id: restartBar
+                notice: restartStrip.note
+                anchors.left: parent.left
+                anchors.right: restartClose.left
+                anchors.rightMargin: win.t.space_6
+                anchors.verticalCenter: parent.verticalCenter
+                height: implicitHeight
+            }
+            AskButton {
+                id: restartClose
+                focusPolicy: Qt.TabFocus   // a click leaves the keyboard where he types
+                text: "Kapat"
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                onClicked: {
+                    var at = win.activeFocusItem
+                    face.noticeAction("close:restart")
+                    if (at && at !== restartClose && at !== win.contentItem)
+                        return   // someone else has the keyboard: it stays there
+                    if (win.settingsOpen)   // the hidden button keeps no key
+                        settingsPage.forceActiveFocus(Qt.OtherFocusReason)
+                    else
+                        win.toField(composer)
+                }
+            }
         }
         Item {                                             // E3VIEW1: the open alert, above the composer; no alert = no height
             id: alertStrip
@@ -807,7 +882,7 @@ Window {
                     // armed alert. Off = a press that has begun is dropped (Qt lets go of it).
                     property int standMs: 700
                     readonly property Item over: Overlay.overlay   // holds every open popup until its last frame
-                    readonly property bool covered: drawer.visible || blockMenu.visible || composer.attachOpen
+                    readonly property bool covered: drawer.visible || blockMenu.visible || composer.attachOpen || win.settingsOpen
                         || (over !== null && over.visibleChildren.length > 0) || attachFileDialog.visible || exportDialog.visible
                     // Read from the items one by one: mapToItem() would not tell when one of them moves.
                     readonly property string place: {
@@ -896,6 +971,37 @@ Window {
             onExportAsked: (entryId, blockIndex) => win.openExport(entryId, blockIndex)
             onPictureAsked: (entryId, blockIndex, kind) => win.openPicture(entryId, blockIndex, kind)
         }
+        HoloCard {                                         // E2WIRE1: inside the reading room, so the alert strip and the bar stay free
+            id: holo
+            parent: readingSlot
+            visible: !win.settingsOpen                     // like the reader: hidden meanwhile, back after the page
+            enabled: visible                               // a card nobody sees neither takes nor keeps the keyboard
+            anchors.centerIn: parent
+            maxWidth: Math.min(win.t.size_reading_col_max, readingSlot.width)
+            maxBodyHeight: Math.max(0, Math.min(win.t.size_mini_box, readingSlot.height - win.t.size_control_min
+                - 2 * (win.t.space_20 + win.t.space_10 + win.t.type_pane_title_line)))
+            MouseArea {                                    // behind the card's own content: a click or a wheel turn stops here, the buttons stay free
+                z: -1
+                anchors.fill: parent
+                visible: holo.shown
+                acceptedButtons: Qt.AllButtons
+                onWheel: wheel => wheel.accepted = true
+            }
+            property Item back: null                       // had the keyboard before the card took it
+            function holds(item) { for (; item; item = item.parent) if (item === holo) return true; return false }
+            onShownChanged: {
+                const now = win.activeFocusItem
+                if (!shown && back !== null && (now === null || now === win.contentItem || holds(now))) back.forceActiveFocus()
+            }
+            Connections {
+                target: win
+                function onActiveFocusItemChanged() {
+                    const now = win.activeFocusItem
+                    if (!holo.shown && now !== null && now !== win.contentItem && !holo.holds(now)) holo.back = now
+                    if (holo.shown && !holo.enabled && now === win.contentItem) win.toField(composer)   // behind the page
+                }
+            }
+        }
     }
 
     // BLOCKVIEW1: a JARVIS turn asks for the large view or the menu of one table or chart
@@ -914,6 +1020,7 @@ Window {
     onShellStateChanged: if (shellState === "ring") {
         blockMenu.close()
         blockView.close()
+        settingsOpen = false
         face.pictureDrop()                          // a hidden window draws nothing, so its picture would never come
     }
     Connections {                                   // later: a moved row leaves the list and comes back at once

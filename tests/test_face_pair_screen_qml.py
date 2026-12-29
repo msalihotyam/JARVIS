@@ -272,8 +272,8 @@ class PairScreenTests(unittest.TestCase):
         self.assertEqual(col.property("spacing"), TK["space_16"])
         self.assertEqual(title.property("text"), "Bu bilgisayarı eşleştir")
         self.assertTypeOf(title, "pane_title", TK["color_text1"])
-        self.assertEqual(intro.property("text"), "Predator'daki pencerede halkaya sağ tıkla, “Cihaz eşleştir”i "
-                                                 "seç ve çıkan 8 haneli kodu buraya yaz.")
+        self.assertEqual(intro.property("text"), "Predator'da tepsi simgesine sağ tıkla, “Ayarlar”ı aç, "
+                                                 "“Kod göster”e bas ve çıkan 8 haneli kodu buraya yaz.")
         self.assertTypeOf(intro, "cell", TK["color_text_soft"])
         self.assertGreater(intro.property("lineCount"), 1)          # it wraps inside 440
         self.assertLessEqual(intro.property("contentWidth"), 440)

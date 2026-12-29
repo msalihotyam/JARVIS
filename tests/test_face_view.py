@@ -17,6 +17,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"  # forced: an inherited xcb on a hea
 import shiboken6  # noqa: E402
 from PySide6.QtCore import Property, QCoreApplication, QEvent, QObject, QPersistentModelIndex, Qt, QThreadPool, QUrl  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
+from PySide6.QtQuickControls2 import QQuickStyle  # noqa: E402
 
 from jarvis.face import net_client, pair_form, port, speak_player, status_word, tokens, view, wire  # noqa: E402
 from jarvis.face import local_service as local_service_module  # noqa: E402
@@ -26,6 +27,7 @@ from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402
 from tests.test_face_ui_gc import own_views  # noqa: E402
 
 APP = QGuiApplication.instance() or QGuiApplication([])
+QQuickStyle.setStyle("Basic")  # as shell.run does; the first window of the process fixes the style
 SOURCE = Path(view.__file__).read_text(encoding="utf-8")
 
 
@@ -563,6 +565,46 @@ class QmlSmokeTest(unittest.TestCase):  # negative 7
         self.assertEqual(warnings, [], "\n" + "\n".join(warnings))
         v.close()
         v.deleteLater()
+
+    def test_neg_another_windows_frame_inside_a_level_read_is_no_height_loop(self):  # E2WIRE1RLFIXRBFIX F1
+        for at in (1, 2):   # Composer.qml reads face.levels twice: TalkButton once, Waveform once for all its bars
+            with self.subTest(read=at):
+                warnings, reads = [], []
+
+                class Levels(list):
+                    def __iter__(self):   # the getter copies the list; a collection there can run a window's queued frame
+                        reads.append(1)
+                        if len(reads) == at:
+                            APP.processEvents()
+                        return super().__iter__()
+                other = self.shown("Composer.qml", view.FaceView(port.FakeService(views=(vm(),)), Clock()), warnings)
+                other.show()   # its first frame stays queued until events run
+                face = view.FaceView(port.FakeService(views=(vm(),)), Clock())
+                face._levels = Levels()
+                v = self.shown("Composer.qml", face, warnings)
+                self.assertGreaterEqual(len(reads), at)   # the frame did run inside a read
+                self.assertEqual(warnings, [], "\n" + "\n".join(warnings))
+                for shown in (v, other):
+                    shown.close()
+                    shown.deleteLater()
+
+    def test_neg_a_still_waveform_reads_no_levels(self):  # E2WIRE1RLFIXRBFIX F1: its bars have one fixed height
+        reads, warnings = [], []
+
+        class Levels(list):
+            def __iter__(self):
+                reads.append(1)
+                return super().__iter__()
+        for medium, expected in ((0, 1), (180, 2)):   # TalkButton reads once in both; Waveform only when it moves
+            with self.subTest(motion_medium=medium):
+                face = view.FaceView(port.FakeService(views=(vm(),)), Clock())
+                face._tokens["motion_medium"], face._levels = medium, Levels()
+                reads.clear()
+                v = self.shown("Composer.qml", face, warnings)
+                self.assertEqual((len(reads), warnings), (expected, []))
+                v.close()
+                v.deleteLater()   # really gone before its face is: else its bindings read null in the next round
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
     def test_neg_composer_outlives_its_face(self):  # FACEWARN1: no binding of Composer.qml reads a missing face
         for variant in ("full", "mini"):
@@ -1262,6 +1304,7 @@ class FacePairCodeTest(unittest.TestCase):  # FACEVIEWPAIR1B acceptance 4-5, neg
         self.service = PairService(answer, code_answer=code_answer)
         face = view.FaceView(self.service, self.clock)
         face.setConnection(mode, address)
+        face.settingsShown(True)  # the open page asks; a closed one is refused (SETTINGS1FIX)
         self.addCleanup(drain)
         self.addCleanup(face.pairCodeHide)
         return face
@@ -2839,6 +2882,7 @@ class NitroWordTest(unittest.TestCase):  # NITROWORD1
                 face, _ = self.face(lambda: ringed("idle"), sent=port.Refusal("unpaired"))
                 if name == "pair_code":
                     face.setConnection("remote", view.LOCAL_ADDRESS)
+                    face.settingsShown(True)
                 self.assertEqual((face.link, self.hint(face)), ("ok", ""))
                 told = []
                 face.noticesChanged.connect(lambda: told.append((face.status["word"], self.hint(face), face.link)))
@@ -3288,8 +3332,339 @@ class AskAgainViewTest(unittest.TestCase):  # NITROONCE1: "Yeniden dene" of a re
                 self.assertIn(part, face.pair["message"])
 
 
+def holo(kind="text", title="a.md", text="Merhaba."):
+    return {"kind": kind, "title": title, "text": text}
 
 
+class CardService:
+    """One reply with file chips and the open card; view_open answers `answer` (None opens the card, an exception is raised)."""
+
+    def __init__(self, card=None, answer=None, link="ok", opens=False):
+        self.card, self.answer, self.link, self.opens, self.sent = card, answer, link, opens, []
+
+    def view(self):
+        reply = port.Row(entry_id="reply:1", kind="text", who=port.WHO["jarvis"], label="Masaüstü", text="merhaba",
+                         time="t", chips=tuple(map(out_chip, OUTPUTS)))
+        shown = vm(reply, link=self.link, window="reader")
+        return port.ViewModel(**{**{s: getattr(shown, s) for s in port.ViewModel.__slots__}, "holo": self.card})
+
+    def send(self, d):
+        self.sent.append(d)
+        accepted = port.validate(d, self.view())  # like the real service: a Command says yes
+        if d["name"] == "view_close":
+            self.card = None
+        elif d["name"] == "view_open":
+            if isinstance(self.answer, Exception):
+                self.card = holo() if self.opens else self.card  # opens: the card is there, only the answer is lost
+                raise self.answer
+            if self.answer is not None:
+                return self.answer
+            self.card = holo()
+        return accepted
+
+
+class HoloViewTests(unittest.TestCase):
+    """E2WIRE1: "Aç" on a .md chip opens the card in this PC's own window; the converter fills what HoloCard.qml reads."""
+
+    setUp = own_views  # UIGC1
+    OPEN = {"name": "view_open", "entry_id": "reply:1", "index": 0}
+
+    def face(self, service, mode="local", address=""):
+        self.clock = Clock()
+        face = view.FaceView(service, self.clock)
+        face.setConnection(mode, address)
+        face.setOutputReady(True)
+        face.refresh()
+        self.asked = []
+        face.outputOpenRequested.connect(lambda *a: self.asked.append(("open", *a)))
+        face.outputSaveRequested.connect(lambda *a: self.asked.append(("save", *a)))
+        return face
+
+    def test_neg_only_this_pcs_own_window_shows_or_closes_the_card(self):
+        for mode, address in (("remote", "100.64.0.9"), ("remote", "127.0.0.2"), ("remote", None), ("sample", ""), (None, None)):
+            with self.subTest(mode=mode, address=address):
+                service = CardService(holo())
+                face = self.face(service, mode, address)
+                self.assertEqual({}, face.holoView)
+                self.assertEqual("not_local", face.holoClose().reason)
+                face.outputOpen("reply:1", 0)
+                self.assertEqual([], [d for d in service.sent if d["name"].startswith("view_")])
+                self.assertEqual([("open", "reply:1", 0)], self.asked)
+
+    def test_neg_a_lost_link_shows_no_card(self):
+        self.assertEqual({}, self.face(CardService(holo(), link="unreachable")).holoView)
+
+    def test_neg_a_card_of_another_shape_is_not_drawn(self):
+        for bad in ([], "x", {}, holo(kind="image"), holo(text=""), holo(text=7), {**holo(), "path": "C:/x"}):
+            with self.subTest(card=str(bad)[:80]):
+                self.assertEqual({}, view._holo_map(SimpleNamespace(holo=bad), True))
+        for not_true in (None, 1, "x"):
+            self.assertEqual({}, view._holo_map(SimpleNamespace(holo=holo()), not_true))
+
+    def test_a_table_becomes_rows_and_a_broken_one_stays_text(self):
+        def drawn(text):
+            return view._holo_map(SimpleNamespace(holo=holo("table", "d.csv", text)), True)
+        self.assertEqual({"kind": "table", "title": "d.csv", "rows": [["Ad", "Not"], ["a, b", "1\n2"]]},
+                         drawn('Ad,Not\n"a, b","1\n2"\n'))
+        for text in ('a,"b', '"a"b,c', ",,\n,"):
+            with self.subTest(text=text):
+                self.assertEqual({"kind": "text", "title": "d.csv", "text": text}, drawn(text))
+
+    def test_neg_a_big_table_is_cut_and_says_so(self):
+        def rows(text):
+            return view._holo_map(SimpleNamespace(holo=holo("table", "d.csv", text)), True)["rows"]
+        self.assertEqual([["a"]] * 500, rows("a\n" * 500))
+        self.assertEqual([["a"]] * 500 + [["… 2 satır daha"]], rows("a\n" * 501 + "\n,\nb\n"))  # blank rows are not counted
+        self.assertEqual([["a"] * 50], rows(",".join("a" * 50)))
+        self.assertEqual([["a"] * 49 + ["…"]], rows(",".join("a" * 51)))
+        self.assertEqual([[""] * 49 + ["…"]], rows("," * 60000 + "x"))  # never an empty card that cannot be closed
+
+    def test_a_card_is_parsed_once_and_a_new_one_again(self):
+        import csv
+        service = CardService(holo("table", "d.csv", "a,b"))
+        with patch("csv.reader", side_effect=csv.reader) as reader:
+            face = self.face(service)
+            for _ in range(3):
+                service.card = dict(service.card)  # a decoded view brings an equal card, not the same one
+                face.refresh()
+            self.assertEqual((1, [["a", "b"]]), (reader.call_count, face.holoView["rows"]))
+            service.card = holo("table", "d.csv", "c")
+            face.refresh()
+            self.assertEqual((2, [["c"]]), (reader.call_count, face.holoView["rows"]))
+            service.link = "unreachable"
+            face.refresh()
+            self.assertEqual({}, face.holoView)
+
+    def test_the_open_card_and_its_close(self):
+        for mode, address in (("local", ""), ("remote", view.LOCAL_ADDRESS)):
+            with self.subTest(mode=mode):
+                service, changes = CardService(), []
+                face = self.face(service, mode, address)
+                face.holoViewChanged.connect(lambda f=face, c=changes: c.append(f.holoView))
+                self.assertIsNone(face.outputOpen("reply:1", 0))
+                face.refresh()
+                self.assertEqual({"kind": "text", "title": "a.md", "text": "Merhaba."}, face.holoView)
+                self.assertIsNone(face.holoClose())
+                face.refresh()
+                self.assertEqual([self.OPEN, {"name": "view_close"}], service.sent)
+                self.assertEqual([{"kind": "text", "title": "a.md", "text": "Merhaba."}, {}], changes)
+                self.assertEqual([], self.asked)  # the shell opened nothing beside the card
+
+    def test_neg_a_second_card_is_said_under_the_row(self):
+        face = self.face(CardService(holo(), port.Refusal("already_open")))
+        self.assertEqual("already_open", face.outputOpen("reply:1", 0).reason)
+        self.assertEqual({"entryId": "reply:1", "index": 0, "text": "Önce açık kartı kapat"}, face.outputNotice)
+        self.assertEqual([], self.asked)
+
+    def test_neg_a_lost_answer_never_shows_the_file_twice(self):
+        """E2WIRE1RL: no answer says nothing about the card, so the shell opens nothing beside it."""
+        shown = {"kind": "text", "title": "a.md", "text": "Merhaba."}
+        for mode, address in (("local", ""), ("remote", view.LOCAL_ADDRESS)):
+            for opened in (True, False):  # the answer was lost after the card opened, or before
+                with self.subTest(mode=mode, opened=opened):
+                    service = CardService(answer=OSError("gone"), opens=opened)
+                    face = self.face(service, mode, address)
+                    self.assertEqual("service", face.outputOpen("reply:1", 0).reason)
+                    self.assertEqual([self.OPEN], service.sent)
+                    self.assertEqual({"entryId": "reply:1", "index": 0, "text": "Bağlantı yok"}, face.outputNotice)
+                    face.refresh()
+                    self.assertEqual(shown if opened else {}, face.holoView)
+                    service.answer = port.Refusal("already_open") if opened else None  # the user clicks again
+                    self.assertEqual(opened, face.outputOpen("reply:1", 0) is not None)
+                    face.refresh()
+                    self.assertEqual(shown, face.holoView)
+                    self.assertEqual([], self.asked)
+
+    def test_neg_a_late_answer_never_shows_the_file_twice(self):
+        service = CardService()
+        face = self.face(service)
+        send = service.send
+
+        def late(d):
+            self.clock.t += view.TIMEOUT_SECONDS + 1
+            return send(d)
+        service.send = late
+        self.assertEqual("service", face.outputOpen("reply:1", 0).reason)
+        self.assertEqual((holo(), []), (service.card, self.asked))
+
+    def test_any_other_refusal_opens_the_file_as_before(self):
+        for reason in ("not_available", "too_large", "not_text", "empty", "unknown_kind", "unreadable"):
+            with self.subTest(reason=reason):
+                service = CardService(answer=port.Refusal(reason))
+                face = self.face(service)
+                self.assertIsNone(face.outputOpen("reply:1", 0))
+                self.assertEqual([self.OPEN], service.sent)
+                self.assertEqual(([("open", "reply:1", 0)], {}), (self.asked, face.outputNotice))
+
+    def test_neg_other_files_and_the_save_button_ask_for_no_card(self):
+        service = CardService()
+        face = self.face(service)
+        for index in (1, 2):  # B.DOCX, c.xlsx
+            face.outputOpen("reply:1", index)
+        face.outputSave("reply:1", 0)
+        self.assertEqual([], service.sent)
+        self.assertEqual([("open", "reply:1", 1), ("open", "reply:1", 2), ("save", "reply:1", 0)], self.asked)
+
+
+class HoloWindowTests(unittest.TestCase):
+    """E2WIRE1: the card in the real FaceWindow.qml."""
+
+    def open(self, service):
+        from PySide6.QtQml import QQmlApplicationEngine
+        from PySide6.QtTest import QTest
+        from jarvis.face import shell
+        from tests import test_face_full_layout as layout
+        self.warnings, self.layout, engine = [], layout, QQmlApplicationEngine()
+        engine.warnings.connect(lambda errors: self.warnings.extend(e.toString() for e in errors))
+        win, face = shell.build(engine, service, lambda: 0.0, shell.MemoryStore(), [(0, 0, 1280, 800)], 1.0, start="full")
+
+        def close():
+            win.setProperty("quitting", True)
+            win.close()
+            engine.deleteLater()
+            layout._flush()
+        self.addCleanup(close)
+        win.setProperty("reducedMotion", True)
+        face.setConnection("local", "")
+        face.setOutputReady(True)
+        win.show()
+        win.requestActivate()
+        self.assertTrue(QTest.qWaitForWindowExposed(win))
+        self.assertTrue(layout._wait_for(lambda: not win.property("animating")))
+        face.refresh()
+        layout._settle(win)
+        return win, face
+
+    def item(self, win, name):
+        return win.findChild(QObject, name)
+
+    def box(self, item):
+        from PySide6.QtCore import QPointF
+        at = item.mapToItem(None, QPointF(0, 0))
+        return at.x(), at.y(), item.width(), item.height()
+
+    def test_open_escape_and_the_button_close_it_and_the_composer_gets_the_keyboard_back(self):
+        from PySide6.QtTest import QTest
+        service = CardService()
+        win, face = self.open(service)
+        composer = self.item(win, "composerText")
+        self.assertIsNotNone(composer)
+        for how in ("escape", "button"):
+            with self.subTest(how=how):
+                service.sent.clear()
+                composer.forceActiveFocus()
+                self.layout._settle(win)
+                self.assertTrue(composer.property("activeFocus"))
+                self.assertIsNone(self.item(win, "holoCard"))
+                self.assertIsNone(face.outputOpen("reply:1", 0))
+                face.refresh()
+                self.assertTrue(self.layout._wait_for(lambda: self.item(win, "holoCard") is not None))
+                self.layout._settle(win)
+                self.assertFalse(composer.property("activeFocus"))
+                if how == "escape":
+                    QTest.keyClick(win, Qt.Key.Key_Escape)
+                else:
+                    x, y, w, h = self.box(self.item(win, "holoClose"))
+                    QTest.mouseClick(win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                                     view_point(x + w / 2, y + h / 2))
+                self.assertEqual(["view_open", "view_close"], [d["name"] for d in service.sent])
+                face.refresh()
+                self.assertTrue(self.layout._wait_for(lambda: self.item(win, "holoCard") is None))
+                self.layout._settle(win)
+                self.assertTrue(composer.property("activeFocus"))
+                self.assertEqual("full", win.property("shellState"))  # Escape closed the card only
+        self.assertEqual([], self.warnings)
+
+    def test_neg_a_click_on_the_card_reaches_nothing_below_it(self):
+        from PySide6.QtTest import QTest
+        service = CardService(holo(text="satır\n\n" * 40))
+        win, _face = self.open(service)
+        card = self.item(win, "holoRoot")
+        shield, = [item for item in card.childItems() if item.z() == -1]
+        slot = card.parentItem()
+        sx, sy, sw, sh = self.box(slot)
+        x, y, w, h = self.box(card)
+        self.assertTrue(w > 0 and h > 0 and x >= sx and y >= sy and x + w <= sx + sw and y + h <= sy + sh)
+        self.assertEqual((x, y, w, h), self.box(shield))
+        for button in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+            QTest.mousePress(win, button, Qt.KeyboardModifier.NoModifier, view_point(x + 3, y + h / 2))
+            self.assertTrue(shield.property("pressed"))
+            QTest.mouseRelease(win, button, Qt.KeyboardModifier.NoModifier, view_point(x + 3, y + h / 2))
+        below = wheel_probe(slot, card)
+        turn_wheel(win, view_point(x + 3, y + h / 2))
+        self.assertEqual([], below.turns)
+        service.card = None
+        _face.refresh()
+        self.layout._settle(win)
+        self.assertFalse(shield.property("visible"))
+        turn_wheel(win, view_point(x + 3, y + h / 2))
+        self.assertEqual([-120], below.turns)  # the same turn does arrive once the card is gone
+        self.assertEqual([], self.warnings)
+
+    def test_the_settings_page_and_the_card_never_stand_in_the_same_place(self):
+        """VIEWLAND1: both live in the reading room and both take Escape; the card waits behind the page like the talk."""
+        from PySide6.QtTest import QTest
+        for when in ("before the page", "under the open page"):
+            with self.subTest(card=when):
+                service = CardService(holo() if when == "before the page" else None)
+                win, face = self.open(service)
+                composer, page = self.item(win, "composerText"), self.item(win, "settingsPage")
+                composer.forceActiveFocus() if service.card is None else self.item(win, "holoClose").forceActiveFocus()
+                win.setProperty("settingsAsk", True)
+                self.layout._settle(win)
+                service.card = service.card or holo()
+                face.refresh()
+                self.layout._settle(win)
+                card = self.item(win, "holoCard")
+                self.assertIsNotNone(card)
+                self.assertTrue(page.isVisible())
+                self.assertFalse(card.isVisible())
+                self.assertFalse(card.property("activeFocus"))  # a card nobody sees gets no key
+                self.assertTrue(composer.property("activeFocus"))  # what he types still reaches the bar
+                QTest.keyClick(win, Qt.Key.Key_Tab)
+                self.assertFalse(self.item(win, "holoClose").property("activeFocus"))
+                QTest.keyClick(win, Qt.Key.Key_Escape)  # the page's Escape: the card stays open
+                self.layout._settle(win)
+                self.assertFalse(win.property("settingsOpen"))
+                self.assertEqual([], [d["name"] for d in service.sent])
+                self.assertTrue(card.isVisible())
+                self.assertTrue(composer.property("activeFocus"))
+                x, y, w, h = self.box(self.item(win, "holoClose"))
+                QTest.mouseClick(win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                                 view_point(x + w / 2, y + h / 2))
+                self.assertEqual(["view_close"], [d["name"] for d in service.sent])
+                face.refresh()
+                self.assertTrue(self.layout._wait_for(lambda: self.item(win, "holoCard") is None))
+                self.assertEqual([], self.warnings)
+
+
+def view_point(x, y):
+    from PySide6.QtCore import QPoint
+    return QPoint(round(x), round(y))
+
+
+def wheel_probe(slot, card):
+    """An item that lies in the slot directly under the card and keeps the wheel turns that reach it."""
+    from PySide6.QtQuick import QQuickItem
+
+    class Probe(QQuickItem):
+        def wheelEvent(self, event):
+            self.turns.append(event.angleDelta().y())
+            event.accept()
+    probe = Probe(slot)
+    probe.turns = []
+    probe.setSize(slot.size())
+    probe.setZ(card.z())
+    probe.stackBefore(card)
+    return probe
+
+
+def turn_wheel(win, at):
+    from PySide6.QtCore import QCoreApplication, QPoint, QPointF
+    from PySide6.QtGui import QWheelEvent
+    QCoreApplication.sendEvent(win, QWheelEvent(
+        QPointF(at), QPointF(win.mapToGlobal(at)), QPoint(), QPoint(0, -120), Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
 
 
 if __name__ == "__main__":

@@ -620,6 +620,11 @@ def pane_view(**panes):
     return port.present(ENTRIES, {"ring": "idle"}, "Odak", "sesli", "large", "ok", **panes)
 
 
+def card_view(card):
+    shown = pane_view()
+    return port.ViewModel(**{**{s: getattr(shown, s) for s in port.ViewModel.__slots__}, "holo": card})
+
+
 class PaneWireTests(WireCase):
     """FACEPORTGAP3: pane data on the wire; default panes are omitted so old views stay byte-identical."""
 
@@ -967,7 +972,6 @@ class WarmWireTests(WireCase):
                 self.assertEqual(("b", 1, view), wire.decode_view(out))
 
 
-
 class SendIdWireTests(WireCase):
     """NITROONCE1: the id of a send on the wire; a send without one keeps its old bytes."""
 
@@ -1019,6 +1023,47 @@ class PairLockedWireTests(WireCase):
                 wire.decode_pair_locked(raw)
 
 
+class HoloWireTests(WireCase):
+    """E2WIRE1: the open card goes over the wire exactly as the port knows it, or the whole answer is refused."""
+
+    CARD = {"kind": "text", "title": "a.md", "text": "bir\niki"}
+
+    def test_the_open_card_round_trips(self):
+        for card in (self.CARD, {"kind": "table", "title": "a.csv", "text": "a,b"}):
+            view = card_view(card)
+            self.assertEqual(("b", 1, view), wire.decode_view(wire.encode_view("b", 1, view)))
+
+    def test_an_old_service_without_the_field_shows_no_card(self):
+        data = json.loads(wire.encode_view("b", 1, VIEW))
+        self.assertNotIn("holo", data["view"])
+        self.assertIsNone(wire.decode_view(json.dumps(data).encode())[2].holo)
+
+    def test_neg_a_card_of_another_shape_is_refused_both_ways(self):
+        view = card_view(self.CARD)
+        data = json.loads(wire.encode_view("b", 1, view))
+        fields = dict(zip(port.ViewModel.__slots__, view._key()))
+        bad = ("x", 1, [], {}, {**self.CARD, "kind": "image"}, {**self.CARD, "text": " "}, {**self.CARD, "text": 5},
+               {**self.CARD, "text": "x" * (port.MAX_HOLO_CHARS + 1)}, {**self.CARD, "path": "C:/x"},
+               {"kind": "text", "title": "a.md"})
+        for value in bad:
+            with self.subTest(str(value)[:60]):
+                raw = json.dumps({**data, "view": {**data["view"], "holo": value}}).encode()
+                self.assertReason("view", wire.decode_view, raw)
+                self.assertReason("view", wire.encode_view, "b", 1, port.ViewModel(**{**fields, "holo": value}))
+        null = json.dumps({**data, "view": {**data["view"], "holo": None}}).encode()
+        self.assertReason("view", wire.decode_view, null)
+
+    def test_neg_a_card_that_only_looks_right_after_json_is_not_sent(self):
+        class Card(dict):
+            pass
+
+        class Text(str):
+            pass
+
+        fields = dict(zip(port.ViewModel.__slots__, card_view(self.CARD)._key()))
+        for value in (Card(self.CARD), {**self.CARD, "text": Text("bir")}):
+            with self.subTest(type(value).__name__):
+                self.assertReason("view", wire.encode_view, "b", 1, port.ViewModel(**{**fields, "holo": value}))
 
 
 if __name__ == "__main__":

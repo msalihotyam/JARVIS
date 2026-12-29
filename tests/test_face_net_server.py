@@ -141,7 +141,7 @@ class AlertSeenTests(unittest.TestCase):
     """E3SEEN2: "Gördüm" from the paired second PC. The service gets it only for the alert that is shown now."""
     ALERT = {"id": "job_blocked:a-1", "tier": "A", "text": "Acil: veri kaybı riski var.", "step": "telegram"}
     THIS_PC_ONLY = frozenset({"attach_screenshot", "pair_code", "phone_approve_on", "phone_approve_off", "brain_choice",
-                              "remaining_start", "card_tap", "attach_file", "send_to_phone", "resize", "recap"})
+                              "remaining_start", "card_tap", "attach_file", "send_to_phone", "resize", "recap", "view_open", "view_close"})
 
     def setUp(self):
         view = port.present([], {"ring": "idle"}, None, "yazili", "small", "ok", alert=self.ALERT)

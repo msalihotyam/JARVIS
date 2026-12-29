@@ -263,14 +263,17 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
     live = work_areas is None or scale is None
     if live:
         work_areas, scale = screens()
-    shooter = None
-    if callable(getattr(service, "upload", None)) and callable(getattr(service, "send", None)):
-        # SHOTWIRE1: only an uploading service (the paired remote one) gets a shooter; win is bound late, below
+
+    def shooter_for(service):
+        """SHOTWIRE1: only an uploading service (the paired remote one) gets a shooter; win is bound late, below."""
+        if not (callable(getattr(service, "upload", None)) and callable(getattr(service, "send", None))):
+            return None
         stamp = wall or time.time
-        shooter = shot_attach.ShotAttach(lambda: shot_attach.screen_of(win)(), lambda: move(win.hide), lambda: move(win.show),
-                                         None, service, lambda: _Stamp(stamp()),
-                                         ask=look_for_dora, now=clock)
-    face = view.FaceView(service, clock, engine, shooter=shooter, wall=wall, first=first)
+        return shot_attach.ShotAttach(lambda: shot_attach.screen_of(win)(), lambda: move(win.hide), lambda: move(win.show),
+                                      None, service, lambda: _Stamp(stamp()),
+                                      ask=look_for_dora, now=clock)
+    face = view.FaceView(service, clock, engine, shooter=shooter_for(service), wall=wall, first=first)
+    face.setShooterMaker(shooter_for)                   # SETTINGS1: a window paired while it runs changes its service
     engine.rootContext().setContextProperty("face", face)
     face.setExporter(export_file)                       # FACEEXPORT1: refused unless local or loopback
     face.setPictureEncoder(shot_attach._encode)         # BLOCKPNG1: the screenshot's own in-memory encoder
@@ -882,14 +885,32 @@ def wire_ctl(app, win, launch, recorded):
     win.setProperty("ctlReady", True)
 
 
+def network_door(launch, path):
+    """SETTINGS1: the (address, port) the service of this machine is set to listen on for other PCs, read from its own
+    config file; ("", 0) = the network door is closed, None = not known. The set address, not a live state."""
+    load = getattr(getattr(launch, "service_config", None), "load", None)
+    if load is None:
+        return None
+    config = load(str(path))
+    address, port = getattr(config, "remote_bind", None), getattr(config, "port", None)
+    if type(address) is not str or type(port) is not int:   # a Refusal: a file that cannot be read says nothing
+        return None
+    return (address, port) if address else ("", 0)
+
+
 def stow(app, win, tray):
-    """WINTRAY2: close hides into the tray; Aç (or a second start) shows. WINCTL1: the other two ask in the
-    window; one whose service is elsewhere (no ctlReady) has nothing to restart, and Kapat quits it like the ring menu."""
+    """WINTRAY2: close hides into the tray; Aç (or a second start) shows. SETTINGS1: Ayarlar shows the settings page,
+    a second one the talk again. WINCTL1: the other two ask in the window; one whose service is elsewhere (no
+    ctlReady) has nothing to restart, and Kapat quits it like the ring menu."""
     def show():
         win.stay()  # a close fade that still runs would hide it again: an active window gets no activation change
         win.show()
         win.raise_()
         win.requestActivate()
+
+    def settings():
+        show()
+        win.setProperty("settingsAsk", True)
 
     def restart():
         show()
@@ -909,7 +930,7 @@ def stow(app, win, tray):
         print(f"tray: {ICON.name} missing or unreadable, standard icon used", file=sys.stderr)
     app.setWindowIcon(icon)
     win.setIcon(icon)
-    made = tray.make(app, icon, show, restart, close)
+    made = tray.make(app, icon, show, restart, close, settings)
     if made.isSystemTrayAvailable():  # else nothing could bring a hidden window back
         app.setQuitOnLastWindowClosed(False)
         win.setProperty("stowable", True)
@@ -1089,6 +1110,22 @@ def main(argv=None) -> int:
                 return launch.FAIL.format("config")
 
         _face.setServiceStarter(start_service, switch_service)
+    if _face is not None:
+        def switch_paired():  # SETTINGS1, Qt thread: re-choose; the pairing just saved the key and the address
+            again = connect.choose(connect.keystore.default(), net_client.RemoteService, (lambda: None),
+                                   pair_factory=net_client.RemoteService)
+            if again.mode != "remote":
+                return None
+            win.setProperty("connectMode", again.mode)
+            win.setProperty("connectAddress", again.address)
+            return again.service, again.address
+
+        def dictate(service):  # LocalService has no upload yet: local dictation stays off
+            if mic is not None:
+                _face.setDictation(_mic, callable(getattr(service, "upload", None)))
+
+        _face.setPairSwitch(switch_paired, dictate)
+        _face.setDoorReader(lambda: network_door(launch, ROOT / "talk" / "state" / "service.json"))
     binding, hotkey_bind = None, None
     try:                                                # a pack without the Qt mic or the key binder keeps the button off
         import jarvis.face.mic as mic

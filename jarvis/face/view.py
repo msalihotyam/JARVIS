@@ -373,6 +373,30 @@ def _alert_map(vm, can_see):
     return {"id": alert["id"], "text": alert["text"], "step": alert["step"], "canSee": can_see is True}
 
 
+_HOLO_ROWS, _HOLO_COLUMNS = 500, 50  # E2WIRE1: what of a table reaches QML
+
+
+def _holo_map(vm, can_close):
+    """E2WIRE1: the open card as HoloCard.qml reads it; {} (no card) without a good one or where it cannot be closed."""
+    holo = getattr(vm, "holo", None)
+    if can_close is not True or holo is None or not port.is_canonical_holo(holo):
+        return {}
+    if holo["kind"] == "table":
+        import csv  # noqa: PLC0415 - local, the module keeps its three import lines
+        import io  # noqa: PLC0415
+        try:
+            rows = list(csv.reader(io.StringIO(holo["text"], newline=""), strict=True))
+        except csv.Error:
+            rows = []
+        rows = [row for row in rows if any(cell.strip() for cell in row)]  # HoloCard.qml draws no blank row
+        if rows:
+            shown = [row if len(row) <= _HOLO_COLUMNS else row[:_HOLO_COLUMNS - 1] + ["…"] for row in rows[:_HOLO_ROWS]]
+            if len(rows) > _HOLO_ROWS:
+                shown.append([f"… {len(rows) - _HOLO_ROWS} satır daha"])
+            return {"kind": "table", "title": holo["title"], "rows": shown}
+    return {"kind": "text", "title": holo["title"], "text": holo["text"]}  # a broken table still shows, so it can be closed
+
+
 _BRAIN_FAMILIES = ("fable", "opus", "sonnet", "haiku")  # BRAINPICK3B: the closed lists, in the order the menu shows
 _BRAIN_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
@@ -432,6 +456,7 @@ class FaceView(QObject):
     pairChanged = Signal()
     pairCodeChanged = Signal()
     paired = Signal()  # once, when a pairing answer "ok" moves face.pair to done
+    settingsChanged = Signal()  # SETTINGS1
     _pairDone = Signal(str)  # worker -> Qt thread (queued): the mapped outcome, never the code
     serviceChanged = Signal()  # LOCALOFF1: the service-off screen, its note or its starting flag changed
     _serviceDone = Signal(str)  # worker -> Qt thread (queued): "" once the service answers, else the failure text
@@ -452,6 +477,7 @@ class FaceView(QObject):
     jobDetailChanged = Signal()  # AC3UI1
     warmChanged = Signal()  # E1SHOW1
     alertChanged = Signal()  # E3VIEW1
+    holoViewChanged = Signal()  # E2WIRE1
     brainChanged = Signal()  # BRAINPICK3B
     brainNoticeChanged = Signal()  # BRAINPICK3B
     speechChanged = Signal()  # FACESPEAKBIND1A2
@@ -484,6 +510,8 @@ class FaceView(QObject):
         self._jobs = {}  # FACEJOBS1: JOBVIEW1 output; {} draws no job section
         self._job_detail = {}  # AC3UI1: job id -> what its row shows; {} draws every row as before
         self._warm = {}  # E1SHOW1: {} draws no chip
+        self._holo = {}  # E2WIRE1: {} draws no card
+        self._holo_seen = (None, {})  # E2WIRE1: ((can close, card), its map); a card is parsed once
         self._alert = {}  # E3VIEW1: {} draws no strip
         self._brain = {}  # BRAINPICK3B: {} draws no chip
         self._brain_raw = None  # the service's last answer, never read on a watch tick
@@ -556,6 +584,9 @@ class FaceView(QObject):
             lambda job, index, refused: self._play("stop"), factory=factory, post=post,
             on_active=self._first_sound))  # no retry
         self._down_since, self._off_shown = None, False  # LOCALOFF1: the service-off screen
+        self._pair_switch = self._pair_opened = self._door_reader = self._shooter_maker = None  # SETTINGS1: the shell's
+        self._door, self._pair_stuck = None, False
+        self._settings_open = self._no_shots = self._restart_note = False
         self._starter, self._switch = None, None
         self._service_starting, self._service_note = False, ""
         self._serviceDone.connect(self._service_answer, Qt.ConnectionType.QueuedConnection)
@@ -737,6 +768,7 @@ class FaceView(QObject):
                     ("_job_detail", self.jobDetailChanged, _detail_map(vm)),
                     ("_warm", self.warmChanged, _warm_map(vm, self._link)),
                     ("_alert", self.alertChanged, _alert_map(vm, self._link == "ok" and self._own_window())),
+                    ("_holo", self.holoViewChanged, self._holo_once(vm)),
                     ("_brain", self.brainChanged,
                      _brain_map(self._brain_raw, self._link == "ok" and self._export_local())),
                     ("_proposals", self.proposalsChanged, remaining.proposals_view(getattr(vm, "proposals", None))),
@@ -752,6 +784,13 @@ class FaceView(QObject):
                 self.cardsChanged.emit()
         except Exception:
             pass  # labels stay as they were; nothing crosses into Qt
+
+    def _holo_once(self, vm):
+        """E2WIRE1: _holo_map of this card, made again only when the card or the right to close it changed."""
+        key = (self._link == "ok" and self._own_window(), getattr(vm, "holo", None))
+        if key != self._holo_seen[0]:
+            self._holo_seen = (key, _holo_map(vm, key[0]))
+        return self._holo_seen[1]
 
     def _own_window(self):
         """This PC's own window: local mode, or a link to exactly this PC's own service (AC2WIRE2); that service decides."""
@@ -836,6 +875,10 @@ class FaceView(QObject):
                 return
         except Exception:  # nosec B110 - falls through to the existing route
             pass
+        if type(action_id) is str and action_id == "close:restart":  # SETTINGS1FIX2: he has read the restart sentence
+            self._restart_note = False
+            self.noticesChanged.emit()
+            return
         self.notice_action_calls += 1
 
     @Slot(str)
@@ -1171,6 +1214,11 @@ class FaceView(QObject):
         if self._pair_timer.isActive():  # inactive: timed out or reset, so this answer is late and ignored
             self._pair_timer.stop()
             self._pair_result(outcome)
+        elif outcome == "ok":  # late, but the key is saved: the form keeps its word, the window opens the talk
+            try:
+                self._pair_enter()
+            except Exception:  # nothing leaves the slot
+                self._refuse("internal")
 
     def _pair_timeout(self):
         self._pair_timer.stop()
@@ -1182,19 +1230,100 @@ class FaceView(QObject):
             self._pair_step(pair_form.Result(outcome))
             if before == "sending" and self._form.status == "done":
                 self.paired.emit()
+                self._pair_enter()
         except Exception:
             self._refuse("internal")
+
+    def _pair_enter(self):
+        """SETTINGS1: a window that was not paired goes on with the paired service, without a restart. A re-pair over a
+        link that stands (pair_over) keeps its service. Without a service the pairing screen says to start again."""
+        if self._mode != "unpaired" or self._pair_switch is None:
+            return
+        self._no_shots = self._restart_note = False  # an earlier pairing's words are not this one's
+        try:
+            got = self._pair_switch()
+        except Exception:
+            got = None
+        self._pair_stuck = not (type(got) is tuple and len(got) == 2 and type(got[1]) is str and got[1] != "")
+        if self._pair_stuck:
+            self.settingsChanged.emit()
+            return
+        service, address = got
+        if self._shooter_maker is not None:
+            try:
+                self._shooter = self._shooter_maker(service)
+            except Exception:  # the pairing still counts; the open talk and the page say pictures need a restart
+                self._shooter, self._no_shots, self._restart_note = None, True, True
+        self.noticesChanged.emit()
+        self._adopt(service, address)
+        self._probe_arm()
+        if self._pair_opened is not None:
+            self._pair_opened(service)
+
+    def setPairSwitch(self, switch, opened=None):
+        """The shell's: switch() -> (service, address) of the pairing just saved, None without one (Qt thread);
+        opened(service) wires what else the shell hangs on a service."""
+        self._pair_switch, self._pair_opened = switch, opened
+
+    def setShooterMaker(self, maker):
+        """The shell's: maker(service) -> the screenshot taker for a service that uploads, else None."""
+        self._shooter_maker = maker
+
+    # --- the settings page (SETTINGS1) ---
+
+    def setDoorReader(self, reader):
+        """The shell's: reader() -> (address, port) other PCs reach this machine's service at, ("", 0) without a network
+        door, None = not known. Called only when the page opens over the loopback link."""
+        self._door_reader = reader
+
+    @Slot(bool)
+    def settingsShown(self, shown):
+        """The window's: the page opened or closed. A closed page acts on nothing and keeps no code."""
+        self._settings_open = shown is True
+        if self._settings_open:
+            self.settingsRead()
+        else:
+            self.pairCodeHide()
+
+    @Slot()
+    def settingsRead(self):
+        """The page opened: read the door again, so a changed service config is never shown from before."""
+        if not self._settings_open:
+            return
+        door = None
+        if self._own_window():
+            if self._mode == "local":
+                door = ("", 0)  # the service inside this window listens on no network
+            elif self._door_reader is not None:
+                try:
+                    door = self._door_reader()
+                except Exception:
+                    door = None
+        if not (type(door) is tuple and len(door) == 2 and type(door[0]) is str and type(door[1]) is int):
+            door = None
+        self._door = door
+        self.settingsChanged.emit()
+
+    @Property("QVariantMap", notify=settingsChanged)
+    def settings(self):
+        """where: here (this PC runs the service) | remote | off | none; door: open | none | unknown."""
+        mode = self._mode if type(self._mode) is str else ""
+        own = self._own_window()
+        address, number = self._door or ("", 0)
+        return {"unpaired": mode == "unpaired", "stuck": self._pair_stuck, "canShowCode": own, "noShots": self._no_shots,
+                "where": "here" if own else {"remote": "remote", "service_off": "off"}.get(mode, "none"),
+                "door": "unknown" if self._door is None else "open" if address else "none", "address": address,
+                "port": "" if not address or str(number) == pair_form.start().port else str(number)}
 
     @Slot()
     def pairCodeRequest(self):
         """This machine's service only: port pair_code, then pair_show's card; any other connection submits nothing."""
         try:
-            mode, address = self._mode, self._address
-            # "remote" at exactly net_client's loopback string is the Predator window's own service; no other spelling
-            if not (type(mode) is str and (mode == "local" or mode == "remote" and type(address) is str
-                                           and address == LOCAL_ADDRESS)):
+            if not self._settings_open or not self._own_window():  # a closed page asks for nothing
                 return None
             self.pairCodeHide()  # the service keeps one code: a re-request voids the shown one, whatever comes back
+            if not self._settings_open:  # the page closed while the old code went
+                return None
             try:
                 answer = self._service.send({"name": "pair_code"})
             except Exception as exc:  # ServiceUnavailable or any raise: a link failure, like _send
@@ -1244,6 +1373,16 @@ class FaceView(QObject):
             d = {"name": "conveyor_control", "action": action, "slice": slice_id,
                  "n": n if action == "set_lanes" else 0}
             return self._submit(("conveyor", action, slice_id), d, "conveyor_busy")
+        except Exception:
+            return self._refuse("internal")
+
+    @Slot()
+    def holoClose(self):
+        """E2WIRE1 "Kapat" and Escape on the card: this PC's own window only. The card goes when the service's view has none."""
+        try:
+            if not self._own_window():
+                return self._refuse("not_local")
+            return self._submit(("holo", "close"), {"name": "view_close"}, "view_busy")
         except Exception:
             return self._refuse("internal")
 
@@ -1321,7 +1460,21 @@ class FaceView(QObject):
         self._update_panes()
         self._update_attach()
         self.exportChanged.emit()
+        self.settingsChanged.emit()
+        self.settingsRead()  # another service: an open settings page reads its address again
         self._probe_arm()
+
+    def _adopt(self, service, address):
+        """The same window goes on with another service."""
+        old, self._service = self._service, service
+        close = getattr(old, "close", None) if old is not service else None
+        if callable(close):  # a replaced RemoteService's long poll would run for the window's life
+            try:
+                close()
+            except Exception:
+                pass
+        self.setConnection("remote", address)
+        self.refresh()
 
     def _loopback_down(self):
         """LOCALOFF1: a remote link to this machine's own service that does not answer."""
@@ -1392,15 +1545,7 @@ class FaceView(QObject):
             if service is None or type(service) is str:
                 note = service or SERVICE_FAIL
             else:  # the same window, now on the started service over loopback
-                old, self._service = self._service, service
-                close = getattr(old, "close", None) if old is not service else None
-                if callable(close):  # a replaced RemoteService's long poll would run for the window's life
-                    try:
-                        close()
-                    except Exception:
-                        pass
-                self.setConnection("remote", LOCAL_ADDRESS)
-                self.refresh()
+                self._adopt(service, LOCAL_ADDRESS)
         self._service_note = note
         self._probe_arm()
         self.serviceChanged.emit()
@@ -2065,6 +2210,7 @@ class FaceView(QObject):
         "gone": "Dosya artık yok",
         "too_large": "Dosya çok büyük",
         "no_link": "Bağlantı yok",
+        "already_open": "Önce açık kartı kapat",
     }
     _OUTPUT_FAILED = "İşlem yapılamadı"
 
@@ -2096,6 +2242,21 @@ class FaceView(QObject):
             return self._refuse("not_output")  # an attachment, not a file JARVIS made
         return chip
 
+    def _output_card(self, entry_id, index, chip):
+        """E2WIRE1: "Aç" on a .md file in this PC's own window asks the service for the card first. False: the service
+        said no and the shell opens the file as before; None: the card is open; else the Refusal, said under the row."""
+        if not self._own_window() or not str(chip["name"]).lower().endswith(".md"):
+            return False
+        refused = self._submit(("holo", "open"), {"name": "view_open", "entry_id": entry_id, "index": index}, "view_busy")
+        if refused is None:
+            return None
+        # E2WIRE1RL: "service" is no answer, so the card may be open already: the shell would show the file twice
+        said = {"already_open": "already_open", "service": "no_link"}.get(refused.reason)
+        if said is None:
+            return False
+        self._set_output_notice({"entryId": entry_id, "index": index, "text": self._OUTPUT_NOTICES[said]})
+        return refused
+
     def _output_ask(self, signal, entry_id, index, kinds=None):
         try:
             chip = self._output_chip(entry_id, index)
@@ -2108,6 +2269,9 @@ class FaceView(QObject):
             if kinds is not None and not str(chip["name"]).lower().endswith(kinds):
                 return self._refuse("not_openable")
             self._set_output_notice({})  # the last result's line goes with a new click
+            card = self._output_card(entry_id, index, chip) if signal is self.outputOpenRequested else False
+            if card is not False:
+                return card
             signal.emit(entry_id, index)
             return None
         except Exception:
@@ -2115,7 +2279,7 @@ class FaceView(QObject):
 
     @Slot(str, int)
     def outputOpen(self, entry_id, index):
-        """Aç: .md, .docx and .xlsx only. None when the shell was asked, else the Refusal recorded."""
+        """Aç: .md, .docx and .xlsx only. None when the card opened or the shell was asked, else the Refusal recorded."""
         return self._output_ask(self.outputOpenRequested, entry_id, index, self._OUTPUT_OPEN)
 
     @Slot(str, int)
@@ -2366,6 +2530,10 @@ class FaceView(QObject):
                            "tail": "", "actions": [], "actionLabel": "Yeniden dene" if again else "",
                            "actionId": LINK_RETRY if again else ""}
         out.update({k: dict(v) for k, v in self._notices.items() if k not in out})
+        if self._restart_note:  # SETTINGS1FIX2: the pairing screen closed with the pairing; it stands over the talk
+            out["restart"] = {"id": "restart", "kind": "info", "strong": "", "mono": "", "tail": "", "actions": [],
+                              "text": "Eşleşti. Ekran görüntüsü için JARVIS'i yeniden başlat.", "actionLabel": "",
+                              "actionId": ""}
         return out
 
     def _composer_map(self):
@@ -2612,6 +2780,7 @@ class FaceView(QObject):
     jobDetail = Property("QVariantMap", lambda self: {k: dict(v) for k, v in self._job_detail.items()},
                          notify=jobDetailChanged)  # AC3UI1
     warm = Property("QVariantMap", lambda self: dict(self._warm), notify=warmChanged)  # E1SHOW1: {on, minutes} or {}
+    holoView = Property("QVariantMap", lambda self: dict(self._holo), notify=holoViewChanged)
     alert = Property("QVariantMap", lambda self: dict(self._alert), notify=alertChanged)  # E3VIEW1: _alert_map
     brain = Property("QVariantMap", lambda self: dict(self._brain), notify=brainChanged)  # BRAINPICK3B: _brain_map
     brainNotice = Property(str, lambda self: self._brain_notice, notify=brainNoticeChanged)

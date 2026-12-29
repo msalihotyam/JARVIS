@@ -18,8 +18,9 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 
 from jarvis import brain_choice, brain_port, talk_redact, talk_tg_wire, telegram_client
-from jarvis.face import keystore, md_blocks, net_server, port, service_config, service_host, wire
+from jarvis.face import holo_view, keystore, md_blocks, net_server, port, service_config, service_host, wire
 from jarvis.face.port import Command
+from jarvis.face.local_service import LocalService
 from jarvis.face.view import chip_dict
 from tests.test_brain_menu import ROWS as MENU_ROWS, catalog_file
 from tests.test_face_host_feed import FIRST_TOPICS, NOW, lane_ids, make_root
@@ -725,6 +726,78 @@ class DocumentsSetupTests(unittest.TestCase):
         self.assertTrue(until(lambda: run.host._counts["phone_steps"] >= steps + 3))
         self.assertEqual([], self.sent)
         self.assertIn("Dosya: bir[.]md", "".join(str(text) for _, text in self.texts))
+
+
+class HoloCardSetupTests(unittest.TestCase):
+    """E2WIRE1: the card of an answer's file on the service the host builds: this PC opens it, no other device does."""
+
+    boot = LocalWindowPinTests.boot
+
+    def setUp(self):
+        self.root, self.saved, self.ticks = make_root(self), {}, itertools.count(1000, 10)
+        self.out = Path(self.root) / "cards"
+        self.out.mkdir()
+
+    def booted(self):
+        out = self.out
+
+        class Writer(EchoBrain):
+            def ask(me, text, *_a, **_k):
+                (out / "rapor.md").write_text("# Rapor", encoding="utf-8")
+                return brain_port.Reply("yazdim", False, brain_port.Counters(0, 0.0, 0, 0), outputs=("rapor.md",))
+
+        def opener(current, kind, name):
+            return holo_view.open_view(current, kind, name, str(out))
+        run = self.boot(self.root, self.saved, self.ticks, brain=Writer, output_folder=os.path.realpath(out),
+                        service=lambda *a, **k: LocalService(*a, holo_open=opener, **k))
+        svc = run.host._service
+        svc.send({"name": "send_text", "text": "yaz"}, port.LOCAL_DEVICE)
+        self.assertTrue(until(lambda: any(r.text == "yazdim" for r in svc.view(port.LOCAL_DEVICE).rows)))
+        entry = next(r for r in svc.view(port.LOCAL_DEVICE).rows if r.text == "yazdim").entry_id
+        return run, {"name": "view_open", "entry_id": entry, "index": 0}
+
+    def post(self, run, ask, key, peer=net_server.LOOPBACK):
+        command = Command(ask["name"], **{k: v for k, v in ask.items() if k != "name"})
+        status, body = run.ask(req("POST", "/command", wire.encode_command(command), key), peer)
+        return status, wire.decode_command_response(body)[0]
+
+    def shown(self, run, key, peer=net_server.LOOPBACK):
+        status, body = run.ask(req("GET", "/view?since=0", key=key), peer)
+        self.assertEqual(200, status)
+        return wire.decode_view(body)[2].holo
+
+    def test_this_pc_opens_and_closes_the_card_directly_and_over_the_gate(self):
+        run, ask = self.booted()
+        card = {"kind": "text", "title": "rapor.md", "text": "# Rapor"}
+        svc = run.host._service
+        self.assertIs(Command, type(svc.send(ask, port.LOCAL_DEVICE)))
+        self.assertEqual(card, svc.view(port.LOCAL_DEVICE).holo)
+        svc.send({"name": "view_close"}, port.LOCAL_DEVICE)
+        self.assertIsNone(svc.view(port.LOCAL_DEVICE).holo)
+        self.assertEqual((200, None), self.post(run, ask, self.saved["key"]))
+        self.assertEqual(card, self.shown(run, self.saved["key"]))
+        self.assertEqual((200, None), self.post(run, {"name": "view_close"}, self.saved["key"]))
+        self.assertIsNone(self.shown(run, self.saved["key"]))
+
+    def test_neg_a_hard_linked_file_is_no_card_directly_and_over_the_gate(self):
+        run, ask = self.booted()
+        os.link(self.out / "rapor.md", Path(self.root) / "other.md")
+        svc = run.host._service
+        self.assertEqual(port.Refusal("not_available"), svc.send(ask, port.LOCAL_DEVICE))
+        self.assertEqual((200, port.Refusal("not_available")), self.post(run, ask, self.saved["key"]))
+        self.assertIsNone(svc.view(port.LOCAL_DEVICE).holo)
+
+    def test_neg_a_remote_device_neither_opens_nor_closes_nor_sees_the_card(self):
+        run, ask = self.booted()
+        registry = run.host._registry
+        key = registry.pair(registry.issue_code(NOW), "phone", NOW).key
+        svc = run.host._service
+        self.assertEqual((200, port.Refusal("local_only")), self.post(run, ask, key, TAIL))
+        self.assertIsNone(svc.view(port.LOCAL_DEVICE).holo)
+        svc.send(ask, port.LOCAL_DEVICE)
+        self.assertEqual((200, port.Refusal("local_only")), self.post(run, {"name": "view_close"}, key, TAIL))
+        self.assertIsNone(self.shown(run, key, TAIL))
+        self.assertEqual("rapor.md", svc.view(port.LOCAL_DEVICE).holo["title"])
 
 
 if __name__ == "__main__":

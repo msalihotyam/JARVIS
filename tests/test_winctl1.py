@@ -535,14 +535,14 @@ class TrayTests(_Window):
         self.menu = [a for a in icon.contextMenu().actions() if not a.isSeparator()]
 
     def test_tray_menu_order(self):
-        self.assertEqual(["Aç", "Yeniden Başlat", "JARVIS'i Kapat"], [a.text() for a in self.menu])
+        self.assertEqual(["Aç", "Ayarlar", "Yeniden Başlat", "JARVIS'i Kapat"], [a.text() for a in self.menu])
 
     def test_tray_restart_and_quit_still_ask_first(self):
         self.wire()
         asked, popup = [], self.item("ctlPopup")
         popup.cmdChanged.connect(lambda: asked.append(popup.property("cmd")))
         for state in ("ring", "reader"):
-            for action, question in ((self.menu[1], "Yeniden"), (self.menu[2], "JARVIS kapansın")):
+            for action, question in ((self.menu[2], "Yeniden"), (self.menu[3], "JARVIS kapansın")):
                 with self.subTest(state=state, question=question):
                     self.go(state)
                     self.win.hide()
@@ -567,7 +567,7 @@ class TrayTests(_Window):
         self.wire()
         for state in ("reader", "full", "ring"):
             for way in ("ctlNo", "esc"):
-                for action in self.menu[1:]:
+                for action in self.menu[2:]:
                     with self.subTest(state=state, way=way, action=action.text()):
                         self.win.show()
                         self.go(state)
@@ -589,7 +589,7 @@ class TrayTests(_Window):
         self.go("reader")
         self.win.showMinimized()
         self.assertEqual(SEEN.Minimized, self.seen())
-        self.menu[2].trigger()
+        self.menu[3].trigger()
         self.assertEqual((SEEN.Windowed, True), (self.seen(), self.popup()))
         self.press("ctlNo")
         self.assertEqual(SEEN.Minimized, self.seen())
@@ -603,7 +603,7 @@ class TrayTests(_Window):
                 self.win.hide()
                 self.menu[0].trigger()                                         # "Aç" first, the question later
                 self.assertEqual(SEEN.Windowed, self.seen())
-                self.menu[1].trigger()
+                self.menu[2].trigger()
                 self.assertTrue(self.popup())
                 self.press("ctlNo")
                 self.assertEqual((SEEN.Windowed, state), (self.seen(), self.win.property("shellState")))
@@ -615,7 +615,7 @@ class TrayTests(_Window):
             with self.subTest(seen=seen):
                 self.win.showNormal()
                 self.go("reader")
-                self.menu[2].trigger()
+                self.menu[3].trigger()
                 self.assertTrue(self.popup())
                 away()
                 self.item("ctlPopup").close()
@@ -625,7 +625,7 @@ class TrayTests(_Window):
         self.wire()
         self.go("ring")
         self.win.hide()
-        self.menu[1].trigger()
+        self.menu[2].trigger()
         self.seen()
         self.win.setProperty("ctlAsk", "stop")                                 # still open: no focus loss came between
         self.assertTrue(self.text("ctlQuestion").startswith("JARVIS kapansın"))
@@ -637,11 +637,11 @@ class TrayTests(_Window):
         self.go("ring")
         self.win.hide()
         self.win.setProperty("reducedMotion", False)
-        self.menu[1].trigger()                                                 # the ring opens, animated
+        self.menu[2].trigger()                                                 # the ring opens, animated
         self.item("ctlPopup").close()                                          # Vazgeç at once: the ring, hidden again
         self.assertEqual((False, "ring", SEEN.Hidden), (self.win.property("animating"),
                                                         self.win.property("shellState"), self.win.visibility()))
-        self.menu[2].trigger()                                                 # no event ran; the panel is at rest for it
+        self.menu[3].trigger()                                                 # no event ran; the panel is at rest for it
         self.assertEqual((False, "reader", SEEN.Windowed), (self.win.property("animating"),
                                                             self.win.property("shellState"), self.win.visibility()))
         still = lambda: not self.win.property("animating")  # noqa: E731
@@ -671,7 +671,7 @@ class TrayTests(_Window):
         self.proc = OSError("no")
         self.go("ring")
         self.win.hide()
-        self.menu[2].trigger()
+        self.menu[3].trigger()
         T.shell2.frame(self, self.win)
         self.click("ctlYes")
         self.assertEqual((SEEN.Windowed, "reader"), (self.seen(), self.win.property("shellState")))
@@ -679,10 +679,10 @@ class TrayTests(_Window):
         self.stays()
 
     def test_neg_tray_where_the_service_is_elsewhere(self):
-        self.menu[1].trigger()
+        self.menu[2].trigger()
         self.assertEqual((shell.CTL_ELSEWHERE, False), (self.win.property("notice"), self.popup()))
         self.stays()
-        self.menu[2].trigger()                                                 # as before WINCTL1: this window only
+        self.menu[3].trigger()                                                 # as before WINCTL1: this window only
         self.quit_once()
         self.assertEqual([], self.runs)
 

@@ -694,6 +694,9 @@ class HostileAnswerTests(_Base):
                       {"id": "a:1", "tier": "A", "text": "t", "step": "ring", "x": 1}),  # E3PORT1: absent or exact
             "sent_ids": (None, "x", 1, {}, [1], ["A" * 32], ["a" * 31], ["a" * 32] * 2,
                          ["%032x" % n for n in range(face_port.SENT_IDS + 1)]),  # NITROONCE1FIX: absent or a few ids
+            "holo": (None, "x", 1, [], {}, {"kind": "text", "title": "a.md"},  # E2WIRE1: absent or the exact card
+                     {"kind": "image", "title": "a", "text": "t"}, {"kind": "text", "title": "a", "text": " "},
+                     {"kind": "text", "title": "a", "text": "t", "x": 1}),
         }
         self.assertEqual(set(shapes), set(face_port.ViewModel.__slots__))
         cases = []
@@ -702,7 +705,7 @@ class HostileAnswerTests(_Base):
             if field not in ("transcripts", "board", "remaining", "topics", "topic_switch", "recap",
                              "draft_chips", "phone_ready", "speech", "jobs",
                              "speech_available", "conveyor_requests", "folded", "newer", "proposals", "waiting", "remaining_ids",
-                             "dictation_available", "job_detail", "warm", "alert", "sent_ids"):  # the optional keys (FACEPORTGAP3; FACECILA4D K72 newer)
+                             "dictation_available", "job_detail", "warm", "alert", "sent_ids", "holo"):  # the optional keys (FACEPORTGAP3; FACECILA4D K72 newer)
                 cases.append({**good, "view": {k: v for k, v in good["view"].items() if k != field}})
         cases += [{**good, "view": {**good["view"], "extra": 1}}, {**good, "extra": 1}, {**good, "view": []},
                   {k: v for k, v in good.items() if k != "boot"}, {k: v for k, v in good.items() if k != "view"}]

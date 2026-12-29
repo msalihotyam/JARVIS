@@ -7,6 +7,7 @@ import dataclasses
 import itertools
 import json
 import os
+import shutil
 import tempfile
 import threading
 import unittest
@@ -16,7 +17,7 @@ from unittest import mock
 
 from jarvis import dora_screen, talk_packet, talk_topics
 from jarvis.brain_port import BrainPort, Counters, Failure, Reply
-from jarvis.face import pane_feed, pane_values, port, wire
+from jarvis.face import holo_view, pane_feed, pane_values, port, wire
 from jarvis import conv_request
 from jarvis.face import local_service as ls
 from jarvis.face import voice_cmd as vc
@@ -2827,6 +2828,204 @@ class VoiceMeetTests(Case):
         self.assertEqual(saved, [])
         self.assertIsInstance(svc.send({"name": "brain_choice", "family": "opus", "effort": "max"}), Command)
         self.assertEqual(saved, [("opus", "max")])  # only the command reaches the saver
+
+
+class HoloFiles(Brain):
+    """Every answer made the same files."""
+
+    NAMES = ("a.md", "t.csv", "p.svg", "w.docx")
+
+    def outputs_for(self, key):
+        return self.NAMES if key.startswith("reply:") else ()
+
+
+class HoloCardTests(Case):
+    """E2WIRE1: the file of a shown answer as this window's card; every failure is a Refusal and no card."""
+
+    def setUp(self):
+        super().setUp()
+        self.out = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.out, ignore_errors=True)
+        (self.out / "a.md").write_bytes("# Başlık\r\nmerhaba".encode())
+        (self.out / "t.csv").write_bytes(b"\xef\xbb\xbfad,adet\nelma,3\n")
+        (self.out / "p.svg").write_text("<svg/>", encoding="utf-8")
+        (self.out / "w.docx").write_bytes(b"PK")
+        self.calls = []
+
+    def real(self, current, kind, name):
+        self.calls.append((current, kind, name))
+        return holo_view.open_view(current, kind, name, str(self.out))
+
+    def card(self, opener):
+        svc = self.service(HoloFiles(), holo_open=opener, out_root=str(self.out))
+        svc.send(text("x"))
+        self.assertTrue(until(lambda: "ok:x" in self.texts(svc)))
+        self.entry = next(r for r in svc.view().rows if r.text == "ok:x").entry_id
+        return svc
+
+    def ask(self, svc, index=0, device=LOCAL_DEVICE):
+        return svc.send({"name": "view_open", "entry_id": self.entry, "index": index}, device)
+
+    def refused(self, reason, got, svc):
+        self.assertEqual((Refusal(reason), None), (got, svc.view(LOCAL_DEVICE).holo))
+
+    def test_neg_unknown_view_kind_still_refused(self):
+        svc = self.card(self.real)
+        self.refused("unknown_kind", self.ask(svc, 3), svc)
+        self.assertEqual([(None, ".docx", "w.docx")], self.calls)
+
+    def test_view_opens_from_answer(self):
+        svc = self.card(self.real)
+        self.assertIs(Command, type(self.ask(svc)))
+        self.assertEqual({"kind": "text", "title": "a.md", "text": "# Başlık\nmerhaba"}, svc.view(LOCAL_DEVICE).holo)
+        self.assertIs(Command, type(svc.send({"name": "view_close"})))
+        self.assertIsNone(svc.view(LOCAL_DEVICE).holo)
+        self.assertIs(Command, type(self.ask(svc, 1)))
+        self.assertEqual({"kind": "table", "title": "t.csv", "text": "ad,adet\nelma,3\n"}, svc.view(LOCAL_DEVICE).holo)
+
+    def test_neg_a_service_without_an_opener_has_no_card(self):
+        svc = self.card(None)
+        self.refused("not_available", self.ask(svc), svc)
+
+    def test_neg_a_picture_is_never_shown_unchecked(self):
+        svc = self.card(self.real)
+        self.refused("picture_not_checked", self.ask(svc, 2), svc)
+
+    def test_neg_a_raising_opener_or_a_missing_file_opens_nothing(self):
+        def boom(*_a):
+            raise RuntimeError("x")
+        gone = str(self.out / "a.md")
+        (self.out / "a.md").unlink()
+        for opener, reason in ((boom, "unreadable"), (lambda *_a: None, "unreadable"),
+                               (lambda *_a: SimpleNamespace(kind="text", path=gone), "not_available")):
+            svc = self.card(opener)
+            self.refused(reason, self.ask(svc), svc)
+
+    def outside(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        (folder / "a.md").write_text("outside", encoding="utf-8")
+        return folder
+
+    def test_neg_a_hard_link_to_a_file_outside_is_no_card(self):
+        (self.out / "a.md").unlink()
+        os.link(self.outside() / "a.md", self.out / "a.md")
+        svc = self.card(self.real)
+        self.refused("not_available", self.ask(svc), svc)
+        self.assertEqual(1, len(self.calls))  # the opener let it through
+
+    def test_neg_a_path_swapped_after_the_openers_check_is_no_card(self):
+        import _winapi
+        folder, moved = self.outside(), self.out.with_name(self.out.name + "-moved")
+        self.addCleanup(shutil.rmtree, moved, ignore_errors=True)
+
+        def hard_link():
+            (self.out / "a.md").unlink()
+            os.link(folder / "a.md", self.out / "a.md")
+
+        def junction():
+            self.out.rename(moved)
+            _winapi.CreateJunction(str(folder), str(self.out))
+            self.addCleanup(os.rmdir, self.out)
+        for swap in (hard_link, junction):
+            with self.subTest(swap.__name__):
+                def opener(*asked, swap=swap):
+                    got = self.real(*asked)
+                    self.assertEqual("text", got.kind)
+                    swap()
+                    return got
+                svc = self.card(opener)
+                self.refused("not_available", self.ask(svc), svc)
+
+    def test_neg_a_slow_open_never_puts_the_card_back(self):
+        """F5: the slow one lost to a later open and close, or to a close alone; another device's close is not its."""
+        for case, kept in (("open and close", False), ("open and forget", False), ("close", False), ("other device", True)):
+            with self.subTest(case):
+                inside, go, got = threading.Event(), threading.Event(), []
+
+                def opener(current, kind, name):
+                    if name == "a.md":
+                        inside.set()
+                        go.wait(10)
+                    return self.real(current, kind, name)
+                svc = self.card(opener)
+                slow = threading.Thread(target=lambda: got.append(self.ask(svc)))
+                slow.start()
+                self.assertTrue(inside.wait(10))
+                if case.startswith("open and"):
+                    self.assertIs(Command, type(self.ask(svc, 1)))
+                svc.forget(LOCAL_DEVICE) if "forget" in case else svc.send({"name": "view_close"}, "a" * 16 if kept else LOCAL_DEVICE)
+                go.set()
+                slow.join(20)
+                self.assertEqual(kept, got != [Refusal("already_open")])
+                self.assertEqual(kept, svc.view(LOCAL_DEVICE).holo is not None)
+
+    def test_neg_a_path_that_is_not_text_is_not_opened(self):
+        svc = self.card(lambda *_a: SimpleNamespace(kind="text", path=987654))
+        with mock.patch("builtins.open", wraps=open) as opened:
+            got = self.ask(svc)
+        self.refused("unreadable", got, svc)
+        self.assertEqual([], [c for c in opened.call_args_list if c.args[:1] == (987654,)])
+
+    def test_neg_a_big_a_binary_and_an_empty_file_are_refused(self):
+        cases = ((b"x" * (port.MAX_HOLO_CHARS + 1), "too_large"), (b"ab\xff\xfe", "not_text"), (b" \n\t", "empty"),
+                 (b"", "empty"))
+        for data, reason in cases:
+            with self.subTest(reason):
+                (self.out / "a.md").write_bytes(data)
+                svc = self.card(self.real)
+                self.refused(reason, self.ask(svc), svc)
+        (self.out / "a.md").write_bytes(b"x" * port.MAX_HOLO_CHARS)
+        svc = self.card(self.real)
+        self.assertIs(Command, type(self.ask(svc)))
+
+    def test_neg_a_second_card_is_refused_and_the_first_stays(self):
+        svc = self.card(self.real)
+        self.ask(svc)
+        self.assertEqual(Refusal("already_open"), self.ask(svc, 1))
+        self.assertEqual("a.md", svc.view(LOCAL_DEVICE).holo["title"])
+        self.assertEqual(svc.view(LOCAL_DEVICE).holo, self.calls[-1][0])  # the opener was told of the open card
+
+    def test_neg_two_opens_at_the_same_moment_leave_one_card(self):
+        gate = threading.Barrier(2, timeout=10)
+
+        def both(current, kind, name):  # both have read "no card open" before either writes
+            gate.wait()
+            return self.real(current, kind, name)
+        svc, got = self.card(both), []
+        threads = [threading.Thread(target=lambda i=i: got.append(self.ask(svc, i))) for i in (0, 1)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(20)
+        self.assertEqual([None, None], [current for current, _, _ in self.calls])
+        self.assertEqual(1, got.count(Refusal("already_open")))
+        won = next(g for g in got if type(g) is Command)
+        self.assertEqual(HoloFiles.NAMES[won.index], svc.view(LOCAL_DEVICE).holo["title"])
+
+    def test_neg_a_device_that_is_none_is_refused(self):
+        svc = self.card(self.real)
+        for name in ("view_open", "view_close"):
+            ask = {"name": name, **({"entry_id": self.entry, "index": 0} if name == "view_open" else {})}
+            for device in (5, "a b/../c", ["local"]):
+                with self.subTest(name=name, device=device):
+                    self.assertIs(Refusal, type(svc.send(ask, device)))
+        self.assertEqual([], self.calls)
+        self.assertIs(Command, type(self.ask(svc, 0, "")))  # no device is this PC
+        self.assertEqual("a.md", svc.view(LOCAL_DEVICE).holo["title"])
+
+    def test_the_card_is_only_in_the_window_that_opened_it(self):
+        svc = self.card(self.real)
+        self.ask(svc)
+        self.assertIsNone(svc.view("a" * 16).holo)
+        svc.send({"name": "view_close"}, "a" * 16)
+        self.assertEqual("a.md", svc.view(LOCAL_DEVICE).holo["title"])
+
+    def test_closing_with_no_card_open_is_no_error(self):
+        svc = self.card(self.real)
+        for _ in range(2):
+            self.assertIs(Command, type(svc.send({"name": "view_close"})))
+        self.assertIsNone(svc.view(LOCAL_DEVICE).holo)
 
 
 class BrainChoiceTest(Case):

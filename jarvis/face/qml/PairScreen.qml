@@ -10,7 +10,10 @@ Item {
     readonly property string status: str(p.status)
     readonly property bool sending: status === "sending"
     readonly property bool done: status === "done"
-    readonly property string message: str(p.message)
+    // SETTINGS1: paired, but the talk could not open here - the saved pairing opens it at the next start
+    readonly property string message: !!face.settings && face.settings.stuck === true ? "Eşleşti. Konuşmayı açmak için JARVIS'i yeniden başlat."
+        : !!face.settings && face.settings.noShots === true ? "Eşleşti. Ekran görüntüsü için JARVIS'i yeniden başlat."
+        : str(p.message)
 
     function str(v) { return typeof v === "string" ? v : "" }
     function err(key) { var e = p.errors; return e && typeof e === "object" ? str(e[key]) : "" }
@@ -138,7 +141,7 @@ Item {
             objectName: "pairIntro"
             visible: !screen.done
             width: parent.width
-            text: "Predator'daki pencerede halkaya sağ tıkla, “Cihaz eşleştir”i seç ve çıkan 8 haneli kodu buraya yaz."
+            text: "Predator'da tepsi simgesine sağ tıkla, “Ayarlar”ı aç, “Kod göster”e bas ve çıkan 8 haneli kodu buraya yaz."
             textFormat: Text.PlainText
             wrapMode: Text.Wrap
             color: screen.t.color_text_soft

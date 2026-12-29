@@ -236,6 +236,8 @@ COMMANDS = {
     "phone_approve_off": (),
     "brain_choice": ("family", "effort"),  # BRAINPICK3A: "" effort = the CLI's own default; this PC only, as above
     "alert_seen": ("alert_id",),  # E3PORT1: "Gördüm" for the alert the view shows; not in REMOTE_COMMANDS yet
+    "view_open": ("entry_id", "index"),  # E2WIRE1: show a reply's file as the card; this PC only, never in REMOTE_COMMANDS
+    "view_close": (),  # E2WIRE1: likewise
 }
 OPTIONAL = {"send_text": ("send_id",)}  # NITROONCE1: may be left out (= "", as before); 32 lowercase hex when given
 _TOPIC_CHARS = _ID_CHARS | {":"}
@@ -328,6 +330,7 @@ class ViewModel(_Record):
         "warm",
         "alert",
         "sent_ids",
+        "holo",
     )
     _defaults = {
         "open_cards": frozenset(), "link": "unknown", "transcripts": (),
@@ -349,6 +352,7 @@ class ViewModel(_Record):
         # NITROONCE1FIX: the send ids this device's send_text was last accepted with, at most SENT_IDS; only a device
         # view sets it. None = this service tells none (an older one), so a window clears no draft by itself.
         "sent_ids": None,
+        "holo": None,  # E2WIRE1: {"kind", "title", "text"} of the one open card, None = none; the asking window only
     }
 
     def __init__(self, *args, **kwargs):
@@ -625,6 +629,26 @@ def is_canonical_alert(value) -> bool:
     return clean(text, len(text), newlines=False) == text
 
 
+HOLO_KINDS = ("text", "table")  # E2WIRE1: a picture has no checked way to the screen yet, so it is not a card kind
+MAX_HOLO_CHARS = 64 * 1024
+
+
+def is_canonical_holo(value) -> bool:
+    """E2WIRE1: None (no card) or exactly {"kind", "title", "text"}; nothing is repaired. Never raises."""
+    if value is None:
+        return True
+    if not _plain(value) or set(value) != {"kind", "title", "text"}:
+        return False
+    title, text = value["title"], value["text"]
+    if not _known(value["kind"], HOLO_KINDS):
+        return False
+    if type(title) is not str or len(title) > MAX_LABEL_CHARS or clean(title, MAX_LABEL_CHARS, newlines=False) != title:
+        return False
+    if type(text) is not str or len(text) > MAX_HOLO_CHARS or not text.strip():
+        return False
+    return clean(text, MAX_HOLO_CHARS) == text
+
+
 def _phone_entry(entry_id, view):
     if type(entry_id) is int:
         valid = 0 <= entry_id <= MAX_SIZE
@@ -682,7 +706,8 @@ def _command(command, view, origin):
     name = command.get("name")
     if type(name) is not str or name not in COMMANDS:
         return Refusal("unknown command")
-    if name in ("pair_code", "remaining_start", "phone_approve_on", "phone_approve_off", "brain_choice") and origin == "remote":
+    if name in ("pair_code", "remaining_start", "phone_approve_on", "phone_approve_off", "brain_choice",
+                "view_open", "view_close") and origin == "remote":
         return Refusal("local_only")
     if view is not None and name not in ("resize", "pair_code"):
         if type(view) is not ViewModel or not _known(view.link, ("ok",)):
@@ -721,7 +746,7 @@ def _command(command, view, origin):
         return Refusal("unknown_entry")
     if name == "output_get" and not _blob_id(args["job"]):
         return Refusal("bad_job")
-    if name == "output_get" and not _output_chip(args["entry_id"], args["index"], view):
+    if name in ("output_get", "view_open") and not _output_chip(args["entry_id"], args["index"], view):
         return Refusal("unknown_output")
     if name in ("detach", "attachment_to_phone") and not is_attachment_id(args["attachment_id"]):
         return Refusal("attachment id must be att_ and 16 lowercase hex chars")
@@ -744,7 +769,7 @@ def _command(command, view, origin):
 
 
 LOCAL_DEVICE = "local"  # VIEWDEV1: the in-process window's fixed device id
-PRIVATE_FIELDS = ("draft_chips", "speech", "conveyor_requests")  # VIEWDEV1: the one list of per-device view fields
+PRIVATE_FIELDS = ("draft_chips", "speech", "conveyor_requests", "holo")  # VIEWDEV1: the one list of per-device view fields
 
 
 def is_device(value) -> bool:

@@ -15,6 +15,8 @@ Item {
 
     function str(v) { return typeof v === "string" ? v : "" }
     function closeCard() { face.pairCodeHide() }
+    readonly property bool held: loader.activeFocus   // stays true after the card went
+    function takeFocus() { if (loader.item) loader.item.forceActiveFocus(Qt.TabFocusReason) }   // the card itself acts on no key
 
     width: shown ? loader.width : 0
     height: shown ? loader.height : 0
@@ -39,6 +41,7 @@ Item {
             radius: root.t.radius_panel
             border.width: 1
             border.color: root.t.color_accent_line
+            activeFocusOnTab: true
             Accessible.role: Accessible.Grouping
             Accessible.name: "Eşleştirme kodu, " + root.leftLabel + " kaldı"
 

@@ -133,7 +133,7 @@ class PresentTests(unittest.TestCase):
                     self.assertEqual([r.entry_id for r in rows], want, (size, length, kind))
 
     def test_str_subclass_never_matches_a_known_value(self):
-        for fields in [{"kind": Liar("hologram")}, {"who": Liar("mallory")}, {"kind": Liar("text")}]:
+        for fields in [{"kind": Liar("kabartma")}, {"who": Liar("mallory")}, {"kind": Liar("text")}]:
             self.assertEqual(view([entry(**fields)]).rows[0].kind, "unsupported", fields)
         self.assertEqual(view([entry(source=Liar("pc"))]).rows[0].label, "")
         vm = view([dict(CARD, state=Liar("APPROVED"))])
@@ -219,7 +219,7 @@ class PresentTests(unittest.TestCase):
         self.assertEqual(view([entry(text="a\u202eb\u200bc")]).rows[0].text, "abc")
 
     def test_unknown_kind_is_neutral_row_not_dropped(self):
-        bad = [entry(kind="hologram"), entry(who="mallory"), "not a mapping", None,
+        bad = [entry(kind="kabartma"), entry(who="mallory"), "not a mapping", None,
                entry(kind="approval_card", card_id="x y"), entry(text=deep_json())]
         rows = view(bad + [entry(id=2)]).rows
         self.assertEqual(len(rows), 7)
@@ -278,7 +278,8 @@ class CommandTests(unittest.TestCase):
              "remaining_start", "output_get",  # FACECILA4C, AC2VIEW1
              "phone_approve_on", "phone_approve_off",  # PHONETOGGLESW1
              "brain_choice",  # BRAINPICK3A
-             "alert_seen"},  # E3PORT1
+             "alert_seen",  # E3PORT1
+             "view_open", "view_close"},  # E2WIRE1
                          set(port.COMMANDS))
         vm = view([CARD])
         for command in VALID:
@@ -309,6 +310,46 @@ class CommandTests(unittest.TestCase):
         for device in (None, "0123456789abcdef", port.LOCAL_DEVICE):
             self.assertEqual(port.Refusal("local_only"), port.validate(pick, vm, "remote", device))
         self.assertEqual(port.Command("brain_choice", family="opus", effort="max"), port.validate(pick, vm))
+
+    def test_neg_remote_device_cannot_open_view(self):  # E2WIRE1
+        shown = reply_view(reply_row(output_chip()))
+        ask = {"name": "view_open", "entry_id": REPLY, "index": 0}
+        for command in (ask, {"name": "view_close"}):
+            for vm in (shown, None):
+                for device in (None, "0123456789abcdef", port.LOCAL_DEVICE):
+                    with self.subTest(name=command["name"], device=device, shown=vm is not None):
+                        self.assertEqual(port.Refusal("local_only"), port.validate(command, vm, "remote", device))
+        self.assertEqual(port.Command("view_open", entry_id=REPLY, index=0), port.validate(ask, shown))
+        self.assertEqual(port.Command("view_close"), port.validate({"name": "view_close"}, shown))
+
+    def test_neg_view_open_needs_a_file_chip_of_a_shown_answer(self):  # E2WIRE1
+        shown = reply_view(reply_row(output_chip()))
+        for entry_id, index, vm in ((REPLY, 1, shown), (REPLY, -1, shown), (REPLY, True, shown), (REPLY, "0", shown),
+                                    ("reply:none", 0, shown), (3, 0, shown), (REPLY, 0, None), (REPLY, 0, reply_view())):
+            with self.subTest(entry_id=entry_id, index=index, shown=vm is not None):
+                answer = port.validate({"name": "view_open", "entry_id": entry_id, "index": index}, vm)
+                self.assertEqual(port.Refusal("unknown_output"), answer)
+
+    def test_neg_a_card_of_another_shape_is_not_canonical(self):  # E2WIRE1
+        good = {"kind": "text", "title": "rapor.md", "text": "bir\n\tiki"}
+        for fine in (None, good, {**good, "kind": "table"}, {**good, "title": ""},
+                     {**good, "text": "a" * port.MAX_HOLO_CHARS}, {**good, "title": "a" * port.MAX_LABEL_CHARS}):
+            self.assertTrue(port.is_canonical_holo(fine), repr(fine)[:80])
+        for bad in ({}, [], "text", 3, {"kind": "text", "title": "a"}, {**good, "path": "C:/x"},
+                    {**good, "kind": "image"}, {**good, "kind": "kabartma"}, {**good, "kind": Liar("kabartma")},
+                    {**good, "kind": None}, {**good, "title": None}, {**good, "title": "a\nb"},
+                    {**good, "title": "a\u202eb"}, {**good, "title": "a" * (port.MAX_LABEL_CHARS + 1)},
+                    {**good, "text": None}, {**good, "text": ""}, {**good, "text": " \n\t"},
+                    {**good, "text": "a\x07b"}, {**good, "text": "a\u200bb"}, {**good, "text": "a\r\nb"},
+                    {**good, "text": "a" * (port.MAX_HOLO_CHARS + 1)}, {**good, "text": Liar("a")}):
+            with self.subTest(bad=repr(bad)[:80]):
+                self.assertFalse(port.is_canonical_holo(bad))
+
+    def test_neg_the_open_card_is_not_in_the_shared_view(self):  # E2WIRE1
+        card = {"kind": "text", "title": "", "text": "a"}
+        vm = port.ViewModel((), "idle", "", "yazili", "normal", holo=card)
+        self.assertIsNone(port.common_view(vm).holo)
+        self.assertEqual(card, port.device_view(port.common_view(vm), {"holo": card}).holo)
 
     def test_neg_brain_choice_takes_exactly_two_strings(self):  # BRAINPICK3A
         vm = view([entry()])

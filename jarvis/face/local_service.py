@@ -35,9 +35,11 @@ import jarvis.talk_topics_src as talk_topics_src
 import jarvis.voice_job as voice_job
 from jarvis.brain_port import FAILURES, BrainPort, Failure, Reply
 from jarvis.brain_standby import BrainStandby
-from jarvis.face.port import (CHIP_KINDS, CHIP_STATES, JOB_RUNNING_CAP, LOCAL_DEVICE, MAX_LABEL_CHARS, MAX_SIZE,
+from jarvis.face.port import (CHIP_KINDS, CHIP_STATES, HOLO_KINDS, JOB_RUNNING_CAP, LOCAL_DEVICE, MAX_HOLO_CHARS,
+                              MAX_LABEL_CHARS, MAX_SIZE,
                               PHONE_STATES, SENT_IDS, SPEECH_STATES, WINDOW_ROWS, Chip, Command, Refusal, Row, ViewModel,
-                              common_view, device_view, is_canonical_alert, is_device, is_workbook, present, validate)
+                              common_view, device_view, is_canonical_alert, is_canonical_holo, is_device,
+                              is_workbook, present, validate)
 from jarvis.face.port import clean as _clean_text
 from jarvis.job_registry import TITLE_CAP, Job, build_view, make_job
 from jarvis.talk_boundary import REPLY_CAP, KeyedLog, config, wrap
@@ -116,6 +118,32 @@ def _speech_error(reason):
 
 SEND_IDS = 64  # NITROONCE1: send ids remembered per device, the oldest answered one goes first
 SEND_WAIT = 2.0  # NITROONCE1: how long a second press waits for the answer of the first (the window gives up at 5)
+_HOLO_SUFFIXES = {".md": "text", ".csv": "table", ".svg": "image"}  # any other suffix goes to the opener as it is
+
+
+def _holo_card(got, name, root):
+    """E2WIRE1: the checked file of the opener's answer as the card of the view model, or a Refusal.
+
+    The bytes come from output_file with its own checks (one link, no reparse point, same file), never by got.path.
+    A picture is refused: the model's own svg is never drawn unchecked, and nothing here hands over a checked copy."""
+    if got.kind not in HOLO_KINDS:
+        return Refusal("picture_not_checked")
+    if type(got.path) is not str:  # an opener without a path has checked nothing
+        return Refusal("unreadable")
+    data = output_file.read(root, name)
+    if type(data) is not bytes:
+        return Refusal("not_available")
+    if len(data) > MAX_HOLO_CHARS:
+        return Refusal("too_large")
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return Refusal("not_text")
+    card = {"kind": got.kind, "title": _clean_text(name, MAX_LABEL_CHARS, newlines=False),
+            "text": _clean_text(text.replace("\r\n", "\n").replace("\r", "\n"), MAX_HOLO_CHARS)}
+    return card if is_canonical_holo(card) else Refusal("empty")
+
+
 QUEUE_DEPTH = 3  # TURNQUEUE1R: typed turns that may wait behind the one being asked
 TURN_LANE = True  # TURNLANE1: brain asks run on a lane thread; False is the single-worker path (rollback)
 
@@ -595,7 +623,7 @@ class LocalService:
 
     def __init__(self, inbox, log, brain, clock, view=None, lock=None, boot=None, max_pc=10, budget=100,
                  feed=None, feed_clock=time.monotonic, focus=None, outbox=None, jobs=None,
-                 speaker=None, said=None, speak_wait=0.2, requests=None, wall=None,
+                 speaker=None, said=None, speak_wait=0.2, requests=None, wall=None, holo_open=None,
                  files=None, phone=None, phone_ready=None, attachments=None, runs=None, tz=None, day_text=None,
                  starts=None, brain_choice=None, attention=None, out_root=None):
         # ATTINTAKE1R: files is the uploaded-file store (FileBlobs), attachments the one AttachIndex writer;
@@ -626,6 +654,8 @@ class LocalService:
         self._out_root = out_root  # CHATFILEWIRE1: the folder of the brain's files; None refuses "not_available"
         self._no_local = set()  # E1LOCALWIRE1: typed ids that go to the brain whatever they say, until acked
         self._claim_lock, self._claims = threading.Lock(), {}  # NITROONCE1: device -> {send id: _Claim}, memory only
+        self._holo_open = holo_open  # E2WIRE1: (open card, kind, file name) -> .kind and .path, or .reason; None: no card
+        self._holo_turns = {}  # E2WIRE1: device -> how often its card was opened or closed; an overtaken open is dropped
         self._private = {}  # VIEWDEV1: device -> {private field: value}; v1 opens the places, nothing fills them
         self._ends = {}  # FACECILA4C: device -> absolute entry end index of its paged window; absent = newest
         self._requests, self._wall = requests, wall  # FACECONVCTL1: the conveyor request writer, an injectable wall clock
@@ -845,6 +875,8 @@ class LocalService:
         if type(command) is dict and command.get("name") in _START_COMMANDS and device not in ("", None, LOCAL_DEVICE):
             return self._refuse(Refusal("local_only"))  # AC2WIRE1: work is started and approved on this PC only
         shown = self._view
+        if type(command) is dict and command.get("name") == "view_open":  # E2WIRE1: the asking window's own rows and card
+            shown = self._voice_shown(LOCAL_DEVICE if device == "" or device is None else device)
         if type(command) is dict and command.get("name") in _ATTACH_COMMANDS:
             return self._attach_command(command, device)
         if type(command) is dict and command.get("name") in ("speak_request", "output_get"):  # F1: the requester's (maybe paged) rows
@@ -901,6 +933,11 @@ class LocalService:
             return self._choose_brain(result)
         if result.name == "alert_seen":
             return self._alert_seen(result)
+        if result.name in ("view_open", "view_close"):
+            device = LOCAL_DEVICE if device == "" or device is None else device
+            if not is_device(device):
+                return self._refuse(Refusal("bad_device"))
+            return self._view_open(result, device, shown) if result.name == "view_open" else self._view_close(result, device)
         return self._refuse(Refusal("not_available"))  # recap too: no summary producer on main
 
     def _output_get(self, command, device, shown):
@@ -1932,6 +1969,45 @@ class LocalService:
             return command if type(got) is tuple else self._refuse(Refusal(got.reason))
         except Exception:  # noqa: BLE001 - a raising saver never reaches the window
             return self._refuse(Refusal("save_failed"))
+
+    def _view_open(self, command, device, shown):
+        """E2WIRE1: show the file of the shown answer as this window's card; every failure is a Refusal and no card.
+
+        This PC only: net_server judges the origin, as for _choose_brain. The file is read outside the lock; of two
+        opens at the same moment the first one stays, and one that an open or a close overtook is refused."""
+        if self._holo_open is None:
+            return self._refuse(Refusal("not_available"))
+        with self._speak_lock:
+            turn = self._holo_turns.get(device, 0)
+        try:
+            name = next(row for row in shown.rows if row.entry_id == command.entry_id).chips[command.index].name
+            suffix = "." + name.rpartition(".")[2].lower()
+            got = self._holo_open(shown.holo, _HOLO_SUFFIXES.get(suffix, suffix), name)
+            card = Refusal(got.reason) if hasattr(got, "reason") else _holo_card(got, name, self._out_root)
+        except Exception:  # noqa: BLE001 - a raising opener or an unreadable file never reaches the window
+            card = Refusal("unreadable")
+        if type(card) is Refusal:
+            return self._refuse(card)
+        with self._speak_lock:
+            layer = self._private.get(device, {})
+            first = layer.get("holo") is None and self._holo_turns.get(device, 0) == turn
+            if first:
+                self._holo_turns[device] = turn + 1
+                self._private[device] = {**layer, "holo": card}
+        if not first:
+            return self._refuse(Refusal("already_open"))
+        self._wake.set()
+        return command
+
+    def _view_close(self, command, device):
+        """E2WIRE1: take this window's card away; closing with no card open is not an error."""
+        with self._speak_lock:
+            self._holo_turns[device] = self._holo_turns.get(device, 0) + 1
+            layer = self._private.get(device, {})
+            if "holo" in layer:
+                self._private[device] = {field: value for field, value in layer.items() if field != "holo"}
+        self._wake.set()
+        return command
 
     def _remaining_edit(self, command):
         """REMAININGADD1: a view-class edit of remaining.json; the pane refreshes at once.

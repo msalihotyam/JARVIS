@@ -1,0 +1,8 @@
+{"version": 1, "classes": {
+  "tests.test_face_settings_qml.SettingsPageTests": 12.911,
+  "tests.test_face_settings_qml.TraySettingsTests": 2.323,
+  "tests.test_face_settings_qml.PairingTests": 10.831,
+  "tests.test_face_settings_qml.DoorTests": 4.21,
+  "tests.test_face_settings_qml.DoorViewTests": 4.48,
+  "tests.test_face_settings_qml.MainTests": 2.138
+}}

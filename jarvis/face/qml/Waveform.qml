@@ -6,6 +6,7 @@ Item {
     readonly property var t: face.tokens
     readonly property bool still: t.motion_medium === 0
     readonly property int count: t.space_24
+    readonly property var levels: still ? null : face.levels   // one read for all bars: no Python call inside a bar's height
     readonly property real bar: t.space_10 / (2 * 2)
     readonly property real gap: t.space_2
     readonly property real floorHeight: t.space_6 / 2
@@ -16,7 +17,7 @@ Item {
     function barHeight(index) {
         if (still)
             return t.space_12
-        var src = face.levels
+        var src = levels
         var offset = src && typeof src === "object" ? src.length - count + index : -1
         var rms = offset >= 0 ? Number(src[offset]) : 0
         // Astra 06: gain 6, noise floor 0.002 and exponent 0.66.

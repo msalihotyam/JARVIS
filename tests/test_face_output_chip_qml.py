@@ -298,10 +298,12 @@ class OutputChipQmlTests(unittest.TestCase):
         row = port.Row("reply:1", "text", "JARVIS", "Masaüstü", "merhaba", "10:00",  # a row the wire takes
                        chips=(port.Chip(name="a.md", size=None, kind="file"),))
         full = faces.vm(row, window="large")
-        made = {}
+        made, cards = {}, {"predator": [], "nitro": []}
         for setup, mode in (("predator", "local"), ("nitro", "remote")):
             service = port.FakeService(views=(full,)) if setup == "predator" else faces.Script(
                 lambda: wire.decode_view(wire.encode_view("b", 1, full))[2])
+            # E2WIRE1: the own window asks for the card first; a service that has none leaves the file to the shell
+            service.send = lambda d, sent=cards[setup]: sent.append(d) or port.Refusal("not_available")
             face = view.FaceView(service, faces.Clock())
             face.setConnection(mode, "10.0.0.2" if mode == "remote" else "")
             face.setOutputReady(True)
@@ -314,6 +316,8 @@ class OutputChipQmlTests(unittest.TestCase):
             self.load(face=lambda *_, setup=setup: made[setup][0])
             self.click(self.one("outputOpen"))
             self.assertEqual((made[setup][1], made[other][1]), ([("reply:1", 0)], []), setup)
+            self.assertEqual(cards, {"predator": [{"name": "view_open", "entry_id": "reply:1", "index": 0}],
+                                     "nitro": []}, setup)  # the other PC's window never asks for a card
             made[setup][0].outputResult("reply:1", 0, "gone")
             pump()
             self.assertEqual(self.one("outputNotice").property("text"), "Dosya artık yok")
