@@ -752,6 +752,8 @@ LOST = {
     "a cell with a backslash split": ([[["a\\ | b", ""]]], [[["a\\", "b"]]]),
     "a row cut short": ([[["a", "b", "c"]]], [[["a", "b", ""]]]),
 }
+# OFFICEOUT1FIX5: in a .pptx these are no refusal any more, a copy or another place stands for the asked one
+COPY_STANDS = {"one of two equal rows", "one of two equal texts", "one of three equal texts", "rows in another order"}
 
 _QT_PROBE = r'''
 import json, sys, tempfile
@@ -1009,8 +1011,68 @@ class OfficeOutTests(Case):
 
     def test_neg_powerpoint_that_lost_a_text_a_count_or_a_cell_place_writes_no_file(self):
         for name, (asked, held) in LOST.items():
+            if name in COPY_STANDS:
+                continue
             with self.subTest(name=name):
                 self.assertEqual(self.real(".pptx", _deck(*asked), _deck(*held)), (bo.Refusal("check_mismatch"), ""))
+                self.assertFalse(self.root.exists())
+
+    # OFFICEOUT1FIX5: a .pptx is checked slide by slide; beyond that only a text or row that is nowhere is refused
+
+    def test_a_powerpoint_text_or_row_lost_beside_a_copy_or_moved_is_written_and_never_said_checked(self):
+        for name in sorted(COPY_STANDS):
+            asked, held = LOST[name]
+            with self.subTest(name=name):
+                self.assertEqual(self.real(".pptx", _deck(*asked), _deck(*held)), ("a.pptx", bo.UNVERIFIED))
+                (self.root / "a.pptx").unlink()
+
+    def test_powerpoint_texts_equal_to_a_split_text_of_another_place_are_checked(self):
+        first, second = DECK["slides"][:2]
+        for name, asked in (
+                ("CDX F2: subtitle of two lines, notes of the same words", dict(DECK, subtitle="a\nb", slides=[
+                    dict(first, speaker_notes="a b"), second])),
+                ("notes of two lines, subtitle of the same words", dict(DECK, subtitle="a b", slides=[
+                    dict(first, speaker_notes="a\nb"), second])),
+                ("CLREV F1: notes with a break, then with a space", dict(DECK, slides=[
+                    dict(first, speaker_notes="Merhaba\ndunya"), dict(second, speaker_notes="Merhaba dunya")])),
+                ("notes with a space, then with a break", dict(DECK, slides=[
+                    dict(first, speaker_notes="Merhaba dunya"), dict(second, speaker_notes="Merhaba\ndunya")])),
+                ("notes with another break sign, then with a space", dict(DECK, slides=[
+                    dict(first, speaker_notes="Merhaba\u2028dunya"), dict(second, speaker_notes="Merhaba dunya")])),
+                ("three slides, the split notes in the middle", dict(DECK, slides=[
+                    dict(first, speaker_notes="a b"), dict(second, speaker_notes="a\nb"),
+                    dict(first, speaker_notes="a b")]))):
+            with self.subTest(name=name):
+                self.assertEqual(self.real(".pptx", asked), ("a.pptx", bo.VERIFIED))
+                (self.root / "a.pptx").unlink()
+
+    def test_powerpoint_table_slides_held_in_swapped_order_are_written_and_never_said_checked(self):
+        one = {"type": "table", "title": "Aylar", "rows": [["ay", "adet"], ["Ocak", "5"]]}
+        two = {"type": "table", "title": "Giderler", "rows": KIRA, "speaker_notes": "Not\niki"}
+        for name, asked, held in (("two tables", [one, two], [two, one]),
+                                  ("two tables of one title", [one, dict(two, title="Aylar")],
+                                   [dict(two, title="Aylar"), one]),
+                                  ("three slides turned", [DECK["slides"][0], one, two], [two, DECK["slides"][0], one])):
+            with self.subTest(name=name):
+                self.assertEqual(self.real(".pptx", dict(DECK, slides=asked), dict(DECK, slides=held)),
+                                 ("a.pptx", bo.UNVERIFIED))
+                (self.root / "a.pptx").unlink()
+
+    def test_neg_a_powerpoint_text_or_row_that_is_nowhere_in_a_moved_deck_writes_no_file(self):
+        one = {"type": "table", "title": "Aylar", "rows": [["ay", "adet"], ["Ocak", "5"]]}
+        two = {"type": "table", "title": "Giderler", "rows": KIRA, "speaker_notes": "Not\niki"}
+        for name, held in (("a row", [dict(two, rows=KIRA[:1]), one]),
+                           ("a cell moved in its row", [dict(two, rows=[["Kira", "5000"], ["500", "Su"]]), one]),
+                           ("a cell of another row", [dict(two, rows=[["Kira", "500"], ["Su", "500"]]), one]),
+                           ("a title", [dict(two, title="x"), one]),
+                           ("a title that stands as a cell only", [dict(two, title="x", rows=KIRA + [["Giderler", ""]]), one]),
+                           ("a line of the notes", [dict(two, speaker_notes="Not"), one]),
+                           ("the notes joined with more", [dict(two, speaker_notes="Not iki üç"), one]),
+                           ("the notes", [dict(two, speaker_notes=None), one])):
+            with self.subTest(lost=name):
+                held = [{key: value for key, value in slide.items() if value is not None} for slide in held]
+                self.assertEqual(self.real(".pptx", dict(DECK, slides=[one, two]), dict(DECK, slides=held)),
+                                 (bo.Refusal("check_mismatch"), ""))
                 self.assertFalse(self.root.exists())
 
     def test_neg_word_text_equal_to_a_word_the_reader_prints_is_not_found_in_it(self):
@@ -1048,10 +1110,13 @@ class OfficeOutTests(Case):
         noted = json.loads(json.dumps(NOTED_DECK))
         noted["slides"][0]["speaker_notes"] = "Not: önce satış\nsonra iade"
         for asked, held in ((noted, NOTED_DECK), (dict(DECK, subtitle="Şube\nİzmir"), DECK),
-                            (dict(DECK, subtitle="Satış"), dict(DECK, subtitle="x"))):  # "Satış" is a bullet, once
+                            (dict(DECK, subtitle="Satıştı"), dict(DECK, subtitle="x"))):
             with self.subTest(asked=asked):
                 self.assertEqual(self.real(".pptx", asked, held), (bo.Refusal("check_mismatch"), ""))
                 self.assertFalse(self.root.exists())
+        # OFFICEOUT1FIX5: "Satış" is a bullet too, that copy stands for the lost subtitle: written, never said checked
+        self.assertEqual(self.real(".pptx", dict(DECK, subtitle="Satış"), dict(DECK, subtitle="x")),
+                         ("a.pptx", bo.UNVERIFIED))
 
     def test_a_listing_with_a_line_that_cannot_be_compared_is_never_said_checked(self):
         for kind, listing, more, want in (
@@ -1209,10 +1274,12 @@ class OfficeOutTests(Case):
                         self.assertEqual(self.real(".pptx", dict(DECK, slides=asked), dict(DECK, slides=held)),
                                          ("a.pptx", bo.UNVERIFIED))
                         (self.root / "a.pptx").unlink()
-                        whole = list(asked)  # no table cut: the same loss shows itself and no file is written
+                        whole = list(asked)  # no table cut: a title that is nowhere any more writes no file
                         whole[at] = dict(whole[at], title=title)
-                        self.assertEqual(self.real(".pptx", dict(DECK, slides=asked), dict(DECK, slides=whole)),
-                                         (bo.Refusal("check_mismatch"), ""))
+                        # OFFICEOUT1FIX5: beside a second table of the same title that copy stands: not said checked
+                        want = ("a.pptx", bo.UNVERIFIED) if len(asked) == 2 else (bo.Refusal("check_mismatch"), "")
+                        self.assertEqual(self.real(".pptx", dict(DECK, slides=asked), dict(DECK, slides=whole)), want)
+                        (self.root / "a.pptx").unlink(missing_ok=len(asked) != 2)
                         self.assertEqual(list(self.files()), [])
             with self.subTest(form=form, lost="nothing"):
                 self.assertEqual(self.real(".pptx", dict(DECK, slides=asked), dict(DECK, slides=cut)),
@@ -1245,8 +1312,11 @@ class OfficeOutTests(Case):
         lost = dict(first, bullets=first["bullets"][:1])  # the bullet "Sayılar" is lost: a page title stands for it
         self.assertEqual(self.real(".pptx", asked, dict(DECK, slides=[lost] + pages)), ("a.pptx", bo.UNVERIFIED))
         (self.root / "a.pptx").unlink()
-        self.assertEqual(self.real(".pptx", asked, dict(DECK, slides=[lost, second, other])),
-                         (bo.Refusal("check_mismatch"), ""))
+        # OFFICEOUT1FIX5: without a cut table too the titles stand for the lost bullet: written, never said checked
+        self.assertEqual(self.real(".pptx", asked, dict(DECK, slides=[lost, second, other])), ("a.pptx", bo.UNVERIFIED))
+        (self.root / "a.pptx").unlink()
+        gone = [lost, dict(second, title="x"), dict(other, title="x")]  # no copy of "Sayılar" anywhere: no file
+        self.assertEqual(self.real(".pptx", asked, dict(DECK, slides=gone)), (bo.Refusal("check_mismatch"), ""))
 
     def test_powerpoint_notes_and_subtitle_of_mixed_line_breaks_are_checked(self):
         for text in ("a\nb\u2028c", "a\nb\x85c", "a\u2029b\nc\nd", "a\nb", "a\u2028b", "a\x85b\u2029c"):
@@ -1258,12 +1328,17 @@ class OfficeOutTests(Case):
 
     def test_neg_powerpoint_notes_or_subtitle_of_mixed_line_breaks_with_a_lost_line_writes_no_file(self):
         for text, held in (("a\nb\u2028c", "a\nb"), ("a\nb\u2028c", "a"), ("a\nb\x85c", "b\x85c"), ("a\nb\x85c", "a\nc"),
-                           ("a\na\u2028b", "a\u2028b"), ("Satış\nb\u2028c", "x\nb\u2028c")):  # "Satış" is a bullet, once
+                           ("a\na\u2028b", "a\u2028b"), ("Satıştı\nb\u2028c", "x\nb\u2028c"),
+                           ("Satış\nb\u2028c", "x\nb\u2028c")):  # "Satış" is a bullet too
             for place, key, base in (("notes", "speaker_notes", DECK["slides"][0]), ("subtitle", "subtitle", DECK)):
                 asked, lost = dict(base, **{key: text}), dict(base, **{key: held})
                 if place == "notes":
                     asked, lost = dict(DECK, slides=[asked, DECK["slides"][1]]), dict(DECK, slides=[lost, DECK["slides"][1]])
                 with self.subTest(text=text, held=held, place=place):
+                    if text.startswith("Satış\n"):  # OFFICEOUT1FIX5: the bullet stands for the lost line: not said checked
+                        self.assertEqual(self.real(".pptx", asked, lost), ("a.pptx", bo.UNVERIFIED))
+                        (self.root / "a.pptx").unlink()
+                        continue
                     self.assertEqual(self.real(".pptx", asked, lost), (bo.Refusal("check_mismatch"), ""))
                     self.assertFalse(self.root.exists())
 

@@ -518,16 +518,29 @@ def _found(texts, rows, whole, loose, cells):
     return all([_flat(cell) for cell in row] in left for row in cells)
 
 
+def _somewhere(slides, parts):
+    """True when every asked text and row of a deck is somewhere in the read slides, whichever slide: a text as
+    one read text (spacing aside), or each of its lines as one, the lines cut at "\\n" only or at every line
+    break sign; a row as one read row with the same cells in the same places. Nothing is counted and no order
+    is asked, so a copy stands for a lost text."""
+    have = {_flat(text) for slide in slides for text in _slide_texts(slide)} | {""}
+    rows = [[_flat(cell) for cell in row] for slide in slides for row in slide[2]]
+    return all(
+        all(_flat(text) in have or any(all(_flat(line) in have for line in lines)
+                                       for lines in (text.split("\n"), _BREAK.split(text))) for text in whole + loose)
+        and all([_flat(cell) for cell in row] in rows for row in cells) for whole, loose, cells in parts)
+
+
 def _check_text(kind, text, data):
-    """VERIFIED when the .docx or .pptx bytes open and read back with every asked text in them, compared as
-    _found says: each as a whole text of its own, as many times as it was asked, and each table row with its
-    cells in their places, the rows in the asked order. For a .pptx that must hold slide by slide: the file has
-    one slide for the title and one for each asked slide, in the asked order, and each holds its own asked
-    texts and rows. Refusal when an asked text or row is missing from the whole file. UNVERIFIED when the file
-    could not be opened or listed, when the listing holds a line or a mark that cannot be compared so, when a
-    .docx was asked with a page header or footer, which the listing does not show, or when a .pptx holds
-    everything asked but not slide by slide: a table that the producer cut over several slides repeats its
-    title and header row, and such a copy cannot be told from an asked text, so that deck is never VERIFIED.
+    """VERIFIED when the .docx or .pptx bytes open and read back with every asked text in them. A .docx is
+    compared as _found says, over the whole file; a .pptx slide by slide: the file has one slide for the title
+    and one for each asked slide, in the asked order, and each holds its own asked texts and rows as _found
+    says. Refusal when a .docx misses an asked text or row, or when an asked text or row of a .pptx is nowhere
+    in the file (_somewhere). UNVERIFIED when the file could not be opened or listed, when the listing holds a
+    line or a mark that cannot be compared so, when a .docx was asked with a page header or footer, which the
+    listing does not show, or when a .pptx holds everything asked somewhere but not slide by slide: a table
+    that the producer cut over several slides, a slide in another place, or a lost text that a copy stands
+    for cannot be told apart there, so that deck is written and never said checked.
     This tells that nothing asked is lost, not that nothing else is there. No file system access."""
     try:
         from jarvis import docx_read, pptx_read  # lazy, as in _produce
@@ -536,19 +549,19 @@ def _check_text(kind, text, data):
         asked = json.loads(text)
         if word:
             texts, rows, sure = _word_read(listed.text)  # a refused listing has no text
-            parts = [_word_asked(asked)]
+            if not _found(texts, rows, *_word_asked(asked)):
+                return Refusal("check_mismatch")
+            sure = sure and not any(asked.get(key) for key in _UNLISTED)
         else:
             slides, sure = _deck_read(listed.text)
-            texts = [part for slide in slides for part in _slide_texts(slide)]
-            rows = [row for slide in slides for row in slide[2]]
             parts = _deck_asked(asked)
-            sure = sure and len(slides) == len(parts) and all(
-                [_found(_slide_texts(slide), slide[2], *part) for slide, part in zip(slides, parts)])
-        if not _found(texts, rows, *[sum([part[at] for part in parts], []) for at in range(3)]):
-            return Refusal("check_mismatch")
-        if not sure or (word and any(asked.get(key) for key in _UNLISTED)):
-            return UNVERIFIED  # something in the file is not read back as text: it is not said checked
-        return VERIFIED
+            if len(slides) != len(parts) or not all(
+                    [_found(_slide_texts(slide), slide[2], *part) for slide, part in zip(slides, parts)]):
+                if not _somewhere(slides, parts):
+                    return Refusal("check_mismatch")
+                sure = False
+        # something in the file is not read back as text, or not on its own slide: it is not said checked
+        return VERIFIED if sure else UNVERIFIED
     except Exception:  # a check that breaks says nothing about the file
         return UNVERIFIED
 
