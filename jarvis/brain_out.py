@@ -19,9 +19,12 @@ a text kind, for a refusal and before the first write: nothing was checked.
 A new .docx, .pptx and .pdf is read back the same way (OFFICEOUT1). A .pdf must read back as the asked
 document and no more; one whose text layer is empty or other is Refusal("check_mismatch"). A .docx or
 .pptx is opened and listed, and every asked text must be in the listing as a whole text of its own, as many
-times as it was asked, each table row with its cells in their places (spacing aside; a slide title or header
-row that a cut table repeats on its further pages is counted once); one missing is
-Refusal("check_mismatch"). That tells nothing asked is lost, not that nothing else is there. A file that cannot be opened or read (no library, a reader refusal) is "unverified", and so is a
+times as it was asked, each table row with its cells in their places (spacing aside); one missing is
+Refusal("check_mismatch"). That tells nothing asked is lost, not that nothing else is there. A .pptx is
+"verified" only when that holds slide by slide too: one slide for the title and one for each asked slide, in
+the asked order, each with its own asked texts. A deck in which a table was cut over several slides repeats
+the slide title and the header row, so it is written "unverified", never "verified" (OFFICEOUT1FIX4). A file
+that cannot be opened or read (no library, a reader refusal) is "unverified", and so is a
 .docx with an asked page header or footer: the listing does not show them (OFFICEOUT1FIX).
 ``write(name, ".xlsx", text, source)`` writes an edited copy (XLSXFROM1): source is the bytes of a workbook,
 text the strict JSON list of steps of xlsx_edit.apply_steps, and studio_xlsx.derive_report makes the bytes. The
@@ -430,36 +433,9 @@ def _deck_read(listing):
     return slides, sure
 
 
-def _deck_fold(slides, sure, asked):
-    """(texts, table rows, sure) of the read slides, the pages of a cut table counted as the one asked slide.
-    The producer cuts a long table over slides and writes the slide title on every page, and with header the
-    first row too: such a copy is not another text of the file, so it is left out and never stands for another
-    asked text. The pages of an asked table slide are the read slides in its place that hold a table under its
-    title. Two or more asked table slides in a row with one title and more pages than slides: whose page a copy
-    is cannot be told, nothing is left out and sure is False. Only ever leaves out, so nothing lost is found."""
-    extra, at, index = {}, 1, 0  # read slide number -> the header row its table repeats, or None
-    while index < len(asked):
-        slide, twins, pages = asked[index], 1, 0
-        if slide["type"] == "table":
-            name = _flat(slide["title"])
-            while asked[index + twins:] and asked[index + twins]["type"] == "table" \
-                    and _flat(asked[index + twins]["title"]) == name:
-                twins += 1
-            while slides[at + pages:] and slides[at + pages][2] and _flat(slides[at + pages][0] or "") == name:
-                pages += 1
-            if twins == 1:
-                head = [_flat(cell) for cell in _grid(slide["rows"])[0]] if slide.get("header") is True else None
-                extra.update((number, head) for number in range(at + 1, at + pages))
-            elif pages > twins:
-                sure = False
-        at, index = at + max(pages, twins), index + twins
-    texts, rows = [], []
-    for number, (title, others, table) in enumerate(slides):
-        if number in extra and table and [_flat(cell) for cell in table[0]] == extra[number]:
-            table = table[1:]
-        texts += others if title is None or number in extra else [title] + others
-        rows += table
-    return texts, rows, sure
+def _slide_texts(slide):
+    """The texts of one read slide: its title, when it has one, and its other texts."""
+    return ([] if slide[0] is None else [slide[0]]) + slide[1]
 
 
 def _shown(part):
@@ -491,21 +467,22 @@ def _word_asked(doc):
 
 
 def _deck_asked(deck):
-    """(whole texts, texts the producer may write as one paragraph per line, table rows) of a PowerPoint
-    document. An unknown slide breaks."""
-    texts, loose, rows = [deck["title"]], [deck.get("subtitle", "")], []
+    """One (whole texts, texts the producer may write as one paragraph per line, table rows) for each slide of
+    the file a PowerPoint document asks for, in their order: the title slide, then each asked slide. An unknown
+    slide breaks."""
+    parts = [([deck["title"]], [deck.get("subtitle", "")], [])]
     for slide in deck["slides"]:
-        texts.append(slide["title"])
-        loose.append(slide.get("speaker_notes", ""))
+        texts, rows = [slide["title"]], []
         if slide["type"] == "bullets":
             texts += [_shown(bullet) for bullet in slide["bullets"]]
         elif slide["type"] == "columns":
             texts += [_shown(bullet) for bullet in slide["left"] + slide["right"]]
         elif slide["type"] == "table":
-            rows += _grid(slide["rows"])
+            rows = _grid(slide["rows"])
         elif slide["type"] != "picture":
             raise ValueError("type")
-    return texts, loose, rows
+        parts.append((texts, [slide.get("speaker_notes", "")], rows))
+    return parts
 
 
 def _take(have, text):
@@ -517,13 +494,41 @@ def _take(have, text):
     return True
 
 
+def _found(texts, rows, whole, loose, cells):
+    """True when the read texts and table rows hold everything asked. Each asked whole text is one read text,
+    as many times as it was asked (spacing aside). Each loose text is one read text, or else each of its lines
+    is: the lines cut at "\\n" only, as the producer makes its paragraphs, or else cut at every line break sign.
+    The asked rows stand among the read rows in the asked order, each with its cells in their places."""
+    have = {}
+    for part in texts:
+        have[_flat(part)] = have.get(_flat(part), 0) + 1
+    if not all([_take(have, part) for part in whole]):
+        return False
+    for part in loose:
+        if _take(have, part):
+            continue
+        for lines in (part.split("\n"), _BREAK.split(part)):
+            trial = dict(have)  # a way that fails has taken nothing
+            if all([_take(trial, line) for line in lines]):
+                break
+        else:
+            return False
+        have = trial
+    left = iter([[_flat(cell) for cell in row] for row in rows])
+    return all([_flat(cell) for cell in row] in left for row in cells)
+
+
 def _check_text(kind, text, data):
-    """VERIFIED when the .docx or .pptx bytes open and read back with every asked text in them: each as a
-    whole text of its own, as many times as it was asked, and each table row with its cells in their places,
-    the rows in the asked order. Refusal when one is missing. UNVERIFIED when the file could not be opened or
-    listed, when the listing holds a line or a mark that cannot be compared so, or when a .docx was asked with
-    a page header or footer, which the listing does not show. This tells that nothing asked is lost, not that
-    nothing else is there. No file system access."""
+    """VERIFIED when the .docx or .pptx bytes open and read back with every asked text in them, compared as
+    _found says: each as a whole text of its own, as many times as it was asked, and each table row with its
+    cells in their places, the rows in the asked order. For a .pptx that must hold slide by slide: the file has
+    one slide for the title and one for each asked slide, in the asked order, and each holds its own asked
+    texts and rows. Refusal when an asked text or row is missing from the whole file. UNVERIFIED when the file
+    could not be opened or listed, when the listing holds a line or a mark that cannot be compared so, when a
+    .docx was asked with a page header or footer, which the listing does not show, or when a .pptx holds
+    everything asked but not slide by slide: a table that the producer cut over several slides repeats its
+    title and header row, and such a copy cannot be told from an asked text, so that deck is never VERIFIED.
+    This tells that nothing asked is lost, not that nothing else is there. No file system access."""
     try:
         from jarvis import docx_read, pptx_read  # lazy, as in _produce
         opened, word = _open(kind, data), kind == ".docx"
@@ -531,26 +536,15 @@ def _check_text(kind, text, data):
         asked = json.loads(text)
         if word:
             texts, rows, sure = _word_read(listed.text)  # a refused listing has no text
+            parts = [_word_asked(asked)]
         else:
-            texts, rows, sure = _deck_fold(*_deck_read(listed.text), asked["slides"])
-        whole, loose, cells = (_word_asked if word else _deck_asked)(asked)
-        have = {}
-        for part in texts:
-            have[_flat(part)] = have.get(_flat(part), 0) + 1
-        if not all([_take(have, part) for part in whole]):
-            return Refusal("check_mismatch")
-        for part in loose:  # found whole, or else every line of it as a text of its own
-            if _take(have, part):
-                continue
-            for lines in (part.split("\n"), _BREAK.split(part)):  # the producer makes a paragraph at "\n" only
-                trial = dict(have)  # a way that fails has taken nothing
-                if all([_take(trial, line) for line in lines]):
-                    break
-            else:
-                return Refusal("check_mismatch")
-            have = trial
-        left = iter([[_flat(cell) for cell in row] for row in rows])
-        if not all([_flat(cell) for cell in row] in left for row in cells):
+            slides, sure = _deck_read(listed.text)
+            texts = [part for slide in slides for part in _slide_texts(slide)]
+            rows = [row for slide in slides for row in slide[2]]
+            parts = _deck_asked(asked)
+            sure = sure and len(slides) == len(parts) and all(
+                [_found(_slide_texts(slide), slide[2], *part) for slide, part in zip(slides, parts)])
+        if not _found(texts, rows, *[sum([part[at] for part in parts], []) for at in range(3)]):
             return Refusal("check_mismatch")
         if not sure or (word and any(asked.get(key) for key in _UNLISTED)):
             return UNVERIFIED  # something in the file is not read back as text: it is not said checked

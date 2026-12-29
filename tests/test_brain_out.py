@@ -1089,6 +1089,7 @@ class OfficeOutTests(Case):
         for name, asked, held in (
                 ("equal texts and rows", equal, equal),
                 ("more of a text than asked", ["Su", "Su"], ["Su", "Su", "Su", KIRA]),
+                ("more of a bullet than asked", ["Su", "Su"], ["Su", "Su", "Su"]),
                 ("a repeated header row", [KIRA], [[["Kira", "5000"], ["x", "y"], ["Kira", "5000"], ["Su", "500"]]]),
                 ("reader words as texts", ["table", "1", "row 1", "text", "notes", "[2] paragraph: x", "! skipped"],
                  None),
@@ -1099,7 +1100,9 @@ class OfficeOutTests(Case):
             for kind, build in ((".docx", _doc), (".pptx", _deck)):
                 with self.subTest(name=name, kind=kind):
                     got = self.real(kind, build(*asked), build(*(asked if held is None else held)))
-                    self.assertEqual(got, ("a" + kind, bo.VERIFIED))
+                    # OFFICEOUT1FIX4: a .pptx with a slide more than asked is not said checked
+                    more = (name, kind) == ("more of a text than asked", ".pptx")
+                    self.assertEqual(got, ("a" + kind, bo.UNVERIFIED if more else bo.VERIFIED))
                     (self.root / ("a" + kind)).unlink()
 
     def test_word_list_items_and_powerpoint_notes_of_more_lines_are_checked(self):
@@ -1125,7 +1128,8 @@ class OfficeOutTests(Case):
         first = {"type": "bullets", "title": "Gündem", "bullets": [{"text": text, "level": 0} for text in bullets]}
         return dict(DECK, slides=[first, table, *more])
 
-    def test_neg_a_text_lost_beside_a_cut_powerpoint_table_writes_no_file(self):
+    def test_a_text_lost_beside_a_cut_powerpoint_table_that_a_copy_stands_for_is_never_said_checked(self):
+        # OFFICEOUT1FIX4: copies are not counted any more; such a deck is written, and always "unverified"
         head, a, b, c = ["ay", "adet"], ["Ocak", "5"], ["Şubat", "6"], ["Mart", "7"]
         named = {"type": "bullets", "title": "Sayılar", "bullets": [{"text": "x", "level": 0}]}
         for name, asked, held in (
@@ -1148,7 +1152,14 @@ class OfficeOutTests(Case):
                 ("a data row equal to the header, first on page two", self.cut_deck([head, head, a, b], True),
                  _cut(self.cut_deck(None, True), [head], [head, a, b])),
                 ("a data row equal to the header, three pages", self.cut_deck([head, a, head, b, c], True),
-                 _cut(self.cut_deck(None, True), [head, a], [head, b], [head, c])),
+                 _cut(self.cut_deck(None, True), [head, a], [head, b], [head, c]))):
+            with self.subTest(lost=name):
+                self.assertEqual(self.real(".pptx", asked, held), ("a.pptx", bo.UNVERIFIED))
+                (self.root / "a.pptx").unlink()
+
+    def test_neg_a_text_lost_beside_a_cut_powerpoint_table_writes_no_file(self):
+        head, a, b, c = ["ay", "adet"], ["Ocak", "5"], ["Şubat", "6"], ["Mart", "7"]
+        for name, asked, held in (
                 ("a row of a further page", self.cut_deck([head, a, b, c], True),
                  _cut(self.cut_deck(None, True), [head, a], [head, c])),
                 ("the header row itself", self.cut_deck([head, a, b], True), _cut(self.cut_deck(None, True), [a], [b])),
@@ -1159,7 +1170,7 @@ class OfficeOutTests(Case):
                 self.assertEqual(self.real(".pptx", asked, held), (bo.Refusal("check_mismatch"), ""))
                 self.assertFalse(self.root.exists())
 
-    def test_a_whole_powerpoint_table_cut_over_slides_is_checked(self):
+    def test_a_whole_powerpoint_table_cut_over_slides_is_written_and_never_said_checked(self):
         head, a, b, c = ["ay", "adet"], ["Ocak", "5"], ["Şubat", "6"], ["Mart", "7"]
         named = {"type": "bullets", "title": "Sayılar", "bullets": [{"text": "x", "level": 0}]}
         for name, asked, pages in (
@@ -1178,7 +1189,46 @@ class OfficeOutTests(Case):
                 ("no bullet equal to the title", self.cut_deck([head, a, b], True, bullets=["Satış"]),
                  ([head, a], [head, b]))):
             with self.subTest(name=name):
-                self.assertEqual(self.real(".pptx", asked, _cut(asked, *pages)), ("a.pptx", bo.VERIFIED))
+                state = bo.VERIFIED if len(pages) == 1 else bo.UNVERIFIED  # OFFICEOUT1FIX4: only the uncut one
+                self.assertEqual(self.real(".pptx", asked, _cut(asked, *pages)), ("a.pptx", state))
+                (self.root / "a.pptx").unlink()
+
+    def test_neg_a_powerpoint_title_lost_beside_a_copy_of_a_cut_table_is_never_said_checked(self):
+        # CLREV-OFFICEOUT1FIX3 F1: the title a cut table repeats on its second page stood for a lost one
+        head, a, b, c = ["ay", "adet"], ["Ocak", "5"], ["Şubat", "6"], ["Mart", "7"]
+        one = {"type": "table", "title": "Aylar", "rows": [head, a, b], "header": True}
+        two = dict(one, rows=[head, c])
+        pages = [dict(one, rows=[head, a]), dict(one, rows=[head, b])]
+        for form, asked, cut in (("a: two tables of one title in a row, the first cut", [one, two], pages + [two]),
+                                 ("b: one table, cut", [one], pages)):
+            for name, at in (("the second table", -1), ("the first page", 0)) if len(asked) == 2 else (("page one", 0),):
+                for title in ("x", "Aylar x", "Ayla"):
+                    with self.subTest(form=form, lost=name, title=title):
+                        held = list(cut)
+                        held[at] = dict(held[at], title=title)
+                        self.assertEqual(self.real(".pptx", dict(DECK, slides=asked), dict(DECK, slides=held)),
+                                         ("a.pptx", bo.UNVERIFIED))
+                        (self.root / "a.pptx").unlink()
+                        whole = list(asked)  # no table cut: the same loss shows itself and no file is written
+                        whole[at] = dict(whole[at], title=title)
+                        self.assertEqual(self.real(".pptx", dict(DECK, slides=asked), dict(DECK, slides=whole)),
+                                         (bo.Refusal("check_mismatch"), ""))
+                        self.assertEqual(list(self.files()), [])
+            with self.subTest(form=form, lost="nothing"):
+                self.assertEqual(self.real(".pptx", dict(DECK, slides=asked), dict(DECK, slides=cut)),
+                                 ("a.pptx", bo.UNVERIFIED))
+                (self.root / "a.pptx").unlink()
+                self.assertEqual(self.real(".pptx", dict(DECK, slides=asked)), ("a.pptx", bo.VERIFIED))
+                (self.root / "a.pptx").unlink()
+
+    def test_powerpoint_texts_on_another_slide_than_asked_are_never_said_checked(self):
+        first, second = DECK["slides"][:2]
+        for name, held in (("slides swapped", [second, first] + DECK["slides"][2:]),
+                           ("a slide more", DECK["slides"] + [first]),
+                           ("titles swapped", [dict(first, title=second["title"]), dict(second, title=first["title"])]
+                            + DECK["slides"][2:])):
+            with self.subTest(name=name):
+                self.assertEqual(self.real(".pptx", DECK, dict(DECK, slides=held)), ("a.pptx", bo.UNVERIFIED))
                 (self.root / "a.pptx").unlink()
 
     def test_two_asked_powerpoint_tables_of_one_title_with_more_pages_are_never_said_checked(self):
