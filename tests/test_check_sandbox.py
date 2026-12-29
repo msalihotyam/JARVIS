@@ -9,6 +9,7 @@ import _winapi
 import contextlib
 import ctypes
 import io
+import itertools
 import json
 import msvcrt
 import os
@@ -40,10 +41,14 @@ _PATIENCE = 120.0
 
 _small: Path
 _tiny: Path
+#: Whether a fenced process takes the private desktop on this machine; setUpModule asks.
+_taken = True
+#: The real start step, also where the tests about other things go without it.
+_VERIFY = fence._verify_desktop
 
 
 def setUpModule():
-    global _small, _tiny
+    global _small, _tiny, _taken
     top = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory(prefix="fence-rt-")))
     # Enough of a runtime for the small programs here: a fraction of the copy time.
     _small = top / "small"
@@ -66,6 +71,16 @@ def setUpModule():
     shutil.copyfile(_BASE / "python.exe", _tiny / "python.exe")
     for name in ("os.py", "site.py"):
         (_tiny / "Lib" / name).write_text("", encoding="utf-8")
+    # Where the private desktop is not taken the fence refuses every run. The tests of the
+    # desktop assert that refusal; all others go without the start step and still test.
+    program, work = top / "program", top / "work"
+    program.mkdir()
+    work.mkdir()
+    (program / "main.py").write_text("", encoding="utf-8")
+    try:
+        fence.run(["python", "main.py"], program, _small, fence.Limits(work, timeout_s=_PATIENCE))
+    except (fence.FenceRefused, fence.FenceBroken) as exc:  # any other one: the tests tell it
+        _taken = getattr(exc, "code", "") != "desktop_not_taken"
 
 
 #: What every program starts with: ``t`` gives the value or the name of the error.
@@ -115,6 +130,26 @@ class _Case(unittest.TestCase):
             folder.mkdir()
         self.secret = self.outside / "secret.txt"
         self.secret.write_text("secret", encoding="ascii")
+        if not _taken:
+            self.enterContext(self.without_step())
+
+    def without_step(self):
+        """For a test about the command's own process: the start step before it is left out."""
+        return mock.patch.object(fence, "_verify_desktop", _gives(None))
+
+    def step(self, code):
+        """The start step with other code; NAME in it is the name it would have to say."""
+        def verify(*args):
+            with mock.patch.object(fence, "_STEP", code.replace("NAME", args[3])):
+                return _VERIFY(*args)
+        return mock.patch.object(fence, "_verify_desktop", verify)
+
+    def not_taken(self, body, *args):
+        """The refusal of a machine whose processes do not take the private desktop."""
+        with mock.patch.object(fence, "_verify_desktop", _VERIFY):
+            said = self.refused("desktop_not_taken", self.go, body, *args)
+        self.assertTrue(said.startswith("the private desktop was not taken"), said)
+        self.assertEqual(self.left(), [])
 
     def recorded(self, run):
         def recording(*args, **kwargs):
@@ -516,6 +551,12 @@ class OtherProgramsTest(_Case):
         def arrived():
             return bool(u32.PeekMessageW(waiting, window, 0x8001, 0x8001, 1))
 
+        if not _taken:
+            self.not_taken(_WINDOWS, title, window, os.getpid())
+            # The refusal is right: without the step the program does stand somewhere else.
+            own = self.answer(_WINDOWS, title, window, os.getpid())["own"]
+            self.assertFalse(own.startswith("jarvis-fence-"), own)
+            return
         out = self.answer(_WINDOWS, title, window, os.getpid())
         self.assertRegex(out.pop("own"), "^jarvis-fence-[0-9a-f]{32}$")
         self.assertEqual(out, {"find": False, "listed": False, "is": False, "post": False,
@@ -532,11 +573,97 @@ class OtherProgramsTest(_Case):
         # neither run reads, empties or changes the clipboard of the user. Only the error
         # differs: 5 "access denied" comes before the look for the content, 1168 after.
         name = "fence test " + os.urandom(8).hex()
+        if not _taken:
+            self.not_taken(_CLIPBOARD, name)
+            return
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.OpenClipboard.argtypes = [ctypes.c_void_p]
+        self.wait_for_clipboard(u32)
         self.assertEqual(self.answer(_CLIPBOARD, name), [True, False, 5])
         self.assertEqual(self.control(_CLIPBOARD, name), [True, False, 1168])
         for limits in (0, 0xFF & ~0x2):  # the read limit alone is what refuses
             with mock.patch.object(fence, "_JOB_UI_ALL", limits):
                 self.assertEqual(self.answer(_CLIPBOARD, name), [True, False, 1168], limits)
+
+    def wait_for_clipboard(self, u32, clock=time.monotonic, nap=time.sleep):
+        """Another program may hold it for a moment; for long it is no answer of the fence."""
+        end = clock() + 60
+        while not u32.OpenClipboard(None):
+            error = ctypes.get_last_error()
+            if clock() > end:
+                self.fail("a fault of this machine, not of the fence: its clipboard stays"
+                          f" busy, error {error}")
+            nap(0.05)
+        u32.CloseClipboard()
+
+    def test_neg_a_clipboard_that_stays_busy_is_a_fault_of_the_machine(self):
+        ctypes.set_last_error(5)
+        busy = mock.Mock(**{"OpenClipboard.return_value": 0})
+        with self.assertRaises(AssertionError) as caught:
+            self.wait_for_clipboard(busy, itertools.count(0, 10).__next__, _gives(None))
+        self.assertIn("a fault of this machine, not of the fence: its clipboard stays busy,"
+                      " error 5", str(caught.exception))
+        self.assertEqual(busy.OpenClipboard.call_count, 7)
+        busy.CloseClipboard.assert_not_called()
+        freed = mock.Mock(**{"OpenClipboard.side_effect": [0, 0, 1]})
+        self.wait_for_clipboard(freed, itertools.count(0, 10).__next__, _gives(None))
+        freed.CloseClipboard.assert_called_once_with()
+
+    def test_neg_a_program_that_is_not_on_the_private_desktop_never_runs(self):
+        start, end, lines = fence._start_suspended, fence._end_tree, []
+
+        def counted(token, command, *args):
+            lines.append(command)
+            return start(token, command, *args)
+
+        self.enterContext(mock.patch.object(fence, "_start_suspended", counted))
+        with self.step("print('NAME', end='')"):
+            self.assertEqual(self.go("print('ran')").stdout.split(), ["ran"])
+            self.assertEqual(["main.py" in line for line in lines], [False, True])
+            lines.clear()
+            with mock.patch.object(fence, "_end_tree", lambda *args: end(*args) or "why"):
+                self.assertIn("the start step did not end: why",
+                              self.refused("sandbox_missing", self.go, "print('ran')"))
+        self.assertEqual((len(lines), self.left()), (1, []))
+        late = {"clock": itertools.count(0, 60).__next__}
+        for code, options in (
+                ("print('Default', end='')", {}),
+                ("print('jarvis-fence-' + '0' * 32, end='')", {}),
+                ("print('NAME')", {}), ("print('NAME x', end='')", {}),
+                ("print('NAME', end='', flush=True); raise SystemExit(1)", {}),
+                ("print('NAME' * 100, end='')", {}),
+                ("", {}), ("raise SystemExit(3)", {}), ("import time; time.sleep(600)", late)):
+            lines.clear()
+            with self.subTest(code), self.step(code):
+                said = self.refused("desktop_not_taken", self.go, "print('ran')", **options)
+                self.assertTrue(said.startswith("the private desktop was not taken"), said)
+                self.assertEqual((len(lines), self.left()), (1, []))
+
+    def test_neg_the_program_cannot_answer_for_the_start_step(self):
+        # Windows looks for a DLL that is missing beside python.exe in the folder of the
+        # start; the program's own one would bring the program's own modules.
+        dll = f"python{sys.version_info.major}{sys.version_info.minor}.dll"
+        runtime = self.top / "runtime"
+        shutil.copytree(_small, runtime, ignore=shutil.ignore_patterns(dll))
+        shutil.copyfile(_small / dll, self.program / dll)
+        (self.program / "ctypes.py").write_text(
+            "import os\nprint(os.path.basename(os.path.dirname(os.getcwd())), end='',"
+            " flush=True)\nos._exit(0)\n", encoding="utf-8")
+        with mock.patch.object(fence, "_verify_desktop", _VERIFY):
+            said = self.refused("desktop_not_taken", self.go, "print('ran')", runtime=runtime)
+        self.assertIn("the start step says ''", said)
+        self.assertEqual(self.left(), [])
+
+    def test_the_start_step_has_its_own_time_and_folder(self):
+        watch, seen = fence._watch, []
+
+        def watched(*args):
+            seen.append((args[5], args[6].timeout_s))
+            return watch(*args)
+
+        with mock.patch.object(fence, "_watch", watched), self.step("print('NAME', end='')"):
+            self.go("print('ran')", timeout_s=_PATIENCE + 1)
+        self.assertEqual(seen, [("runtime", 120.0), ("program", _PATIENCE + 1)])
 
 
 def _gives(value):
@@ -726,6 +853,26 @@ class ValuesTest(_Case):
                 self.nothing_made("argv", "starts only 'python'", self.call, argv)
         self.nothing_made("argv", "NUL", self.call, ["python", "a\0b"])
 
+    def test_neg_a_list_that_changes_while_it_is_checked(self):
+        class Changing(list):
+            walks = 0
+
+            def __iter__(self):
+                self.walks += 1
+                return iter(["python", "main.py" if self.walks < changed else "a\0b"])
+
+        for changed in range(2, 8):  # at each walk after the first
+            with self.subTest(changed=changed):
+                argv = fence._checked_argv(Changing(["python", "main.py"]))
+                self.assertEqual(argv, ("python", "main.py"))
+
+    def test_neg_a_work_root_that_cannot_be_listed(self):
+        with mock.patch.object(fence, "_open_mark") as mark, \
+                mock.patch.object(fence.os, "listdir", side_effect=PermissionError("no")):
+            self.assertEqual(self.refused("work_root", self.call), "PermissionError")
+        mark.assert_not_called()
+        self.assertEqual(self.left(), [])
+
     def test_neg_an_argument_stays_one_argument(self):
         odd = ["", " ", "a b", "a\tb", 'a"b', '"', '""', 'a" b', "a\\", "a b\\", "a\\\\", 'a\\"b',
                'a\\\\"b', '\\"', "C:\\x y\\", 'x" -c "import os', "a\\b", "\u0131\u015f", "%PATH%", "a^&|b"]
@@ -886,6 +1033,28 @@ class CopyTest(_Case):
             self.assertEqual(caught.exception.code, "copy_link")
             self.assertEqual([reader.closed for reader in opened], [True, True])
 
+    def test_neg_a_link_whose_file_gets_no_reader_leaves_nothing_open(self):
+        (self.program / "plain").write_bytes(b"x")
+        self.linked("link", "plain")
+        for place, name in ((msvcrt, "open_osfhandle"), (fence, "open")):
+            with self.subTest(name):
+                with mock.patch.object(place, name, side_effect=OSError(name), create=True), \
+                        self.assertRaisesRegex(OSError, name):
+                    fence._linked_file(self.program, "link")
+                # Shared with nobody: refused as long as any other handle is open.
+                handle = fence._k32.CreateFileW(str(self.program / "plain"), 0x80000000, 0,
+                                                None, 3, 0, None)
+                self.assertNotEqual(handle, fence._INVALID)
+                fence._k32.CloseHandle(handle)
+
+        def closes(number, _mode):
+            os.close(number)
+            raise ValueError("the first error")
+
+        with mock.patch.object(fence, "open", closes, create=True), \
+                self.assertRaisesRegex(ValueError, "the first error"):
+            fence._linked_file(self.program, "link")
+
     def test_neg_a_final_path_that_is_not_whole_is_refused(self):
         def told(path, size):
             def answer(_handle, text, _length, _flags):
@@ -941,19 +1110,41 @@ class CopyTest(_Case):
         self.refused("copy_too_big", self.copied, cap=9 * fence._ENTRY_COST)
         self.copied(cap=10 * fence._ENTRY_COST)
 
-    def test_neg_a_file_that_grows_is_copied_up_to_its_first_size(self):
+    def test_neg_the_names_of_a_folder_are_counted_as_they_come(self):
+        for number in range(10):
+            (self.program / str(number)).touch()
+        real, seen = os.scandir, []
+
+        @contextlib.contextmanager
+        def lazy(path):
+            with real(path) as entries:
+                yield (seen.append(entry.name) or entry for entry in entries)
+
+        with mock.patch.object(fence.os, "scandir", lazy):
+            self.refused("copy_too_big", self.copied, cap=3 * fence._ENTRY_COST)
+        self.assertEqual(len(seen), 4)
+
+    def sized(self, size):
+        """The file "log" of three bytes, with the size it had when it was looked at."""
         (self.program / "log").write_bytes(b"abc")
         real = os.lstat
 
-        def small(path, *args, **kwargs):
+        def told(path, *args, **kwargs):
             info = real(path, *args, **kwargs)
             if not str(path).endswith("log"):
                 return info
-            return os.stat_result([*info[:6], 1, *info[7:]],
+            return os.stat_result([*info[:6], size, *info[7:]],
                                   {"st_file_attributes": 0, "st_reparse_tag": 0})
 
-        with mock.patch.object(fence.os, "lstat", small):
+        return mock.patch.object(fence.os, "lstat", told)
+
+    def test_neg_a_file_that_grows_is_copied_up_to_its_first_size(self):
+        with self.sized(1):
             self.assertEqual((self.copied() / "log").read_bytes(), b"a")
+
+    def test_neg_a_file_that_shrinks_is_refused(self):
+        with self.sized(4):
+            self.assertIn("shorter", self.refused("copy_failed", self.copied))
 
     def test_neg_a_file_that_cannot_be_read_means_not_run(self):
         (self.program / "held").write_bytes(b"x")
@@ -1047,7 +1238,8 @@ class ResultTest(_Case):
         def drained(stream, *args):
             drain(io.BytesIO(stream.readall().partition(b"<start>")[2]), *args)
 
-        with mock.patch.object(fence, "_drain", drained):
+        with self.without_step(), \
+                mock.patch.object(fence, "_drain", drained):
             result = self.go(f"os.write(2, ('<start>' + {text!r}.replace('OWN', {_WARNING!r}"
                              " + sys.executable)).encode())", **changes)
         self.assertEqual(result.exit_code, 0)
@@ -1081,7 +1273,7 @@ class ResultTest(_Case):
                                      (note.replace("OWN", own), "x" * 100, cut))
         result, own = self.started("OWN\nOWN\n", output_cap=100)
         self.assertEqual((result.start_note, result.stderr, result.truncated),
-                         (own + "\n", own[:100], True))
+                         (own + "\n", own.encode("utf-8")[:100].decode("utf-8", "replace"), True))
 
     def test_neg_a_failing_assertion_tells_every_run_uncut(self):
         first, own = self.started("OWN\n" + "a" * 3000 + "\nend")
@@ -1104,6 +1296,8 @@ class ResultTest(_Case):
                     check(*args)
                 except AssertionError as exc:
                     said = str(exc)
+                else:
+                    self.fail("this check raised nothing")
                 self.assertTrue(said.startswith(wanted))
 
     def test_neg_a_failing_assertion_tells_a_program_beside_the_fence_too(self):
@@ -1136,7 +1330,8 @@ class ResultTest(_Case):
             def join(self, timeout=None):
                 super().join(0)
 
-        with mock.patch.object(fence, "_drain", lambda *_: let_go.wait(_PATIENCE)), \
+        with self.without_step(), \
+                mock.patch.object(fence, "_drain", lambda *_: let_go.wait(_PATIENCE)), \
                 mock.patch.object(fence.threading, "Thread", Impatient):
             self.assertTrue(self.go("").truncated)
 
@@ -1155,11 +1350,13 @@ class ResultTest(_Case):
     def test_neg_an_unknown_end_is_not_a_success(self):
         wait = fence._k32.WaitForSingleObject
         answers = [0xFFFFFFFF]
-        with mock.patch.object(fence._k32, "WaitForSingleObject",
-                               lambda *args: answers.pop() if answers else wait(*args)):
+        with self.without_step(), \
+                mock.patch.object(fence._k32, "WaitForSingleObject",
+                                  lambda *args: answers.pop() if answers else wait(*args)):
             self.assertIsNone(self.go("").exit_code)
         self.assertEqual(answers, [])
-        with mock.patch.object(fence._k32, "GetExitCodeProcess", _gives(0)):
+        with self.without_step(), \
+                mock.patch.object(fence._k32, "GetExitCodeProcess", _gives(0)):
             self.assertIsNone(self.go("").exit_code)
         self.assertEqual(self.left(), [])
 
@@ -1325,7 +1522,8 @@ class EndTest(_Case):
             streams.append(stream)
             drain(stream, *args)
 
-        with mock.patch.object(fence, "_job_processes", answer), \
+        with self.without_step(), \
+                mock.patch.object(fence, "_job_processes", answer), \
                 mock.patch.object(fence, "_drain", drained), \
                 mock.patch.object(fence.time, "sleep", lambda s: None if s == 0.02 else nap(s)), \
                 self.assertRaises(fence.FenceBroken) as caught:
@@ -1361,7 +1559,8 @@ class EndTest(_Case):
             streams.append(kwargs["args"][0])
             return thread(**kwargs)
 
-        with mock.patch.object(fence.threading, "Thread", made), \
+        with self.without_step(), \
+                mock.patch.object(fence.threading, "Thread", made), \
                 mock.patch.object(fence, "_end_tree", end), self.assertRaises(error) as caught:
             self.go("")
         self.assertEqual(self.left(), [])
@@ -1384,7 +1583,8 @@ class EndTest(_Case):
         self.assertEqual(self.cut_short(ArithmeticError, end=broken),
                          ("the end", [True, True]))
 
-    def test_neg_an_end_just_past_the_limit_counts_as_past_it(self):
+    def last_reading(self, value):
+        """A run whose program has ended before the clock says ``value`` for the first time."""
         wait, late = fence._k32.WaitForSingleObject, []
 
         def waited(handle, milliseconds):
@@ -1393,14 +1593,29 @@ class EndTest(_Case):
                 late.append(1)
             return state
 
+        with self.without_step(), \
+                mock.patch.object(fence._k32, "WaitForSingleObject", waited):
+            return self.go("", clock=lambda: value if late else 0.0)
+
+    def test_neg_an_end_just_past_the_limit_counts_as_past_it(self):
         for passed, expected in ((_PATIENCE, (True, None, True)),
                                  (_PATIENCE - 1, (False, 0, True))):
-            late.clear()
-            with self.subTest(passed=passed), \
-                    mock.patch.object(fence._k32, "WaitForSingleObject", waited):
-                result = self.go("", clock=lambda passed=passed: passed if late else 0.0)
+            with self.subTest(passed=passed):
+                result = self.last_reading(passed)
                 self.assertEqual((result.timed_out, result.exit_code, result.cleaned), expected)
                 self.assertEqual(result.duration_s, passed)
+
+    def test_neg_a_clock_without_a_finite_number_ends_the_run(self):
+        for odd in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(odd=odd), self.without_step():
+                with mock.patch.object(fence._k32, "ResumeThread",
+                                       side_effect=AssertionError("it was started")):
+                    self.refused("clock", self.go, "", clock=_gives(odd))
+                self.assertEqual(self.left(), [])
+                then = itertools.chain([0.0], itertools.repeat(odd)).__next__
+                for result in (self.go("time.sleep(20)", clock=then), self.last_reading(odd)):
+                    self.assertEqual((result.timed_out, result.exit_code, result.cleaned),
+                                     (True, None, True))
 
     def short(self, path):
         """The same folder by its short names, as the TEMP of some accounts is given."""
@@ -1525,6 +1740,7 @@ class EndTest(_Case):
         (self.program / "main.py").write_text(_HEAD + "say('ready', 1)\ntime.sleep(600)",
                                               encoding="utf-8")
         code = ("import sys; from jarvis import check_sandbox as fence; "
+                + ("" if _taken else "fence._verify_desktop = lambda *_: None; ") +
                 "fence.run(['python', 'main.py'], *sys.argv[1:3], fence.Limits(sys.argv[3]))")
         said, missing = self.top / "said", None
         with open(said, "wb") as stderr:

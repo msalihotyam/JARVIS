@@ -13,10 +13,18 @@ are gone after it. What the parts do:
   desktop of the operator and read the screen (measured);
 * a kill-on-close job with every UI limit: the whole tree ends with the call or
   with the parent, and the clipboard can be neither read nor filled;
-* the first process starts suspended and is resumed only when token, job, desktop
+* every first process starts suspended and is resumed only when token, job, desktop
   and folder rights were read back and are what was asked for. Otherwise the call
   is refused with ``sandbox_missing`` and nothing has run. When the program has run
-  and the end of its tree could not be verified, that is a ``FenceBroken``.
+  and the end of its tree could not be verified, that is a ``FenceBroken``;
+* Windows, not the caller, chooses the desktop of a process, and on GitHub's runner it
+  took "Default" although the private one was handed on (why is not known). So a start
+  step of our own runs first, started in the same way as the check but in the folder of
+  the runtime, and says on which desktop it stands. Without the right answer the call is
+  refused with ``desktop_not_taken`` and no line of the program has run. The check cannot
+  forge the answer: it starts only after the step has ended, nobody in the container can
+  write the runtime or the code of the step, and the step finds no file of the program.
+  That the check itself stands there is concluded from the same start, not read back.
 
 The runtime copy carries a ``sitecustomize`` that makes ``os.mkdir`` with mode
 0o700 use the normal mode. That mode writes rights that name only the user, and
@@ -49,6 +57,7 @@ nobody sits at the PC is not decided here.
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import re
 import secrets
@@ -57,7 +66,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -72,6 +81,18 @@ _IS_WINDOWS = sys.platform == "win32"
 _PREFIX = "jarvis-fence-"
 _MARK_NAME = re.compile(rf"{_PREFIX}([0-9a-f]{{32}})\.mark")
 _MARK_TEXT = "jarvis check fence, folder of one call: "
+
+#: The start step: it prints the name of the desktop of its own thread, or nothing.
+_STEP = """import ctypes
+user32 = ctypes.WinDLL('user32')
+user32.GetThreadDesktop.restype = ctypes.c_void_p
+desktop = user32.GetThreadDesktop(ctypes.WinDLL('kernel32').GetCurrentThreadId())
+name = ctypes.create_unicode_buffer(256)
+if user32.GetUserObjectInformationW(ctypes.c_void_p(desktop), 2, name, 512, None):
+    print(name.value, end='')
+"""
+#: The time of the step, on the clock of the call and beside the time of the check.
+_STEP_TIMEOUT_S = 120.0
 
 _CHUNK = 1 << 16
 _MAX_TIMEOUT_S = 24 * 3600
@@ -104,7 +125,7 @@ os.mkdir = mkdir
 
 
 class FenceRefused(Exception):
-    """The call was refused and nothing ran. ``code`` says why."""
+    """The call was refused and nothing of the program ran. ``code`` says why."""
 
     def __init__(self, code: str, detail: str) -> None:
         super().__init__(f"{code}: {detail}")
@@ -157,13 +178,15 @@ class FenceResult:
 
 
 def _checked_argv(argv: Any) -> tuple[str, ...]:
-    if not isinstance(argv, (list, tuple)) or not argv or any(type(a) is not str for a in argv):
+    # One copy, checked and used: the caller may change its list at any time.
+    argv = tuple(argv) if isinstance(argv, (list, tuple)) else ()
+    if not argv or any(type(a) is not str for a in argv):
         raise FenceRefused("argv", "a check is a list of strings")
     if argv[0] != "python":
         raise FenceRefused("argv", "the fence starts only 'python', the copy of the runtime")
     if any("\0" in a for a in argv):
         raise FenceRefused("argv", "an argument holds a NUL")
-    return tuple(argv)
+    return argv
 
 
 def _check_limits(limits: Any) -> None:
@@ -229,7 +252,17 @@ def _linked_file(source: Path, rel: str) -> Any:
     handle = _k32.CreateFileW(_long(path), 0x80000000, 7, None, 3, 0x200000, None)
     if handle in (None, _INVALID):
         raise FenceRefused("copy_link", rel)
-    reader = open(msvcrt.open_osfhandle(handle, os.O_RDONLY), "rb")
+    number = None
+    try:
+        number = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+        reader = open(number, "rb")
+    except BaseException:
+        if number is None:
+            _k32.CloseHandle(handle)
+        else:
+            with suppress(OSError):  # open() can have closed it before it failed
+                os.close(number)  # it owns the handle
+        raise
     try:
         info = os.fstat(reader.fileno())
         if (not stat.S_ISREG(info.st_mode) or _is_link(info)
@@ -242,11 +275,14 @@ def _linked_file(source: Path, rel: str) -> Any:
 
 
 def _copy_bytes(reader: Any, copy: str, size: int) -> None:
-    """At most ``size`` bytes, the number the cap has counted, in pieces."""
+    """Exactly ``size`` bytes, the number the cap has counted, in pieces. What the file
+    has grown by is left out; a file that ends early is refused, not run cut off."""
     with open(copy, "xb") as writer:
         while size > 0 and (chunk := reader.read(min(_CHUNK, size))):
             writer.write(chunk)
             size -= len(chunk)
+    if size > 0:
+        raise FenceRefused("copy_failed", "a file became shorter while it was copied")
 
 
 def _copy_tree(source: Path, target: Path, cap: int, keep: Callable[[str, str], bool],
@@ -267,25 +303,26 @@ def _copy_tree(source: Path, target: Path, cap: int, keep: Callable[[str, str], 
     todo = [""]
     while todo:
         folder = todo.pop()
-        for name in os.listdir(_long(source / folder)):
-            if not keep(folder, name):
-                continue
-            rel = os.path.join(folder, name)
-            origin, copy = _long(source / rel), _long(target / rel)
-            info = os.lstat(origin)
-            if (_is_link(info) or info.st_nlink > 1) and not hard_links:
-                raise FenceRefused("copy_link", rel)
-            if _is_link(info):
-                with _linked_file(source, rel) as reader:
-                    _copy_bytes(reader, copy, count(os.fstat(reader.fileno()).st_size, rel))
-                continue
-            size = count(info.st_size, rel)
-            if stat.S_ISDIR(info.st_mode):
-                os.mkdir(copy)
-                todo.append(rel)
-                continue
-            with open(origin, "rb") as reader:
-                _copy_bytes(reader, copy, size)
+        with os.scandir(_long(source / folder)) as entries:  # not one list: the cap comes first
+            for name in (entry.name for entry in entries):
+                if not keep(folder, name):
+                    continue
+                rel = os.path.join(folder, name)
+                origin, copy = _long(source / rel), _long(target / rel)
+                info = os.lstat(origin)
+                if (_is_link(info) or info.st_nlink > 1) and not hard_links:
+                    raise FenceRefused("copy_link", rel)
+                if _is_link(info):
+                    with _linked_file(source, rel) as reader:
+                        _copy_bytes(reader, copy, count(os.fstat(reader.fileno()).st_size, rel))
+                    continue
+                size = count(info.st_size, rel)
+                if stat.S_ISDIR(info.st_mode):
+                    os.mkdir(copy)
+                    todo.append(rel)
+                    continue
+                with open(origin, "rb") as reader:
+                    _copy_bytes(reader, copy, size)
 
 
 def _keep_runtime(folder: str, name: str) -> bool:
@@ -923,9 +960,15 @@ def _command_line(command: tuple[str, ...]) -> str:
     return " ".join(f'"{a}"' for a in doubled)
 
 
+def _in_time(passed: float, limits: Limits) -> bool:
+    """A reading that is no finite number counts as too late: it would never end the tree."""
+    return math.isfinite(passed) and passed < limits.timeout_s
+
+
 def _watch(token: Any, container: str, desktop: Any, command: tuple[str, ...], folder: Path,
-           limits: Limits, clock: Callable[[], float]) -> tuple[FenceResult, str]:
-    """The result, and what ``_end_tree`` says of the end of the tree."""
+           place: str, limits: Limits, clock: Callable[[], float]) -> tuple[FenceResult, str]:
+    """Run ``command`` in the folder ``place`` of the call: the result, and what
+    ``_end_tree`` says of the end of the tree."""
     import msvcrt
 
     sinks, over = (bytearray(), bytearray()), [False]
@@ -938,7 +981,7 @@ def _watch(token: Any, container: str, desktop: Any, command: tuple[str, ...], f
     try:
         with _pipes() as (child, ours):
             made = _start_suspended(token, _command_line(command),
-                                    _environment(folder / "tmp"), folder / "program", desktop,
+                                    _environment(folder / "tmp"), folder / place, desktop,
                                     child, job)
             _verify_process(made, job, container)
             for index in range(3):
@@ -953,13 +996,15 @@ def _watch(token: Any, container: str, desktop: Any, command: tuple[str, ...], f
                 readers.append((reader, stream))
                 reader.start()
         started = clock()
+        if not math.isfinite(started):
+            raise FenceRefused("clock", "the clock gives no finite number")
         _need(_k32.ResumeThread(made.hThread) == 1, "let the process run")
         while (state := _k32.WaitForSingleObject(made.hProcess, 50)) == _WAIT_TIMEOUT:
-            if clock() - started >= limits.timeout_s:
+            if not _in_time(clock() - started, limits):
                 break
         # Once more after the loop: the process can end past its limit within one wait.
         duration = clock() - started
-        timed_out = duration >= limits.timeout_s
+        timed_out = state == _WAIT_TIMEOUT or not _in_time(duration, limits)
         code = _D()
         if (state == 0 and not timed_out
                 and _k32.GetExitCodeProcess(made.hProcess, ctypes.byref(code))):
@@ -986,6 +1031,22 @@ def _watch(token: Any, container: str, desktop: Any, command: tuple[str, ...], f
                         timed_out, False), problem)
 
 
+def _verify_desktop(token: Any, container: str, desktop: Any, name: str, folder: Path,
+                    limits: Limits, clock: Callable[[], float]) -> None:
+    """Run the start step the way the check will be started, and refuse unless it stood on
+    the desktop ``name``. It is not told the name, so only the right place gives it. It
+    starts in the runtime: Windows looks in the folder of the start for a DLL that is
+    missing beside python.exe, and in the program that could be one of the program."""
+    step = (str(folder / "runtime" / "python.exe"), "-I", "-S", "-B", "-c", _STEP)
+    seen, problem = _watch(token, container, desktop, step, folder, "runtime",
+                           replace(limits, timeout_s=_STEP_TIMEOUT_S, output_cap=1024), clock)
+    if problem:
+        raise FenceRefused("sandbox_missing", f"the start step did not end: {problem}")
+    if seen.exit_code != 0 or seen.truncated or seen.stdout != name:
+        raise FenceRefused("desktop_not_taken", "the private desktop was not taken (the start step"
+                           f" says {seen.stdout!r}, exit code {seen.exit_code}, {seen.stderr!r})")
+
+
 def _run_in(folder: Path, call: str, argv: tuple[str, ...], program: Path, runtime: Path,
             limits: Limits, clock: Callable[[], float]) -> tuple[FenceResult, str]:
     _verify_network_block()
@@ -1004,14 +1065,16 @@ def _run_in(folder: Path, call: str, argv: tuple[str, ...], program: Path, runti
         except OSError as exc:
             raise FenceRefused("copy_failed", type(exc).__name__) from exc
         command = (str(folder / "runtime" / "python.exe"), *argv[1:])
-        return _watch(token, container, desktop, command, folder, limits, clock)
+        _verify_desktop(token, container, desktop, _PREFIX + call, folder, limits, clock)
+        return _watch(token, container, desktop, command, folder, "program", limits, clock)
 
 
 def run(argv: Sequence[str], copy: Any, runtime: Any, limits: Limits, *,
         clock: Callable[[], float] = time.monotonic) -> FenceResult:
     """Run ``argv`` (``["python", ...]``) in a copy of the folder ``copy``, with a copy of
     the Python installation ``runtime``; refuse with ``FenceRefused``. ``FenceBroken``
-    says that the program ran and its end could not be verified.
+    says that the program ran and its end could not be verified. ``limits.timeout_s`` is
+    the time of the check; the start step before it has its own.
 
     Neither ``copy`` nor ``runtime`` is changed: what the program writes is gone with
     the folder of the call, only the output comes back.
@@ -1021,7 +1084,10 @@ def run(argv: Sequence[str], copy: Any, runtime: Any, limits: Limits, *,
     _need(_IS_WINDOWS, "only Windows has this fence")
     program, source = _folder(copy, "copy"), _folder(runtime, "runtime")
     root = _work_root(limits.work_root, (program, source))
-    _clean_leftovers(root)
+    try:
+        _clean_leftovers(root)
+    except OSError as exc:
+        raise FenceRefused("work_root", type(exc).__name__) from exc
     call = secrets.token_hex(16)
     folder = root / (_PREFIX + call)
     mark = _need(_open_mark(root / f"{_PREFIX}{call}.mark", new=True), "make the mark")
