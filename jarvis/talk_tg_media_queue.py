@@ -55,11 +55,12 @@ _BASE = (("chat_id", "sint"), ("message_id", _INT), ("date", "date"))
 _KINDS = {
     "voice": (wire.VoiceNote, _BASE + (("file_id", _STR), ("duration", _INT), ("mime_type", _OPT))),
     "photo": (wire.Photo, _BASE + (("file_id", _STR), ("file_size", "optint"), ("mime_type", None),
-                                   ("caption", _OPT))),
+                                   ("caption", _OPT), ("media_group_id", "group"))),
     "document": (wire.Document, _BASE + (("file_id", _STR), ("file_size", "optint"), ("mime_type", _OPT),
-                                         ("caption", _OPT), ("file_name", _OPT))),
+                                         ("caption", _OPT), ("file_name", _OPT),
+                                         ("media_group_id", "group"))),
 }
-_LATER = frozenset(("file_name",))  # keys added after the first lines: written only when set, absent reads as None
+_LATER = frozenset(("file_name", "media_group_id"))  # keys added after the first lines: written only when set, absent reads as None
 _REASON = re.compile(r"[a-z0-9_]{1,40}", re.ASCII)
 # One entry's longest finish (fetching, transcribing, done with every text char escaped to 12 bytes): a put
 # keeps this much room per open entry, so an accepted entry can always finish.
@@ -120,6 +121,8 @@ def _field_ok(v, rule):
         return _int_ok(v, 0)
     if rule == "optint":
         return v is None or _int_ok(v, 0)
+    if rule == "group":  # an album id: None, or the wire's short text of digits
+        return v is None or wire._group_id(v) is not None
     if rule == _OPT and v is None:
         return True
     return _text_ok(v, MAX_STR) and (rule == _OPT or v != "")
@@ -666,8 +669,8 @@ class MediaQueue:
             if type(line["k"]) is not str or line["k"] not in _KINDS or type(line["d"]) is not dict:
                 return None
             names = {name for name, _ in _KINDS[line["k"]][1]}
-            if set(line["d"]) not in (names, names - _LATER):
-                return None
+            if not names - _LATER <= set(line["d"]) <= names:
+                return None  # each later key is there or not on its own; an unknown key is no line
             if any(line["d"][name] is None for name in _LATER & set(line["d"])):
                 return None  # one form a line: a name that is not set has no key
         if state == "done" and not _text_ok(line["t"], MAX_TEXT):

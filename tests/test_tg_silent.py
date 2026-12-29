@@ -195,6 +195,13 @@ class OrderTest(unittest.TestCase):  # F6, negatives first
                 self.assertEqual([uid for uid, _ in put.calls], [1])
                 self.assertEqual(getattr(put.calls[0][1], "caption", None), None if "voice" in first["message"] else "kedi")
 
+    def test_an_album_file_without_a_caption_never_waits(self):  # V2TGSILENT1FIX F8: its album waits instead
+        put = FakePut()
+        box, _, _, _ = inbox(batch(photo(1, media_group_id="77"), text(2, "bak")), put=put, wait=5)
+        self.assertEqual([item["text"] for item in box.take(10)], ["bak"])
+        self.assertEqual([(uid, rec.caption, rec.media_group_id) for uid, rec in put.calls], [(1, None, "77")])
+        self.assertEqual(box.counts, {"photo": 1, "text": 1})
+
     def test_with_media_off_the_file_is_answered_at_once(self):
         lines = []
         box, _, store, _ = inbox(batch(photo(1)), lines=lines, wait=5)

@@ -1,6 +1,8 @@
 """TGMEDIAINDEX1: a stored phone photo becomes an attachment of its own turn ("in:pc:tg.<update_id>").
 Temp dirs, the fake Telegram client of the TGMEDIAWORK1B tests and fake ports only; no network, no live call."""
+import dataclasses
 import inspect
+import json
 import os
 import re
 import struct
@@ -13,10 +15,12 @@ from types import SimpleNamespace as NS
 from jarvis import brain_turn_manifest, talk_attach_index, talk_core, talk_tg_media_queue
 from jarvis import talk_tg_media_work as work
 from jarvis import talk_tg_wire
+from jarvis import telegram_wire as wire
 from jarvis.face import service_host
 from jarvis.talk_boundary import ABSENT, OK
 from tests import adversarial
 from tests import test_face_service_host as fsh
+from tests import test_talk_tg_media_in as tmi
 from tests import test_talk_tg_media_work as tmw
 from tests.test_talk_attach_index import Clock
 
@@ -159,6 +163,259 @@ class IndexTest(Base):
         self.assertEqual(brain_turn_manifest._doc("in:pc:abc", self.ix)["attachments"], [])
 
 
+PDF = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
+
+
+class Tick:
+    """The worker's injected clock: the test moves it, nothing sleeps."""
+
+    def __init__(self):
+        self.at = 100
+
+    def __call__(self):
+        return self.at
+
+
+class Mixed(tmw.Client):
+    """Answers a photo id with a PNG and a document id with a PDF."""
+
+    def download(self, value, sink):
+        self.payload = PDF if self.seen[-1].startswith("doc") else PNG
+        return super().download(value, sink)
+
+
+def parse(update):
+    return wire.parse_update(json.dumps(update).encode("utf-8"), {tmi.CHAT})
+
+
+def gphoto(n, gid="77", caption=None, chat=7):
+    return wire.Photo(chat, n, 1700000000, "photo-%d" % n, len(PNG), None, caption, gid)
+
+
+def gdoc(n, gid="77", caption=None, size=len(PDF)):
+    return wire.Document(7, n, 1700000000, "doc-%d" % n, size, "application/pdf", caption, None, gid)
+
+
+class AlbumTest(Base):
+    """V2TGSILENT1FIX F8: several files sent at once are ONE turn that has seen all of them. Negatives first."""
+
+    def album(self, *recs, client=None):
+        self.tick = Tick()
+        w = self.worker(client or Mixed(), attach=self.ix, clock=self.tick)
+        for rec in recs:
+            self.q.put(rec.message_id, rec)
+        return w, self.source(w)
+
+    def source(self, w):
+        return work.MediaSource(self.q, tmw.Cursor(), stopped=w.stopped, held=w.held)
+
+    def drain(self, src):
+        out = []
+        for _ in range(20):
+            got = src.take(10)
+            if not got:
+                break
+            out += got
+            for item in got:
+                self.assertTrue(src.ack(item["id"]))
+        return out
+
+    def test_a_group_id_of_another_chat_binds_nothing(self):
+        w, src = self.album(gphoto(1, caption="bak"), gphoto(2, chat=8))
+        self.assertTrue(w.step())
+        self.assertTrue(w.step())
+        self.assertEqual(sorted(w._groups), [(7, "77"), (8, "77")])
+        self.assertIsNone(work._rides(self.q.get(2)))
+        self.tick.at += work.GROUP_WAIT
+        first = src.take(10)[0]
+        self.assertEqual((first["id"], first["text"]), ("tg.1", self.q.get(1).text))  # nothing of file 2 in it
+        self.assertEqual(len(self.ix.for_entry("in:pc:tg.1")), 1)
+
+    def test_a_broken_id(self):
+        for bad in ("12a", "", "1" * (wire.GROUP_ID_MAX + 1), " 12", "-1", "\u0661\u0662", 12, True, None, ["1"]):
+            with self.subTest(bad=bad):
+                rec = parse(tmi.photo(1, media_group_id=bad))
+                self.assertEqual((type(rec), rec.media_group_id), (wire.Photo, None))  # the file is never refused
+                rec = parse(tmi.document(1, media_group_id=bad))
+                self.assertEqual((type(rec), rec.media_group_id), (wire.Document, None))
+        self.assertEqual(parse(tmi.photo(1, media_group_id="1" * wire.GROUP_ID_MAX)).media_group_id, "1" * 32)
+        self.assertEqual(parse(tmi.document(1, media_group_id="0123")).media_group_id, "0123")
+        self.assertFalse(hasattr(parse(tmi.voice(1, media_group_id="77")), "media_group_id"))  # a voice note has no album
+        for n, bad in enumerate(("12a", "", 12, "1" * 33), 1):  # the queue: a wrong one is no line
+            self.assertIs(type(self.q.put(n, dataclasses.replace(gphoto(n), media_group_id=bad))),
+                          talk_tg_media_queue.Refused)
+            self.assertIs(type(self.q.put(n + 10, dataclasses.replace(gdoc(n + 10), media_group_id=bad))),
+                          talk_tg_media_queue.Refused)
+        w, src = self.album(gphoto(1, gid=None), gphoto(2, gid=None))  # no id: two turns, as today
+        self.assertTrue(w.step())
+        self.assertTrue(w.step())
+        self.assertEqual([i["id"] for i in src.take(10)], ["tg.1", "tg.2"])
+        self.assertEqual(w._groups, {})
+
+    def test_the_queue_line_carries_the_id_as_one_optional_key(self):
+        path = self.root / "talk" / "state" / "g.jsonl"
+        q = talk_tg_media_queue.MediaQueue(path)
+        q.put(1, gphoto(1, gid=None))
+        q.put(2, gdoc(2, gid="77"))
+        q.close()
+        raw = path.read_bytes()
+        self.assertEqual(raw.count(b"media_group_id"), 1)  # a file without an album writes the line of today
+        q = talk_tg_media_queue.MediaQueue(path)
+        self.assertEqual([q.get(n).descriptor.media_group_id for n in (1, 2)], [None, "77"])
+        q.close()
+        for bad in (b'"7x"', b"77", b"null"):  # a wrong one is no line
+            with self.subTest(bad=bad):
+                broken = self.root / "talk" / "state" / ("b%d.jsonl" % len(bad))
+                self.assertIn(b'"media_group_id":"77"', raw.replace(b": ", b":"))
+                broken.write_bytes(raw.replace(b": ", b":").replace(b'"media_group_id":"77"', b'"media_group_id":' + bad))
+                q = talk_tg_media_queue.MediaQueue(broken)
+                self.assertIs(type(q.get(2)), talk_tg_media_queue.Refused)
+                q.close()
+
+    def test_one_file_of_three_fails(self):
+        w, src = self.album(gphoto(1, caption="bak"), gdoc(2, size=work.FILE_MAX + 1), gphoto(3))
+        for _ in range(3):
+            self.assertTrue(w.step())
+        self.assertEqual((self.q.get(2).state, self.q.get(2).reason), ("failed", "g1_size"))
+        self.assertEqual(self.lines, [work.SIZE_LINE])  # the failed file has its line
+        self.assertEqual(src.take(10), [])  # the album may still get a file
+        self.tick.at += work.GROUP_WAIT
+        items = self.drain(src)
+        self.assertEqual([i["id"] for i in items], ["tg.1"])  # the turn goes on with the others, once
+        text = items[0]["text"]
+        self.assertEqual((text.count("[fotoğraf: "), text.count(work.FILE_FAIL), text.count("bak")), (2, 1, 1))
+        self.assertEqual(len(self.ix.for_entry("in:pc:tg.1")), 2)
+        self.assertEqual(self.drain(src), [])
+
+    def test_a_restart_between_file_two_and_three(self):
+        w, src = self.album(gphoto(1, caption="bak"), gphoto(2))
+        self.assertTrue(w.step())
+        self.assertTrue(w.step())
+        self.assertEqual(src.take(10), [])
+        w.stop()
+        w2 = self.worker(Mixed(), attach=self.ix, clock=self.tick)  # the new start knows no album
+        self.q.put(3, gphoto(3, caption="geç"))
+        src2 = self.source(w2)
+        first = self.drain(src2)
+        self.assertEqual([i["id"] for i in first], ["tg.1"])  # at once, with the two files that finished
+        self.assertEqual((first[0]["text"].count("[fotoğraf: "), len(self.ix.for_entry("in:pc:tg.1"))), (2, 2))
+        self.assertTrue(w2.step())
+        self.assertIsNone(work._rides(self.q.get(3)))
+        self.tick.at += work.GROUP_WAIT
+        late = self.drain(src2)  # the late file is its own turn, as today: never a second answer for 1 and 2
+        self.assertEqual([(i["id"], i["text"]) for i in late], [("tg.3", self.q.get(3).text)])
+        self.assertEqual(len(self.ix.for_entry("in:pc:tg.3")), 1)
+
+    def test_ten_files_over_the_cap(self):
+        self.assertEqual((work.GROUP_CAP, work.CAP_LINE), (talk_attach_index.MAX_PENDING, "ilk 4 dosyayı aldım"))
+        recs = [gphoto(n, caption="soru" if n == 6 else None) for n in range(1, 15)]
+        w, src = self.album(*recs)
+        for _ in recs:
+            self.assertTrue(w.step())
+        self.assertEqual(self.lines, [work.CAP_LINE])  # one line for the ten, none lost without it
+        self.assertEqual(len(self.client.seen), work.GROUP_CAP)  # the ten are never downloaded
+        self.assertEqual([self.q.get(n).reason for n in (5, 6, 14)], ["g1_cap", "g1_more", "g1_more"])
+        items = self.drain(src)  # the cap completes the album: no wait
+        self.assertEqual([i["id"] for i in items], ["tg.1"])
+        self.assertEqual((items[0]["text"].count("[fotoğraf: "), items[0]["text"].count("soru")), (4, 1))
+        self.assertNotIn(work.FILE_FAIL, items[0]["text"])
+        self.assertEqual(len(self.ix.for_entry("in:pc:tg.1")), 4)
+        self.assertEqual(self.drain(src), [])
+
+    def test_a_photo_and_a_pdf_in_one_group(self):
+        w, src = self.album(gphoto(1, caption="bir"), gdoc(2, caption="iki"))
+        self.assertTrue(w.step())
+        self.assertTrue(w.step())
+        self.assertEqual(src.take(10), [])
+        self.tick.at += work.GROUP_WAIT
+        items = self.drain(src)
+        self.assertEqual([i["id"] for i in items], ["tg.1"])
+        text = items[0]["text"]
+        self.assertRegex(text, r"\A\[fotoğraf: [^\n]*\]\nbir\n\[dosya: [^\n]*\]\niki\Z")  # both captions, in order
+        self.assertEqual(sorted(r.kind for r in self.ix.for_entry("in:pc:tg.1")), ["pdf", "png"])
+        self.assertEqual(self.lines, [])
+
+    def test_a_single_file_behaves_exactly_as_before(self):
+        w, src = self.album(gphoto(1, gid=None, caption="x"), gphoto(2, caption="x"))
+        self.assertTrue(w.step())
+        plain = self.q.get(1)
+        self.assertEqual([(i["id"], i["text"]) for i in src.take(10)], [("tg.1", plain.text)])  # no wait at all
+        self.assertTrue(src.ack("tg.1"))
+        self.assertTrue(w.step())
+        self.assertEqual(src.take(10), [])  # an album of one waits GROUP_WAIT for a second file
+        self.tick.at += work.GROUP_WAIT - 1
+        self.assertEqual(src.take(10), [])
+        self.tick.at += 1
+        alone = src.take(10)
+        self.assertEqual([i["id"] for i in alone], ["tg.2"])
+        self.assertEqual(alone[0]["text"].split(", ", 1)[1], plain.text.split(", ", 1)[1])  # the text of a single file
+        self.assertEqual((work.GROUP_WAIT, self.lines), (3, []))
+        self.assertEqual([len(self.ix.for_entry("in:pc:tg.%d" % n)) for n in (1, 2)], [1, 1])
+
+    def test_held_never_holds_what_leads_no_open_album_and_never_raises(self):
+        w, src = self.album(gphoto(1), gphoto(5))
+        self.assertTrue(w.step())
+        for uid in (None, "1", 1.0, 99, True, [1]):
+            self.assertIs(w.held(uid), False)
+        self.assertIs(w.held(1), True)
+        self.tick.at = None  # a broken clock: the turn is offered, not held for ever
+        self.assertIs(w.held(1), False)
+        self.tick.at = 100
+        self.assertIs(w.held(1), False)  # closed for good
+        self.assertTrue(w.step())  # so the next file of the album leads its own turn
+        self.assertIsNone(work._rides(self.q.get(5)))
+        self.assertEqual([i["id"] for i in work.MediaSource(self.q, tmw.Cursor(), held="no").take(10)], ["tg.1", "tg.5"])
+        boom = work.MediaSource(self.q, tmw.Cursor(), held=lambda uid: 1 // 0)
+        self.assertEqual([i["id"] for i in boom.take(10)], ["tg.1", "tg.5"])  # an unsure check offers the turn
+        self.assertIn("held=worker.held", inspect.getsource(talk_tg_wire))
+
+    def test_a_rider_is_read_from_an_album_file_only(self):
+        d = NS(media_group_id="77", chat_id=7, caption=None)
+        ride = lambda uid, desc, **kw: work._rides(NS(update_id=uid, kind="photo", descriptor=desc, **kw))  # noqa: E731
+        self.assertEqual(ride(2, d, state="done", text="+tg.1\n[x]", reason=None), (1, ""))
+        self.assertEqual(ride(2, d, state="failed", text=None, reason="g1_type"), (1, "type"))
+        self.assertIsNone(ride(2, NS(media_group_id=None, chat_id=7), state="done", text="+tg.1\n[x]", reason=None))
+        self.assertIsNone(ride(1, d, state="done", text="+tg.1\n[x]", reason=None))  # never its own or a later leader
+        self.assertIsNone(ride(2, d, state="failed", text=None, reason="g1_other"))
+        self.assertIsNone(ride(2, d, state="done", text="[x]\n+tg.1\n", reason=None))
+        self.assertIsNone(work._group_of(NS(kind="voice", descriptor=d)))
+        self.assertEqual(work._line("photo", "g1_cap"), work.CAP_LINE)
+        self.assertEqual(work._line("voice", "g1_cap"), work._line("voice", "error"))
+
+    def test_closed_albums_are_forgotten_past_the_bound(self):
+        recs = [gphoto(n, gid=str(n)) for n in range(1, work.GROUPS_MAX + 4)]
+        w, _ = self.album(*recs)
+        for rec in recs:
+            self.assertTrue(w.step())
+            self.tick.at += work.GROUP_WAIT
+            self.assertIs(w.held(rec.message_id), False)
+        self.assertEqual((len(w._groups), len(w._leads)), (work.GROUPS_MAX, work.GROUPS_MAX))
+
+    def test_worker_and_taker_race_gives_one_turn_with_every_file(self):  # CK10: two threads, one album
+        recs = [gphoto(1, caption="bak"), gdoc(2), gphoto(3)]
+        w, src = self.album(*recs)
+        early, go, end = [], threading.Event(), threading.Event()
+
+        def taker():
+            go.wait(5)
+            while not end.is_set():
+                early.extend(src.take(10))
+
+        t = threading.Thread(target=taker)
+        t.start()
+        go.set()
+        for _ in recs:
+            self.assertTrue(w.step())
+        end.set()
+        t.join(10)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(early, [])  # the clock stood still: no turn before the album was complete
+        self.tick.at += work.GROUP_WAIT
+        items = self.drain(src)
+        self.assertEqual([i["id"] for i in items], ["tg.1"])
+        self.assertEqual(len(self.ix.for_entry("in:pc:tg.1")), 3)
+
+
 class RaceTest(Base):
     def test_media_worker_and_window_thread_share_one_index(self):  # negative 2, acceptance 4
         path = self.root / "p.png"
@@ -254,7 +511,10 @@ class CoreEntryTest(unittest.TestCase):
     def test_entry_is_only_the_log_key(self):  # GİRDİ: entry_id only from the turn's own log key
         self.assertEqual(work.TG_ENTRY % 7, "in:pc:" + "tg.7")
         src = inspect.getsource(work.Worker._index)
-        self.assertEqual(re.findall(r"TG_ENTRY % (\w+)", src), ["uid"])
+        self.assertEqual(re.findall(r"TG_ENTRY % (\w+)", src), ["key"])
+        # V2TGSILENT1FIX: the key is the own log key or, for an album rider, the log key of the album's first file
+        self.assertEqual(re.findall(r"\bkey = (.+)", src), ["uid if lead is None else lead"])
+        self.assertEqual(re.findall(r"\blead = (.+?)  #", src), ["self._lead"])
 
 
 class WiringTest(unittest.TestCase):

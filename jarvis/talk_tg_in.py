@@ -286,7 +286,8 @@ class TgInbox:
             return "forwarded", None
         if media:
             self._flush()  # an earlier waiting file goes first: the send order is kept
-            bare = type(rec) in (wire.Photo, wire.Document) and not rec.caption
+            # an album file never waits for a caption: its album's turn waits for the files instead
+            bare = type(rec) in (wire.Photo, wire.Document) and not rec.caption and rec.media_group_id is None
             if bare and self._wait is not None and self._put is not None:
                 self._lone = (update["update_id"], rec)
                 return "media_wait", None

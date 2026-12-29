@@ -148,6 +148,52 @@ def _with_caption(text, entry):
     return _clip(text + ("\n" + caption if type(caption) is str and caption else ""))
 
 
+GROUP_WAIT = 3  # seconds on the worker's clock with no further file: the album is complete
+GROUP_CAP = 4  # files one turn takes (the attachment index's pending cap); the rest get CAP_LINE and no turn
+GROUPS_MAX = 64  # albums remembered in memory; the oldest closed one goes first
+CAP_LINE = "ilk %d dosyayı aldım" % GROUP_CAP
+_RIDER_MARK = "+tg.%d\n"  # first line of a done rider's text: no other done text starts with "+"
+_RIDER_TEXT = re.compile(r"\+tg\.(0|[1-9][0-9]{0,18})\n", re.ASCII)
+_RIDER_FAIL = re.compile(r"g(0|[1-9][0-9]{0,18})_(size|type|file|cap|more)", re.ASCII)
+_RIDER_LINES = {"size": SIZE_LINE, "type": TYPE_LINE, "file": FILE_LINE, "cap": CAP_LINE, "more": None}
+
+
+def _group_of(entry):
+    """(chat_id, album id) of a photo or document that came in an album, else None."""
+    desc = getattr(entry, "descriptor", None)
+    gid, chat = getattr(desc, "media_group_id", None), getattr(desc, "chat_id", None)
+    if entry.kind == "voice" or type(gid) is not str or not gid or type(chat) is not int:
+        return None
+    return chat, gid
+
+
+def _rides(entry):
+    """(leader uid, how) of a finished album file that rode on an earlier file's turn, else None. how is ""
+    for a done one, else the failure class. Read from the queue's own text and reason, so it outlives a
+    restart; a file with no album id is never a rider, whatever its text says."""
+    if _group_of(entry) is None:
+        return None
+    if entry.state == "done":
+        m = _RIDER_TEXT.match(entry.text) if type(entry.text) is str else None
+        got = (int(m.group(1)), "") if m else None
+    elif entry.state == "failed":
+        m = _RIDER_FAIL.fullmatch(entry.reason) if type(entry.reason) is str else None
+        got = (int(m.group(1)), m.group(2)) if m else None
+    else:
+        got = None
+    return got if got is not None and got[0] < entry.update_id else None
+
+
+def _rider_part(entry, how):
+    """What a rider adds to its leader's turn text."""
+    if how == "":
+        return entry.text.split("\n", 1)[1]
+    if how in ("cap", "more"):
+        caption = getattr(entry.descriptor, "caption", None)
+        return caption if type(caption) is str else ""
+    return _with_caption(FILE_FAIL, entry)
+
+
 def _remove(path):
     try:
         os.remove(path)
@@ -156,6 +202,10 @@ def _remove(path):
 
 
 def _line(kind, reason):
+    """The one phone line of a failure; None for an over-the-cap album file after the first."""
+    m = _RIDER_FAIL.fullmatch(reason) if type(reason) is str and kind != "voice" else None
+    if m:
+        return _RIDER_LINES[m.group(2)]
     if reason in SIZE_REASONS:
         return SIZE_LINE
     if kind == "voice":
@@ -334,6 +384,10 @@ class Worker:
         # uids a stop moved to failed: the inbox skips by this, never by the reason text; _gl -> queue only
         # shortcut: in memory, one uid per stop; a restart before the skip shows a stopped item as a failure line
         self._gl, self._gone = threading.Lock(), set()
+        # albums: {(chat, album id): group} and {leader uid: group}; in memory only, so after a restart a late
+        # file is its own turn. _grl is a leaf lock: nothing is called under it but the clock.
+        self._grl, self._groups, self._leads = threading.Lock(), {}, {}
+        self._lead, self._grp = None, None  # the leader uid and group of the entry in work (worker thread only)
 
     def cancel(self, uid):
         """Stop one item: True, else a reason ("bad_id", "finished"). A queued item moves to failed "stopped"
@@ -447,11 +501,81 @@ class Worker:
                 return False
             self._tried.add(entry.update_id)
             try:
-                self._work(entry)
+                over = self._join(entry)
+                if over is not None:
+                    self._fail(entry, over)  # over the cap: never fetched, no turn of its own
+                else:
+                    self._work(entry)
             except Exception:  # noqa: BLE001 - one failure item, the worker goes on
                 self.counts["errors"] += 1
                 self._fail(entry, "error")
+            finally:
+                self._settle()  # whatever happened to the file, its album stops waiting for it
             return True
+
+    def _join(self, entry):
+        """Put the entry into its album and set who leads it: the first file leads, later ones ride on its
+        turn until the album is closed. Returns "cap" or "more" for a file over the cap, else None."""
+        self._lead = self._grp = None
+        key = _group_of(entry)
+        if key is None:
+            return None
+        with self._grl:
+            g = self._groups.get(key)
+            if g is None or (g["closed"] and g["n"] < GROUP_CAP):  # a late file: its own turn, as today
+                g = {"leader": entry.update_id, "n": 1, "over": 0, "busy": True, "closed": False, "last": 0}
+                old = self._groups.pop(key, None)
+                if old is not None:
+                    self._leads.pop(old["leader"], None)
+                self._groups[key], self._leads[entry.update_id] = g, g
+                for k in list(self._groups)[:max(0, len(self._groups) - GROUPS_MAX)]:
+                    if self._groups[k]["closed"]:
+                        self._leads.pop(self._groups.pop(k)["leader"], None)
+                self._grp = g
+                return None
+            self._lead, self._grp = g["leader"], g
+            if g["n"] >= GROUP_CAP:
+                g["over"] += 1
+                return "cap" if g["over"] == 1 else "more"
+            g["n"] += 1
+            g["busy"] = True
+            return None
+
+    def _settle(self):
+        g, self._lead, self._grp = self._grp, None, None
+        if g is None:
+            return
+        try:
+            now = self._clock()
+        except Exception:  # noqa: BLE001 - a broken clock closes the album at the next ask
+            now = None
+        with self._grl:
+            g["busy"], g["last"] = False, now
+
+    def held(self, uid):
+        """True while uid leads an album that may still get a file: one is in work, or the cap is not reached
+        and the last one ended under GROUP_WAIT ago. The first False closes the album for good (a later file
+        is its own turn), so the turn is offered once and no file is bound to a turn already offered. A stop
+        does not close it: the next start has no album and offers the turn with the files that finished.
+        False for anything else and on a broken clock; never raises and never waits."""
+        try:
+            now = self._clock()
+        except Exception:  # noqa: BLE001 - a broken clock closes the album: no turn waits on it
+            now = None
+        try:
+            with self._grl:
+                g = self._leads.get(uid) if type(uid) is int else None
+                if g is None or g["closed"]:
+                    return False
+                if g["busy"]:
+                    return True
+                gone = now - g["last"] if type(now) in (int, float) and type(g["last"]) in (int, float) else -1
+                if g["n"] < GROUP_CAP and 0 <= gone < GROUP_WAIT:
+                    return True
+                g["closed"] = True
+                return False
+        except Exception:  # noqa: BLE001 - an unsure album never holds a turn back
+            return False
 
     def blocked(self):
         """True when the queue is full (200, the queue's MAX_OPEN) and this process already tried every open entry:
@@ -557,8 +681,10 @@ class Worker:
             for stale in ix.pending(TG_DEVICE):  # a crash between add and bind must not ride into this turn
                 if hasattr(ix.remove(TG_DEVICE, stale.attachment_id), "reason"):
                     return miss  # refused, so still pending: bind would give it to this turn too
-            turn, bound = TG_ENTRY % uid, getattr(ix, "for_entry", None)
-            if bound is not None and bound(turn):
+            lead = self._lead  # an album rider: its file goes to the leader's turn, which already has files
+            key = uid if lead is None else lead
+            turn, bound = TG_ENTRY % key, getattr(ix, "for_entry", None)
+            if lead is None and bound is not None and bound(turn):
                 return BOUND  # a crash between bind and the done move: this turn already has its file
             rec = ix.add(data, shown, TG_DEVICE, TG_DEVICE)
             if doc is not None and shown != name and type(getattr(rec, "attachment_id", None)) is not str:
@@ -708,6 +834,8 @@ class Worker:
         went out without its attachment)."""
         if self._stopped(entry, path):
             return None
+        if self._lead is not None:
+            text = _RIDER_MARK % self._lead + _clip(text)[:MAX_TEXT - 32]  # the mark names the leader's turn
         got = self._q.move(entry.update_id, "done", text=_clip(text))
         if getattr(got, "state", None) != "done":
             return self._fail(entry, "text", path)  # the audio goes only with an accepted failed move
@@ -734,11 +862,16 @@ class Worker:
         if self._stopped(entry, path):
             return None
         reason = reason if type(reason) is str and _REASON_RE.fullmatch(reason) else "error"
+        if self._lead is not None:  # an album rider: the reason carries its leader and the class of its line
+            how = reason if reason in ("cap", "more") else (
+                "size" if reason in SIZE_REASONS else "type" if reason in TYPE_REASONS else "file")
+            reason = "g%d_%s" % (self._lead, how)
+        line = _line(entry.kind, reason)
         mark = self._root.joinpath(*NOTICE_DIR, "%d" % entry.update_id)
         with self._gate:
             if self._stop.is_set():
                 return None
-            marked = self._mark(mark)
+            marked = line is not None and self._mark(mark)
             if getattr(self._q.move(entry.update_id, "failed", reason=reason), "state", None) != "failed":
                 if marked:
                     with self._held(mark.parent) as held:
@@ -750,11 +883,13 @@ class Worker:
             _remove(path)
         self.counts["failed"] += 1
         self._end(entry.update_id, False)
+        if line is None:
+            return None  # CAP_LINE already said it for the whole album
         with _NOTICE:
             if marked and not _plain(mark):
                 return None  # another worker's start already sent this line and cleared the mark
             try:
-                self._send(_line(entry.kind, reason))
+                self._send(line)
                 self.counts["lines"] += 1
             except Exception:  # noqa: BLE001 - the mark stays: the next start sends the line
                 self.counts["line_errors"] += 1
@@ -868,8 +1003,9 @@ class MediaSource:
     or being worked, so an older entry finishing late is still offered.
     """
 
-    def __init__(self, queue, cursor, stopped=None):
+    def __init__(self, queue, cursor, stopped=None, held=None):
         self._q, self._cursor, self._lock = queue, cursor, threading.Lock()
+        self._is_held = held if callable(held) else None  # Worker.held(uid), or no turn waits for its album
         self._is_stopped = stopped if callable(stopped) else None  # Worker.stopped(uid), or nothing is skipped
         self._after, self._acked, self._ids = -1, set(), {}
         self._chats = {}  # update_id -> chat of each entry seen here; shortcut: one int per phone file, never pruned
@@ -902,6 +1038,25 @@ class MediaSource:
         except Exception:  # noqa: BLE001 - an unsure check offers the failure line
             return False
 
+    def _waits(self, uid):
+        try:
+            return self._is_held is not None and self._is_held(uid) is True
+        except Exception:  # noqa: BLE001 - an unsure check offers the turn
+            return False
+
+    def _riders(self, entry):
+        """The finished riders of an album leader as [(rider, how)], oldest first; [] for any other entry."""
+        key = _group_of(entry)
+        if key is None:
+            return []
+        got = self._q.finished(entry.update_id, 200)  # shortcut: one page; an album is a handful of files
+        out = []
+        for e in got if isinstance(got, list) else ():
+            ride = _rides(e)
+            if ride is not None and ride[0] == entry.update_id and _group_of(e) == key:
+                out.append((e, ride[1]))
+        return out
+
     def take(self, limit):
         """At most limit raw text items, lowest update_id first; never raises."""
         try:
@@ -922,11 +1077,19 @@ class MediaSource:
                         self._chats[entry.update_id] = getattr(getattr(entry, "descriptor", None), "chat_id", None)
                         if entry.update_id in self._acked or entry.update_id in self._refused:
                             continue
-                        if entry.state == "failed" and self._was_stopped(entry.update_id):
+                        if _rides(entry) is not None:
+                            self._acked.add(entry.update_id)  # an album rider: its leader's turn carries it
+                            skipped = True
+                            continue
+                        if self._waits(entry.update_id):
+                            continue  # the album is not complete: offered by a later take, nothing acked
+                        riders = self._riders(entry)
+                        alone = not any(how == "" for _, how in riders)  # no rider's file is on this turn
+                        if alone and entry.state == "failed" and self._was_stopped(entry.update_id):
                             self._acked.add(entry.update_id)  # a stopped item says nothing anywhere
                             skipped = True
                             continue
-                        if _untyped(entry):
+                        if alone and _untyped(entry):
                             self._acked.add(entry.update_id)  # TYPE_LINE said it: no turn for a file never read
                             skipped = True
                             continue
@@ -936,6 +1099,9 @@ class MediaSource:
                             fail = VOICE_FAIL if entry.kind == "voice" else FILE_FAIL
                             item = {"id": "tg.%d" % entry.update_id, "kind": "text",
                                     "text": _with_caption(fail, entry)}
+                        parts = [p for p in (_rider_part(e, how) for e, how in riders) if p]
+                        if parts:  # one turn for the album: every file's line and caption, in send order
+                            item["text"] = _clip("\n".join([item["text"]] + parts))
                         self._ids[item["id"]] = entry.update_id
                         out.append(item)
                     if len(out) >= limit or len(got) < 200:

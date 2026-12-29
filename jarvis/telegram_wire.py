@@ -46,6 +46,7 @@ class Photo(InboundRecord):
     file_size: int | None
     mime_type: None
     caption: str | None
+    media_group_id: str | None = None  # an album's id: short digits, anything else is no group
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +56,7 @@ class Document(InboundRecord):
     mime_type: str | None
     caption: str | None
     file_name: str | None = None  # the sender's own name: display only, never a path
+    media_group_id: str | None = None  # as on Photo
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,17 +128,28 @@ def _parse_message(message: dict, envelope: tuple[int, int, int]) -> InboundReco
             _optional_string(voice, "mime_type"),
         )
     caption = _optional_string(message, "caption", allow_empty=True)
+    group = _group_id(message.get("media_group_id"))
     if kind == "photo":
         photos = message["photo"]
         if not isinstance(photos, list) or not photos:
             raise ValueError("expected photo sizes")
         photo = max(map(_object, photos), key=_photo_area)
-        return Photo(*envelope, _string(photo.get("file_id")), _file_size(photo), None, caption)
+        return Photo(*envelope, _string(photo.get("file_id")), _file_size(photo), None, caption, group)
     document = _object(message["document"])
     return Document(
         *envelope, _string(document.get("file_id")), _file_size(document),
-        _optional_string(document, "mime_type"), caption, _display_name(document.get("file_name")),
+        _optional_string(document, "mime_type"), caption, _display_name(document.get("file_name")), group,
     )
+
+
+GROUP_ID_MAX = 32  # chars; Telegram's album ids are far shorter
+
+
+def _group_id(value: object) -> str | None:
+    """The album id when it is a short text of ASCII digits, else None: an odd id never refuses the file."""
+    if type(value) is not str or not 0 < len(value) <= GROUP_ID_MAX:
+        return None
+    return value if all(c in "0123456789" for c in value) else None
 
 
 NAME_MAX = 255  # chars; no file system keeps a longer name
