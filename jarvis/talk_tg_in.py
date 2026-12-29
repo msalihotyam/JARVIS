@@ -79,6 +79,7 @@ UNSUPPORTED = "Ses dosyası ve video alamıyorum; sesli not ya da yazı gönder.
 _UNSUPPORTED = ("audio", "video", "video_note")  # message kinds the wire refuses whole
 CAPTION_WAIT = 5  # seconds a file without a caption waits for the next text; the wiring passes it as wait
 CAPTION_MAX = 1024  # Telegram's own caption cap: a longer text stays its own turn
+GROUPS = 8  # forwarded albums remembered so each gets the FORWARDED line once
 MEDIA_OFF = "Sesli not ve dosyalar şu an alınamıyor; yalnız metin işleniyor."
 MAX_CALLBACK = 64  # Telegram's cap for callback data and the K30 cap for a callback query id
 MAX_TITLE = 200
@@ -126,6 +127,8 @@ class TgInbox:
         self._said = set()  # update_ids that got their FORWARDED or UNSUPPORTED line
         # seconds a caption-less file waits for a text; anything but a finite number >= 0 is off
         self._wait = wait if type(wait) in (int, float) and 0 <= wait < float("inf") else None
+        self._groups = []  # the last GROUPS album ids that got the FORWARDED line (memory only)
+        self._got = None  # the entry the last accepted put gave back
         self._lone = None  # (update_id, record) of the caption-less file of this take still waiting
         self._seen = {}  # update_id -> clock second such a file was first held
         self.counts = {}
@@ -208,14 +211,19 @@ class TgInbox:
             self._flush()
             return "text", text
         (uid, rec), self._lone = self._lone, None
+        self._got = None
         kind = self._queue(uid, type(rec)(**{n: text if n == "caption" else getattr(rec, n)
                                            for n, f in rec.__dataclass_fields__.items() if f.init}))
         self._count(kind)
         if kind == "media_held":
             self._held.add(uid)  # both come again: the text is still the file's caption then
-        if kind in ("media_held", _KINDS[type(rec)]):
             return "caption", None
-        return "text", text  # the file was refused for good: his words still get their turn
+        # Used as the caption only when the entry the queue gave back holds it: a file that was queued
+        # before (a refetch under a held offset, a restart) keeps its old caption and drops this one.
+        kept = getattr(getattr(self._got, "descriptor", None), "caption", None)
+        if kind == _KINDS[type(rec)] and type(kept) is str and kept == text:
+            return "caption", None
+        return "text", text  # refused for good, or queued without these words: they still get their turn
 
     def _load(self):
         if self._offset is None:
@@ -256,8 +264,11 @@ class TgInbox:
         if isinstance(rec, wire.Refusal):
             edited = rec is wire.Refusal.INVALID_UPDATE and "edited_message" in update
             mine = self._dropped(update)
+            if mine == "forwarded":
+                self._forward(update)
+            elif mine is not None:
+                self._say(update["update_id"], UNSUPPORTED)
             if mine is not None:
-                self._say(update["update_id"], FORWARDED if mine == "forwarded" else UNSUPPORTED)
                 return rec.value, None  # the count stays the wire's own
             return ("edited" if edited else rec.value), None
         if type(rec) is wire.ButtonCallback and self._ports is not None:
@@ -282,7 +293,7 @@ class TgInbox:
         if type(sender.get("id")) is not int or sender["id"] != rec.chat_id:
             return "sender", None
         if any(key in msg for key in _FORWARD):
-            self._say(update["update_id"], FORWARDED)
+            self._forward(update)
             return "forwarded", None
         if media:
             self._flush()  # an earlier waiting file goes first: the send order is kept
@@ -318,6 +329,17 @@ class TgInbox:
             return None
         return "forwarded" if any(key in msg for key in _FORWARD) else "unsupported"
 
+    def _forward(self, update):
+        """The FORWARDED line: once per update, and once per album (media_group_id) while it is remembered."""
+        gid = update["message"].get("media_group_id")
+        if type(gid) is not str or not 0 < len(gid) <= wire.GROUP_ID_MAX or not (gid.isascii() and gid.isdigit()):
+            gid = None  # the wire's rule: anything else is no group
+        if gid is not None and gid in self._groups:
+            return
+        self._say(update["update_id"], FORWARDED)
+        if gid is not None:
+            self._groups = (self._groups + [gid])[-GROUPS:]
+
     def _say(self, uid, line):
         """One line for one update, once per inbox; a failing send is counted and not retried."""
         if self._notice is None or uid in self._said:
@@ -341,7 +363,7 @@ class TgInbox:
         try:
             got = self._put(uid, rec)
             if type(getattr(got, "update_id", None)) is int and got.update_id == uid:
-                self._fails = 0
+                self._fails, self._got = 0, got
                 return _KINDS[type(rec)]
             reason = getattr(got, "reason", None)
             if type(reason) is str:

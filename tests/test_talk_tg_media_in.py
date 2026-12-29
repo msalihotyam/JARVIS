@@ -51,7 +51,7 @@ class FakePut:
         got = self.answers.pop(0) if self.answers else self.repeat
         if isinstance(got, BaseException):
             raise got
-        return SimpleNamespace(update_id=uid) if got == "ok" else got
+        return SimpleNamespace(update_id=uid, descriptor=rec) if got == "ok" else got  # as a new queue entry
 
 
 def inbox(*answers, repeat=None, put=None, store=None, **ports):

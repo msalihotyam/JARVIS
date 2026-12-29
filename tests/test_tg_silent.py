@@ -95,6 +95,35 @@ class ForwardedTest(unittest.TestCase):  # F2, negatives first
         self.assertEqual(box.take(10), first)  # the unanswered text holds the offset: update 2 comes again
         self.assertEqual((lines, store.offset), ([tti.FORWARDED], 0))
 
+    def test_a_forwarded_album_gets_its_line_once(self):  # V2TGSILENT1FIX2 F2
+        album = [photo(1, media_group_id="77", **FWD), document(2, media_group_id="77", **FWD),
+                 audio(3, media_group_id="77", **FWD)]
+        lines, put = [], FakePut()
+        box, _, store, _ = inbox(batch(*album), batch(photo(4, media_group_id="77", **FWD)), put=put, lines=lines)
+        self.assertEqual(box.take(10), [])
+        self.assertEqual((lines, box.counts), ([tti.FORWARDED], {"forwarded": 2, "invalid_update": 1}))
+        self.assertEqual(box.take(10), [])  # a late file of the album in a later poll: still no second line
+        self.assertEqual((lines, put.calls, store.offset), ([tti.FORWARDED], [], 5))
+
+    def test_another_album_or_a_broken_album_id_gets_its_own_line(self):  # V2TGSILENT1FIX2 F2, negatives
+        for ids, want in ((("77", "78"), 2), ((None, None), 2), (("7a", "7a"), 2), (("", ""), 2),
+                          ((77, 77), 2), (("7" * 33, "7" * 33), 2), (("77", None), 2), (("٧٧", "٧٧"), 2)):
+            with self.subTest(ids=ids):
+                extra = [{} if gid is None else {"media_group_id": gid} for gid in ids]
+                lines = []
+                box, _, _, _ = inbox(batch(photo(1, **extra[0], **FWD), photo(2, **extra[1], **FWD)),
+                                     put=FakePut(), lines=lines)
+                box.take(10)
+                self.assertEqual(lines, [tti.FORWARDED] * want)
+
+    def test_only_the_last_albums_are_remembered(self):  # V2TGSILENT1FIX2 F2: the memory is bounded
+        lines = []
+        many = [photo(n, media_group_id=str(n), **FWD) for n in range(1, tti.GROUPS + 2)]
+        box, _, _, _ = inbox(batch(*many), put=FakePut(), lines=lines)
+        box.take(20)
+        self.assertEqual((len(lines), box._groups), (tti.GROUPS + 1, [str(n) for n in range(2, tti.GROUPS + 2)]))
+        self.assertEqual(tti.GROUPS, 8)
+
     def test_passed_updates_are_forgotten(self):
         lines = []
         box, _, store, _ = inbox(batch(voice(1, **FWD)), batch(audio(2)), batch(), put=FakePut(), lines=lines)
@@ -215,14 +244,70 @@ class OrderTest(unittest.TestCase):  # F6, negatives first
         self.assertEqual(box.counts, {"media_wait": 1, "media_refused": 1, "text": 1})
 
     def test_a_file_then_a_text_is_one_turn_in_send_order(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        queue = mq.MediaQueue(Path(tmp.name) / mq.QUEUE_NAME)
-        self.addCleanup(_close, queue)
+        queue = self.real_queue()
         box, _, store, _ = inbox(batch(document(1), text(2, "bunu özetle")), put=queue.put, wait=0)
         self.assertEqual(box.take(10), [])  # no text turn runs ahead of the file
         self.assertEqual(queue.get(1).descriptor.caption, "bunu özetle")
         self.assertEqual((box.counts, store.offset), ({"media_wait": 1, "document": 1, "caption": 1}, 3))
+
+    def real_queue(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        queue = mq.MediaQueue(Path(tmp.name) / mq.QUEUE_NAME)
+        self.addCleanup(_close, queue)
+        return queue
+
+    def test_a_text_after_a_file_queued_under_a_held_offset_gets_its_turn(self):  # V2TGSILENT1FIX2 F1
+        queue, store = self.real_queue(), Store()
+        early, late = batch(text(1, "A"), photo(2)), batch(text(1, "A"), photo(2), text(3, "B"))
+        box, _, _, clock = inbox(early, early, late, late, put=queue.put, store=store, wait=5)
+        self.assertEqual([item["text"] for item in box.take(10)], ["A"])
+        clock.at = T0 + 5
+        box.take(10)  # the wait is over: the file is queued alone, the unanswered A holds the offset
+        self.assertEqual((queue.get(2).descriptor.caption, store.offset), (None, 0))
+        self.assertEqual([item["id"] for item in box.take(10)], ["tg.1", "tg.3"])  # refetch, then B
+        self.assertEqual([(item["id"], item["text"]) for item in box.take(10)], [("tg.1", "A"), ("tg.3", "B")])
+        self.assertEqual(queue.get(2).descriptor.caption, None)
+        self.assertTrue(box.ack(1))
+        self.assertEqual(store.offset, 3)  # B is still owed: nothing passes it
+        self.assertTrue(box.ack(3))
+        self.assertEqual(store.offset, 4)
+        again = inbox(batch(), put=queue.put, store=store, wait=5)[0]  # a restart: B is behind the offset
+        self.assertEqual(again.take(10), [])
+
+    def test_a_text_after_a_file_queued_before_a_failed_offset_save_gets_its_turn(self):  # V2TGSILENT1FIX2 F1
+        queue, store = self.real_queue(), Store(fail=True)
+        box, _, _, _ = inbox(batch(document(1)), batch(document(1), text(2, "özetle")), put=queue.put,
+                             store=store, wait=0)
+        self.assertEqual(box.take(10), [])
+        self.assertEqual((queue.get(1).descriptor.caption, store.offset), (None, 0))
+        store.fail = False
+        self.assertEqual([(item["id"], item["text"]) for item in box.take(10)], [("tg.2", "özetle")])
+        self.assertEqual((queue.get(1).descriptor.caption, store.offset), (None, 2))
+
+    def test_a_restart_never_gives_a_caption_a_second_turn_or_loses_a_text(self):  # V2TGSILENT1FIX2 F1
+        both = batch(document(1), text(2, "özetle"))
+        for first, want in ((document(1), [("tg.2", "özetle")]), (document(1, "özetle"), []),
+                            (document(1, "başka"), [("tg.2", "özetle")])):
+            with self.subTest(first=first["message"].get("caption")):
+                queue, store = self.real_queue(), Store()
+                rec = tti.wire.parse_update(tti.json.dumps(first).encode("utf-8"), {CHAT})
+                self.assertEqual(queue.put(1, rec).update_id, 1)  # queued by the run before, offset not saved
+                box = inbox(both, both, put=queue.put, store=store, wait=5)[0]
+                self.assertEqual([(item["id"], item["text"]) for item in box.take(10)], want)
+                self.assertEqual([(item["id"], item["text"]) for item in box.take(10)], want)  # same id: one turn
+                self.assertEqual(queue.get(1).descriptor.caption, first["message"].get("caption"))
+
+    def test_an_entry_that_does_not_hold_the_text_leaves_it_its_turn(self):  # V2TGSILENT1FIX2 F1, odd answers
+        other = tti.wire.parse_update(tti.json.dumps(document(1, "başka")).encode("utf-8"), {CHAT})
+        for name, entry in (("no_descriptor", mq.Entry(1, "document", "queued", None)),
+                            ("other_caption", mq.Entry(1, "document", "queued", other)),
+                            ("bytes_caption", mq.Entry(1, "document", "queued", mock.Mock(caption="özetle".encode()))),
+                            ("bare", mock.Mock(spec=["update_id"], update_id=1))):
+            with self.subTest(case=name):
+                box, _, store, _ = inbox(batch(document(1), text(2, "özetle")), put=FakePut(entry), wait=5)
+                self.assertEqual([item["text"] for item in box.take(10)], ["özetle"])
+                self.assertEqual((box.counts, store.offset), ({"media_wait": 1, "document": 1, "text": 1}, 2))
 
     def test_two_files_keep_their_order_and_the_text_joins_the_last(self):
         put = FakePut()
