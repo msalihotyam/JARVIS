@@ -279,7 +279,8 @@ class CommandTests(unittest.TestCase):
              "phone_approve_on", "phone_approve_off",  # PHONETOGGLESW1
              "brain_choice",  # BRAINPICK3A
              "alert_seen",  # E3PORT1
-             "view_open", "view_close"},  # E2WIRE1
+             "view_open", "view_close",  # E2WIRE1
+             "work_go"},  # VXMARK1
                          set(port.COMMANDS))
         vm = view([CARD])
         for command in VALID:

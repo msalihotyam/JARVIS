@@ -9,6 +9,8 @@
 * brain_live and telegram_live are lenient: only JSON true turns one on; any other value is read as off, never
   refused, and counted by the host. telegram_chat is lenient too: an int (not a bool) in 1..2**52, anything else
   is read as 0 (Telegram off) and counted. The bot's secret never lives in this file.
+* VXMARK1: live_stage_root, live_work_root, live_delivery_root are the three folders of a real run. Lenient as
+  well: a bad value is read as "" and counted. live_roots() is the one place that reads them, all or none.
 * STTENGINE1FIX2: the dictation engine (python, script, model_dir) is NOT in this file. It lives in the protected
   engines file <home>\\.jarvis\\engines.json (spec A1/A3), read only by jarvis.engine_conf; a broken one only turns
   the engine off and can never stop the service, because the host's start check reads service.json alone.
@@ -35,8 +37,10 @@ _PROTECTED = {".claude", ".github", ".git", ".jarvis", "data"}  # the settings f
 _BAD_CHARS = set('<>"|?*/:~')
 # field -> expected type; nested dicts are sections
 _SCHEMA = {"net": {"port": int, "remote_bind": str, "blob_cap_bytes": int}, "telegram": {"enabled": bool},
-           "brain_live": bool, "telegram_live": bool, "telegram_chat": int}
-_LENIENT = ("brain_live", "telegram_live", "telegram_chat")
+           "brain_live": bool, "telegram_live": bool, "telegram_chat": int,
+           "live_stage_root": str, "live_work_root": str, "live_delivery_root": str}
+_LIVE_ROOTS = ("live_stage_root", "live_work_root", "live_delivery_root")
+_LENIENT = ("brain_live", "telegram_live", "telegram_chat", *_LIVE_ROOTS)
 CHAT_MAX = 2**52
 
 
@@ -58,6 +62,12 @@ class ServiceConfig:
     telegram_live_ignored: bool = False
     telegram_chat: int = 0  # the one allowed private chat; 0 = none (Telegram off)
     telegram_chat_ignored: bool = False
+    live_stage_root: str = ""  # VXMARK1: where a real run writes; all three "" = no real run at all
+    live_stage_root_ignored: bool = False
+    live_work_root: str = ""  # its records
+    live_work_root_ignored: bool = False
+    live_delivery_root: str = ""  # where the finished project folder goes
+    live_delivery_root_ignored: bool = False
 
 
 def _valid_part(part: str) -> bool:
@@ -82,6 +92,42 @@ def _check_path(path: object) -> str | None:
     if tuple(parts[-3:]) != RELATIVE or not all(_valid_part(p) for p in parts):
         return None
     return path
+
+
+def _plain_folder(path: str) -> bool:
+    """A plain absolute folder X:\\... on a drive of this computer, asked without any file access."""
+    if not 3 < len(path) <= MAX_PATH or not (path[0].isascii() and path[0].isalpha() and path[1:3] == ":\\"):
+        return False
+    return all(_valid_part(part) for part in path[3:].split("\\"))
+
+
+def live_roots(config: object, *, apart: tuple[object, ...] = ()) -> tuple[str, str, str] | str | None:
+    """The three folders of a real run (stage, work, delivery), read from the service config here and nowhere else.
+
+    None when the config names none of them: no real run, everything as before. A word when one of them is
+    missing or cannot be used (stage_root, work_root, delivery_root, folders_overlap): no real run either, and
+    the row can say which. Each one must be there, must be no link, and must lie apart from the other two; the
+    stage must lie apart from ``apart`` as well."""
+    names = [(field.removeprefix("live_"), getattr(config, field, ""), getattr(config, field + "_ignored", False))
+             for field in _LIVE_ROOTS]
+    if all(value == "" and ignored is False for _, value, ignored in names):
+        return None
+    for word, value, _ in names:
+        if type(value) is not str or not _plain_folder(value) or not os.path.isdir(value) \
+                or os.path.normcase(os.path.realpath(value)) != os.path.normcase(value):
+            return word
+    stage, work, delivery = (value for _, value, _ in names)
+    if any(_overlap(stage, os.path.realpath(str(place))) for place in apart):
+        return "stage_root"
+    if _overlap(stage, work) or _overlap(stage, delivery) or _overlap(work, delivery):
+        return "folders_overlap"
+    return stage, work, delivery
+
+
+def _overlap(one: str, other: str) -> bool:
+    """One is the other, or lies in it."""
+    left, right = (os.path.normcase(path).rstrip("\\") + "\\" for path in (one, other))
+    return left.startswith(right) or right.startswith(left)
 
 
 def _name(key: str) -> str:
@@ -141,6 +187,10 @@ def _fields(node, schema: dict, prefix: str, out: dict) -> Refusal | None:
                 good = type(value) is int and 1 <= value <= CHAT_MAX  # bool is not int here
                 out[field], out[field + "_ignored"] = (value if good else 0), not good
                 continue
+            if field in _LIVE_ROOTS:
+                good = type(value) is str and (value == "" or _plain_folder(value))
+                out[field], out[field + "_ignored"] = (value if good else ""), not good
+                continue
             out[field] = value is True  # lenient: "true", 1, null, a list or an object are all off
             out[field + "_ignored"] = type(value) is not bool  # false is a valid off, not an ignored value
             continue
@@ -183,7 +233,9 @@ def parse(raw: bytes) -> ServiceConfig | Refusal:
                          telegram_live=out.get("telegram_live", base.telegram_live),
                          telegram_live_ignored=out.get("telegram_live_ignored", base.telegram_live_ignored),
                          telegram_chat=out.get("telegram_chat", base.telegram_chat),
-                         telegram_chat_ignored=out.get("telegram_chat_ignored", base.telegram_chat_ignored))
+                         telegram_chat_ignored=out.get("telegram_chat_ignored", base.telegram_chat_ignored),
+                         **{name: out[name] for field in _LIVE_ROOTS for name in (field, field + "_ignored")
+                            if name in out})
 
 
 def load(path: object) -> ServiceConfig | Refusal:

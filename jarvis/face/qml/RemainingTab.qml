@@ -35,6 +35,7 @@ Item {
     readonly property var longRunRe: new RegExp("\\S{" + longRun + "}")
     readonly property var proposals: tab.props(face.proposals)     // REMAININGADD1Q: the Öneriler strip
     readonly property string notice: tab.text(face.remainingNotice)
+    property string asking: ""                  // VXMARK1: the waiting job whose question is open; a refresh rebuilds the rows
     readonly property real addWidth: stopWidth * 2
     implicitHeight: flick.contentHeight
 
@@ -69,7 +70,8 @@ Item {
                 continue
             var now = text(job.state)
             out.push({ id: text(job.id), title: text(job.title), state: now, stoppable: job.stoppable === true,
-                       reason: now === "durdurulamadı" ? text(job.reason) : "" })
+                       reason: now === "durdurulamadı" ? text(job.reason) : "",
+                       go: now === "sırada" ? text(job.go) : "" })   // VXMARK1: the question, only while the click may stand
         }
         return out
     }
@@ -499,7 +501,12 @@ Item {
                                 { key: "jobBlocked", label: qsTr("Engel"), value: tab.text(detail.blocked) },
                                 { key: "jobPreview", label: qsTr("Önizleme"), value: tab.text(detail.preview) }
                             ].filter(line => line.value !== "")
-                            height: baseHeight + detailBlock.height
+                            readonly property bool offered: tab.canStart && modelData.id !== "" && modelData.go !== ""
+                            height: baseHeight + detailBlock.height + goBlock.height
+                            function startReal() {
+                                tab.asking = ""
+                                face.goJob(modelData.id)
+                            }
 
                             Rectangle {
                                 objectName: "jobRule"
@@ -596,6 +603,126 @@ Item {
                                         color: tab.tk.color_text_soft
                                         font.pixelSize: tab.tk.type_meta_size
                                         lineHeight: tab.tk.type_meta_line
+                                        lineHeightMode: Text.FixedHeight
+                                    }
+                                }
+                            }
+                            Item {                  // VXMARK1: the one click that opens the real run; the question stands before it
+                                id: goBlock
+                                objectName: "jobGoBlock"
+                                readonly property bool asked: tab.asking === jobRow.modelData.id
+                                visible: jobRow.offered
+                                y: jobRow.baseHeight + detailBlock.height
+                                width: jobRow.width
+                                height: !jobRow.offered ? 0 : (asked ? jobGoAsk.height : 0) + tab.tk.size_control_min + tab.tk.space_4
+                                Text {
+                                    id: jobGoAsk
+                                    objectName: "jobGoAsk"
+                                    visible: goBlock.asked
+                                    width: goBlock.width
+                                    bottomPadding: tab.tk.space_4
+                                    rightPadding: tab.tk.space_12
+                                    text: jobRow.modelData.go
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.Wrap
+                                    color: tab.tk.color_text1
+                                    font.pixelSize: tab.tk.type_meta_size
+                                    lineHeight: tab.tk.type_meta_line
+                                    lineHeightMode: Text.FixedHeight
+                                }
+                                MouseArea {
+                                    id: jobGo
+                                    objectName: "jobGo"
+                                    visible: !goBlock.asked
+                                    x: 0
+                                    y: 0
+                                    width: tab.addWidth
+                                    height: tab.tk.size_control_min
+                                    activeFocusOnTab: true
+                                    Accessible.role: Accessible.Button
+                                    Accessible.name: qsTr("Gerçekten çalıştır") + " " + jobRow.modelData.title
+                                    Accessible.onPressAction: tab.asking = jobRow.modelData.id
+                                    Keys.onSpacePressed: tab.asking = jobRow.modelData.id
+                                    Keys.onReturnPressed: tab.asking = jobRow.modelData.id
+                                    onClicked: tab.asking = jobRow.modelData.id
+
+                                    ActionFace {}
+                                    Text {
+                                        objectName: "jobGoText"
+                                        width: jobGo.width
+                                        height: jobGo.height
+                                        text: qsTr("Gerçekten çalıştır")
+                                        textFormat: Text.PlainText
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                        color: tab.tk.color_text1
+                                        font.pixelSize: tab.tk.type_control_size
+                                        font.weight: Font.Medium
+                                        lineHeight: tab.tk.type_control_line
+                                        lineHeightMode: Text.FixedHeight
+                                    }
+                                }
+                                MouseArea {
+                                    id: jobGoStart
+                                    objectName: "jobGoStart"
+                                    visible: goBlock.asked
+                                    x: 0
+                                    y: jobGoAsk.height
+                                    width: tab.stopWidth
+                                    height: tab.tk.size_control_min
+                                    activeFocusOnTab: true
+                                    Accessible.role: Accessible.Button
+                                    Accessible.name: qsTr("Başlat") + " " + jobRow.modelData.title
+                                    Accessible.onPressAction: jobRow.startReal()
+                                    Keys.onSpacePressed: jobRow.startReal()
+                                    Keys.onReturnPressed: jobRow.startReal()
+                                    onClicked: jobRow.startReal()
+
+                                    ActionFace {}
+                                    Text {
+                                        objectName: "jobGoStartText"
+                                        width: jobGoStart.width
+                                        height: jobGoStart.height
+                                        text: qsTr("Başlat")
+                                        textFormat: Text.PlainText
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                        color: tab.tk.color_text1
+                                        font.pixelSize: tab.tk.type_control_size
+                                        font.weight: Font.Medium
+                                        lineHeight: tab.tk.type_control_line
+                                        lineHeightMode: Text.FixedHeight
+                                    }
+                                }
+                                MouseArea {
+                                    id: jobGoCancel
+                                    objectName: "jobGoCancel"
+                                    visible: goBlock.asked
+                                    x: tab.stopWidth + tab.tk.space_12
+                                    y: jobGoAsk.height
+                                    width: tab.stopWidth
+                                    height: tab.tk.size_control_min
+                                    activeFocusOnTab: true
+                                    Accessible.role: Accessible.Button
+                                    Accessible.name: qsTr("Vazgeç") + " " + jobRow.modelData.title
+                                    Accessible.onPressAction: tab.asking = ""
+                                    Keys.onSpacePressed: tab.asking = ""
+                                    Keys.onReturnPressed: tab.asking = ""
+                                    onClicked: tab.asking = ""
+
+                                    ActionFace {}
+                                    Text {
+                                        objectName: "jobGoCancelText"
+                                        width: jobGoCancel.width
+                                        height: jobGoCancel.height
+                                        text: qsTr("Vazgeç")
+                                        textFormat: Text.PlainText
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                        color: tab.tk.color_text1
+                                        font.pixelSize: tab.tk.type_control_size
+                                        font.weight: Font.Medium
+                                        lineHeight: tab.tk.type_control_line
                                         lineHeightMode: Text.FixedHeight
                                     }
                                 }

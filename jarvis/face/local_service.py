@@ -754,7 +754,7 @@ class LocalService:
         if device is not None and not is_device(device):
             return Refusal("bad_device")
         if device is None:
-            return common_view(self._with_turn_chips(self._view))  # FACECILA4C: never paged, folded/newer stay 0
+            return _without_go(common_view(self._with_turn_chips(self._view)))  # FACECILA4C: never paged, folded/newer stay 0
         with self._vlock:  # F6: _ends/_model/_notes read as one consistent set
             paged, folded, newer = self._paged(device)
         shown = self._with_turn_chips(paged)
@@ -762,6 +762,8 @@ class LocalService:
         if self._attach is not None:  # ATTINTAKE1R: this device's pending chips only
             layer = {**layer, "draft_chips": tuple(_chip(r) for r in self._attach.pending(device))}
         vm = device_view(shown, layer)
+        if device != LOCAL_DEVICE:  # VXMARK1: the real run is offered in this PC's own window only
+            vm = _without_go(vm)
         with self._claim_lock:  # NITROONCE1FIX: the receipt a window clears its draft by: this device's accepted ids
             sent = tuple(i for i, c in self._claims.get(device, {}).items()
                          if c.done.is_set() and c.answer is not None and type(c.answer) is not Refusal)[-SENT_IDS:]
@@ -1216,6 +1218,10 @@ class LocalService:
                 if type(job) is Job:  # a refused row is left out; the other jobs stay
                     snapshot.append(job)
             pane = jobs_view.build(build_view(snapshot), self._stop_reasons)
+            offers = getattr(self._starts, "offers", None)  # VXMARK1: {run id: the question before a real run}
+            asked = offers() if callable(offers) else {}
+            if asked and type(pane) is dict:
+                pane = dict(pane, queued=[dict(i, go=asked[i["id"]]) if i["id"] in asked else i for i in pane["queued"]])
         except Exception:
             return None
         if type(pane) is not dict:
@@ -1626,6 +1632,8 @@ class LocalService:
         try:
             if command.name == "card_tap":
                 got = self._starts.tap(command.card_id, command.choice)
+            elif command.name == "work_go":
+                got = self._starts.go(command.job_id)
             else:
                 with self._vlock:
                     work = self._shown_work(command.item_id)
@@ -2323,9 +2331,20 @@ _VOICE_ASKS = {voice_cmd.ASK_TOPIC: ("topic",), voice_cmd.ASK_CHANGE: ("change",
 _ASK_TEXT = {kind[0]: ask.text for ask, kind in _VOICE_ASKS.items()}  # the question of a pending kind, to ask it again
 _VOICE_STATE = {label: state for state, label in jobs_view._STATE_TEXT.items()}  # pane label -> registry state
 _RUNNING_LABEL = voice_cmd._STATE_TEXT["running"]
+
+
+def _without_go(vm):
+    """VXMARK1: the same view without the question of a real run (`go` of a waiting job)."""
+    queued = vm.jobs.get("queued") if type(vm.jobs) is dict else None
+    if not queued or not any("go" in i for i in queued):
+        return vm
+    jobs = dict(vm.jobs, queued=[{k: v for k, v in i.items() if k != "go"} for i in queued])
+    return ViewModel(**{**{s: getattr(vm, s) for s in ViewModel.__slots__}, "jobs": jobs})
+
+
 _CARD_LINE = "Onayını bekleyen bir plan kartı var."  # fixed text: nothing of the job reaches the record
 _CARD_ROWS = 20  # AC2WIRE1: plan cards kept on the screen; memory-only like the voice rows
-_START_COMMANDS = ("remaining_start", "card_tap")
+_START_COMMANDS = ("remaining_start", "card_tap", "work_go")
 _START_TEXTS = {"unknown_item": "Bu iş Kalanlar listesinde artık yok; başlatılmadı.",
                 "not_available": "İş başlatma şu an kullanılamıyor.", "bad_item": "Bu satır başlatılabilir bir iş değil.",
                 "no_brief": "Bu işin proje özeti yok; başlatılamadı.", "closed": "Servis kapanıyor; işlem yapılmadı.",
@@ -2333,7 +2352,12 @@ _START_TEXTS = {"unknown_item": "Bu iş Kalanlar listesinde artık yok; başlat�
                 "full": "Aynı anda en fazla üç iş hazırlanır; biri bitince yeniden dene.",
                 "dialog": "Önce açık olan proje sorusunu yanıtla ya da “iptal” yaz.",
                 "screened": "Bu satırın metni bir modele gönderilemez; iş başlatılmadı.",
-                "bad_tap": "Kart yanıtı geçersiz; işlem yapılmadı.", "unknown card": "Bu kart artık açık değil; işlem yapılmadı."}
+                "bad_tap": "Kart yanıtı geçersiz; işlem yapılmadı.", "unknown card": "Bu kart artık açık değil; işlem yapılmadı.",
+                # VXMARK1: the click on "Gerçekten çalıştır"
+                "waiting": "Bu iş onaylandı; satırındaki “Gerçekten çalıştır” ile başlar.",
+                "expired": "Bu işin onayının süresi doldu; işi Kalanlar'a yeniden ekle.",
+                "going": "Bu iş zaten başlatılıyor.",
+                "not_offered": "Bu iş şu an gerçekten çalıştırılamaz; hiçbir şey başlatılmadı."}
 _ANSWER_TAKEN = "Yanıtın alındı."
 _ANSWER_WAIT = "Bir proje sorusu hazırlanıyor; mesajın alınmadı. Soru ekrana gelince yeniden yaz."
 _VOICE_ROWS = 6  # shortcut: memory-only, last 6 replies; persist them if a restart must keep them

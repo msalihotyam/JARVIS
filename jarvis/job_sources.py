@@ -751,9 +751,14 @@ INTAKE_ENDS = ("awaiting_approval", "building", "rejected", "approved", "still_w
                "no_target", "plan_failed", "ledger_refused", "unknown_run", "approval_refused",
                "tasks_incomplete", "not_known", "failed")  # == work_intake.ENDS
 DIALOG_CODE = INTAKE_CODE.replace(repr(INTAKE_MODULE), repr("jarvis.start_dialog"))  # a row's dialog and its card text
+GO_CODE = INTAKE_CODE.replace(repr(INTAKE_MODULE), repr("jarvis.work_live_ports"))  # VXMARK1: what his click is asked with
 CARD_TEXT_CAP = 64 * 1024  # bytes; JSON writes one letter as up to six
 _INTAKE_FACTS = {"run": re.compile(r"item-[0-9a-f]{16}(-([2-9]|[1-9][0-9]))?"), "plan_hash": re.compile(r"[0-9a-f]{64}"),
-                 "plan_size": re.compile(r"small|medium|large"), "session": re.compile(r"[A-Za-z0-9_-]{1,64}")}
+                 "plan_size": re.compile(r"small|medium|large"), "session": re.compile(r"[A-Za-z0-9_-]{1,64}"),
+                 # VXMARK1: what the question before a real run names, and when the approval runs out (epoch seconds)
+                 "sessions": re.compile(r"[1-9][0-9]{0,2}"), "corrections": re.compile(r"0|[1-9][0-9]?"),
+                 "until": re.compile(r"[1-9][0-9]{9,10}"), "folder": re.compile(r"[\w .-]{1,64}")}
+INTAKE_MORE = frozenset({"sessions", "corrections", "until", "folder"})  # all or none, and only on an approved plan
 WORK_WAIT = 60.0
 LIVE_FLAGS = ("--stage-root", "--work-root", "--delivery-root")  # == work_proc._LIVE
 _REFUSAL = re.compile(r"[a-z][a-z_]{0,39}")  # a closed code of the planner, never free text
@@ -827,7 +832,10 @@ def _checked_report(got):
 # AC2LIVEWIRE1: live work is on for ONE job, by a mark that Salih's own word made in this run of the service.
 TRIAL_FILE = "work_trial.json"
 _TRIAL_FACTS = {"boot": _BOOT, "run": _INTAKE_FACTS["run"], "plan_hash": _INTAKE_FACTS["plan_hash"],
-                "size": _INTAKE_FACTS["plan_size"]}  # size: what the intake read, before the project folder was there
+                "size": _INTAKE_FACTS["plan_size"],  # what the intake read, before the project folder was there
+                # the moment of the click, UTC: the time of the job counts from here
+                "at": re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\+00:00")}
+_TRIAL_LOCK = threading.Lock()  # one writer: reading the mark and replacing or removing it are one step
 
 
 def _trial_ok(mark):
@@ -856,16 +864,29 @@ def read_trial(state, boot, run_id):
     return got if got is not None and got["boot"] == boot and got["run"] == run_id else None
 
 
-def write_trial(state, boot, run_id, plan_hash, size):
-    """Make the mark for this one job: None, or a typed refusal. A mark of another job of this boot is never replaced."""
-    mark = {"boot": boot, "run": run_id, "plan_hash": plan_hash, "size": size}
+def write_trial(state, boot, run_id, plan_hash, size, at=None):
+    """Make the mark for this one job: None, or a typed refusal. A mark of another job of this boot is never replaced.
+    at: the moment of the click, now when it is not given."""
+    try:
+        at = _utcnow() if at is None else at
+        if at.utcoffset() is None:  # it would be read as the time of this PC's zone
+            return Refused("bad_argument")
+        at = at.astimezone(timezone.utc).isoformat(timespec="seconds")
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return Refused("bad_argument")
+    mark = {"boot": boot, "run": run_id, "plan_hash": plan_hash, "size": size, "at": at}
     if not _trial_ok(mark):
         return Refused("bad_argument")
+    with _TRIAL_LOCK:
+        return _put_trial(state, mark)
+
+
+def _put_trial(state, mark):
     try:
         path = Path(state) / TRIAL_FILE
         path.parent.mkdir(parents=True, exist_ok=True)
         now = _trial(state)
-        if now is not None and now["boot"] == boot and now["run"] != run_id:
+        if now is not None and now["boot"] == mark["boot"] and now["run"] != mark["run"]:
             return Refused("trial_taken")
         part = path.with_name(f"{TRIAL_FILE}.{secrets.token_hex(4)}.part")
         try:
@@ -880,12 +901,13 @@ def write_trial(state, boot, run_id, plan_hash, size):
     return None
 
 
-def end_trial(state, run_id):
-    """Take the mark away when it is the one of run_id: True when that run has none afterwards."""
+def end_trial(state, run_id, boot=None):
+    """Take the mark away when it is the one of run_id (and of boot, when given): True when that run has none afterwards."""
     try:
-        got = _trial(state)
-        if got is not None and got["run"] == run_id:
-            (Path(state) / TRIAL_FILE).unlink(missing_ok=True)
+        with _TRIAL_LOCK:
+            got = _trial(state)
+            if got is not None and got["run"] == run_id and boot in (None, got["boot"]):
+                (Path(state) / TRIAL_FILE).unlink(missing_ok=True)
     except (OSError, TypeError, ValueError):
         return False
     return True
@@ -908,15 +930,50 @@ LIVE_WHY = {
     "paused": "İş duraklatıldı",
     "run_failed": "İş yapılamadı",
     "unfinished": "İş yarım kaldı",
+    "check_failed": "Bir kontrol geçmedi",
+    "check_not_run": "Kontrol çalıştırılamadı",
+    "not_delivered": "İş teslim edilemedi",
+    "destination_exists": "Teslim klasörü zaten var",
+    "stopped": "İş durduruldu",
+    "plan_invalid": "Plan gerçek çalıştırmaya uymuyor",
 }
-LIVE_OTHER = "Gerçek çalıştırma tamamlanamadı"
+LIVE_OTHER = "Beklenmeyen bir nedenle durdu"
+# VXMARK1: the part of a live job that was at work, as jarvis.work_live_ports leaves it in the work folder
+LIVE_STEPS = {"write": "Yazma", "test": "Test", "review": "İnceleme", "delivery": "Teslim"}
+_STEP_OF = {"not_delivered": "delivery", "destination_exists": "delivery",
+            "check_failed": "test", "check_not_run": "test"}  # these words name their own step
+_IN_STEP = frozenset({"run_failed", "unfinished", "needs_input", "paused", "stopped"})  # these end in the step that was at work
+_ROOT_NAMES = (("stage_root", "yazma klasörü"), ("work_root", "kayıt klasörü"), ("delivery_root", "teslim klasörü"),
+               ("project_parent", "teslim klasörü"), ("folders_overlap", "klasörler iç içe"))
 LIVE_UNKNOWN = "Teslim belirsiz"
 DELIVERY = "-teslim-"
 _DELIVERY = re.compile(r'[^\\/:*?"<>|]{1,120}' + DELIVERY + _INTAKE_FACTS["run"].pattern)
 
 
-def live_why(reason):
-    """The short Turkish sentence for a reason of the live chain; None for every other reason (the row stays plain)."""
+def step_path(work, run_id):
+    """Where the live child of run_id says which step is at work: one word of LIVE_STEPS."""
+    return Path(work) / "projects" / f"step-{run_id}.txt"
+
+
+def read_step(work, run_id):
+    """That word, checked at byte level; None for everything else."""
+    try:
+        with open(step_path(work, run_id), "rb") as f:
+            word = f.read(17).decode("ascii")
+    except (OSError, TypeError, ValueError):
+        return None
+    return word if word in LIVE_STEPS else None
+
+
+def reviewer_present():
+    """True when this computer has the reviewer program a real run needs. Starts nothing."""
+    from jarvis import trusted_exec  # here and not jarvis.codex: that one would load jarvis.intent into the service
+    return trusted_exec.resolve_trusted_executable("codex") is not None
+
+
+def live_why(reason, step=None):
+    """The short Turkish sentence for a reason of the live chain; None for every other reason (the row stays plain).
+    step: the word of LIVE_STEPS that was at work; the sentence then begins with it."""
     if type(reason) is not str or not reason.startswith(LIVE):
         return None
     word, _, more = reason[len(LIVE):].partition(": ")
@@ -925,7 +982,12 @@ def live_why(reason):
             return LIVE_UNKNOWN
         name, _, run = more.rpartition(DELIVERY)
         return f"{LIVE_UNKNOWN}: {name if len(name) <= 40 else name[:39] + ELLIPSIS}{DELIVERY}{run}"
-    return LIVE_WHY.get(word, LIVE_OTHER)
+    if word == "root_invalid" and (which := next((n for w, n in _ROOT_NAMES if more.startswith(w)), None)):
+        return f"Klasör uygun değil: {which}"
+    why, known = LIVE_WHY.get(word, LIVE_OTHER), LIVE_STEPS.get(_STEP_OF.get(word))
+    if known is None and (word in _IN_STEP or word not in LIVE_WHY) and type(step) is str:
+        known = LIVE_STEPS.get(step)
+    return why if known is None else f"{known} adımında: {why}"
 
 
 def read_card_text(path):
@@ -973,7 +1035,8 @@ def read_intake_report(path):
         return None
     facts = set(got) - {"end"}
     if got["end"] in INTAKE_KEYS:
-        if facts != INTAKE_KEYS[got["end"]]:
+        more = INTAKE_MORE if got["end"] == "approved" and facts & INTAKE_MORE else frozenset()
+        if facts != INTAKE_KEYS[got["end"]] | more:
             return None
     elif "refusals" in facts:
         codes = got["refusals"]
@@ -981,7 +1044,7 @@ def read_intake_report(path):
                 or not all(type(c) is str and _REFUSAL.fullmatch(c) for c in codes) or len(set(codes)) != len(codes):
             return None
         facts.remove("refusals")
-    if not facts <= set(_INTAKE_FACTS):
+    if not facts <= set(_INTAKE_FACTS) or got["end"] not in INTAKE_KEYS and facts & INTAKE_MORE:
         return None
     if any(type(got[k]) is not str or not _INTAKE_FACTS[k].fullmatch(got[k]) for k in facts):
         return None
@@ -1054,6 +1117,7 @@ class WorkRuns:
             # AC2LIVEWIRE1: (stage, work, delivery) roots; without them no child ever opens a live program
             roots = () if live is None else tuple(zip(LIVE_FLAGS, map(os.fspath, live), strict=True))
             self._roots = tuple(itertools.chain.from_iterable(roots))
+            self._work_root = dict(roots).get("--work-root")
         except (TypeError, ValueError):
             self._bad = "bad argument"
         if self._bad is None and (type(boot) is not str or not _BOOT.fullmatch(boot) or type(code) is not str
@@ -1104,7 +1168,7 @@ class WorkRuns:
 
     def _end_mark(self, run_id):
         """The trial mark ends with its job. One that cannot be removed, also at a second try, is kept in mind: start asks."""
-        if end_trial(self._state, run_id) or end_trial(self._state, run_id):
+        if end_trial(self._state, run_id, self._boot) or end_trial(self._state, run_id, self._boot):
             self._marked.discard(run_id)
             return True
         self._marked.add(run_id)
@@ -1141,6 +1205,9 @@ class WorkRuns:
             if self._roots and run_id in self._marked and not self._end_mark(run_id):
                 self._sources.end(job_id, False, live_why(LIVE + "trial_left"))  # the old mark would open this job
                 return Refused("spawn_failed")  # a word with a text at every caller; the row says why
+            if self._roots:
+                with contextlib.suppress(OSError):  # the word of an earlier job of this run is not the one of this job
+                    step_path(self._work_root, run_id).unlink(missing_ok=True)
             report = self._reports / f"{job_id}.json"
             # the folder correct() writes to and the file detail() reads; work_proc refuses any other pair
             proc = self._spawn("run", report, ("--run", run_id, "--job", job_id, "--inbox", str(self._reports),
@@ -1177,11 +1244,44 @@ class WorkRuns:
         except OSError:
             pass
         with self._lock:  # the run is busy until its end is recorded: a new start is then always the later job
-            why = None if got is None else live_why(got.get("reason"))
+            why = self._why(run_id, got)
             try:
                 self._sources.end(job_id, got is not None and got["end"] == "done", *(() if why is None else (why,)))
             finally:
                 self._live.pop(run_id, None)
+
+    def _why(self, run_id, got):
+        """What the row says about an end; a live job that did not finish never ends without a sentence."""
+        reason = None if got is None else got.get("reason")
+        if not self._roots or got is not None and got["end"] == "done":
+            return live_why(reason)
+        step = read_step(self._work_root, run_id)
+        return live_why(reason, step) or live_why(LIVE + "-", step)
+
+    @property
+    def live(self):
+        """True when this service has the three folders of a real run."""
+        return self._bad is None and bool(self._roots)
+
+    def open_trial(self, run_id, plan_hash, size):
+        """The click: the mark for this one job, or a typed refusal. One live job at a time; a second click on the
+        same run is "busy" from the moment its child lives."""
+        if not self.live:
+            return Refused("closed")
+        with self._lock:
+            if self._closed:
+                return Refused("closed")
+            if self._live:
+                return Refused("busy")
+            no = write_trial(self._state, self._boot, run_id, plan_hash, size)
+            if no is None:
+                self._marked.discard(run_id)  # an old mark that could not be removed was replaced by this one
+            return no
+
+    def drop_trial(self, run_id):
+        """The mark of a job that will not start any more; one that cannot be removed closes the next start."""
+        with self._lock:
+            return run_id in self._live or self._end_mark(run_id)
 
     def live_count(self):
         """How many work-runs have a live child now; one counts from the moment start() returned its id."""

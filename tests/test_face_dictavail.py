@@ -131,7 +131,7 @@ class EngineFlagTests(Audited):
             "recap", "remaining_add", "remaining_remove", "remaining_start", "resize", "send_text", "send_to_phone",
             "set_mode", "show_newest",
             "show_older", "speak_request", "speak_stop", "stop_job", "talk_cancel", "talk_start", "talk_stop",
-            "topic_open", "transcript_clear", "view_close", "view_open"])
+            "topic_open", "transcript_clear", "view_close", "view_open", "work_go"])
 
 
 def _set_flag(node, value):

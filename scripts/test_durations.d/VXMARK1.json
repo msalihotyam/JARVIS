@@ -1,0 +1,5 @@
+{"version": 1, "classes": {
+  "tests.test_live_mark.ChildTest": 2.0,
+  "tests.test_live_mark.ClickTest": 4.0,
+  "tests.test_work_live_ports.ClickTests": 3.0
+}}

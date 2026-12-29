@@ -1701,7 +1701,8 @@ class JobsViewAcceptanceTest(Tmp):
 
     def test_no_window_command_starts_a_work_run(self):
         run = self.started()
-        self.assertEqual([], [name for name in port.COMMANDS if "work" in name])  # no window or phone start
+        self.assertEqual(["work_go"], [name for name in port.COMMANDS if "work" in name])  # VXMARK1: the click of this PC's own window
+        self.assertNotIn("work_go", net_server.REMOTE_COMMANDS)  # no phone or other window start
         self.assertEqual([j.kind for j in run.host._jobs.jobs()].count("work_run"), 1)
 
 

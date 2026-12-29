@@ -929,6 +929,22 @@ class FaceView(QObject):
         except Exception:
             return self._refuse("internal")
 
+    @Slot(str)
+    def goJob(self, job_id):
+        """VXMARK1: Başlat under the question of an approved small plan: port work_go, only for a row that asks it."""
+        try:
+            if type(job_id) is not str:
+                return self._remaining_result(self._refuse("unknown_job"))
+            item = next((i for i in self._jobs.get("queued") or [] if i.get("id") == job_id), None)
+            if item is None:
+                return self._remaining_result(self._refuse("unknown_job"))
+            if not self._start_ok or type(item.get("go")) is not str or not item["go"]:
+                return self._remaining_result(self._refuse("not_offered"))
+            return self._remaining_result(self._submit(
+                ("job", job_id), {"name": "work_go", "job_id": job_id}, "remaining_busy"))
+        except Exception:
+            return self._refuse("internal")
+
     _REMAINING_NOTICES = {  # REMAININGADD1Q: a Kalanlar edit refusal in Turkish; the raw code is never shown
         "list_full": "Kalanlar listesi dolu",
         "unknown_proposal": "Bu öneri artık yok",
@@ -937,6 +953,11 @@ class FaceView(QObject):
         "unknown_item": "Bu satır artık yok",
         "ambiguous_item": "Bu satır listede birden çok kez var",
         "remaining_busy": "Önceki işlem sürüyor",
+        "unknown_job": "Bu iş artık bekleyenlerde yok",
+        "not_offered": "Bu iş şimdi başlatılamaz",
+        "going": "Bu iş zaten başlatılıyor",
+        "waiting": "Bu iş “Gerçekten çalıştır” ile başlar",
+        "expired": "Onayın süresi doldu; işi yeniden ekle",
     }
 
     @Slot(str)

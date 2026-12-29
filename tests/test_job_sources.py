@@ -1115,6 +1115,7 @@ class TrialMarkTest(Base):
     """AC2LIVEWIRE1: the trial mark, the reason in the row and the three folder roots of the child."""
 
     BOOT, RUN, OTHER, HASH = "0123456789abcdef", "item-" + "1" * 16, "item-" + "2" * 16, "a" * 64
+    AT = datetime(2026, 12, 30, 9, 0, tzinfo=timezone.utc)
 
     def setUp(self):
         super().setUp()
@@ -1123,7 +1124,7 @@ class TrialMarkTest(Base):
         self.addCleanup(join_watchers)  # once, so it runs after every close_all
 
     def write(self, run=RUN, boot=BOOT, plan_hash=HASH, size="small"):
-        return src.write_trial(self.state, boot, run, plan_hash, size)
+        return src.write_trial(self.state, boot, run, plan_hash, size, self.AT)
 
     def runs(self, **more):
         def launch(argv):
@@ -1149,7 +1150,8 @@ class TrialMarkTest(Base):
         self.assertIsNone(src.read_trial(self.state, self.BOOT, self.RUN))
         self.assertIsNone(self.write())
         self.assertEqual(src.read_trial(self.state, self.BOOT, self.RUN),
-                         {"boot": self.BOOT, "run": self.RUN, "plan_hash": self.HASH, "size": "small"})
+                         {"boot": self.BOOT, "run": self.RUN, "plan_hash": self.HASH, "size": "small",
+                          "at": self.AT.isoformat()})
         self.assertIsNone(src.read_trial(self.state, "f" * 16, self.RUN))
         self.assertIsNone(src.read_trial(self.state, self.BOOT, self.OTHER))
         self.assertEqual([p.name for p in self.state.iterdir()], [src.TRIAL_FILE])  # no part file stays
@@ -1178,10 +1180,16 @@ class TrialMarkTest(Base):
             with self.subTest(bad=bad):
                 self.assertEqual(self.write(**bad), src.Refused("bad_argument"))
         self.assertEqual(src.write_trial(None, self.BOOT, self.RUN, self.HASH, "small"), src.Refused("bad_argument"))
+        for at in ("2026-12-30T09:00:00+00:00", datetime(2026, 12, 30, 9, 0), 7, True):
+            with self.subTest(at=at):
+                self.assertEqual(src.write_trial(self.state, self.BOOT, self.RUN, self.HASH, "small", at),
+                                 src.Refused("bad_argument"))
         self.assertFalse(self.state.exists())
         self.assertIsNone(self.write())
         good = json.loads(self.mark.read_text(encoding="utf-8"))
         for bad in ({**good, "size": "tiny"}, {**good, "more": 1}, {k: v for k, v in good.items() if k != "size"},
+                    {k: v for k, v in good.items() if k != "at"}, {**good, "at": None}, {**good, "at": "yarın"},
+                    {**good, "at": "2026-12-30T09:00:00"}, {**good, "at": good["at"] + "\n"},
                     [good], None, 7):
             with self.subTest(file=bad):
                 self.mark.write_text(json.dumps(bad), encoding="utf-8")
@@ -1191,6 +1199,130 @@ class TrialMarkTest(Base):
         self.assertIsNone(src.read_trial(self.state, self.BOOT, self.RUN))
         self.assertIsNone(self.write())  # a file that is no mark does not block the next one
         self.assertIsNone(src.read_trial(None, self.BOOT, self.RUN))
+
+    def test_neg_the_end_of_an_older_service_leaves_the_mark_of_this_one(self):
+        """CDX F7: the same run may be started again after a restart; the old end must not take its mark."""
+        self.assertIsNone(self.write())
+        src.end_trial(self.state, self.RUN, "f" * 16)
+        self.assertTrue(self.mark.exists())
+        self.assertTrue(src.end_trial(self.state, self.RUN, self.BOOT))
+        self.assertFalse(self.mark.exists())
+
+    def test_neg_two_writers_make_one_mark(self):
+        """CDX F6: read and replace are one step, so the second of two jobs sees the mark of the first."""
+        inside, go, got, real = threading.Event(), threading.Event(), [], src.os.replace
+
+        def replace(*args):
+            inside.set()
+            go.wait(5)
+            return real(*args)
+
+        with mock.patch.object(src.os, "replace", replace):
+            first = threading.Thread(target=lambda: got.append(self.write()))
+            first.start()
+            self.assertTrue(inside.wait(5))
+            second = threading.Thread(target=lambda: got.append(self.write(self.OTHER)))
+            second.start()
+            go.set()
+            first.join(10)
+            second.join(10)
+        self.assertEqual(got, [None, src.Refused("trial_taken")])
+        self.assertIsNotNone(src.read_trial(self.state, self.BOOT, self.RUN))
+
+    def live_runs(self, **more):
+        return self.runs(live=tuple(self.dir / name for name in "swd"), **more)
+
+    def test_the_click_opens_one_run_and_only_with_the_three_roots(self):
+        off = self.runs()
+        self.assertIs(off.live, False)
+        self.assertEqual(off.open_trial(self.RUN, self.HASH, "small"), src.Refused("closed"))
+        self.assertFalse(self.mark.exists())
+        runs = self.live_runs()
+        self.assertIs(runs.live, True)
+        self.assertEqual(runs.open_trial(self.RUN, self.HASH, "tiny"), src.Refused("bad_argument"))
+        self.assertIsNone(runs.open_trial(self.RUN, self.HASH, "small"))
+        self.assertEqual(runs.open_trial(self.OTHER, self.HASH, "small"), src.Refused("trial_taken"))
+        self.assertIs(runs.drop_trial(self.OTHER), True)
+        self.assertTrue(self.mark.exists())  # another job's word leaves it
+        self.assertIs(runs.drop_trial(self.RUN), True)
+        self.assertFalse(self.mark.exists())
+        self.assertIs(self.runs(live=7).live, False)
+        runs.close_all()
+        self.assertEqual(runs.open_trial(self.RUN, self.HASH, "small"), src.Refused("closed"))
+
+    def test_neg_no_second_mark_while_a_job_runs(self):
+        runs = self.live_runs()
+        self.assertIsNone(runs.open_trial(self.RUN, self.HASH, "small"))
+        self.assertIs(type(runs.start(self.RUN, "x")), str)
+        for run in (self.RUN, self.OTHER):
+            self.assertEqual(runs.open_trial(run, self.HASH, "small"), src.Refused("busy"))
+        self.assertIs(runs.drop_trial(self.RUN), True)
+        self.assertTrue(self.mark.exists())  # a job that runs keeps its mark until it ends
+
+    def test_the_row_says_in_which_step_the_job_ended(self):
+        runs, path = self.live_runs(), src.step_path(self.dir / "w", self.RUN)
+        path.parent.mkdir(parents=True)
+        path.write_text("test", encoding="ascii")
+        job_id = runs.start(self.RUN, "Tarif defteri")
+        self.assertFalse(path.exists())  # the step of an earlier try is not this one's
+        path.write_text("write", encoding="ascii")
+        (self.state / "work_runs" / f"{job_id}.json").write_text(
+            json.dumps({"end": "failed", "runs": [self.RUN], "reason": "live: needs_input"}), encoding="utf-8")
+        self.children[-1].live = False
+        join_watchers()
+        self.assertIn("Yazma adımında: ", json.dumps(self.record(job_id), ensure_ascii=False, default=str))
+
+    def test_neg_a_step_file_holds_one_known_word_or_nothing(self):
+        work = self.dir / "w"
+        path = src.step_path(work, self.RUN)
+        self.assertIsNone(src.read_step(work, self.RUN))
+        path.parent.mkdir(parents=True)
+        for data, want in ((b"write", "write"), (b"delivery", "delivery"), (b"write\n", None), (b"", None),
+                           (b"\xff", None), (b"write" + b"x" * 10**4, None), (b"Write", None)):
+            with self.subTest(data=data[:12]):
+                path.write_bytes(data)
+                self.assertEqual(src.read_step(work, self.RUN), want)
+        self.assertIsNone(src.read_step(None, self.RUN))
+
+    def test_every_end_has_a_step_or_a_sentence(self):
+        for reason, step, want in (
+                ("live: needs_input", "write", "Yazma adımında: " + src.LIVE_WHY["needs_input"]),
+                ("live: check_failed", None, "Test adımında: " + src.LIVE_WHY["check_failed"]),
+                ("live: not_delivered", "write", "Teslim adımında: " + src.LIVE_WHY["not_delivered"]),
+                ("live: run_failed", "review", "İnceleme adımında: " + src.LIVE_WHY["run_failed"]),
+                ("live: no_program", "write", src.LIVE_WHY["no_program"]),
+                ("live: never_heard", None, src.LIVE_OTHER), ("live: ", None, src.LIVE_OTHER),
+                ("live: never_heard", "test", "Test adımında: " + src.LIVE_OTHER),
+                ("live: never_heard", "elsewhere", src.LIVE_OTHER), ("live: never_heard", ["test"], src.LIVE_OTHER),
+                ("live: root_invalid: stage_root", None, "Klasör uygun değil: yazma klasörü"),
+                ("live: root_invalid: work_root_x", None, "Klasör uygun değil: kayıt klasörü"),
+                ("live: root_invalid: delivery_root", None, "Klasör uygun değil: teslim klasörü"),
+                ("live: root_invalid: odd", None, src.LIVE_WHY["root_invalid"])):
+            with self.subTest(reason=reason, step=step):
+                self.assertEqual(src.live_why(reason, step), want)
+
+    def test_neg_the_facts_of_the_click_come_all_four_or_none_and_only_with_a_yes(self):
+        path = self.dir / "r.json"
+        more = {"sessions": "6", "corrections": "0", "until": "1798620000", "folder": "Tarif defteri"}
+        base = {"end": "approved", "run": self.RUN, "plan_hash": self.HASH}
+
+        def read(body):
+            path.write_text(json.dumps(body), encoding="utf-8")
+            return src.read_intake_report(path)
+
+        self.assertEqual(read(base), base)
+        self.assertEqual(read(base | more), base | more)
+        for key in more:
+            with self.subTest(missing=key):
+                self.assertIsNone(read(base | {k: v for k, v in more.items() if k != key}))
+        for bad in ({"sessions": "0"}, {"sessions": 6}, {"corrections": "-1"}, {"until": "7"}, {"until": "1e9"},
+                    {"folder": "a/b"}, {"folder": ""}, {"folder": "a" * 65}):
+            with self.subTest(bad=bad):
+                self.assertIsNone(read(base | more | bad))
+        waiting = {"end": "awaiting_approval", "run": self.RUN, "plan_size": "small", "plan_hash": self.HASH}
+        self.assertEqual(read(waiting), waiting)
+        self.assertIsNone(read(waiting | more))
+        self.assertIsNone(read({**base, "end": "building", "session": "1" * 32} | more))
 
     def test_a_mark_that_cannot_be_read_is_neither_replaced_nor_called_gone(self):
         self.mark.mkdir(parents=True)  # opens with an error that is not "missing"
@@ -1298,9 +1430,9 @@ class TrialMarkTest(Base):
         runs, held = self.runs(live=roots), [9]
         real = src.end_trial
 
-        def end_trial(state, run_id):
+        def end_trial(state, run_id, boot=None):
             held[0] -= 1
-            return False if held[0] >= 0 else real(state, run_id)
+            return False if held[0] >= 0 else real(state, run_id, boot)
         with mock.patch.object(src, "end_trial", end_trial):
             self.assertIsNone(self.write())
             self.ended(runs, "done")
@@ -1335,9 +1467,9 @@ class TrialMarkTest(Base):
     def test_a_mark_is_tried_a_second_time(self):
         real, tries = src.end_trial, []
 
-        def end_trial(state, run_id):
+        def end_trial(state, run_id, boot=None):
             tries.append(run_id)
-            return len(tries) > 1 and real(state, run_id)
+            return len(tries) > 1 and real(state, run_id, boot)
         with mock.patch.object(src, "end_trial", end_trial):
             self.assertIsNone(self.write())
             self.ended(self.runs(), "done")

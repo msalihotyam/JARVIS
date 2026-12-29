@@ -38,6 +38,7 @@ import json
 import os
 import re
 import stat
+import sys
 import tempfile
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -485,6 +486,29 @@ class _Reviewer(Worker):
         return self._now().collect(run_id)
 
 
+_INTAKE = object()  # no moment was named: the wall time counts from the making of the run
+
+
+def _moment(value: object) -> datetime | None:
+    """The moment of the mark, with its time zone; nothing when it cannot be read."""
+    if type(value) is not str:
+        return None
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return moment if moment.utcoffset() is not None else None
+
+
+def _tell_step(records: Path, run_id: str, word: str) -> None:
+    """The step that begins now, for the row of the job (``job_sources.read_step``); it stops nothing."""
+    path = records / f"step-{run_id}.txt"
+    part = path.with_suffix(".part")
+    with suppress(OSError):
+        part.write_text(word, encoding="ascii")
+        os.replace(part, path)
+
+
 # --- the ports -------------------------------------------------------------------------------------
 
 
@@ -508,8 +532,10 @@ class _Fixed:
     calls: int
     revisions: int
     wall_s: float
+    started: Callable[[], datetime | None]
     slot: Path
     stopped: Callable[[], bool]
+    step: Callable[[str], None]
 
 
 def _links(stage: Stage) -> list[str]:
@@ -648,6 +674,7 @@ class LivePorts:
                 raise work_checks.CheckRefused("check_unknown", "not a check of this slice")
             if self._stopped():
                 raise work_checks.CheckRefused("stopped", "live work may not go on")
+            self._fixed.step("test")
             return work_checks.run_check(argv, stage=stage, jarvis_repo=jarvis_repo,
                                          timeout_s=held[0], output_cap=held[1])
 
@@ -705,12 +732,12 @@ class LivePorts:
         is starting; the cap when the time or the model calls are used up or anything cannot be read."""
         fixed = self._fixed
         try:
-            used, run = fixed.usage(fixed.run_id), fixed.store.latest_work_run(fixed.run_id)
+            used, start = fixed.usage(fixed.run_id), fixed.started()
             reviews = self._rows("regression", True) - own  # the driver writes this row before each review
             if type(used) is Usage and type(used.sessions) is int and used.sessions >= 0 and reviews >= 0 \
                     and type(used.model_calls) is int and used.model_calls >= 0 \
                     and max(used.model_calls, used.sessions + reviews) < fixed.calls \
-                    and run is not None and 0 <= (fixed.now() - run.created_at).total_seconds() < fixed.wall_s:
+                    and start is not None and 0 <= (fixed.now() - start).total_seconds() < fixed.wall_s:
                 return used.sessions + reviews
         except Exception:
             return fixed.sessions
@@ -756,6 +783,7 @@ class LivePorts:
                     if self._stopped():  # the last question before the reviewer starts
                         raise WorkerRefused("stopped")
                     _mark(fixed.slot, step.run_id, live)
+                    fixed.step("review")
 
                 worker = _Reviewer(fixed.reviewer, session)
 
@@ -806,12 +834,15 @@ def live_ports(
     now: Callable[[], datetime],
     sleep: Callable[[float], object],
     renew_s: float = 300.0,
+    started: object = _INTAKE,
 ) -> LivePorts | Refused:
     """The ports of one run, with its project folder made or found again; see the module docstring.
 
     ``fixtures`` is the locked manifest: relative name to SHA-256. ``usage(run_id)`` gives the
     ``work_controls.Usage`` of the run. ``clock`` counts seconds and never goes back;
-    ``now`` gives the time of the ledger, with its time zone.
+    ``now`` gives the time of the ledger, with its time zone. ``started`` is the moment his click
+    wrote into the trial mark: the wall time counts from it, and one that cannot be read gives no
+    time at all. Only a caller that does not name it counts from the making of the run.
     """
     try:
         if type(run_id) is not str or not _RUN_ID.fullmatch(run_id):
@@ -861,16 +892,28 @@ def live_ports(
     sessions = min(MAX_SESSIONS, plan.budgets.worker_sessions)
     wall_s = float(min(MAX_WALL_S, plan.budgets.wall_clock_seconds))
 
+    clicked = None if started is _INTAKE else _moment(started)
+
+    def begun() -> datetime | None:
+        if started is not _INTAKE:
+            return clicked
+        run = store.latest_work_run(run_id)
+        return None if run is None else run.created_at
+
     def time_left() -> float:
         """What is left of the wall time of the run; nothing when that is not known."""
-        run = store.latest_work_run(run_id)
-        gone = -1.0 if run is None else (now() - run.created_at).total_seconds()
+        start = begun()
+        gone = -1.0 if start is None else (now() - start).total_seconds()
         return wall_s - gone if gone >= 0 else 0.0
 
     slot = records / "slot.lock"
 
     def session(live: Callable[[], bool]) -> None:
         _mark(slot, run_id, live)
+        told("write")
+
+    def told(word: str) -> None:
+        _tell_step(records, run_id, word)
 
     try:
         writer: LiveClaudeWriter | _RefusedWriter = LiveClaudeWriter(
@@ -894,8 +937,8 @@ def live_ports(
         run_id=run_id, plan=plan, brief=brief, store=store, usage=usage, manager=manager, target=target,
         fixtures=manifest, writer=writer, reviewer=reviewer, now=now, sleep=sleep,
         sessions=sessions, calls=plan.budgets.model_calls,
-        revisions=min(MAX_REVISIONS, plan.budgets.revisions_per_slice), wall_s=wall_s, slot=slot,
-        stopped=stop_requested))
+        revisions=min(MAX_REVISIONS, plan.budgets.revisions_per_slice), wall_s=wall_s, started=begun, slot=slot,
+        stopped=stop_requested, step=told))
 
 
 def _plan(plan: Plan, folder: str) -> None:
@@ -925,3 +968,49 @@ def _manifest(fixtures: object) -> dict[str, str]:
     except ValueError:
         raise _Stop("fixtures_invalid") from None
     return manifest
+
+
+# --- the question before a real run ----------------------------------------------------------------
+
+_FACTS = ("--run", "--plan-hash", "--db", "--report")
+_FOLDER = re.compile(r"[\w .-]{1,64}")  # == job_sources._INTAKE_FACTS["folder"]; the reader refuses any other
+
+
+def click_facts(db: object, run_id: object, plan_hash: object) -> dict[str, str]:
+    """What the question before a real run names (job_sources.INTAKE_MORE), and when the yes to this plan
+    runs out. Only reads the ledger; all four facts, or none when the yes or one of them is not there."""
+    from jarvis import work_intake  # it brings the planner's modules, which the ports do not need
+
+    if work_intake.read_approval(db, run_id, plan_hash).said != "approved":
+        return {}
+    try:
+        store = work_intake._ReadOnlyStore(db)  # pyright: ignore[reportPrivateUsage]
+        payloads: list[Any] = [json.loads(event.payload_json) for event in store.work_events(cast(str, run_id))]
+        stored = [p for p in payloads if "plan" in p][-1]
+        budgets = Plan.from_dict(stored["plan"]).budgets
+        until = [p["approval"] for p in payloads if "approval" in p][-1]["expires_at"]
+        folder = Path(stored["project_root"]).name
+        if not (0 < budgets.worker_sessions < 1000 and 0 <= budgets.revisions_per_slice < 100
+                and 10**9 <= until < 10**11 and _FOLDER.fullmatch(folder)):
+            return {}
+    except Exception:  # noqa: BLE001 - a plan that cannot be read back names nothing
+        return {}
+    return {"sessions": str(budgets.worker_sessions), "corrections": str(budgets.revisions_per_slice),
+            "until": str(until), "folder": folder}
+
+
+def main(argv: Sequence[str]) -> int:
+    """The child that tells the service those facts: the service itself never opens the ledger."""
+    from jarvis import work_intake
+
+    if tuple(argv[::2]) != _FACTS or len(argv) != 2 * len(_FACTS):
+        return 2
+    run_id, plan_hash, db, report = argv[1::2]
+    facts = click_facts(db, run_id, plan_hash)
+    said = {"run": run_id, "plan_hash": plan_hash, **facts} if facts else {}
+    wrote = work_intake._report(report, "approved" if facts else "not_known", said)  # pyright: ignore[reportPrivateUsage]
+    return 0 if wrote and facts else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

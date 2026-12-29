@@ -63,6 +63,7 @@ def is_canonical_topics(value) -> bool:
 _JOB_STATES = frozenset({"sürüyor", "zamanlanmış", "durduruluyor", "durduruldu", "durdurulamadı", "bitti", "başarısız", "Sonuç bilinmiyor",
                          "sırada"})
 _JOB_KEYS = frozenset({"id", "kind", "title", "state", "stoppable", "parent"})
+MAX_GO_CHARS = 300  # VXMARK1: the question before a real run
 JOB_RUNNING_CAP = 200  # FACEJOBS1: the service shows at most this many running jobs and counts the rest as skipped
 
 
@@ -76,7 +77,10 @@ def _job_item_ok(item) -> bool:
     if type(item) is not dict or type(item.get("state")) is not str:
         return False
     keys = set(item)
-    if keys != _JOB_KEYS and not (item["state"] == "durdurulamadı" and keys == _JOB_KEYS | {"reason"}):
+    if keys != _JOB_KEYS and not (item["state"] == "durdurulamadı" and keys == _JOB_KEYS | {"reason"}) \
+            and not (item["state"] == "sırada" and keys == _JOB_KEYS | {"go"}):  # VXMARK1: waits for his click
+        return False
+    if "go" in item and not (type(item["go"]) is str and 0 < len(item["go"]) <= MAX_GO_CHARS):
         return False
     return (_job_id_ok(item["id"]) and type(item["kind"]) is str and 0 < len(item["kind"]) <= 32
             and type(item["title"]) is str and len(item["title"]) <= 120 and item["state"] in _JOB_STATES
@@ -232,6 +236,7 @@ COMMANDS = {
     "remaining_remove": ("item_id",),
     "output_get": ("entry_id", "index", "job"),  # CHATFILEGATE1: view class, local and remote; no path, no name
     "remaining_start": ("item_id",),  # AC2VIEW1: Başlat, this PC only; never in net_server.REMOTE_COMMANDS
+    "work_go": ("job_id",),  # VXMARK1: Gerçekten çalıştır, this PC only; never in net_server.REMOTE_COMMANDS
     "phone_approve_on": (),  # PHONETOGGLESW1: the phone-approve switch, this PC only; never in REMOTE_COMMANDS
     "phone_approve_off": (),
     "brain_choice": ("family", "effort"),  # BRAINPICK3A: "" effort = the CLI's own default; this PC only, as above
@@ -706,7 +711,7 @@ def _command(command, view, origin):
     name = command.get("name")
     if type(name) is not str or name not in COMMANDS:
         return Refusal("unknown command")
-    if name in ("pair_code", "remaining_start", "phone_approve_on", "phone_approve_off", "brain_choice",
+    if name in ("pair_code", "remaining_start", "work_go", "phone_approve_on", "phone_approve_off", "brain_choice",
                 "view_open", "view_close") and origin == "remote":
         return Refusal("local_only")
     if view is not None and name not in ("resize", "pair_code"):
@@ -740,7 +745,7 @@ def _command(command, view, origin):
         0 < len(args["topic_id"]) <= MAX_TOPIC_ID_CHARS and set(args["topic_id"]) <= _TOPIC_CHARS
     ):
         return Refusal("topic id must be 1-64 of A-Za-z0-9._:-")
-    if name == "stop_job" and not _job_id_ok(args["job_id"]):
+    if name in ("stop_job", "work_go") and not _job_id_ok(args["job_id"]):
         return Refusal("job id must follow the job id rule")
     if name == "speak_request" and not _phone_entry(args["entry_id"], view):  # K41-a: the send_to_phone rule
         return Refusal("unknown_entry")

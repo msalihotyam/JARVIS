@@ -163,16 +163,19 @@ class StaticContractTests(unittest.TestCase):
 
     def test_nothing_clickable_or_hoverable(self):  # CHANGED ASSERT (FACEJOBS1C, REMAININGADD1Q): the three buttons
         text = no_comments(self.text)
-        self.assertEqual(len(re.findall(r"\bMouseArea\s*\{", text)), 4)  # CHANGED ASSERT (AC2VIEW1): was 3
+        self.assertEqual(len(re.findall(r"\bMouseArea\s*\{", text)), 7)  # CHANGED ASSERT (VXMARK1): was 4
         areas = [re.findall(r'objectName:\s*"(\w+)"', part)[:1] for part in text.split("MouseArea {")[1:]]
-        self.assertEqual(areas, [["proposalAdd"], ["remainingStart"], ["remainingRemove"], ["jobStop"]])  # CHANGED ASSERT (REMAININGADD1Q)
+        self.assertEqual(areas, [["proposalAdd"], ["remainingStart"], ["remainingRemove"], ["jobStop"],
+                                 ["jobGo"], ["jobGoStart"], ["jobGoCancel"]])  # CHANGED ASSERT (VXMARK1): the click, its question
         self.assertEqual(re.findall(r"\bonClicked:\s*(.+)", text), [  # CHANGED ASSERT (REMAININGADD1Q)
             "face.addRemaining(proposal.modelData.id)", "face.startRemaining(row.modelData.itemId)",
                           "face.removeRemaining(row.modelData.itemId)",
-            "face.stopJob(jobRow.modelData.id)"])
+            "face.stopJob(jobRow.modelData.id)",
+            "tab.asking = jobRow.modelData.id", "jobRow.startReal()", 'tab.asking = ""'])  # CHANGED ASSERT (VXMARK1)
+        self.assertEqual(re.findall(r"\bface\.goJob\(([^)]*)\)", text), ["modelData.id"])  # VXMARK1: one call, in startReal
         self.assertEqual(set(re.findall(r"\bface\.stopJob\(([^)]*)\)", text)), {"jobRow.modelData.id"})
         self.assertEqual(set(re.findall(r"\bface\.(\w+)\s*\(", text)),  # CHANGED ASSERT (REMAININGADD1Q): no other call
-                         {"stopJob", "addRemaining", "removeRemaining", "startRemaining"})
+                         {"stopJob", "addRemaining", "removeRemaining", "startRemaining", "goJob"})  # CHANGED ASSERT (VXMARK1)
         self.assertIsNone(re.search(r"TapHandler|\bButton\s*\{|HoverHandler|hoverEnabled|containsMouse|DragHandler|"
                                     r"\bon(?:Pressed|Released|DoubleClicked|Wheel|PositionChanged)\b", text))
 

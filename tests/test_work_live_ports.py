@@ -1039,6 +1039,70 @@ class SliceCapTests(_Case):
         self.assertEqual(self.writes.started, [])
 
 
+CLICK = NOW + timedelta(hours=3)
+
+
+class ClickTests(_Case):
+    """The time of a live run begins with his click, and each step is told to the row."""
+
+    def write(self, ports):
+        stage = ports["manager"].create(ports["target"], RUN, step().key)
+        ports["verify_cwd"](stage)
+        return ports["worker"]("claude").start(ports["task"](step(), stage, ()))
+
+    def told(self):
+        path = self.root / "work" / "projects" / f"step-{RUN}.txt"
+        return path.read_text(encoding="ascii") if path.exists() else None
+
+    def test_a_run_clicked_three_hours_late_gets_its_first_session(self):
+        self.now += 3 * 3600 + 5
+        ports = self.ports(started=CLICK.isoformat())
+        self.assertFalse(ports["budget_exhausted"]())
+        self.write(ports)
+        self.assertEqual(len(self.writes.started), 1)
+
+    def test_neg_the_time_is_over_after_the_wall_time_from_the_click(self):
+        ports = self.ports(started=CLICK.isoformat())
+        for gone, over in ((99, False), (100, True), (-1, True)):  # the last: a click from the future
+            with self.subTest(gone=gone):
+                self.now = 1000.0 + 3 * 3600 + gone
+                self.assertEqual(ports["budget_exhausted"](), over)
+        self.now = 1000.0 + 3 * 3600 + 41
+        with self.assertRaises(WorkerRefused) as caught:
+            self.write(self.ports(started=CLICK.isoformat()))
+        self.assertEqual(caught.exception.code, "no_time_left")
+        self.assertEqual(self.writes.started, [])
+
+    def test_neg_a_mark_without_a_readable_moment_gives_no_time(self):
+        for started in (None, "", "yesterday", 5, NOW, NOW.replace(tzinfo=None).isoformat(), "9999-99-99"):
+            with self.subTest(started=started), \
+                    patch.object(work_live_ports, "LiveClaudeWriter") as made:
+                ports = self.ports(self.live(started=started))
+                self.assertTrue(ports["budget_exhausted"]())  # never the time of the intake
+                self.assertEqual(made.call_args.kwargs["time_left"](), 0.0)
+
+    def test_neg_the_review_counts_from_the_click_too(self):
+        self.now += 3 * 3600 + 5
+        self.reviewed(started=CLICK.isoformat())
+        self.assertEqual(self.told(), "review")
+        self.now += 100
+        decision = self.reviewed(started=CLICK.isoformat())
+        self.assertEqual(decision.outcome, "blocked:budget")
+        self.assertEqual(len(self.reviews.starts), 1)
+
+    def test_the_step_at_work_is_told(self):
+        ports = self.ports()
+        self.assertIsNone(self.told())
+        self.write(ports)
+        self.assertEqual(self.told(), "write")
+
+    def test_neg_a_step_that_cannot_be_told_stops_nothing(self):
+        ports = self.ports()
+        (self.root / "work" / "projects" / f"step-{RUN}.txt").mkdir()
+        self.write(ports)
+        self.assertEqual(len(self.writes.started), 1)
+
+
 class SlotTests(_Case):
     """Two drivers: the running place is taken in one step."""
 

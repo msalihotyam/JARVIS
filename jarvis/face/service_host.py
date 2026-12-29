@@ -165,13 +165,45 @@ def _usage_paths(root):
     return root / "build" / "conveyor" / "status.json", root / "build" / "ledger" / "slices.jsonl"
 
 
-def _work_runs(jobs, root, state, boot):
-    """AC3WIRE1: the WorkRuns with the real redactor; without one it shows no detail (no_redactor)."""
+def _work_runs(jobs, root, state, boot, live=None):
+    """AC3WIRE1: the WorkRuns with the real redactor; without one it shows no detail (no_redactor).
+    live: the three folders of a real run (VXMARK1), or None = no real run."""
     try:
         redact = talk_tg_wire.speech_redactor()
     except Exception:  # noqa: BLE001
         redact = None
-    return job_sources.WorkRuns(jobs, root, state, boot, redact=redact, usage=_usage_paths(root))
+    return job_sources.WorkRuns(jobs, root, state, boot, redact=redact, usage=_usage_paths(root), live=live)
+
+
+def _live_roots(config):
+    """The folders of a real run out of the service config (service_config.live_roots), apart from his home and this code."""
+    return service_config.live_roots(config, apart=(Path.home(), CODE))
+
+
+def _live_programs():
+    """The word of the program a real run needs and this computer does not have, else None. Starts nothing."""
+    if not getattr(brain_runtime.production_config({}, Path.cwd()), "command", None):
+        return "no_program"
+    return None if job_sources.reviewer_present() else "no_reviewer"
+
+
+_GO_CLOSED = job_sources.LIVE_WHY["closed"]
+_GO_EXPIRED = "Onayın süresi doldu; işi Kalanlar'a yeniden ekle"
+_GO_UNREAD = "Planın bilgileri okunamadı; işi Kalanlar'a yeniden ekle"
+_GO_LARGE = "Bu plan küçük değil; yalnız küçük bir plan gerçekten çalışır"
+_GO_NO_FIX = "Bu plan düzeltme hakkı vermiyor; yeniden planlat."
+_GO_NOW = "Gerçek çalıştırma başlatılıyor"
+_GO_WHY = {"busy": "Başka bir gerçek çalıştırma sürüyor; bitince yeniden bas",
+           "trial_taken": "Başka bir iş gerçek çalıştırma için sırada; bitince yeniden bas",
+           "closed": _GO_CLOSED}
+_GO_NOT_WRITTEN = "Çalıştırma izni yazılamadı; yeniden bas"
+_ROW_CHARS = 120  # == the port's longest job title
+
+
+def _go_question(facts):
+    """The question before a real run, from the facts of the approved plan."""
+    return (f"Claude bu işi {facts['folder']} klasöründe yazacak ve testlerini bu bilgisayarda çalıştıracak. "
+            f"En çok {facts['sessions']} oturum ve {facts['corrections']} düzeltme. Başlasın mı?")
 
 
 _random_bytes = secrets.SystemRandom().randbytes  # from the operating system
@@ -291,7 +323,8 @@ class WorkStarts:
     Everything waits in memory only: after a restart nothing starts by itself. No public call raises."""
 
     def __init__(self, runs, folder, db, boot, usage, *, wall, clock, cards, redact, spawn=local_service.start_owned,
-                 sense=n6_sensors.sense, every=PUMP_S, commands=None, command_every=COMMAND_POLL_S):
+                 sense=n6_sensors.sense, every=PUMP_S, commands=None, command_every=COMMAND_POLL_S,
+                 roots=None, programs=_live_programs):
         self._folder, self._db, self._boot, self._usage = Path(folder), str(db), boot, usage  # usage: (status_path, ledger_path)
         self._wall, self._clock, self._redact, self._sense, self._every = wall, clock, redact, sense, every
         self._spawn_child = spawn
@@ -314,6 +347,14 @@ class WorkStarts:
                                         actions={"plan": self._approve} if commands is None else
                                         {"plan": self._approve, card_command.KIND: self._command}, clock=wall,
                                         random_bytes=_random_bytes, ttl=CARD_TTL_S)
+        # VXMARK1: with folders for real runs an approved plan waits here for his click; None = it is queued at once, as ever
+        self._runs, self._roots, self._programs = runs, roots, programs
+        self._live = None if roots is None else roots()  # None, the word of a bad folder, or the three folders
+        self._sizes = {}  # run -> (plan hash, size word), as read before its project folder existed
+        self._facts = {}  # approved run -> plan_hash, size and what the question names (job_sources.INTAKE_MORE)
+        self._waits = {}  # approved run that waits for the click -> why its last click started nothing, or ""
+        self._clicked = {}  # run -> its row's sentence; claimed by one click, given back only when nothing happened
+        self._offers = {}  # run -> the question of its button; no entry = no button
         self._queue = one_queue(runs, self._gate, self._memory, self._titles)  # neither callback touches the queue
         self.can_start = type(self._queue) is work_queue.WorkQueue
 
@@ -347,6 +388,9 @@ class WorkStarts:
                 return job_sources.Refused("dialog")  # two open questions: nobody could say which one "evet" answers
             if item_id in self._busy or self._still_asked(f"item-{item_id}"):
                 return job_sources.Refused("busy")
+            held = next((run for run in self._waits if run[5:21] == item_id), None)  # VXMARK1: approved, its own row has the button
+            if held is not None:
+                return job_sources.Refused("expired" if self._no_go(held) == _GO_EXPIRED else "waiting")
             if len(self._busy) >= MAX_INTAKES:
                 return job_sources.Refused("full")
             self._busy.add(item_id)
@@ -454,13 +498,44 @@ class WorkStarts:
                 self._tapping.discard(card_id)
         return no
 
+    def go(self, run_id):
+        """His click on "Gerçekten çalıştır", taken from this PC's own window only (the service checks that): None when this one
+        approved run is being started for real, else Refused. A run is claimed here before anything is asked or written."""
+        if type(run_id) is not str:
+            return job_sources.Refused("not_offered")
+        with self._lock:
+            if self._closed:
+                return job_sources.Refused("closed")
+            if run_id in self._clicked:
+                return job_sources.Refused("going")
+            if run_id not in self._waits or self._no_go(run_id) is not None:
+                return job_sources.Refused("not_offered")
+            self._clicked[run_id] = _GO_NOW
+        no = self._spawn(self._go, run_id)
+        if no is not None:
+            with self._lock:
+                self._clicked.pop(run_id, None)
+        return no
+
+    def offers(self):
+        """{run id: the question before its real run} of the rows whose button may stand; takes no lock, like waiting()."""
+        return self._offers
+
     def cancel(self, run_id):
         """Take this one waiting run out of the queue and say so: None, or Refused when it waits no more. Its approval is kept."""
-        no = self._queue.cancel(run_id)
+        with self._lock:
+            held, over = type(run_id) is str and run_id in self._waits and run_id not in self._clicked, False
+            if held:
+                over = self._no_go(run_id) == _GO_EXPIRED
+                del self._waits[run_id]
+        no = None if held else self._queue.cancel(run_id)
         if no is not None:
             self._tell(0, "Bu iş artık sırada değil; sıradan çıkarılmadı.")
             return job_sources.Refused(_reason(no))
-        self._keep(run_id)
+        if self._live is not None:
+            self._runs.drop_trial(run_id)  # the next "Başlat" waits for a new click
+        if not over:  # a yes that ran out is worth nothing more
+            self._keep(run_id)
         self._refresh()
         self._tell(0, f"“{self._titles.get(run_id, run_id)}” sıradan çıkarıldı; hiç başlamadı.")
         self._tell(2)
@@ -658,6 +733,7 @@ class WorkStarts:
                     if text is None:
                         why = "no_text"
                     else:
+                        self._sizes.setdefault(got["run"], (got["plan_hash"], got["plan_size"]))  # the first reading stands
                         self._texts[got["run"]] = f"{title}\nİş boyu: {_SIZE[got['plan_size']]}\n\n{text}"
                         made = self._flow.create("plan", self._texts[got["run"]], got["run"], got["plan_hash"])
                         if made.verdict == "created":
@@ -728,6 +804,8 @@ class WorkStarts:
             return
         with self._lock:
             self._unsure.pop(run[5:21], None)  # the No stands: the next "Başlat" makes a new plan
+        if self._live is not None:
+            self._runs.drop_trial(run)
 
     def _approve(self, run, plan_hash):
         """The plan card's action: True only when the ledger says this run is building this plan; then it is queued. When the
@@ -741,7 +819,7 @@ class WorkStarts:
             return False
         with self._lock:
             self._unsure.pop(run[5:21], None)
-        self._submit(run)
+        self._ready(run, got)
         return True
 
     def _ask(self, run, plan_hash, why=None):
@@ -758,7 +836,7 @@ class WorkStarts:
             with self._lock:
                 self._unsure.pop(run[5:21], None)  # before it is queued: this yes is used once
         if said == "approved":
-            self._submit(run)
+            self._ready(run, got)
         elif refused:
             self._tell(0, f"“{title}” onayı işlenemedi: {_why(why)}.")
         elif said == "still_waiting":
@@ -787,10 +865,88 @@ class WorkStarts:
         """Queue the approved run of this row again: the ledger and the card are not asked a second time."""
         try:
             self._titles[run] = self._titles[f"item-{item_id}"]
-            self._submit(run)
+            self._ready(run)
         finally:
             with self._lock:
                 self._busy.discard(item_id)
+
+    def _ready(self, run, got=None):
+        """The approved run goes to the queue; with folders for real runs it waits for his click instead. got: the child's report
+        of the yes, None for a run whose facts are known since then."""
+        if self._live is None:
+            return self._submit(run)
+        if got is not None:
+            plan_hash = got["plan_hash"]
+            asked = self._report("go", job_sources.read_intake_report, job_sources.GO_CODE, "--run", run,
+                                 "--plan-hash", plan_hash, "--db", self._db)  # a child: this process opens no ledger
+            if type(asked) is not dict or (asked["end"], asked.get("run"), asked.get("plan_hash")) != ("approved", run, plan_hash):
+                asked = {}
+            with self._lock:
+                known, size = self._sizes.get(run, (None, None))
+                self._facts[run] = {"plan_hash": plan_hash, "size": size if known == plan_hash else None,
+                                    **{name: asked[name] for name in job_sources.INTAKE_MORE if name in asked}}
+        self._since[run] = int(self._wall())
+        self._wait(run)
+        if run in self._offers:
+            self._tell(0, f"“{self._titles.get(run, run)}” onaylandı; “Gerçekten çalıştır” ile başlar.")
+
+    def _wait(self, run, note=""):
+        """The run waits (again) for a click; note: why the last one started nothing."""
+        with self._lock:
+            self._waits[run] = note
+        self._refresh()
+        self._tell(2)
+
+    def _no_go(self, run):
+        """Why the row of this waiting run has no button, or None when it has one."""
+        facts = self._facts.get(run, {})
+        if run in self._clicked:
+            return self._clicked[run]
+        if "until" not in facts:
+            return _GO_UNREAD
+        if self._wall() >= int(facts["until"]):
+            return _GO_EXPIRED
+        if type(self._live) is not tuple:
+            return job_sources.live_why(f"live: root_invalid: {self._live}")
+        if facts["size"] is None:
+            return _GO_UNREAD
+        if facts["size"] != "small":
+            return _GO_LARGE
+        return _GO_NO_FIX if facts["corrections"] == "0" else None
+
+    def _not_ready(self):
+        """What a real run needs and does not have now, as a sentence, or None: folders first, then the programs."""
+        roots = self._roots()
+        if type(roots) is not tuple:
+            return job_sources.live_why(f"live: root_invalid: {roots}")
+        word = self._programs()
+        return None if word is None else job_sources.live_why(f"live: {word}")
+
+    def _go(self, run):
+        """The claimed click: check, write the one mark, queue the run. The claim stays when the writing or queueing raises."""
+        try:
+            note = self._not_ready()
+        except Exception:  # noqa: BLE001 - nothing was written yet
+            note = job_sources.LIVE_OTHER
+        if note is None:
+            try:
+                no = self._runs.open_trial(run, self._facts[run]["plan_hash"], self._facts[run]["size"])
+                if no is None:
+                    with self._lock:
+                        self._waits.pop(run, None)
+                    self._submit(run)
+                else:
+                    note = _GO_WHY.get(_reason(no), _GO_NOT_WRITTEN)
+            except Exception:  # noqa: BLE001 - it may have begun: never a second time in this service
+                with self._lock:
+                    self._clicked[run] = job_sources.LIVE_OTHER
+                return self._wait(run)
+        with self._lock:
+            self._clicked.pop(run, None)
+            if note is not None:
+                self._waits[run] = note
+        self._refresh()
+        self._tell(2)
 
     def _submit(self, run):
         self._since[run] = int(self._wall())  # a Job takes whole seconds only
@@ -806,7 +962,11 @@ class WorkStarts:
     def _not_started(self, run, why, what):
         """Say it, and keep the approved run for the next "Başlat", unless it is queued or alive and could run twice."""
         if why not in ("started", "waiting", "busy"):
-            self._keep(run)
+            if self._live is None:
+                self._keep(run)
+            else:
+                self._runs.drop_trial(run)  # the click is over: the run waits for a new one
+                self._wait(run)
         self._tell(0, f"“{self._titles.get(run, run)}” {what}: {_why(why)}.")
 
     def _command(self, ref, digest):
@@ -835,6 +995,11 @@ class WorkStarts:
                 _quiet(self._pump)  # a failed round is tried again; this thread stays
 
     def _pump(self):
+        if self._live is not None:
+            for run in [w.run_id for w in self._queue.waiting()]:
+                if self._wall() >= int(self._facts[run]["until"]) and self._queue.cancel(run) is None:
+                    self._runs.drop_trial(run)  # the yes ran out in the queue, and the mark with it
+                    self._wait(run)
         done = self._queue.pump()
         changed = self._refresh()
         for run, got in done:
@@ -846,8 +1011,18 @@ class WorkStarts:
     def _refresh(self):
         """Take the queue's list over; True when it changed."""
         with self._shown_lock:  # one at a time: an older list never replaces a newer one
-            before, self._shown = self._shown, tuple((w.run_id, self._line(w), self._since[w.run_id]) for w in self._queue.waiting())
-            return self._shown != before
+            before = self._shown, self._offers
+            rows, offers = [(w.run_id, self._line(w), self._since[w.run_id]) for w in self._queue.waiting()], {}
+            with self._lock:
+                for run, note in self._waits.items():
+                    why = self._no_go(run)
+                    if why is None:
+                        offers[run] = _go_question(self._facts[run])
+                    text, name = why or note or _GO_CLOSED, self._titles.get(run, run)
+                    room = _ROW_CHARS - len(text) - 3
+                    rows.append((run, f"{name if len(name) <= room else name[:room - 1] + '…'} · {text}", self._since[run]))
+            self._shown, self._offers = tuple(rows), offers
+            return (self._shown, self._offers) != before
 
     def _line(self, item):
         why = item.reason or ""
@@ -1133,7 +1308,7 @@ def default_parts() -> dict:
             "attention_focus": (ui_input.last_input_ms, attn_focus.read_locked, attn_focus.read_notification_state),
             "day_interval": DAY_INTERVAL,
             "phone_budget": PHONE_BUDGET, "listen_wait": LISTEN_WAIT, "dictation": dictation.default_transcriber,
-            "voice": voice_decode.for_phone, "tts": tts_engine.make_tts, "work": _work_runs, "starts": _work_starts, "cards": _card_pieces,
+            "voice": voice_decode.for_phone, "tts": tts_engine.make_tts, "work": _work_runs, "starts": _work_starts, "live_roots": _live_roots, "live_programs": _live_programs, "cards": _card_pieces,
             "screen": dora_screen.screen, "tz": local_service.local_offset,
             "output_folder": None,  # CHATFILEWIRE1: the file folder of an injected brain; None refuses output_get
             "catalog": None,  # BRAINPICK3A: the provider catalog's path; None refuses brain_choice "not_available"
@@ -1325,14 +1500,17 @@ class Host:
                     jobs.recovered(roots)
             if jobs is not None and p.get("work") is not None:  # JOBPROC1: once, after recover_at_start
                 try:  # a failed work recovery is said and skipped, never the start
-                    self._work = p["work"](jobs, root, talk / "state", self._boot)
+                    live = p["live_roots"](self._config) if p.get("live_roots") is not None else None  # VXMARK1
+                    self._work = p["work"](jobs, root, talk / "state", self._boot, **({"live": live} if type(live) is tuple else {}))
                     got = self._work.recover()
                 except Exception:  # noqa: BLE001
                     got = None
                 if type(got) is not list:
                     say("work_run kurtarma: atlandi")
                 if self._work is not None and p.get("starts") is not None:  # AC2WIRE1: the one queue over this runner
-                    self._starts = p["starts"](self._work, Path(root), talk / "state", self._boot, p["wall"], p["clock"], p.get("cards"))
+                    self._starts = p["starts"](self._work, Path(root), talk / "state", self._boot, p["wall"], p["clock"], p.get("cards"),
+                                                **({} if live is None else {"roots": lambda: p["live_roots"](self._config),
+                                                                            "programs": p["live_programs"]}))
             said = []  # SPEAKPORT1U / K41-b: the list the service fills and the one Speaker reads
             self._speaker = self._make_speaker(say, said, jobs)
             files = file_blobs.FileBlobs()  # ATTINTAKE1R: one store, filled by the sink and taken by the service
