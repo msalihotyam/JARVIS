@@ -2227,6 +2227,25 @@ def report_pin(path):
         return None
 
 
+# N6TRAINIDS1: the forms real INT-TRAIN reports use for a red without a CI run; a line over RED_LINE_MAX is not read
+RED_LINE_MAX = 4000
+RED_HEAD_RE = re.compile(r"[ \t]*(?:FAILING|FAILED)(?: TESTS?| IDS?)?(?: ?\([^)]*\))?:")
+RED_ITEM_RE = re.compile(r"[ \t]+(?:[-*] )?tests\.")
+
+
+def report_red(text):
+    """N6TRAINIDS1: the at most CI_LOG_IDS failing test ids of a red train report, only from its FAILING/FAILED lines
+    and the indented ids under them; no other word of it is read. Never raises."""
+    ids, listing = {}, False
+    for x in text.split("\n") if type(text) is str else ():
+        x = x if len(x) <= RED_LINE_MAX else x[:1]  # not read, but it ends a list as any line does
+        head = RED_HEAD_RE.match(x)
+        listing = bool(head) or listing and x[:1] in (" ", "\t")
+        if head or listing and RED_ITEM_RE.match(x):  # a remark in brackets may name a test that did not fail
+            ids.update(dict.fromkeys(TEST_ID_RE.findall(re.sub(r"\([^()]*\)", " ", x[head.end() if head else 0:]))))
+    return list(ids)[:CI_LOG_IDS]
+
+
 def report_strict(path):
     """KONVREPORTPIN1: a review report is finished only when its first non-empty line is its one STATUS line."""
     got = report_pin(path)
@@ -9087,6 +9106,22 @@ class Conveyor:
             if keys:
                 self.event("train_held", keys=keys)
 
+    def train_red(self, tid, ln):
+        """N6TRAINIDS1: {"kind", "ids"} of the red train lane `ln`, for the chain event only: it decides nothing.
+        "ci" = its CI result was red (the ids ci_failed_log kept; "log": False when no log was saved), else "local"
+        (the ids its report lists). Only facts: no cause is read out of the report's words. Never raises."""
+        ln = ln if type(ln) is dict else {}
+        ci = ln.get("ci")
+        if type(ci) is not dict or ci.get("state") != "failed":
+            got = report_pin(ln.get("report"))
+            return {"kind": "local", "ids": report_red(got[0] if got else None)}
+        of, key = ci.get("failed_of"), ci.get("failed_log")  # the last failed run asked for, its slot if the log was saved
+        saved = (ci.get("conclusion") == "failure" and type(of) is list and of[:1] == [ci.get("url")]
+                 and type(key) is str)
+        ids = ci.get(key) if saved else None
+        ids = [t for t in ids if type(t) is str][:CI_LOG_IDS] if type(ids) is list else []
+        return {"kind": "ci", "ids": ids, **({} if saved else {"log": False})}
+
     def chain_train(self, lanes, ap, ids):
         """TRAIN1 (architecture v2.3 11.1-11.3): the ready set (chain INTs whose reviews passed) lands in
         ONE train INT: oldest first, <= train_max(), pairwise disjoint files, base = origin/main, manifest
@@ -9122,7 +9157,7 @@ class Conveyor:
             self.rebase_end(ap, run_, "main moved")
         if open_:
             tid, keys = open_["id"], open_["members"]
-            ln = lanes.get(tid)
+            ln, red = lanes.get(tid), {}
             st = ln.get("status") if ln and ln.get("finished") else None
             cand = (ln or {}).get("ci") or {}
             if cand.get("cand") and SHA_RE.fullmatch(str(cand.get("sha"))) and self.is_ancestor(cand["sha"], om):
@@ -9150,9 +9185,10 @@ class Conveyor:
                 if len(keys) == 1 and not untested:  # isolated: parked for the orchestrator, never retried by the train
                     ap["train_ready"] = [m for m in ready if m.get("key") not in keys]
                     kind = "TRAIN-PARKED"
+                red = {"red": self.train_red(tid, ln)}  # N6TRAINIDS1: one field, event() has its own `kind`
             ap["train_open"] = None
             self.chain_pending.append(dict(src=",".join(k.split("@")[0] for k in keys), step=kind, id=tid,
-                                           sha=open_["start"], main=om))
+                                           sha=open_["start"], main=om, **red))
             return
         if any(INT_RE.match(n) and (not x.get("finished") or x.get("status") == CI_PENDING)
                for n, x in lanes.items()):
@@ -10440,7 +10476,7 @@ class Conveyor:
         of, seen = [url, self.ci_attempt], key in ci
         if seen and ci.get("failed_of") == of:  # TRAINSLOT1: the ids of this very run and attempt
             return ci[key]
-        ci[key], ci["failed_of"] = [], of
+        ci[key], ci["failed_of"], ci["failed_log"] = [], of, None
         ci.pop("failed_all", None)
         ci.pop("log_read", None)
         try:
@@ -10461,6 +10497,7 @@ class Conveyor:
                 tail = "\n".join(["--- last 80 lines ---", *lines[-80:]]).encode("utf-8", "replace")[-CI_LOG_FILE_MAX // 2:]
                 head = "\n".join([url, *(x for i, x in enumerate(lines) if i in near)]).encode("utf-8", "replace")
                 fh.write(head[:CI_LOG_FILE_MAX - len(tail) - 1] + b"\n" + tail)
+            ci["failed_log"] = key  # N6TRAINIDS1: the log of this attempt was saved, its ids are in this slot
             ids = (b if b.endswith("." + a) else f"{b}.{a}" for a, b in CI_TEST_RE.findall("\n".join(lines)))
             ids = list(dict.fromkeys(ids))
             ci[key] = ids[:CI_LOG_IDS]

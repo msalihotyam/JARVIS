@@ -19315,6 +19315,164 @@ class TestTrainRerun(AutopilotBase):
         self.assertEqual(self.ev("ci_flaky_rerun"), [])
 
 
+class TestTrainRed(AutopilotBase):
+    """N6TRAINIDS1: a red train says where it was red and its failing ids in its chain event, and decides as before."""
+    int_lane, pending, reruns = TestCIHandoff.int_lane, TestCIHandoff.pending, TestCIHandoff.reruns
+    TRAIN, TID, OTHER, log = TestTrainRerun.TRAIN, TestTrainRerun.TID, TestTrainRerun.OTHER, staticmethod(TestTrainRerun.log)
+    board, auto, red, again = TestTrainRerun.board, TestTrainRerun.auto, TestTrainRerun.red, TestTrainRerun.again
+    assert_red = TestTrainRerun.assert_red
+    URL = "https://github.com/x/y/actions/runs/10"
+    A, B, C = "tests.test_a.TestA.test_b", "tests.test_c.TestC.test_d", "tests.test_e.TestE.test_timeout_shown"
+
+    def setUp(self):
+        super().setUp()
+        self.git = self.c.cmd = StackGit([ORIGIN, SHA_A, SHA_B])
+
+    def local(self, body, members="BC"):
+        """The real pass reads a BLOCKED report of the open train -> the `red` of its chain event."""
+        self.again()
+        self.int_lane(self.TRAIN, SHA_A)
+        self.git.main = ORIGIN
+        ms = [TestTrainHold.mem(c, i, [f"scripts/{c}.py"], 1) for i, c in enumerate(members, 1)]
+        ap = self.auto()
+        ap.update(train_ready=ms, train_open={"id": self.TRAIN, "start": ORIGIN, "members": [m["key"] for m in ms]})
+        self.c.auto_file.write_text(json.dumps(ap), encoding="utf-8")
+        self.finish(self.TRAIN, "BLOCKED", body)
+        (ev,) = [e for e in self.ev("chain") if e["id"] == self.TRAIN]
+        ap = self.auto()  # the decision of today: closed, a failed combination, the next train takes half
+        self.assertIsNone(ap["train_open"])
+        self.assertEqual((ap["train_cap"], len(ap["train_failed"])), (max(1, len(ms) // 2), 1))
+        self.assertEqual(ev["step"], "TRAIN-RED" if len(ms) > 1 else "TRAIN-PARKED")
+        return ev["red"]
+
+    def of(self, *lines):
+        return conveyor.report_red("STATUS: BLOCKED\n" + "\n".join(lines) + "\n")
+
+    def ci_red(self):
+        (ev,) = [e for e in self.ev("chain") if e["step"] == "TRAIN-RED"]
+        return ev["red"]
+
+    def test_neg_train_red_without_ids_records_empty_list(self):
+        for body in ("BLOCKED AT: pick 3 of 15, conflict in scripts/a.py. Not pushed.\n", "FAILING TESTS: none run\n",
+                     f"RUNS: {self.A} ok\n", f"BLOCKED BECAUSE: see the note\n  {self.A} was green\n"):
+            with self.subTest(body):
+                self.assertEqual(self.local(body), {"kind": "local", "ids": []})
+
+    def test_neg_no_word_of_the_report_changes_the_record(self):
+        for body, ids in ((f"FAILING IDS: {self.A} (unit TIMEOUT at 214 s)\n", [self.A]),
+                          (f"FAILING TESTS:\n  {self.A}\n    timed out after 214 s\n", [self.A]),
+                          (f"FAILING TEST: {self.A} - AssertionError: timeout not raised\n", [self.A]),
+                          (f"FAILING TEST: {self.C}\n- BLOCKED BECAUSE: a red test, not a timeout\n", [self.C]),
+                          ("BLOCKER: step 2 timed out, no assertion failure\n", []), ("FAILED: 1, 0 timeouts\n", []),
+                          ('TYPE GATE: FAILED, exit 1, "3 errors"\n', []), ("CHECK FAILED 1: a.md names COMMIT x\n", []),
+                          ("BLOCKED BECAUSE: push rejected\n", [])):
+            with self.subTest(body):
+                self.assertEqual(self.local(body), {"kind": "local", "ids": ids})
+
+    def test_train_red_local_ids_from_report(self):
+        for body in (f"FAILING TEST: {self.B}\nFAILING TEST: {self.A} (seen with {self.C})\nFAILED: {self.B}\n",
+                     f"FAILING TESTS (suspected commit 1a2b):\n  {self.B} (1 != 0)\n    AssertionError in {self.C}\n"
+                     f"  - {self.A}\nRUNS: 3\n  {self.C} ok\n"):
+            with self.subTest(body):
+                self.assertEqual(self.local(body), {"kind": "local", "ids": [self.B, self.A]})
+        self.assertEqual(self.local(f"FAILING TEST: {self.B}\n", members="B"), {"kind": "local", "ids": [self.B]})
+
+    def test_neg_only_a_head_line_or_an_indented_id_under_it_names_ids(self):
+        for head in ("FAILING:", "FAILED:", "  FAILED TESTS:", "FAILING ID:", "FAILING IDS (2 of 9):", "FAILED TEST(unit):"):
+            with self.subTest(head):
+                self.assertEqual(self.of(f"{head} {self.A}"), [self.A])
+        for item in ("  ", "\t", "  - ", "  * "):
+            with self.subTest(item):
+                self.assertEqual(self.of("FAILING TESTS:", item + self.A, item + self.A), [self.A])
+        for line in (f"NOT FAILING: {self.A}", f"FAILING TEST {self.A}", f"FAILED ALONE: {self.A}",
+                     f"FAILING TESTS:\n{self.A}", f"FAILING TESTS:\nRUNS:\n  {self.A}", f"FAILING TESTS:\n  see {self.A}"):
+            with self.subTest(line):
+                self.assertEqual(self.of(line), [])
+
+    def test_neg_local_ids_are_capped_and_a_long_line_is_not_read(self):
+        ids = [f"tests.test_a.TestA.test_{i}" for i in range(25)]
+        self.assertEqual(self.of("FAILING TESTS:", *("  " + t for t in ids)), ids[:20])
+        self.assertEqual(self.of(f"FAILING TEST: {self.A} " + "x" * conveyor.RED_LINE_MAX, f"FAILING TEST: {self.B}"),
+                         [self.B])
+        self.assertEqual(self.of("FAILING TESTS:", f"  {self.A}", "RUNS: " + "x" * conveyor.RED_LINE_MAX, f"  {self.B} ok"),
+                         [self.A])  # it ends the list all the same
+
+    def test_neg_a_report_that_cannot_be_read_has_no_ids(self):
+        f, none = self.base / "r.md", {"kind": "local", "ids": []}
+        good = f"STATUS: BLOCKED\nFAILING TEST: {self.A}\n".encode()
+        f.write_bytes(good)
+        self.assertEqual(self.c.train_red(self.TRAIN, {"report": str(f)}), {"kind": "local", "ids": [self.A]})
+        f.write_bytes(good.replace(b"\n", b"\r\n"))
+        self.assertEqual(self.c.train_red(self.TRAIN, {"report": str(f), "ci": {"state": "green"}}),  # CI was not red
+                         {"kind": "local", "ids": [self.A]})
+        for raw in (good + b"\xff", good + b"x" * conveyor.REPORT_PIN_MAX):
+            f.write_bytes(raw)
+            self.assertEqual(self.c.train_red(self.TRAIN, {"report": str(f)}), none)
+        for ln in (None, [], {}, {"report": None}, {"report": 7}, {"report": "a\0b"}, {"report": str(self.base)}, {"ci": 5}):
+            with self.subTest(ln):
+                self.assertEqual(self.c.train_red(self.TRAIN, ln), none)
+        for text in (None, 7, b"FAILING TEST: " + self.A.encode()):
+            self.assertEqual(conveyor.report_red(text), [])
+
+    def test_train_red_ci_ids_from_the_saved_log(self):
+        self.board()
+        self.red(2, self.log(self.TID, self.OTHER))
+        self.assert_red()
+        self.assertEqual(self.ci_red(), {"kind": "ci", "ids": [self.TID, self.OTHER]})
+
+    def test_neg_train_red_ci_without_a_saved_log_says_log_false(self):
+        self.board()
+        self.red(2, "")  # gh answers with nothing: ci_failed_log keeps only the reason
+        self.assert_red()
+        self.assertEqual(self.ci_red(), {"kind": "ci", "ids": [], "log": False})
+
+    def test_neg_a_saved_log_without_ids_is_not_no_log(self):
+        self.board()
+        self.red(2, "shard 1/16\tstep\tThe runner has received a shutdown signal\n")
+        self.assert_red()
+        self.assertEqual(self.ci_red(), {"kind": "ci", "ids": []})
+
+    def test_neg_a_rerun_gh_refused_keeps_the_ids_of_the_saved_log(self):
+        for n in (1, 2):  # the rerun after the first failure, then run 3 of a red by listed flaky tests only
+            with self.subTest(n):
+                self.again()
+                (self.base / conveyor.FLAKY_FILE).write_text(json.dumps({self.TID: {"fix": "F1", "until": self.t + 3600}}),
+                                                             encoding="utf-8")
+                self.board()
+                self.red(n - 1)
+                self.git.fail[("gh", "run", "rerun")] = (1, "no")
+                self.red(1)
+                self.assertEqual((self.lanes()[self.TRAIN]["status"], len(self.reruns())), ("BLOCKED", n))
+                self.assertEqual(self.ci_red(), {"kind": "ci", "ids": [self.TID]})
+
+    def test_neg_a_red_without_a_failed_log_of_its_own_names_no_earlier_ids(self):
+        for state, log in (("cancelled", None), ("failure", "")):  # run 1 saved a log, run 2 has none
+            with self.subTest(state):
+                self.again()
+                self.board()
+                self.red(1)
+                self.git.fail[("gh", "run", "view")] = (0, self.log(self.TID) if log is None else log)
+                self.git.ci(SHA_A, state)
+                self.c.pass_once()
+                self.assertEqual(self.lanes()[self.TRAIN]["status"], "BLOCKED")
+                self.assertEqual(self.ci_red(), {"kind": "ci", "ids": [], "log": False})
+
+    def test_neg_ci_ids_are_checked_and_belong_to_the_red_run(self):
+        ids = [f"tests.test_a.TestA.test_{i}" for i in range(25)]
+        ok = {"state": "failed", "conclusion": "failure", "url": self.URL, "failed_of": [self.URL, 1],
+              "failed_log": "failed_a1", "failed_a1": [self.A]}
+        for ci, want in (({}, [self.A]), ({"failed_a1": ids}, ids[:20]), ({"failed_a1": [7, None, self.A]}, [self.A]),
+                         ({"failed_a1": []}, []), ({"failed_a1": "tests"}, []),
+                         ({"failed_a2": [self.B], "failed_log": "failed_a2"}, [self.B])):
+            with self.subTest(ci):
+                self.assertEqual(self.c.train_red(self.TRAIN, {"ci": {**ok, **ci}}), {"kind": "ci", "ids": want})
+        for bad in ({"conclusion": "cancelled"}, {"conclusion": None}, {"url": self.URL + "1"}, {"failed_of": 5},
+                    {"failed_of": []}, {"failed_log": None}, {"failed_log": ["failed_a1"]}):
+            with self.subTest(bad):  # no log of the red run itself
+                self.assertEqual(self.c.train_red(self.TRAIN, {"ci": {**ok, **bad}}),
+                                 {"kind": "ci", "ids": [], "log": False})
+
+
 class TestTrainMax(TestChain):
     """TRAINRERUN1: pace.json train_max sets the slices per train; anything else is TRAIN_MAX."""
     mem = staticmethod(TestTrainHold.mem)
