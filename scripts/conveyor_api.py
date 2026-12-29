@@ -33,8 +33,10 @@ PRICES = {"claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-6": (2.0, 10.0)}
 MONTHLY_CAP_USD = 90.0  # hard cap, UTC calendar month
 CREDIT_END = datetime(2026, 12, 18, tzinfo=timezone.utc)  # credit expiry; refuse from then on
 # promotional credits: (grant USD, expiry UTC); with CREDITS_NAME present they replace the two above
+# APICREDIT4: "ultra" is the grant of 24 December 2026 (valid to 24 January 2027 13:51 UTC): it ends at
+# the START of its last day, one day early on purpose. "max" is over and stays so the snapshot's form holds.
 CREDIT_GRANTS = {"max": (100.00, datetime(2026, 12, 18, tzinfo=timezone.utc)),
-                 "ultra": (130.14, datetime(2026, 12, 27, tzinfo=timezone.utc))}
+                 "ultra": (200.00, datetime(2027, 1, 24, tzinfo=timezone.utc))}
 CREDITS_NAME = "api_credits.json"
 MARGIN_SHARE, MARGIN_MIN_USD = 0.05, 2.00  # APICREDIT3: kept off the credit total before any comparison
 # the lane meter only; send/submit/call keep PRICES. The 5.5 rows price transcripts of older runs.

@@ -15,6 +15,10 @@ def day(d):
     return datetime(2026, 12, d, tzinfo=timezone.utc).timestamp()
 
 
+def jan(d):  # APICREDIT4: the grant of 24 December 2026 ends in January 2027
+    return datetime(2027, 1, d, tzinfo=timezone.utc).timestamp()
+
+
 def row(path, ts):
     """One broker ledger row stamped `ts`."""
     m = cost_mod.Meter(cap=5.0, session="s", clock=lambda: 0.0)
@@ -174,11 +178,11 @@ class Nag(ApiLane):
         self.assertIn("credit-nag", self.ids())
 
     def test_nag_clears_after_the_last_expiry(self):  # APICREDIT3FIX F3
-        self.t = day(26)  # "ultra" ends 2026-12-27: its last day is today
-        self.snapshot("2026-12-25T00:00:00Z")
+        self.t = jan(23)  # APICREDIT4: "ultra" (today's grant) ends 2027-01-24: its last day is today
+        self.snapshot("2027-01-22T00:00:00Z")
         self.assertIsNotNone(self.c.api_state(self.lanes, [self.slice_()], 5.0))
         self.assertIn("credit-nag", self.ids())
-        self.t = day(28)  # period over, snapshot 3 days old: nothing is due
+        self.t = jan(25)  # period over, snapshot 3 days old: nothing is due
         self.assertIsNone(self.c.api_state(self.lanes, [self.slice_()], 5.0))
         self.assertNotIn("credit-nag", self.ids())
 

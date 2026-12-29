@@ -31,6 +31,10 @@ HAIKU, SONNET, OPUS, FABLE = "claude-haiku-5-5", "claude-sonnet-5-6", "claude-op
 MSG = [{"role": "user", "content": "hi"}]
 AT = "2026-12-01T00:00:00Z"
 TOTAL = 230.14
+# APICREDIT4: this module is about the two December 2026 grants on its own December clock (AT, d()); the
+# module's real table moved on to the grant of 24 December, so Base pins the December one (as FIXTURE_END does).
+DEC_GRANTS = {"max": (100.00, datetime(2026, 12, 18, tzinfo=timezone.utc)),
+              "ultra": (130.14, datetime(2026, 12, 27, tzinfo=timezone.utc))}
 
 
 def d(day, hour=12):
@@ -70,7 +74,8 @@ class Base(unittest.TestCase):
         self.sent, self.got = [], []
         self.reply = (200, ok_body())
         for pin in (mock.patch.object(api, "ROOT", self.root), mock.patch.object(api, "IMAGE_ROOT", self.root.parent),
-                    mock.patch.object(api, "cut_set", lambda: False)):
+                    mock.patch.object(api, "cut_set", lambda: False),
+                    mock.patch.object(api, "CREDIT_GRANTS", DEC_GRANTS)):
             pin.start()
             self.addCleanup(pin.stop)
 

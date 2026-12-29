@@ -11,7 +11,7 @@ import traceback
 import unittest
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -475,6 +475,88 @@ class CutSwitchTest(unittest.TestCase):
     def test_breaker_module_failing_to_load_is_cut(self):
         with mock.patch.object(api, "_breaker", side_effect=ImportError("gone")):
             self.assertTrue(api.cut_set())
+
+
+LAST = datetime(2027, 1, 24, tzinfo=timezone.utc)  # APICREDIT4: where "ultra" ends (the start of its last day)
+
+
+class NewGrantTest(unittest.TestCase):
+    """APICREDIT4: the grant of 24 December 2026 ("ultra", 200.00 USD) on the module's real table.
+    A temp root, a snapshot the test writes itself, an injected clock, a fake reader and transport."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.sent = []
+        pin = mock.patch.object(api, "ROOT", self.root)
+        pin.start()
+        self.addCleanup(pin.stop)
+
+    def snap(self, ultra=200.0, at="2026-12-28T00:00:00Z", **more):
+        o = {"version": 1, "at": at, "remaining": {"max": 0.0, "ultra": ultra, **more}}
+        (self.root / api.CREDITS_NAME).write_text(json.dumps(o), encoding="utf-8")
+
+    def post(self, url, headers, body, timeout):
+        self.sent.append(url)
+        return 200, ok_body()
+
+    def bookings(self, now):
+        kw = {"root": self.root, "clock": lambda: now}
+        io_ = {"reader": lambda: KEY, "post": self.post}
+        return {"call": lambda: api.call(HAIKU, "sys", MSG, 100, "orch test", **kw, **io_),
+                "send": lambda: api.send("prescreen", HAIKU, "sys", MSG, 100, **kw, **io_),
+                "envelope": lambda: api.open_envelope(1.0, "orch test", **kw),
+                "target": lambda: api.daily_target(self.root, now)}
+
+    def refused(self, fn, needle, sent=0):
+        with self.assertRaises(api.ApiRefused) as cm:
+            fn()
+        self.assertIn(needle, str(cm.exception))
+        self.assertEqual(len(self.sent), sent, "a refusal comes before any request")
+
+    def test_neg_nothing_is_sent_from_24_january_on(self):
+        self.snap(ultra=50.0, at="2027-01-23T00:00:00Z")
+        self.bookings(LAST.timestamp() - 1)["call"]()  # 23 January 23:59:59 UTC: the last second that sends
+        self.assertEqual(len(self.sent), 1)
+        booked = (self.root / api.LEDGER_NAME).read_bytes()
+        # 24 January 00:00 UTC on: the real credit still runs to 13:51 that day, the broker is one day early
+        for when in (LAST, LAST.replace(hour=13, minute=50), LAST.replace(hour=13, minute=52),
+                     datetime(2027, 1, 25, tzinfo=timezone.utc), datetime(2027, 2, 1, 12, tzinfo=timezone.utc)):
+            for what, fn in self.bookings(when.timestamp()).items():
+                with self.subTest(booking=what, when=when.isoformat()):
+                    self.refused(fn, "API credit period over", sent=1)
+        self.assertEqual((self.root / api.LEDGER_NAME).read_bytes(), booked)  # nothing was booked after it
+
+    def test_neg_a_snapshot_over_the_grant_is_refused(self):
+        now = datetime(2026, 12, 28, 12, tzinfo=timezone.utc).timestamp()
+        for ultra in (200.01, 200.000001, 330.14, 1e9, "200.00", True, None, -0.01):
+            self.snap(ultra=ultra)
+            for what, fn in self.bookings(now).items():
+                with self.subTest(ultra=ultra, booking=what):
+                    self.refused(fn, "api_credits.json invalid: remaining")
+        self.snap(ultra=0.0, max=100.01)  # the ended grant keeps its own bound
+        self.refused(self.bookings(now)["call"], "api_credits.json invalid: remaining")
+        self.assertFalse((self.root / api.LEDGER_NAME).exists())  # refused before any ledger write
+        self.snap(ultra=200.00)  # the whole grant is a valid reading
+        self.bookings(now)["call"]()
+        self.assertEqual(len(self.sent), 1)
+
+    def test_the_new_grant_gives_a_daily_target(self):
+        self.assertEqual(api.CREDIT_GRANTS, {"max": (100.00, datetime(2026, 12, 18, tzinfo=timezone.utc)),
+                                             "ultra": (200.00, LAST)})
+        now = datetime(2026, 12, 28, 12, tzinfo=timezone.utc).timestamp()
+        self.snap(ultra=200.00)
+        today, target, lefts = api.daily_target(self.root, now)
+        self.assertEqual(today, 0.0)
+        self.assertAlmostEqual(target, 200.0 / 27, places=9)  # 28 December .. 23 January: 27 days, about 7.41 USD
+        self.assertEqual(lefts, [("max", 0.0, date(2026, 12, 17)), ("ultra", 200.0, date(2027, 1, 23))])
+        self.assertEqual(api.margin(200.0), 10.0)  # the 5 % margin is as it was
+        with open(self.root / api.LEDGER_NAME, "w", encoding="utf-8") as f:  # today's spend: 2x the target
+            f.write(json.dumps({"ts": now - 60, "usd": round(2 * 200.0 / 27, 6), "purpose": "night"}) + "\n")
+        self.refused(self.bookings(now)["call"], "daily stop: 2x target")
+        self.snap(ultra=14.0, at="2027-01-23T00:00:00Z")  # the last day: what is left is the target
+        self.assertEqual(api.daily_target(self.root, LAST.timestamp() - 3600)[1], 14.0)
 
 
 if __name__ == "__main__":
