@@ -1,0 +1,8 @@
+{"version": 1, "classes": {},
+  "tests": {
+    "tests.test_conveyor_api.NewGrantTest.test_a_grant_without_a_start_or_past_its_end_has_no_start_check": 0.1,
+    "tests.test_conveyor_api.NewGrantTest.test_a_reading_at_the_start_of_the_grant_is_accepted": 0.1,
+    "tests.test_conveyor_api.NewGrantTest.test_neg_a_reading_of_the_old_grant_is_refused": 0.1,
+    "tests.test_conveyor_api.NewGrantTest.test_neg_a_reading_one_second_before_the_start_is_refused": 0.1
+  }
+}

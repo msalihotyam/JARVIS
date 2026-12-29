@@ -75,7 +75,8 @@ class Base(unittest.TestCase):
         self.reply = (200, ok_body())
         for pin in (mock.patch.object(api, "ROOT", self.root), mock.patch.object(api, "IMAGE_ROOT", self.root.parent),
                     mock.patch.object(api, "cut_set", lambda: False),
-                    mock.patch.object(api, "CREDIT_GRANTS", DEC_GRANTS)):
+                    mock.patch.object(api, "CREDIT_GRANTS", DEC_GRANTS),
+                    mock.patch.object(api, "CREDIT_STARTS", {})):  # APICREDIT4FIX: the December table has no start
             pin.start()
             self.addCleanup(pin.stop)
 

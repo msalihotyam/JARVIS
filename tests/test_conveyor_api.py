@@ -558,6 +558,54 @@ class NewGrantTest(unittest.TestCase):
         self.snap(ultra=14.0, at="2027-01-23T00:00:00Z")  # the last day: what is left is the target
         self.assertEqual(api.daily_target(self.root, LAST.timestamp() - 3600)[1], 14.0)
 
+    # APICREDIT4FIX (CDX-APICREDIT4 F1): the grant before this one was also called "ultra"
+
+    def test_neg_a_reading_of_the_old_grant_is_refused(self):
+        now = datetime(2026, 12, 29, 12, tzinfo=timezone.utc).timestamp()
+        self.snap(ultra=129.6, at="2026-12-19T17:14:18Z")  # the review's repro: the reading of 19 December
+        for what, fn in self.bookings(now).items():
+            with self.subTest(booking=what):
+                self.refused(fn, "api_credits.json invalid: at before the ultra grant began: an old reading")
+        with self.assertRaises(api.ApiRefused):
+            api.credit_left(self.root, now, [])
+        self.assertFalse((self.root / api.LEDGER_NAME).exists())  # refused before any ledger write
+
+    def test_a_reading_at_the_start_of_the_grant_is_accepted(self):
+        self.assertEqual(api.CREDIT_STARTS, {"ultra": datetime(2026, 12, 24, tzinfo=timezone.utc)})
+        now = datetime(2026, 12, 29, 12, tzinfo=timezone.utc).timestamp()
+        for n, at in enumerate(("2026-12-24T00:00:00Z", "2026-12-24T00:00:00.000000Z", "2026-12-24T00:00:01Z"), 1):
+            with self.subTest(at=at):
+                self.snap(ultra=129.6, at=at)
+                self.assertAlmostEqual(api.daily_target(self.root, now)[1], 129.6 / 26, places=9)
+                self.bookings(now)["call"]()
+                self.assertEqual(len(self.sent), n)
+        self.snap(ultra=129.6, at="2026-12-24T00:00:00Z")  # read in the grant's own first second
+        self.bookings(datetime(2026, 12, 24, tzinfo=timezone.utc).timestamp())["call"]()
+        self.assertEqual(len(self.sent), 4)
+
+    def test_neg_a_reading_one_second_before_the_start_is_refused(self):
+        now = datetime(2026, 12, 29, 12, tzinfo=timezone.utc).timestamp()
+        for at in ("2026-12-23T23:59:59Z", "2026-12-23T23:59:59.999999Z", "2026-12-23T00:00:00Z",
+                   "2026-12-01T00:00:00Z", "2025-12-25T00:00:00Z"):
+            self.snap(ultra=129.6, at=at)
+            for what, fn in self.bookings(now).items():
+                with self.subTest(at=at, booking=what):
+                    self.refused(fn, "at before the ultra grant began")
+        self.snap(ultra=0.0, at="2026-12-23T23:59:59Z")  # an empty old reading is an old reading too
+        self.refused(self.bookings(now)["call"], "at before the ultra grant began")
+        self.assertFalse((self.root / api.LEDGER_NAME).exists())
+
+    def test_a_grant_without_a_start_or_past_its_end_has_no_start_check(self):
+        now = datetime(2026, 12, 29, 12, tzinfo=timezone.utc).timestamp()
+        self.snap(ultra=129.6, at="2026-12-19T17:14:18Z")
+        for starts in ({}, {"max": datetime(2026, 12, 24, tzinfo=timezone.utc)},  # "max" ended on 18 December
+                       {"other": datetime(2026, 12, 24, tzinfo=timezone.utc)}):  # a name the table does not hold
+            with self.subTest(starts=sorted(starts)), mock.patch.object(api, "CREDIT_STARTS", starts):
+                today, target, lefts = api.daily_target(self.root, now)  # as before the fix
+                self.assertAlmostEqual(target, 129.6 / 26, places=9)
+                self.assertEqual(lefts[1][1], 129.6)
+        # after the grant's end the old reading is refused as before, by the period's end
+        self.refused(self.bookings(LAST.timestamp())["call"], "API credit period over")
 
 if __name__ == "__main__":
     unittest.main()

@@ -37,6 +37,9 @@ CREDIT_END = datetime(2026, 12, 18, tzinfo=timezone.utc)  # credit expiry; refus
 # the START of its last day, one day early on purpose. "max" is over and stays so the snapshot's form holds.
 CREDIT_GRANTS = {"max": (100.00, datetime(2026, 12, 18, tzinfo=timezone.utc)),
                  "ultra": (200.00, datetime(2027, 1, 24, tzinfo=timezone.utc))}
+# APICREDIT4FIX: the first moment of a running grant, by name. "ultra" was also the name of the grant
+# before it, so a reading taken before this moment is of that old grant; a name without a start has no check.
+CREDIT_STARTS = {"ultra": datetime(2026, 12, 24, tzinfo=timezone.utc)}
 CREDITS_NAME = "api_credits.json"
 MARGIN_SHARE, MARGIN_MIN_USD = 0.05, 2.00  # APICREDIT3: kept off the credit total before any comparison
 # the lane meter only; send/submit/call keep PRICES. The 5.5 rows price transcripts of older runs.
@@ -312,6 +315,9 @@ def _credits(root, now):
             raise ApiRefused(f"{CREDITS_NAME} invalid: at")
         if not t.timestamp() <= now:
             raise ApiRefused(f"{CREDITS_NAME} invalid: at later than now")
+        for k, began in CREDIT_STARTS.items():  # a grant that has ended holds no money: no check
+            if k in CREDIT_GRANTS and now < CREDIT_GRANTS[k][1].timestamp() and t.timestamp() < began.timestamp():
+                raise ApiRefused(f"{CREDITS_NAME} invalid: at before the {k} grant began: an old reading")
         return {"at": t.timestamp(), "remaining": left}
     except ApiRefused:
         raise

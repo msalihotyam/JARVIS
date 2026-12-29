@@ -61,6 +61,9 @@ class ApiLane(Base):
     def setUp(self):
         super().setUp()
         self.t = NOW  # the fixed clock: Conveyor(now=lambda: self.t)
+        pin = mock.patch.object(api, "CREDIT_STARTS", {})  # APICREDIT4FIX: this clock (10 December) is before
+        pin.start()  # the grant of 24 December began, so these readings are judged without a start, as before
+        self.addCleanup(pin.stop)
         self.spawned, self.reads, self.proc = [], 0, FakeProc([usage_line()])
         self.c.read_key = self.read
         self.c.api_spawn = self.spawn
