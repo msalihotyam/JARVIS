@@ -247,6 +247,7 @@ class _Talk:
         self.stage, self.said, self.approves, self.ends, self.ready = None, None, False, False, threading.Event()
         self.mark = None  # job_sources.start_mark of the read-back on screen: the one thing an "evet" approves
         self.doubts, self.began = [], 0.0  # the texts DOUBT_ASK was asked for, oldest first; when the open question began
+        self.again = False  # V2DIALOGTEXT1FIX2: the taken text goes to no turn; the read-back is shown again instead
 
     @property
     def held(self):
@@ -407,11 +408,14 @@ class WorkStarts:
                 self._talk = talk.stage = None
                 talk.ready.set()
                 return None
+            again = False
             if talk.doubts and yes is not None and not asks and not stop:  # the answer to the oldest DOUBT_ASK, never to
                 held = talk.doubts.pop(0)  # the read-back: while a text is held, an "evet" approves nothing
                 if yes == "no":
                     return "taken"  # it was another subject: the question stays open
                 text, yes = held, None
+                # V2DIALOGTEXT1FIX2: the dialog would read a held "evet?" as the yes to the read-back; it never gets it
+                again = talk.stage == "readback" and clarify.parse_yes_no(held) == "yes"
             elif (yes is None or asks) and not stop:  # V2DIALOGTEXT1 F4: questions and read-back take only what is meant for them
                 kind = "doubt" if asks else _subject(text)
                 if kind == "other":
@@ -426,7 +430,7 @@ class WorkStarts:
                 return "screened"
             talk.approves = talk.stage == "readback" and yes == "yes" and talk.mark is not None
             talk.ends = bool(stop) or (talk.stage == "ask" and yes == "no")
-            talk.stage, talk.said = None, text
+            talk.stage, talk.said, talk.again = None, text, again
             talk.ready.set()
             return "taken"
 
@@ -553,6 +557,10 @@ class WorkStarts:
             talk.mark = job_sources.start_mark(item_id, work, got.brief_hash)  # None unless this is a read-back
             stage = "readback" if got.brief_hash else "ask" if got.reply == clarify.CONFIRM_PROMPT else "questions"
             text = self._answered(talk, stage)
+            while text is not None and talk.again:  # a held yes was confirmed: he sees the read-back again, only a new
+                if not self._said(row):  # "evet" approves it
+                    return "not_said"
+                text = self._answered(talk, stage)
             if text is None:
                 return "no_answer"
         return "no_work_dir"

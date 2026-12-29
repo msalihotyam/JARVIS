@@ -11,6 +11,7 @@ from tests.test_face_service_host import NO_BRIEF, READBACK, said_by_dialog, unt
 DOUBT, LAPSED = service_host.DOUBT_ASK, service_host.LAPSED_NOTE
 OTHER, MAYBE, FIX = "Bugün ne yaptın?", "bugün hava nasıl", "platform Linux mu olsun acaba"
 QUESTION, CHAT = "Hangi platform?", "Sence bu iyi bir fikir mi?"
+ROW = f"“Tarif defteri”\n{READBACK[0]}"  # the read-back as the window shows it
 
 
 class DialogCase(host.StartCase):
@@ -151,6 +152,100 @@ class OtherSubjectTest(DialogCase):
                 for word in (True, False):
                     self.assertIsNone(self.say(starts, text, word=word))
                 self.assertEqual((talk.stage, talk.approves, self.sent(box), len(talk.doubts)), ("readback", False, [], 6))
+
+    def again(self, starts, box, count, sent=()):
+        """V2DIALOGTEXT1FIX2: the yes to the doubt about a held yes shows the read-back again; no turn gets the held text."""
+        self.assertEqual(self.say(starts, "evet", word=True), "taken")
+        self.assertTrue(until(lambda: self.said.count(ROW) == count), self.said)
+        self.asked(starts, "readback")
+        self.assertEqual((starts._talk.approves, self.sent(box), self.rows, self.brief.exists()), (False, list(sent), [], False))
+
+    def test_neg_a_held_yes_never_approves_the_old_readback(self):
+        starts, box = self.at("readback")  # CLREV F1: "evet?" then "evet", and the forms it did not name
+        talk = starts._talk
+        mark = talk.mark
+        for count, text in enumerate(("evet?", "Evet!?", "tamam?", "evet ?", "olur?!"), 2):
+            with self.subTest(text=text):
+                self.doubt(starts, text)
+                self.again(starts, box, count)
+                self.assertEqual((talk.doubts, talk.mark), ([], mark))
+        self.assertEqual(self.say(starts, "evet", word=True), "taken")  # only a new yes, with nothing held, approves it
+        self.assertTrue(talk.approves)
+
+    def test_neg_two_held_texts_with_a_yes_approve_nothing(self):
+        for first, second in (("evet?", FIX), (FIX, "evet?")):
+            with self.subTest(first=first):
+                self.said.clear()
+                starts, box = self.at("readback", said_by_dialog(*READBACK))
+                talk = starts._talk
+                self.doubt(starts, first)
+                self.doubt(starts, second)
+                if first == FIX:
+                    self.assertEqual(self.say(starts, "evet", word=True), "taken")
+                    self.assertTrue(until(lambda: self.sent(box) == [FIX]), box.texts)
+                    self.asked(starts, "readback")
+                    self.assertEqual((talk.doubts, talk.approves), (["evet?"], False))
+                    self.again(starts, box, 3, [FIX])
+                else:
+                    self.again(starts, box, 2)
+                    self.assertEqual(talk.doubts, [FIX])
+                    self.assertEqual(self.say(starts, "evet", word=True), "taken")
+                    self.assertTrue(until(lambda: self.sent(box) == [FIX]), box.texts)
+                    self.asked(starts, "readback")
+                self.assertEqual((talk.doubts, talk.approves, self.rows), ([], False, []))
+                starts.close()
+
+    def test_neg_a_yes_held_at_a_question_never_approves_the_readback_that_came_after(self):
+        starts, box = self.at("questions", said_by_dialog(*READBACK))
+        self.doubt(starts, "evet?")
+        self.assertEqual(self.say(starts, "Windows"), "taken")
+        self.asked(starts, "readback")
+        self.again(starts, box, 2, ["Windows"])
+
+    def test_neg_a_readback_that_could_not_be_shown_again_ends_the_dialog(self):
+        hidden = []
+        starts, box = self.at("readback", say=lambda text: text not in hidden and self.keep(text))
+        self.doubt(starts, "evet?")
+        hidden.append(ROW)
+        self.assertEqual(self.say(starts, "evet", word=True), "taken")
+        self.ended(starts, "soru gösterilemedi")
+        self.assertEqual(self.sent(box), [])
+
+    def test_a_held_text_that_is_no_yes_still_goes_to_the_dialog(self):
+        starts, box = self.at("readback", said_by_dialog(*READBACK))
+        self.doubt(starts, "hayır?")
+        self.assertEqual(self.say(starts, "evet", word=True), "taken")
+        self.assertTrue(until(lambda: self.sent(box) == ["hayır?"]), box.texts)  # a correction: the dialog answers it
+        self.asked(starts, "readback")
+        self.assertEqual((starts._talk.again, starts._talk.approves), (False, False))
+
+    def test_a_held_yes_at_a_question_is_its_answer(self):
+        starts, box = self.at("questions", said_by_dialog("Kim kullanacak?"))
+        self.doubt(starts, "evet?")
+        self.assertEqual(self.say(starts, "evet", word=True), "taken")  # no read-back is open: nothing can be approved
+        self.asked(starts, "questions")
+        self.assertEqual(self.sent(box), ["evet?"])
+
+    def test_two_yeses_to_the_doubt_about_a_held_yes_show_the_readback_once_more(self):
+        starts, box = self.at("readback", said_by_dialog(*READBACK))
+        self.doubt(starts, "evet?")
+        got, barrier = [], threading.Barrier(2)
+
+        def answer():
+            barrier.wait(10)
+            got.append(self.say(starts, "evet", word=True))
+        threads = [threading.Thread(target=answer) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(len(got), 2, got)
+        self.assertIn("taken", got)
+        self.assertTrue(until(lambda: self.said.count(ROW) >= 2), self.said)  # shown again before anything could approve
+        if got.count("taken") == 1:  # the other yes met no open question: it approved nothing and reached no turn
+            self.asked(starts, "readback")
+            self.assertEqual((self.said.count(ROW), starts._talk.approves, self.sent(box)), (2, False, []))
+        self.assertNotIn("evet?", self.sent(box))  # whichever came first, the held text itself never reaches the dialog
 
     def test_neg_a_yes_with_a_question_mark_still_answers_the_first_question(self):
         starts, box = self.at("ask", said_by_dialog(QUESTION))
@@ -437,3 +532,43 @@ class WindowTest(chain.ChainCase):
         self.assertTrue(until(lambda: self.kids.turns[-1] == MAYBE), self.kids.turns)
         self.stage("readback")  # the read-back comes again and needs its own yes
         self.assertEqual((talk.approves, self.briefs(), self.kids.intakes, self.view().open_cards), (False, [], [], frozenset()))
+
+    def nothing_approved(self, turns, count):
+        """V2DIALOGTEXT1FIX2: the read-back stands again (count times shown), the child ran no turn and nothing was written."""
+        self.shown("tarif eklenip aranabiliyor", count)
+        self.stage("readback")
+        talk = self.host._starts._talk
+        self.assertEqual((self.kids.turns[turns:], talk.approves, self.briefs(), self.kids.intakes, self.view().open_cards),
+                         ([], False, [], [], frozenset()))
+
+    def test_neg_a_held_yes_shows_the_readback_again_and_leaves_no_brief(self):
+        self.to_readback()  # CLREV F1 through the code of the real child, which reads "evet?" as a yes
+        turns = len(self.kids.turns)
+        self.say("evet?")
+        self.shown(DOUBT)
+        self.phone("evet")  # a phone's yes is chat: it neither confirms the held text nor approves
+        self.shown("pong")
+        self.assertEqual((self.host._starts._talk.doubts, self.briefs()), (["evet?"], []))
+        self.say("evet")
+        self.nothing_approved(turns, 2)
+        self.assertEqual(self.host._starts._talk.doubts, [])
+        self.say("evet")  # the new yes to the read-back he has just seen again
+        self.assertTrue(until(lambda: self.view().open_cards), self.texts())
+        self.assertEqual((self.briefs(), self.kids.turns[turns:]), ([f"{self.row}.json"], ["evet"]))
+
+    def test_neg_two_held_texts_with_a_yes_leave_no_brief(self):
+        self.to_readback()
+        talk, turns = self.host._starts._talk, len(self.kids.turns)
+        self.say("Evet!?")
+        self.shown(DOUBT)
+        self.say(MAYBE)
+        self.shown(DOUBT, 2)
+        self.assertEqual(talk.doubts, ["Evet!?", MAYBE])
+        self.say("evet")  # confirms the oldest, the held yes: shown again, the other text stays held
+        self.nothing_approved(turns, 2)
+        self.assertEqual(talk.doubts, [MAYBE])
+        self.say("evet")  # confirms the second: the child gets that one and reads it as no yes
+        self.assertTrue(until(lambda: self.kids.turns[turns:] == [MAYBE]), self.kids.turns)
+        self.stage("readback")
+        self.assertEqual((talk.doubts, talk.approves, self.briefs(), self.kids.intakes, self.view().open_cards),
+                         ([], False, [], [], frozenset()))
