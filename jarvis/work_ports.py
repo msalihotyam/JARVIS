@@ -390,11 +390,14 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
                 got = _renew()
                 if got is not None:
                     held[0] = got
-                    for name in rows:
-                        try:
-                            keep_row(store, name, run_id, boot_id, clock, lease)
-                        except Exception:  # noqa: BLE001 - told by the next fenced write, whatever it was
-                            lost.append(name)
+                elif not lease_check(held[0]):
+                    return
+                # else its lock was busy and the lease is still ours: the rows end sooner and are seen to all the same
+                for name in rows:
+                    try:
+                        keep_row(store, name, run_id, boot_id, clock, lease)
+                    except Exception:  # noqa: BLE001 - told by the next fenced write, whatever it was
+                        lost.append(name)
 
     def driver_release() -> None:
         if held_lease is not None:

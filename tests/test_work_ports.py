@@ -653,6 +653,31 @@ class WiringTests(Base):
                     self.lost(ports, store, claim, "project/")
             self.anew()
 
+    # AC2LIVEWIRE1RLFIX3: a held lock of the driver lease, which is still ours, skips no row.
+    def test_a_busy_driver_lock_still_renews_the_row(self):
+        for minutes in (4, 20):  # before the row ran out, and after: nobody else had it
+            with self.subTest(minutes=minutes):
+                ports, store, now = self.rows(
+                    task=lambda *_a: now.__setitem__(0, now[0] + timedelta(minutes=minutes)))
+                claim = ports.lease_claim(self.step)
+                with mock.patch.object(n6_lease, "renew", return_value=None), \
+                        mock.patch.object(work_ports.time, "sleep"):
+                    ports.task(self.step)
+                self.assertEqual(now[0] + timedelta(minutes=5), store.work_leases("project/")[-1]["expires_at"])
+                self.assertIs(ports.lease_fenced(claim, lambda: None), True)
+                ports.lease_release(self.step)
+            self.anew()
+
+    def test_neg_a_busy_driver_lock_hides_no_lost_row(self):
+        def long(*_a):
+            now[0] += timedelta(minutes=20)
+            store.claim_work_lease("project/", "other-run", "boot-1", now=now[0], lease=timedelta(minutes=5))
+        ports, store, now = self.rows(task=long)
+        claim = ports.lease_claim(self.step)
+        with mock.patch.object(n6_lease, "renew", return_value=None), mock.patch.object(work_ports.time, "sleep"):
+            ports.task(self.step)
+        self.lost(ports, store, claim, "project/")
+
     def test_neg_a_row_that_runs_out_during_the_wait_for_the_store_is_lost(self):
         called = []
         ports, store, now = self.rows(task=lambda *_a: called.append(1))

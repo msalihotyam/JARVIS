@@ -1114,7 +1114,10 @@ class WorkRuns:
                 return Refused("closed")
             if run_id in self._live:
                 return Refused("busy")
-            job_id = self._sources.begin("work_run", run_id, stoppable=True, shown=shown)
+            try:
+                job_id = self._sources.begin("work_run", run_id, stoppable=True, shown=shown)
+            except Exception:  # noqa: BLE001 - as a begin that gives no job id
+                job_id = None
             if type(job_id) is not str:
                 self._not_begun(run_id)
                 return Refused("no_jobs")

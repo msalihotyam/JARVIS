@@ -1271,6 +1271,17 @@ class TrialMarkTest(Base):
                 src.end_trial(self.state, self.OTHER)
         self.assertEqual(self.sent, [])
 
+    def test_neg_a_begin_that_raises_is_a_start_that_began_no_job(self):
+        runs = self.runs()
+        self.assertIsNone(self.write())
+        with mock.patch.object(self.sources, "begin", side_effect=OSError("disk")):
+            self.assertEqual(runs.start(self.OTHER), src.Refused("no_jobs"))
+            self.assertTrue(self.mark.exists())  # the refusal of another job leaves it
+            self.assertEqual(runs.start(self.RUN), src.Refused("no_jobs"))
+        self.assertFalse(self.mark.exists())
+        self.assertEqual(self.sent, [])
+        self.assertIs(type(runs.start(self.RUN)), str)  # nothing is left behind that says busy
+
     def test_neg_a_refused_second_start_leaves_the_mark_of_the_live_run(self):
         ready = [True]
         runs = self.runs(available=lambda: ready[0])

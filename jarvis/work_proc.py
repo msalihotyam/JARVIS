@@ -467,11 +467,13 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
             return "failed", []
         return "done", []
     finally:
-        if live is not None:
-            live.release()
-        if lease is not None:
-            snap()
-            n6_lease.release(path, lease, time.time())
+        try:
+            if live is not None:
+                live.release()
+        finally:  # a live value without a working release keeps no lease: main says "failed"
+            if lease is not None:
+                snap()
+                n6_lease.release(path, lease, time.time())
 
 
 def _latest(core, run_id, key):

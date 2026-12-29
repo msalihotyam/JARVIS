@@ -2279,6 +2279,23 @@ class LiveChildTest(tlc.Chain):
                 self.assertEqual("failed", self.child(lambda parts: parts.update(live=wrong))["end"])
                 self.assertEqual([], self.claude.started + self.codex.started)
 
+    def test_neg_a_live_that_cannot_be_released_gives_the_lease_back(self):
+        self.approve()
+        path = self.root / "leases" / f"{tlc.RUN}.json"
+        epoch, rest = 0, {"on": False, "end": lambda end, _notes: end}  # right in all but the release
+        raising = mock.Mock(side_effect=OSError("x"))
+        for name, wrong in (("missing", NS(**rest)),
+                            ("raises", NS(**rest, release=raising))):
+            with self.subTest(name):
+                self.assertEqual("failed", self.child(lambda parts: parts.update(live=wrong))["end"])
+                now = work_proc.time.time.return_value  # the same moment: the lease did not simply run out
+                other = n6_lease.acquire(path, BOOT_B, tlc.RUN, 60.0, now)
+                self.assertIsNotNone(other)
+                self.assertEqual(epoch + 2, other.epoch)  # the child did hold it
+                epoch = other.epoch
+                self.assertTrue(n6_lease.release(path, other, now))
+        raising.assert_called_once_with()
+
     # AC2LIVEWIRE1RLFIX F2: what the finish step would refuse is refused before the first program.
     def test_neg_a_delivery_root_the_finish_would_refuse_starts_no_program(self):
         self.ready()
