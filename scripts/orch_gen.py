@@ -868,9 +868,12 @@ def _jload(p, default):
 
 def _jsave(p, v):
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps(v, indent=1, sort_keys=True), encoding="utf-8", newline="\n")
-    os.replace(tmp, p)
+    tmp = p.with_name(f"{p.name}.{secrets.token_hex(8)}.tmp")  # FLAKE2: one per caller, nobody opens a file another caller replaces
+    try:
+        tmp.write_text(json.dumps(v, indent=1, sort_keys=True), encoding="utf-8", newline="\n")
+        os.replace(tmp, p)
+    finally:
+        tmp.unlink(missing_ok=True)  # a replace that failed leaves no litter
 
 
 def journal(run, rec):

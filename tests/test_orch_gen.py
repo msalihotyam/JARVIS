@@ -862,6 +862,31 @@ class DepotFillTest(unittest.TestCase):
         self.assertEqual(((self.run_dir / "fill.lock").read_bytes(), self.bl.read_bytes()), (lock, before))
         self.assertFalse((self.run_dir / "journal.jsonl").exists())
 
+    def test_jsave_second_caller_between_write_and_replace(self):  # FLAKE2: every caller writes a temp file of its own
+        p, real, temps = self.run_dir / "inbox.json", os.replace, []
+
+        def replace(src, dst):
+            temps.append(Path(src).name)
+            if len(temps) == 1:  # a second caller, while the first is between its write and its replace
+                orch_gen._jsave(p, {"items": ["second"]})
+                self.assertEqual(json.loads(p.read_text(encoding="utf-8")), {"items": ["second"]})
+            return real(src, dst)
+
+        with mock.patch.object(orch_gen.os, "replace", replace):
+            orch_gen._jsave(p, {"items": ["first"]})
+        self.assertEqual(json.loads(p.read_text(encoding="utf-8")), {"items": ["first"]})  # the later replace wins, whole
+        self.assertEqual(len(set(temps)), 2, temps)
+        self.assertEqual([f.name for f in self.run_dir.iterdir()], ["inbox.json"])
+
+    def test_jsave_failed_replace_keeps_the_file_and_leaves_no_temp(self):  # FLAKE2
+        p = self.run_dir / "inbox.json"
+        orch_gen._jsave(p, {"items": ["kept"]})
+        with mock.patch.object(orch_gen.os, "replace", side_effect=PermissionError(13, "held open")):
+            with self.assertRaises(PermissionError):
+                orch_gen._jsave(p, {"items": ["new"]})
+        self.assertEqual(json.loads(p.read_text(encoding="utf-8")), {"items": ["kept"]})
+        self.assertEqual([f.name for f in self.run_dir.iterdir()], ["inbox.json"])
+
     def test_lock_token_guards_unlink(self):  # F1: never unlink a lock this process did not create
         def foreign(*a, **k):
             (self.run_dir / "fill.lock").write_bytes(b"foreign")

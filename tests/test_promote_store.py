@@ -449,12 +449,18 @@ class ConcurrencyTest(_DbCase):
         keys = [typed_ops.shape_key(typed_ops.ListDir(), wd, TRUSTED) for wd in ("C:\\a", "C:\\b")]
         self.assertEqual(keys, ["op:list_dir|in:C:\\A", "op:list_dir|in:C:\\B"])
         results = []
+        # FLAKE2: the writers meet before every row, so each of the 20 rows is written against the other
+        # writer and neither can run a burst that outlasts the other's 5 s busy wait (slow disk: CI)
+        turn = threading.Barrier(2)
 
         def work(key):
             conn = ps.connect(self.path)
             try:
-                results.extend(ps.record(conn, key, "approved_ok", TS) for _ in range(20))
+                for _ in range(20):
+                    turn.wait(30)
+                    results.append(ps.record(conn, key, "approved_ok", TS))
             finally:
+                turn.abort()  # a writer that stops early wakes the other instead of leaving it waiting
                 conn.close()
 
         threads = [threading.Thread(target=work, args=(k,)) for k in keys]
