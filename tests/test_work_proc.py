@@ -1,11 +1,14 @@
 """JOBPROC1: a work-run in its own job-object child (jarvis.work_proc), the work_run kind, start-up recovery."""
 import ast
+import builtins
 import contextlib
 import dataclasses
 import io
 import itertools
 import json
 import os
+import random
+import re
 import runpy
 import sqlite3
 import subprocess
@@ -13,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import unittest
 import warnings
 from datetime import datetime, timedelta, timezone
@@ -2455,7 +2459,7 @@ class LiveChildTest(tlc.Chain):
         self.noisy("claude", "old line\n" * 400 + "weekly limit reached MARK77\n", 3)
         self.assertEqual("failed", self.child()["end"])
         tail = self.raw()["error_tail"]
-        self.assertTrue(tail.endswith("old line\nweekly limit reached MARK77"), tail[-80:])
+        self.assertEqual(f"{work_proc.MARKER}; çıkış kodu 3; 2000 bayt; 221 satır; neden: usage limit", tail)
         self.assertLessEqual(len(tail), work_proc.TAIL_CAP)
         self.assertLessEqual(self.report.stat().st_size, work_proc.REPORT_CAP)
 
@@ -2465,7 +2469,7 @@ class LiveChildTest(tlc.Chain):
         out, err = io.StringIO(), io.StringIO()
         with self.assertNoLogs(level="DEBUG"), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             got = self.child()
-        self.assertEqual("unexpected argument MARK77", self.raw()["error_tail"])
+        self.assertEqual(f"{work_proc.MARKER}; çıkış kodu 2; 27 bayt; 1 satır", self.raw()["error_tail"])
         self.assertEqual("", out.getvalue() + err.getvalue())
         self.assertEqual({"end", "runs", "reason"}, set(got))
         self.assertNotIn("MARK77", json.dumps(got))
@@ -2473,7 +2477,7 @@ class LiveChildTest(tlc.Chain):
         # ledger, prompts, stages, work folders; the slot lock is held and empty
         holders = [str(path.relative_to(self.root)) for path in self.root.rglob("*")
                    if path.is_file() and path.stat().st_size and b"MARK77" in path.read_bytes()]
-        self.assertEqual([str(Path("fakes", "codex.py")), "rep.json"], sorted(holders))
+        self.assertEqual([str(Path("fakes", "codex.py"))], holders)
 
     def test_a_good_run_leaves_no_tail(self):
         self.ready()
@@ -2500,7 +2504,9 @@ class LiveChildTest(tlc.Chain):
         self.ready()
         self.scenario({"adder.py": tlc.WRONG, "tests/test_adder.py": tlc.TEST})
         self.assertEqual("failed", self.child()["end"])
-        self.assertIn("FAILED (failures=1)", self.raw()["error_tail"])
+        tail = self.raw()["error_tail"]
+        self.assertIn("; çıkış kodu 1; ", tail)
+        self.assertIn("; hata: AssertionError", tail)
 
     def test_a_ports_failure_names_its_message_in_the_report_file(self):
         self.ready()
@@ -2509,7 +2515,7 @@ class LiveChildTest(tlc.Chain):
                 got = self.child()
                 self.assertEqual("live: ports_failed: OSError", got["reason"])  # the word of the row, as before
                 self.assertEqual("live: ports_failed: OSError", self.raw()["reason"])
-                self.assertEqual("OSError: X:\\a", self.raw()["ports_error"])
+                self.assertEqual("OSError", self.raw()["ports_error"])
                 self.assertNotIn("ports_error", got)
                 self.assertFalse([p for p in self.root.glob("ledger.db*") if b"X:\\a" in p.read_bytes()])
 
@@ -2538,205 +2544,223 @@ class CauseTextTest(unittest.TestCase):
     def test_the_caps_agree(self):
         self.assertEqual({2000}, {work_proc.TAIL_CAP, work_intake.ERROR_CAP, job_sources.TAIL_CAP})
 
-    def assertWithheld(self, text, *gone, data=None, cut=False):
-        """Withheld by _clean and through _Live.cause: nothing of ``gone`` is in it, only our own words."""
-        live = self.live()
-        live._last = lambda: (text.encode() if data is None else data, cut, 3)
-        for said in (work_proc._clean(text, cut), self.notes(live)["error_tail"]):
-            self.assertTrue(said.startswith(work_proc.WITHHELD), ascii(said)[:80])
-            for word in gone:
-                self.assertNotIn(word, said)
-        self.assertIn("; \u00e7\u0131k\u0131\u015f kodu 3, ", said)
+    HTTP = (400, 401, 403, 404, 408, 413, 429, 500, 502, 503, 504, 529)
+    CAUSES = (*(f"HTTP {code}" for code in HTTP), "rate limit", "usage limit", "overloaded", "credit balance",
+              "prompt is too long", "max tokens", "timeout", "not logged in", "please run /login", "invalid api key",
+              "authentication", "permission denied", "access is denied", "EACCES", "ENOENT", "no such file",
+              "not found",
+              "not recognized", "unknown option", "unknown model", "ECONNRESET", "ENOTFOUND", "ETIMEDOUT",
+              "getaddrinfo",
+              "network", "certificate", "out of memory", "no space left", "disk full", "json decode",
+              "unexpected token",
+              "sandbox", "not a git repository", "killed")
+    ERRORS = {name for name, kind in vars(builtins).items()
+              if isinstance(kind, type) and issubclass(kind, BaseException)
+              } | {"TimeoutExpired", "CalledProcessError", "JSONDecodeError"}
+    OURS = ("work_proc", "work_intake", "work_live_ports", "work_live_boot", "work_live_writer", "work_live_review",
+            "work_driver", "job_sources")
+    VALUE = "hunter2zq"
 
-    def test_neg_a_secret_line_is_dropped_from_the_tail(self):
-        for line in ("ANTHROPIC_API_KEY=abc12", "Token: abc12", "password is abc12", "Authorization: Basic abc12",
-                     "to\x1b[31mken abc12", "\uff54oken abc12", "to\u200bken abc12", "passphrase abc12",
-                     "client secret abc12", "Bearer abc12", "credential abc12", "anahtar abc12", "parola abc12",
-                     "\u015fifre abc12", "authorisation abc12"):
-            with self.subTest(line):
-                self.assertWithheld(f"before\n{line}\nafter", "abc12", "before", "after")
-
-    def test_neg_the_spellings_of_the_reviews_are_withheld(self):
-        bad = b"password: \xff\nhunter2zq"
-        for text in ("\u015e\u0130FRE hunter2zq", "GE\u00c7ERS\u0130Z \u015e\u0130FRE hunter2zq",
-                     "\u015e\u0130fre hunter2zq", "S\u0130FRE hunter2zq", "sifre hunter2zq", "SIFRE hunter2zq",
-                     "pwd hunter2zq", "AUTHOR\u0130ZAT\u0130ON hunter2zq", "password: |\n  hunter2zq",
-                     "token:\nfirst\nhunter2zq", "pass\\u0077ord hunter2zq", "pass\x1b]0;title\x07word hunter2zq",
-                     "pass\x1b]8;;x\x1b\\word hunter2zq", "to\\u006ben:\nhunter2zq"):
-            with self.subTest(text):
-                self.assertWithheld(text, "hunter2zq")
-        self.assertWithheld(bad.decode("utf-8", "replace"), "hunter2zq", data=bad)
-
-    def test_neg_spellings_no_review_named_are_withheld(self):
-        for text in ("p-a-s-s-w-o-r-d hunter2zq", "pass\nword hunter2zq", "\\xc5\\x9fifre hunter2zq",
-                     "\\xdeifre hunter2zq", "\x1b[pwd hunter2zq", "\x1b]0;password\x07 hunter2zq",
-                     "\\ud835\\udc29assword hunter2zq", "p\0a\0s\0s\0w\0o\0r\0d\0 hunter2zq",
-                     "pass\x1bPq\x1b\\word hunter2zq", "Set-Cookie sid hunter2zq", "session key hunter2zq",
-                     "PASSW hunter2zq", "BEGIN the KEY\nhunter2zq", "pass\u2028word hunter2zq",
-                     "s\u0327ifre hunter2zq", "p\\x1b[31massword hunter2zq",
-                     "s\u0131fre hunter2zq", "\u015f\u0131fre hunter2zq", "pa\ufffdssword hunter2zq"):
-            with self.subTest(text):
-                self.assertWithheld(text, "hunter2zq")
-        for raw in ("\u015e\u0130FRE hunter2zq".encode("cp1254"), "password hunter2zq".encode("utf-16")):
-            with self.subTest(raw):
-                self.assertWithheld(raw.decode("utf-8", "replace"), "hunter2zq", data=raw)
-        self.assertWithheld("BEGIN SSH2 KEY\nqwertzui", "qwertzui")  # no word like a value on the next line
-
-    def test_neg_a_token_or_a_key_with_something_like_a_value_is_withheld(self):
-        for text in ("token abc1", "token\n\n  abc1", "token x = qq", "token\n: qq", "token " + "abcdefgh" * 2, "key 'abc1'",
-                     "x\ntokens ok\ntoken abc1", "to\nken abc1", "token\n|", "key: errorabc1", "key = boardabc1",
-                     "ssh key: wordabc1", "key errors: abc1"):
-            with self.subTest(text):
-                self.assertWithheld(text, "abc1", "abcdefgh", "qq")
-        for text in ("max tokens exceeded", "the token limit", "tokens exceeded\nstopped", "bad keyword: x",
-                     "keyboard: x", "KeyError: 'x'"):
-            with self.subTest(text):
-                self.assertEqual(text, work_proc._clean(text))
-
-    def test_neg_a_key_without_its_boundary_lines_is_withheld(self):
+    def forms(self):
+        """Every form the two review rounds named, as the bytes of the error output, with the made-up value in it."""
+        key, value = "PRIVATE " + "KEY", self.VALUE
         body = "\n".join(("aB3+/" * 13)[:64] for _ in range(40))
-        self.assertWithheld(body[-2000:], "aB3", cut=True)
-        self.assertWithheld(body[-1949:], "aB3")
-        self.assertWithheld("x\n" + "aB3+" * 6 + "\n\n" + "aB3+" * 6 + "\ny", "aB3")
-        real = "PRIVATE " + "KEY"
-        for head in ("-----BE\x1b[31mGIN X-----", "-----BE\u200bGIN X-----", f"-----BE\x1b[31mGIN {real}-----",
-                     f"-----BE\u200bGIN {real}-----", f"-----BE\x1b[31mGIN RSA {real}-----"):
-            with self.subTest(head):
-                self.assertWithheld(f"{head}\nabc12\n{head.replace('BE', 'E').replace('GIN', 'ND')}", "abc12")
+        for word in (("se", "cret"), ("pass", "word"), ("si", "fre"), ("\u015fi", "fre")):  # a nested OSC
+            for start, end in (("\x1b]", "\x07"), ("\x1b]", "\x1b\\"), ("\x9d", "\x9c")):
+                yield f"{word[0]}{start}0;title \x1b[31m {end}{word[1]}\n{value}"
+        for said in ("Giri\u015f \u015fifresi: ", "\u015eifre: ", "\u015fifre: ", "\u015fifre=", "\u015e\u0130FRE: ",
+                     "\u015eifre hatal\u0131: ", "Eski \u015fifre: ", "password "):
+            for code in ("utf-16-le", "utf-16-be", "utf-16", "utf-8"):
+                yield (said + value).encode(code)
+        yield ("\u015e\u0130FRE " + value).encode("cp1254")
+        yield b"password: \xff\n" + value.encode()
+        for form in ("fatal: unable to access 'https://bob:{}@github.com/x/y.git/': 403", "sessionid={}",
+                     "postgres://bob:{}@db/x refused", "proxy http://user:{}@proxy:8080 refused", "session_id {}",
+                     "Auth: Basic {}", "x-auth: {}", "tkn={}", "pa%73sword: {}", "pa&#115;sword: {}",
+                     "pa\\163sword: {}", "pa\\U00000073sword: {}", "GE\u00c7ERS\u0130Z \u015e\u0130FRE {}",
+                     "\u015e\u0130fre {}", "S\u0130FRE {}", "sifre {}", "SIFRE {}", "pwd {}",
+                     "AUTHOR\u0130ZAT\u0130ON {}", "password: |\n  {}", "token:\nfirst\n{}", "pass\\u0077ord {}",
+                     "pass\x1b]0;title\x07word {}",
+                     "pass\x1b]8;;x\x1b\\word {}", "to\\u006ben:\n{}", "p-a-s-s-w-o-r-d {}", "pass\nword {}",
+                     "\\xc5\\x9fifre {}", "\\xdeifre {}", "\x1b[pwd {}", "\x1b]0;password\x07 {}",
+                     "\\ud835\\udc29assword {}", "p\0a\0s\0s\0w\0o\0r\0d\0 {}", "pass\x1bPq\x1b\\word {}",
+                     "Set-Cookie sid {}", "session key {}", "PASSW {}", "BEGIN the KEY\n{}", "pass\u2028word {}",
+                     "s\u0327ifre {}", "p\\x1b[31massword {}", "s\u0131fre {}", "\u015f\u0131fre {}",
+                     "pa\ufffdssword {}", "ANTHROPIC_API_KEY={}", "Authorization: Basic {}", "to\x1b[31mken {}",
+                     "\uff54oken {}",
+                     "to\u200bken {}", "Bearer {}", "{}", "work_proc.py:{}", "OSError: {}", "HTTP 529{}"):
+            yield form.format(value)
+        for head in ("X", key, f"RSA {key}"):
+            for gap in ("\x1b[31m", "\u200b", ""):
+                yield f"-----BE{gap}GIN {head}-----\n{body}\n{value}\n-----E{gap}ND {head}-----"
+        rng = random.Random(1602)
+        pieces = ("password", "token=", "://bob:", "@", "\x1b]0;", "\x07", "\n", "\0", "; ", ", ", "529", "Error",
+                  "status ", "KeyError", "work_proc.py:", "work_intake.py", '", line ', "timed out", "killed",
+                  "12345", "7654321",
+                  "\u015fifre", "\u0661\u0662", "neden: ", work_proc.MARKER, "evil.py:12", "x/work_driver.py:9")
+        for _ in range(300):
+            some = [rng.choice(pieces) if rng.random() < 0.7 else chr(rng.randrange(1, 0xD7FF))
+                    for _ in range(rng.randrange(1, 25))]
+            some.insert(rng.randrange(len(some) + 1), value)
+            yield "".join(some).encode(rng.choice(("utf-8", "utf-16-le", "utf-16-be")))
 
-    def test_neg_a_long_run_is_replaced(self):
-        run, sig, hidden = "aB3+" * 6, "a1b2c3d4e5/" * 3, work_proc.LONG_RUN
-        for text, want in ((f"id {run} x", f"id {hidden} x"), (f"id {run[:23]} x", None), ("e" * 60, None),
-                           ("7" * 60, None), (f"{run}\nplain\n{run}", f"{hidden}\nplain\n{hidden}"),
-                           ("a1/" * 12, hidden),
-                           (f'{{"sig":"{sig}","v":"1.0"}}', f'{{"sig":"{hidden}","v":"1.0"}}'),
-                           (f"https://x.example/a?sig={sig}&f=a.txt", f"https://x.example/a?{hidden}&f=a.txt"),
-                           ("C:/a1/b2/c3/d4/e5/f6/g7/h8/i9/x.py:7", None),
-                           ("/a1/b2/c3/d4/e5/f6/g7/h8/i9/x.py:7:", None), ("C:/x/" + "a1" * 12, "C:/x/" + hidden)):
-            with self.subTest(text[:30]):
-                self.assertEqual(want or text, work_proc._clean(text))
+    def assertOurs(self, said, data, code):
+        """Every item of ``said`` is one of our own words, a number counted here or a name of the fixed sets."""
+        marker, exit_code, size, *rest = said.split("; ")
+        self.assertEqual(("[metin yazılmadı, yalnız bilinen ipuçları]", f"çıkış kodu {code}", f"{len(data)} bayt"),
+                         (marker, exit_code, size))
+        self.assertEqual(f"{len(data.decode('utf-8', 'replace').splitlines())} satır", rest.pop(0))
+        allowed = {"neden": self.CAUSES.__contains__, "hata": self.ERRORS.__contains__,
+                   "yer": re.compile(rf"(?:{'|'.join(self.OURS)})\.py:[0-9]{{1,5}}", re.ASCII).fullmatch}
+        groups = [group.split(": ", 1) for group in rest]
+        self.assertEqual([name for name in allowed if name in dict(groups)], [name for name, _ in groups])
+        for name, words in groups:
+            for word in words.split(", "):
+                self.assertTrue(allowed[name](word), ascii(said))
 
-    def test_a_plain_error_keeps_its_cause(self):
-        root = r"C:\dev\JARVIS\.claude\worktrees\TRIALCAUSE1FIX\jarvis"
-        trace = (f'Traceback (most recent call last):\n  File "{root}\\work_proc.py", line 7, in run\n    go()\n'
-                 f'  File "{root.replace(chr(92), "/")}/work_intake.py", line 9, in go\n    raise OSError(2)\n'
-                 "OSError: [Errno 2] no such file")
-        for text in ("API Error: 529 overloaded", "max tokens exceeded", "FileNotFoundError: claude", trace):
-            with self.subTest(text[:30]):
-                live = self.live()
-                live._last = lambda text=text: (text.encode(), False, 1)
-                self.assertEqual(text, work_proc._clean(text))
-                self.assertEqual({"error_tail": text}, self.notes(live))
+    def test_neg_no_piece_of_the_foreign_text_is_written(self):
+        forms = [form if isinstance(form, bytes) else form.encode() for form in self.forms()]
+        self.assertGreater(len(forms), 400)
+        for data in forms:
+            with self.subTest(data[:60]):
+                live, text = self.live(), data.decode("utf-8", "replace")
+                live._started(NS(error_tail=lambda handle, data=data: (data, False)), (NS(poll=lambda: 3), None, b""))
+                live._crashed(ValueError(text))
+                notes = self.notes(live)
+                self.assertOurs(notes["error_tail"], data, 3)
+                self.assertOurs(work_proc._hints(data, None), data, "yok")
+                name, *causes = notes["ports_error"].split("; neden: ")
+                self.assertEqual("ValueError", name)
+                self.assertLessEqual(set(", ".join(causes).split(", ")) - {""}, set(self.CAUSES))
+                self.assertTrue(work_proc._report(self.path, "failed", [], notes))
+                self.assertEqual({"end": "failed", "runs": [], **notes}, json.loads(self.path.read_bytes()))
+                live._checked(lambda argv, text=text: NS(exit_code=5, timed_out=False, stderr=text))(["a"])
+                self.assertOurs(self.notes(live)["error_tail"], text.encode(), 5)
+                for said in (self.path.read_text("utf-8"), str(self.notes(live))):
+                    self.assertNotIn(self.VALUE, said)
 
-    def test_a_kept_text_is_the_view_that_was_judged(self):
-        self.assertEqual("cafe acik", work_proc._clean("caf\u00e9 a\u00e7\u0131k"))
+    def test_the_fixed_words_are_the_ones_of_the_decision(self):
+        self.assertEqual(self.CAUSES, tuple(work_proc._CAUSES))
+        self.assertEqual(self.ERRORS, set(work_proc._ERRORS))
+        self.assertEqual(self.OURS, work_proc._OURS)
+        for cause in self.CAUSES:  # each needle as it stands, in upper case and in UTF-16 without a BOM
+            for text in (cause, cause.upper(), cause.lower()):
+                for code in ("utf-8", "utf-16-le", "utf-16-be"):
+                    with self.subTest(text, code=code):
+                        self.assertIn(cause, self.causes(text.encode(code)))
 
-    def test_a_withheld_text_says_the_known_causes_and_nothing_else(self):
-        head = work_proc.WITHHELD
-        for text, want in (("password x, Rate-Limit hit", "rate limit"), ("password x 529 overloaded_error", "overloaded"),
-                           ("password x timed out", "timeout"), ("password FileNotFoundError", "not found"),
-                           ("password PermissionError", "permission denied"), ("secret invalid x-api-key", "invalid api key"),
-                           ("password prompt is too long", "context too long"), ("password ECONN Connection refused", "network"),
-                           ("password you hit your limit", "usage limit"), ("password max_tokens", "max tokens"),
-                           ("Error: max tokens 4096 reached", "max tokens"), ("token limit 200000 exceeded", "max tokens"),
-                           ("exceeded the 32000 output token maximum: 7", "max tokens"),
-                           ("password authentication_error", "authentication failed")):
-            with self.subTest(want):
-                self.assertEqual(f"{head}; 7 bayt; neden: {want}", work_proc._clean(text, facts="7 bayt"))
-        self.assertEqual(head, work_proc._clean("password hunter2zq"))
-        every = work_proc._clean("password " + " ".join(form for forms in work_proc._CAUSES.values() for form in forms))
-        self.assertEqual(f"{head}; neden: {', '.join(work_proc._CAUSES)}", every)
-        self.assertLess(len(every), work_proc.MESSAGE_CAP - 40)
+    def causes(self, data):
+        return work_proc._hints(data, 1).partition("; neden: ")[2].split("; ")[0].split(", ")
 
-    def test_neg_a_failed_check_is_judged_before_it_is_cut(self):
-        live = self.live()
-        text = "password:\n" + "plain words\n" * 300 + "hunter two"
-        live._checked(lambda argv: NS(exit_code=5, timed_out=False, stderr=text))(["a"])
-        self.assertEqual({"error_tail": f"{work_proc.WITHHELD}; \u00e7\u0131k\u0131\u015f kodu 5, {len(text)} bayt"},
-                         self.notes(live))
-        live._last = lambda: (b"plain words\n" * 300, False, 5)
-        said = self.notes(live)["error_tail"]
-        self.assertEqual("\n".join(["plain words"] * 166), said)  # whole lines only
-
-    def test_neg_the_value_under_a_naming_line_goes_too(self):
-        for text in ("token:\nabc12\nafter", "token =\nabc12\nafter", "token:\n\nabc12\nafter"):
+    def test_a_plain_error_gives_its_words(self):
+        for text, want in (("API Error: 529 overloaded", "neden: HTTP 529, overloaded"),
+                           ("max tokens exceeded", "neden: max tokens"),
+                           ("FileNotFoundError: claude", "hata: FileNotFoundError"),
+                           ("ModuleNotFoundError: x", "hata: ModuleNotFoundError"),
+                           ("subprocess.TimeoutExpired: x", "neden: timeout; hata: TimeoutExpired"),
+                           ("Error: getaddrinfo ENOTFOUND api.x", "neden: ENOTFOUND, getaddrinfo"),
+                           ("HTTP/1.1 503", "neden: HTTP 503"),
+                           ("status code 404", "neden: HTTP 404"),
+                           ("Error: max tokens 4096 reached", "neden: max tokens"), ("Rate-Limit hit",
+                           "neden: rate limit"), ("you hit your limit", "neden: usage limit"),
+                           ("ECONN Connection refused", "neden: network"),
+                           ("invalid x-api-key", "neden: invalid api key")):
             with self.subTest(text):
-                self.assertWithheld(text, "abc12", "after")
+                live = self.live()
+                live._last = lambda text=text: (text.encode(), 1)
+                said = f"{work_proc.MARKER}; çıkış kodu 1; {len(text)} bayt; 1 satır; {want}"
+                self.assertEqual({"error_tail": said}, self.notes(live))
+        for text in ("line 529", "error 5290", "1529 error", "skilled", "work_proc.py:123456", "my_work_proc.py:7",
+                     "xwork_proc.py:7", "MyOSErrors", "other.py:7"):
+            with self.subTest(text):
+                self.assertEqual(4, len(work_proc._hints(text.encode(), 1).split("; ")))
 
-    def test_neg_a_line_that_was_cut_is_not_shown(self):
-        self.assertEqual("after", work_proc._clean("bc12 of a name nobody sees\nnext\nafter", True))
-        for text in ("word:\nabc12\nafter", ":\nabc12\nafter", "ken\n\nabc12\nafter"):  # the line it may have named
-            self.assertEqual("after", work_proc._clean(text, True))
-        self.assertEqual("bc12\nafter", work_proc._clean("bc12\nafter"))
-        self.assertEqual("after", work_proc._clean("\nabc12\nafter", True))  # its label may be the line before the cut
-        self.assertWithheld("x\ntoken: abc12\nafter", "abc12", "after", cut=True)
-        self.assertWithheld("x\ntoken:\nabc12\nafter", "abc12", "after", cut=True)
-        self.assertWithheld("one line without an end", "one", "end", cut=True)
+    def test_a_real_traceback_gives_its_error_and_the_places_in_our_code(self):
+        def fail():
+            raise PermissionError(13, "no")
+        live = self.live()
+        try:
+            live._checked(lambda argv: fail())(["a"])
+        except PermissionError as exc:
+            line, text = exc.__traceback__.tb_next.tb_lineno, traceback.format_exc()
+        self.assertIn("work_proc.py", text)
+        want = f"hata: PermissionError; yer: work_proc.py:{line}"
+        self.assertTrue(work_proc._hints(text.encode(), 1).endswith(f"; {want}"))
+        self.assertTrue(work_proc._hints(text.encode("utf-16-le"), 1).endswith(f"; {want}"))
+        many = "".join(f'  File "C:/x/work_driver.py", line {n}, in f\n' for n in range(1, 30)) + "work_intake.py:0007"
+        last = ", ".join(["work_intake.py:7", *(f"work_driver.py:{n}" for n in range(29, 22, -1))])
+        self.assertTrue(work_proc._hints(many.encode(), 1).endswith(f"satır; yer: {last}"))
 
-    def test_neg_a_key_block_goes_whole(self):
-        self.assertWithheld("a\n-----BEGIN X-----\nabc12\n-----END X-----", "abc12", "BEGIN", "END")
-        self.assertWithheld("abc12\n----- end X-----", "abc12")
+    def test_only_an_int_is_an_exit_code(self):
+        for code, want in ((0, "0"), (-9, "-9"), (3221225786, "3221225786"), (None, "yok"), (True, "yok"), ("x", "yok"),
+                           (1.5, "yok")):
+            with self.subTest(code):
+                self.assertEqual(f"{work_proc.MARKER}; çıkış kodu {want}; 0 bayt; 0 satır", work_proc._hints(b"", code))
 
-    def test_what_is_no_text_is_unreadable(self):
-        self.assertEqual("okunamad\u0131\nplain", work_proc._clean(b"\xff\xfe\x80\nplain".decode("utf-8", "replace")))
-        self.assertEqual("okunamad\u0131", work_proc._clean("\0\x07"))
-        self.assertEqual("ab\nplain", work_proc._clean("a\0b\nplain"))
-        self.assertEqual("ab", work_proc._clean("a\x07b"))
-        self.assertEqual("red", work_proc._clean("\x1b[31mred\x1b[0m"))
-        self.assertEqual("", work_proc._clean(" \n"))
+    def test_an_error_in_the_search_leaves_the_marker_the_code_and_the_size(self):
+        with mock.patch.object(work_proc, "_causes", side_effect=RuntimeError(self.VALUE)):
+            self.assertEqual(f"{work_proc.MARKER}; çıkış kodu 2; 7 bayt", work_proc._hints(b"timeout", 2))
 
-    def test_neg_the_redactor_has_the_last_word(self):
-        for how, want in (({"return_value": NS(text="fixed")}, "fixed"),
-                          ({"return_value": NS(reason="too_long")}, work_proc.WITHHELD),
-                          ({"side_effect": RuntimeError("broken")}, work_proc.WITHHELD)):
-            with self.subTest(want), mock.patch.object(work_proc, "_redact", **how) as redact:
-                self.assertEqual(want, work_proc._clean("plain"))
-                redact.assert_called_once_with("plain")
-        with mock.patch.object(work_proc, "_view", side_effect=RuntimeError("broken")):
-            self.assertEqual(work_proc.WITHHELD + "; 5 bayt", work_proc._clean("plain", facts="5 bayt"))
-        raw = "id 12345 sk-ant-" + "a1B2" * 10
-        self.assertEqual(real_redact(raw).text, work_proc._clean(raw))
-        self.assertNotIn("a1B2", work_proc._clean(raw))
-        self.assertEqual(f"{real_redact(raw).text}; 7 bayt; neden: timeout",
-                         work_proc._clean(raw + " timed out", facts="7 bayt"))
+    def test_the_longest_texts_stay_under_their_caps(self):
+        every = " ".join((*self.CAUSES, *self.ERRORS,
+                          *(f"{name}.py:{n}" for name in self.OURS for n in (11111, 22222))))
+        said = work_proc._hints(every.encode(), -2147483648)
+        self.assertOurs(said, every.encode(), -2147483648)
+        self.assertLessEqual(len(said), work_proc.TAIL_CAP)
+        self.assertTrue(work_proc._report(self.path, "failed", [], {"error_tail": said}))
+        self.assertEqual({"end": "failed", "runs": []}, job_sources.read_work_report(self.path))
+        groups = lambda: (("a", ["one", "two"]), ("b", ["three"]), ("c", []))  # noqa: E731
+        for cap, want in ((29, "x; a: one, two; b: three"), (24, "x; a: one, two; b: three"), (23, "x; a: one, two"),
+                          (13, "x; a: one"), (5, "x"), (0, "x")):
+            with self.subTest(cap):
+                self.assertEqual(want, work_proc._capped(["x"], groups(), cap))
 
-    def test_the_message_is_capped_and_cleaned(self):
-        for exc, want in ((OSError("x" * 900), "OSError: " + "x" * 300), (ValueError("a\nb"), "ValueError: a b"),
-                          (Unspeakable(), "Unspeakable: okunamad\u0131")):
-            with self.subTest(want[:20]):
+    def test_a_ports_error_is_its_type_and_the_known_causes(self):
+        odd = type(self.VALUE, (Exception,), {})
+        for exc, want in ((OSError("x" * 900), "OSError"),
+                          (ValueError("a\nRATE LIMIT"), "ValueError; neden: rate limit"),
+                          (json.JSONDecodeError("x", "y", 0), "JSONDecodeError"), (odd("disk full"),
+                          "bilinmeyen hata; neden: disk full"), (Unspeakable(), "bilinmeyen hata")):
+            with self.subTest(want):
                 live = self.live()
                 live._crashed(exc)
                 live._crashed(KeyError("later"))  # the first one is the cause
                 self.assertEqual({"ports_error": want}, self.notes(live))
                 self.assertEqual(f"live: ports_failed: {type(exc).__name__}", live._reason)
         live = self.live()
-        live._crashed(ValueError("token abc12"))
-        self.assertNotIn("abc12", self.notes(live)["ports_error"])
+        live._crashed(OSError(" ".join(self.CAUSES)))
+        said = self.notes(live)["ports_error"]
+        self.assertLessEqual(len(said), work_proc.MESSAGE_CAP)
+        self.assertEqual(list(self.CAUSES[:20]), said.removeprefix("OSError; neden: ").split(", ")[:20])
 
     def test_the_report_stays_under_its_cap_and_the_cause_gives_way(self):
-        runs, message = [f"run-{n:02}" for n in range(60)], "OSError: " + "x" * 300
-        for tail in ("e" * 2000, "\u0131" * 2000, "\U0001f600" * 2000):
-            with self.subTest(tail[:1]):
-                notes = {"ports_error": message, "error_tail": tail + "END"}
+        message, data = "OSError: " + "x" * 300, " ".join((*self.CAUSES, *self.ERRORS)).encode()
+        whole, seen = work_proc._hints(data, 3), set()
+        for count in range(0, 63):
+            runs = [f"{n:02}" + "r" * 40 for n in range(count)]
+            with self.subTest(count):
+                notes = {"ports_error": message, "error_tail": whole, "reason": "\U0001f600" * 50}
                 self.assertTrue(work_proc._report(self.path, "failed", list(runs), notes))
                 self.assertLessEqual(self.path.stat().st_size, work_proc.REPORT_CAP)
                 got = json.loads(self.path.read_bytes())
                 self.assertEqual((runs, message), (got["runs"], got["ports_error"]))
-                self.assertTrue(got["error_tail"].endswith("END"))
+                tail = got.get("error_tail", "")
+                self.assertTrue(whole.startswith(tail))
+                if tail.count("; ") > 2:
+                    self.assertOurs(tail, data, 3)  # whole words only, the marker and the exit code first
+                elif tail:
+                    self.assertIn(tail, whole.split("; neden")[0])
+                    self.assertTrue(tail.startswith(work_proc.MARKER))
+                seen.add(tail)
+        self.assertGreater(len(seen), 5)
+        self.assertIn(whole, seen)
+        for room in range(0, 2 * len(whole)):  # every place the cut can fall
+            tail = work_proc._cause({"error_tail": whole}, room).get("error_tail", "")
+            self.assertTrue(whole.startswith(tail) and (not tail or tail.startswith(work_proc.MARKER)), room)
+            self.assertIn(whole[len(tail):][:2], ("", "; ", ", ") if tail else (whole[:2],))
         full = [f"{n:02}" + "r" * 58 for n in range(62)]
         self.assertTrue(work_proc._report(self.path, "failed", list(full), {"ports_error": message}))
         self.assertEqual({"end": "failed", "runs": full}, json.loads(self.path.read_bytes()))
-
-    def test_the_written_tail_with_its_marker_stays_under_the_cap(self):
-        for data in (b"token: a\n" + b"e" * 1991, b"e" * 2000, b"plain " * 500):
-            with self.subTest(data[:9]):
-                live = self.live()
-                live._last = lambda data=data: (data, False, 1)
-                notes = self.notes(live)
-                self.assertLessEqual(len(notes["error_tail"]), work_proc.TAIL_CAP)
-                self.assertEqual(data[:1] == b"t", notes["error_tail"].startswith(work_proc.WITHHELD))
-                self.assertTrue(work_proc._report(self.path, "failed", [], notes))
-                self.assertEqual({"end": "failed", "runs": []}, job_sources.read_work_report(self.path))
 
     def test_only_an_answer_with_a_good_end_is_no_failure(self):
         good = {"type": "result", "subtype": "success", "is_error": False}
@@ -2753,9 +2777,10 @@ class CauseTextTest(unittest.TestCase):
     def test_a_later_good_program_clears_the_cause_and_a_good_check_does_not_touch_it(self):
         live, good = self.live(), json.dumps({"is_error": False, "subtype": "success"}).encode()
         runner = NS(error_tail=lambda handle: (handle[3], False))
-        bad = (NS(poll=lambda: 1), None, b"", b"first")
+        bad = (NS(poll=lambda: 1), None, b"", b"timed out MARK77")
+        first = {"error_tail": f"{work_proc.MARKER}; çıkış kodu 1; 16 bayt; 1 satır; neden: timeout"}
         live._started(runner, bad)
-        self.assertEqual({"error_tail": "first"}, self.notes(live))
+        self.assertEqual(first, self.notes(live))
         seen = []
 
         def check(result):
@@ -2763,15 +2788,15 @@ class CauseTextTest(unittest.TestCase):
         passed = NS(exit_code=0, timed_out=False, stderr="fine")
         self.assertIs(passed, live._checked(check(passed))(["a"], stage="s"))
         self.assertEqual([(["a"], {"stage": "s"})], seen)
-        self.assertEqual({"error_tail": "first"}, self.notes(live))
+        self.assertEqual(first, self.notes(live))
         for code, timed_out in ((1, False), (0, True), (None, True)):
             with self.subTest(code=code, timed_out=timed_out):
                 live._last = None
-                live._checked(check(NS(exit_code=code, timed_out=timed_out, stderr="gone" * 600 + "\nlast")))(["a"])
-                self.assertEqual({"error_tail": "last"}, self.notes(live))
+                live._checked(check(NS(exit_code=code, timed_out=timed_out, stderr="killed\n" + "gone" * 600)))(["a"])
+                said = f"çıkış kodu {'yok' if code is None else code}; 2407 bayt; 2 satır; neden: killed"
+                self.assertEqual({"error_tail": f"{work_proc.MARKER}; {said}"}, self.notes(live))
         live._started(runner, (NS(poll=lambda: 0), None, good, b"a warning"))
-        self.assertEqual({"error_tail": ""}, self.notes(live))  # an empty cause is not written: _cause
-        self.assertEqual({}, work_proc._cause(self.notes(live), 4000))
+        self.assertEqual({}, self.notes(live))
 
     def put(self, **cause):
         self.path.write_text(json.dumps({"end": "failed", "runs": [], "reason": "live: closed", **cause}), "utf-8")

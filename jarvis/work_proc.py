@@ -24,20 +24,20 @@ AC2LIVEWIRE1, off unless --stage-root, --work-root and --delivery-root are all g
 finish step, always together. Also then nothing live is built or started without the trial mark of this one run
 (job_sources.read_trial), so an approved plan without it ends "failed" with a ``live: `` reason, never "done".
 
-TRIALCAUSE1: a live run that failed leaves its cause in the report file: ``error_tail``, the last error text of the
-program that failed, and ``ports_error``, the message of an unexpected error in the ports. A text that may hold a
-secret is withheld whole; then only fixed words of our own, the exit code and the size say what it was about.
+TRIALCAUSE1: a live run that failed leaves its cause in the report file: ``error_tail`` about the last program that
+failed, ``ports_error`` about an unexpected error in the ports. No piece of the foreign text is ever written: it is
+only searched, and what is written are fixed words of our own, names of fixed sets and numbers counted here.
 Both are for the operator and stay in that file: job_sources.read_work_report never hands them on.
 """
 from __future__ import annotations
 
+import builtins
 import itertools
 import json
 import os
 import re
 import sys
 import time
-import unicodedata
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -57,31 +57,37 @@ RUNS_CAP = 64
 REPORT_CAP = 4096  # == job_sources.REPORT_CAP: the reader drops a longer report whole
 REASON_CAP = 200  # characters; escaped they stay far below REPORT_CAP
 LOST_CAP = 99
-TAIL_CAP = 2000  # == work_intake.ERROR_CAP and job_sources.TAIL_CAP: bytes read, and characters written
-MESSAGE_CAP = 300  # characters of an exception message, without its type name
-UNREADABLE = "okunamadı"
-WITHHELD = "[gizli içerik olabilir: metin yazılmadı]"
-LONG_RUN = "[uzun dizi]"
-_SEQUENCE = re.compile(r"(?:\x1b[\]PX^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x90\x98\x9c-\x9f]*(?:\x07|\x1b\\|\x9c)"
-                       r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-~]")
-_ESCAPE = re.compile(r"(?:\\x[0-9A-Fa-f]{2})+|\\u[0-9A-Fa-f]{4}")
-_BOUNDARY = re.compile(r"-----\s*(?:begin|end)|passw")
-_NAMING = re.compile("password|passwd|pwd|passphrase|parola|[s\ufffd][i\ufffd]fre|secret|credential|authori[sz]ation"
-                     "|bearer|apikey|anahtar|privatekey|cookie|sessionkey")
-_LABEL = re.compile("token|key")  # names a secret only in front of something like a value
-_PLAIN_KEY = re.compile("error|board|word")  # KeyError, keyboard, keyword: the word goes on without a gap
-_RUN = re.compile(r"[A-Za-z0-9+/=_-]{24,}")
-_PATH = re.compile(r"[A-Za-z]:[\\/][\w.\\/~@+:-]*|[\w.\\/~@+-]*\.\w{1,5}(?::\d+)*")
-_AROUND = "\"'`()[]{}<>,;:!?."  # what a sentence or a program puts around a word
-_CAUSES = {  # the only words written of a withheld text; searched in its letters alone
-    "rate limit": ("ratelimit",), "overloaded": ("overloaded",), "timeout": ("timeout", "timedout"),
-    "not found": ("notfound", "nosuchfile"), "permission denied": ("permissiondenied", "permissionerror"),
-    "context too long": ("contexttoolong", "promptistoolong", "contextlength"),
-    "network": ("network", "connectionerror", "connectionrefused", "connectionreset"),
-    "usage limit": ("usagelimit", "weeklylimit", "hityourlimit"),
-    "authentication failed": ("authenticationfailed", "authenticationerror"),
-    "invalid api key": ("invalidapikey", "invalidxapikey"),
-    "max tokens": ("maxtokens", "maxoutputtokens", "tokenlimit", "tokensexceeded", "tokenmaximum")}
+TAIL_CAP = 2000  # == work_intake.ERROR_CAP and job_sources.TAIL_CAP: the longest ``error_tail``
+MESSAGE_CAP = 300  # characters of the longest ``ports_error``
+MARKER = "[metin yazılmadı, yalnız bilinen ipuçları]"
+UNKNOWN = "bilinmeyen hata"
+PLACES_CAP = 8  # the last places of a traceback: the ones next to the error
+_CAUSES = {  # our word: what is searched for in the lower-case text; the match itself is never written
+    **{f"HTTP {code}": rf"(?:error|status|http)(?:/\d(?:\.\d)?)?(?:[ _-]?code)?\W{{0,4}}{code}(?!\d)"
+                       rf"|(?<!\d){code}\W{{0,3}}(?:error|status|http)"
+       for code in (400, 401, 403, 404, 408, 413, 429, 500, 502, 503, 504, 529)},
+    "rate limit": r"rate[ _-]?limit", "usage limit": r"usage[ _-]?limit|weekly limit|hit your limit",
+    "overloaded": "overloaded", "credit balance": r"credit[ _]balance",
+    "prompt is too long": "prompt is too long|context[ _]length|context too long",
+    "max tokens": r"max[ _-]?(?:output[ _-]?)?tokens|token limit|tokens exceeded|token maximum",
+    "timeout": r"timed[ _-]?out|time-?out", "not logged in": "not logged in",
+    "please run /login": "please run /login",
+    "invalid api key": r"invalid[ _-](?:x-)?api[ _-]key", "authentication": "authentication",
+    "permission denied": r"permission[ _]denied", "access is denied": "access is denied", "EACCES": "eacces",
+    "ENOENT": "enoent", "no such file": "no such file", "not found": r"not[ _]found",
+    "not recognized": "not recognized", "unknown option": "unknown option", "unknown model": "unknown model",
+    "ECONNRESET": "econnreset", "ENOTFOUND": "enotfound(?!error)",  # not in FileNotFoundError
+    "ETIMEDOUT": "etimedout", "getaddrinfo": "getaddrinfo", "network": "network|connection (?:error|refused|reset)",
+    "certificate": "certificate", "out of memory": "out of memory", "no space left": "no space left",
+    "disk full": "disk full",
+    "json decode": r"json[ _]?decode", "unexpected token": "unexpected token", "sandbox": "sandbox",
+    "not a git repository": "not a git repository", "killed": r"\bkilled\b"}
+_ERRORS = (*sorted(name for name, kind in vars(builtins).items()
+                   if isinstance(kind, type) and issubclass(kind, BaseException)),
+           "TimeoutExpired", "CalledProcessError", "JSONDecodeError")
+_OURS = ("work_proc", "work_intake", "work_live_ports", "work_live_boot", "work_live_writer", "work_live_review",
+         "work_driver", "job_sources")
+_PLACE = re.compile(rf'(?<![\w.-])({"|".join(_OURS)})\.py(?:", line |:)([0-9]{{1,5}})(?!\w)')
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", re.ASCII)
 _BOOT = re.compile(r"[0-9a-f]{16}", re.ASCII)
 _ITEM_RUN = re.compile(r"item-([0-9a-f]{16})(?:-[0-9]+)?", re.ASCII)  # the run ids of the intake
@@ -170,126 +176,49 @@ def _redact(text):
     return talk_tg_wire.speech_redactor()(text)  # the redactor of the PC speech path
 
 
-def _unescaped(match):
-    code = match[0]
-    if code[1] == "u":
-        return chr(int(code[2:], 16))
-    raw = bytes.fromhex(code.replace("\\x", ""))
+def _causes(text):
+    text = text.lower()
+    return [cause for cause, form in _CAUSES.items() if re.search(form, text)]
+
+
+def _capped(head, groups, cap):
+    """``head`` and the named groups as one text; whole words go from the end until it fits in ``cap``."""
+    while True:
+        said = "; ".join([*head, *(f"{name}: {', '.join(words)}" for name, words in groups if words)])
+        full = [words for _, words in groups if words]
+        if len(said) <= cap or not full:
+            return said
+        full[-1].pop()
+
+
+def _hints(data, code):
+    """What the report file says about the error bytes of a program: our own words and counted numbers, nothing of
+    the text. A hint that is missed costs a hint; there is no word of the text that could leak. Never raises."""
+    head = [MARKER, f"çıkış kodu {code if type(code) is int else 'yok'}", f"{len(data)} bayt"]
     try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return raw.decode("cp1254", "replace")
-
-
-def _printed(text, payload):
-    """``text`` without terminal sequences, control and format characters. With ``payload`` only the control
-    characters go, so what a sequence held or took is still there to be judged."""
-    if not payload:
-        text = _SEQUENCE.sub("", text)
-    text = text.replace("\u2028", "\n").replace("\u2029", "\n")
-    return "".join(c for c in text if c == "\n" or unicodedata.category(c) not in ("Cc", "Cf"))
-
-
-def _view(text, payload=False):
-    """The one form of a text that is judged and kept: what a terminal shows, escapes read once, letters without
-    their marks."""
-    text = _ESCAPE.sub(_unescaped, _printed(text, payload))
-    text = text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")  # joins escaped pairs
-    text = unicodedata.normalize("NFKD", _printed(text, payload))
-    return "".join(c for c in text if unicodedata.category(c)[0] != "M").replace("\u0131", "i")
-
-
-def _valued(word):
-    word = word.strip("\"'`()[]{}<>.,;!?\ufffd")
-    return len(word) >= 16 or len(word) >= 4 and any(c.isdigit() for c in word)
-
-
-def _labelled(view, letters, at):
-    """Whether a "token" or a "key" stands in front of a separator or a value, on its line or the next one."""
-    judged = -1
-    for hit in _LABEL.finditer(letters):
-        start = at[hit.end() - 1] + 1
-        if start <= judged or hit[0] == "key" and _PLAIN_KEY.match(view, start):
-            continue  # the first one on a line has judged all that follows on it
-        judged = view.find("\n", start)
-        judged = len(view) if judged < 0 else judged
-        rest = view[start:judged]
-        below = re.compile(r"\s*(\S*)").match(view, judged)[1]
-        if re.search("[:=|>]", rest) or any(map(_valued, rest.split())) or below[:1] in tuple(":=|>") or _valued(below):
-            return True
-    return False
-
-
-def _named(view):
-    """Whether a text names a secret anywhere; a word that is split, also over a line end, is still seen."""
-    view = view.casefold()
-    at = [n for n, c in enumerate(view) if c.isalpha()]
-    letters = "".join(view[n] for n in at)
-    for line in view.split("\n"):
-        line = "".join(c for c in line if c.isalpha())
-        if 0 <= line.find("begin") < line.rfind("key"):
-            return True
-    return bool(_BOUNDARY.search(view) or _NAMING.search(letters) or _labelled(view, letters, at)
-                or _NAMING.search("".join(c for c in view if c.isalpha() or c == "\ufffd")))
-
-
-def _secretlike(run):
-    return len(run) >= 24 and any(c.isdigit() for c in run) and any(c.isalpha() for c in run)
-
-
-def _short_word(match):
-    """A word with its long runs replaced; only a path is judged by its parts, as base64 holds slashes too."""
-    word = match[0]
-    parts = "/" if _PATH.fullmatch(word.strip(_AROUND)) else None
-    return _RUN.sub(lambda run: "/".join(LONG_RUN if _secretlike(part) else part for part in run[0].split(parts)), word)
-
-
-def _facts(code, size):
-    return (f"çıkış kodu {code}, " if code is not None else "") + f"{size} bayt"
-
-
-def _withheld(view, facts, marker=WITHHELD):
-    """What stands for a text that may hold a secret: nothing of the text, only our own words. The causes are
-    last: a report without room cuts from the front."""
-    letters = "".join(c for c in view.casefold() if c.isalpha())
-    causes = ", ".join(cause for cause, forms in _CAUSES.items() if any(form in letters for form in forms))
-    return "; ".join(part for part in (marker, facts, causes and "neden: " + causes) if part)
-
-
-def _clean(text, cut=False, facts=""):
-    """Program or exception text as the report file may hold it. Judged whole: a text that may hold a secret is
-    withheld whole, with ``facts`` and the known causes in its place; the rest goes through the redactor. ``cut``:
-    the text starts inside a line; that line goes, and the next one, which it may have named. Never raises."""
-    try:
-        view = _view(text)
-        if _named(view) or _named(_view(text, True)):
-            return _withheld(view, facts)
-        lines = [line.rstrip() for line in view.split("\n") if line.strip()]
-        short = [re.sub(r"\S+", _short_word, line) for line in lines]
-        long = [line != kept for line, kept in zip(lines, short)]
-        if any(map(all, zip(long, long[1:]))):  # the body of a key without its boundary lines
-            return _withheld(view, facts)
-        if not lines:
-            return UNREADABLE if text.strip() else ""
-        if cut and not (lines := lines[2 if view.split("\n", 1)[0].strip() else 1:]):
-            return _withheld(view, facts)
-        shown = [UNREADABLE if "\ufffd" in line else line for line in lines]
-        said = _redact("\n".join(shown)).text  # it sees the long runs too: they may be what it knows
-        if said != "\n".join(shown):
-            return _withheld(view, facts, said)
-        return "\n".join(re.sub(r"\S+", _short_word, line) for line in shown)
-    except Exception:  # noqa: BLE001 - what is not known to be clean is not written; a refusal has no text
-        return _withheld("", facts)
+        text = data.decode("utf-8", "replace")
+        lines = f"{len(text.splitlines())} satır"
+        text += "\n" + text.replace("\0", "")  # the second view finds what UTF-16 text says
+        words = set(re.findall(r"\w+", text))
+        places = dict.fromkeys((_OURS[_OURS.index(name)], int(line)) for name, line in reversed(_PLACE.findall(text)))
+        shown = [f"{name}.py:{line}" for name, line in places][:PLACES_CAP]
+        return _capped([*head, lines], (("neden", _causes(text)), ("hata", [name for name in _ERRORS if name in words]),
+                                        ("yer", shown)), TAIL_CAP)
+    except Exception:  # noqa: BLE001 - the cause of a failed run is no reason to lose its report
+        return "; ".join(head)
 
 
 def _cause(notes, room):
-    """The two cause keys in ``room`` bytes of JSON: the oldest error text goes first, then the message."""
+    """The two cause keys in ``room`` bytes of JSON: whole words go from the end of the error text, then all of it, then
+    the message. A word is never cut: a part of a word of ours is no word of ours."""
     cause = {key: notes[key] for key in ("ports_error", "error_tail") if notes.get(key)}
     while cause and (over := len(json.dumps(cause, ensure_ascii=True)) - room) > 0:
         tail = cause.pop("error_tail", None)
         if tail is None:
             return {}
-        if tail := tail[over // 12 + 1:]:  # one character is at most 12 bytes of JSON
+        cut = tail[:-(over // 12 + 1)]  # one character is at most 12 bytes of JSON
+        tail = cut[:max(cut.rfind("; "), cut.rfind(", "), 0)]
+        if tail.startswith(MARKER):
             cause["error_tail"] = tail
     return cause
 
@@ -783,33 +712,32 @@ class _Live:
         self._pinned = None  # the hash of the plan that _load read: the ports and the finish work by that plan
         self._tried = False
         self._rows = ()  # the leased targets of the slice that runs now
-        self._last = None  # gives (error bytes, cut, exit code) of the last program or failed check
-        self._broken = None  # type name and message of the first unexpected error in the ports
+        self._last = None  # gives (error bytes, exit code) of the last program or failed check, None after a good one
+        self._broken = None  # the first unexpected error in the ports, in our own words
 
     def _say(self, word):
         self._reason = self._reason or "live: " + word  # the first refusal is the cause of the later ones
 
     def _crashed(self, exc):
-        """An unexpected error in the ports: the row gets its type name, only the report file its message."""
+        """An unexpected error in the ports: the row gets its type name, the report file also what is known of it."""
         self._say(f"ports_failed: {type(exc).__name__}")
         try:
-            said = str(exc)
-            said = " ".join(_clean(said, facts=_facts(None, len(said.encode("utf-8", "replace")))).split("\n"))[:MESSAGE_CAP]
+            causes = _causes(str(exc))
         except Exception:  # noqa: BLE001 - an exception whose own text raises
-            said = UNREADABLE
-        self._broken = self._broken or f"{type(exc).__name__}: {said}"
+            causes = []
+        name = next((name for name in _ERRORS if name == type(exc).__name__), UNKNOWN)
+        self._broken = self._broken or _capped([name], (("neden", causes),), MESSAGE_CAP)
 
     def _started(self, runner, handle):
-        self._last = lambda: ((b"", False, None) if _answered(handle)
-                              else (*runner.error_tail(handle), handle[0].poll()))
+        self._last = lambda: None if _answered(handle) else (runner.error_tail(handle)[0], handle[0].poll())
 
     def _checked(self, run_check):
-        """``run_check`` as it is; the error text of a check that failed is kept for the report file."""
+        """``run_check`` as it is; what a check that failed said is searched for the report file."""
         def checked(argv, **kw):
             result = run_check(argv, **kw)
             if result.exit_code != 0 or result.timed_out:
-                data = result.stderr.encode("utf-8", "replace")  # all of it: the cut comes after the judgement
-                self._last = partial(tuple, (data, False, result.exit_code))
+                data = result.stderr.encode("utf-8", "replace")
+                self._last = partial(tuple, (data, result.exit_code))
             return result
         return checked
 
@@ -817,12 +745,8 @@ class _Live:
         """What a failed child leaves for the operator, in the report file only."""
         if self._broken is not None:
             notes["ports_error"] = self._broken
-        if self._last is not None:
-            data, cut, code = self._last()
-            said = _clean(data.decode("utf-8", "replace"), cut, _facts(code, len(data)))
-            if len(said) > TAIL_CAP:
-                said = said[-TAIL_CAP:].partition("\n")[2] or said[-TAIL_CAP:]  # no half line at the start
-            notes["error_tail"] = said
+        if self._last is not None and (last := self._last()) is not None:
+            notes["error_tail"] = _hints(*last)
 
     def _store(self):
         if self._kept is None:
