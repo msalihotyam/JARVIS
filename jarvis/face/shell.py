@@ -65,10 +65,15 @@ def _card(value):
 CARD_MAX_BYTES = 256   # the valid record is under 64 bytes
 
 
+def _redirected(st):
+    """An lstat result of a symlink, junction or other reparse point: the name leads somewhere else."""
+    return (st.st_mode & 0o170000 == 0o120000   # S_IFMT == S_IFLNK
+            or bool(getattr(st, "st_file_attributes", 0) & 0x400))   # FILE_ATTRIBUTE_REPARSE_POINT
+
+
 def _plain(st):
     """An lstat result of a regular file that is no symlink, junction or other reparse point."""
-    return (st.st_mode & 0o170000 == 0o100000   # S_IFMT == S_IFREG (a symlink is S_IFLNK)
-            and not getattr(st, "st_file_attributes", 0) & 0x400)   # FILE_ATTRIBUTE_REPARSE_POINT
+    return st.st_mode & 0o170000 == 0o100000 and not _redirected(st)   # S_IFMT == S_IFREG
 
 
 class MemoryStore:
@@ -627,6 +632,8 @@ class Outputs:
         if not folder or Path(name).name != name:
             return "failed"
         try:
+            if _redirected(Path(folder).lstat()):       # a link or junction put in its place shows another folder
+                return "failed"
             if not Path(folder, name).is_file():
                 return "gone"
             return "failed" if self._opener(folder) is False else "opened"

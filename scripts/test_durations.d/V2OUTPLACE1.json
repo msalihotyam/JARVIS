@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_out_place.ShortRowTests": 0.1, "tests.test_out_place.PageFolderTests": 0.1, "tests.test_out_place.PlaceTests": 6.0, "tests.test_out_place.PlaceQmlTests": 3.0}}
+{"version": 1, "classes": {"tests.test_out_place.ShortRowTests": 0.8, "tests.test_out_place.PageFolderTests": 0.1, "tests.test_out_place.PlaceTests": 9.0, "tests.test_out_place.PlaceQmlTests": 3.0}}

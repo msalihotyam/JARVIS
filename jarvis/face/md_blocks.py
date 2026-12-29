@@ -329,14 +329,15 @@ def _table(lines: list[str], p: _Parser) -> Block | None:
     body = [_cells(line) for line in lines[2:]]
     if any(len(row) > len(header) for row in body):
         return None  # ragged: a cell too many
-    body = [row + [""] * (len(header) - len(row)) for row in body]
     cols = min(len(header), MAX_TABLE_COLS)
     if cols < len(header) or len(body) > MAX_TABLE_ROWS:
         p.truncated = True
     return Block(
         "table",
         header=tuple(p.inl(c, MAX_CELL_CHARS) for c in header[:cols]),
-        rows=tuple(tuple(p.inl(c, MAX_CELL_CHARS) for c in row[:cols]) for row in body[:MAX_TABLE_ROWS]),
+        # filled after the caps: only the kept rows, and only up to the kept columns
+        rows=tuple(tuple(p.inl(c, MAX_CELL_CHARS) for c in (row[:cols] + [""] * (cols - len(row))))
+                   for row in body[:MAX_TABLE_ROWS]),
         align=tuple(_ALIGN[c.startswith(":"), c.endswith(":")] for c in delim[:cols]),
     )
 

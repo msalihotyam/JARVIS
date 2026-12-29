@@ -4,6 +4,8 @@ Every folder is the test's own TEMP; the opener is a list; no window, no process
 
 import os
 import tempfile
+import tracemalloc
+import types
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -52,6 +54,38 @@ class ShortRowTests(unittest.TestCase):
                          {"kind": "table", "header": ["a", "b"], "align": ["left", "left"], "rows": [["1", "2"]]})
         padded = tg_render._table(md.parse(SHORT).blocks[0])        # the drawer gets whole rows only
         self.assertEqual(padded["rows"], [["1", "2", ""], ["4", "5", "6"]])
+
+    def test_short_rows_past_the_caps_are_never_padded(self):
+        """CDX F1: only the rows and columns that are kept are filled, so a wide header costs no memory per row."""
+        wide, long = 2_000, 3_000
+        source = "a|" * wide + "\n" + "-|" * wide + "\n" + "|\n" * long
+        tracemalloc.start()
+        try:
+            doc = md.parse(source)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(([b.kind for b in doc.blocks], doc.truncated), (["table"], True))
+        self.assertLess(peak, wide * long)      # every row at the header's width is 8 bytes a slot: 48 MB
+
+    def test_widest_and_longest_table_of_one_reply_stays_inside_the_caps(self):
+        source = "a|" * 25_000 + "\n" + "-|" * 25_000 + "\n" + "|\n" * 49_999
+        self.assertEqual(len(source), md.MAX_INPUT_CHARS)
+        doc = md.parse(source)
+        self.assertEqual(([b.kind for b in doc.blocks], doc.truncated, doc.refused), (["table"], True, ""))
+        table = doc.blocks[0]
+        self.assertEqual((len(table.header), len(table.align)), (md.MAX_TABLE_COLS, md.MAX_TABLE_COLS))
+        self.assertEqual({len(row) for row in table.rows}, {md.MAX_TABLE_COLS})
+        self.assertEqual(sum(map(len, table.rows)), md.MAX_TABLE_ROWS * md.MAX_TABLE_COLS)
+        self.assertEqual({cell for row in table.rows for cell in row}, {()})
+
+    def test_cut_table_still_pads_and_still_refuses_a_wide_row(self):
+        head = "|" + "h|" * 70 + "\n|" + "-|" * 70 + "\n"
+        doc = md.parse(head + "| 1 | 2 |\n")
+        self.assertEqual((cells(doc.blocks[0].rows[0]), doc.truncated), (["1", "2"] + [""] * 62, True))
+        self.assertEqual([b.kind for b in md.parse(head + "|" + "x|" * 71 + "\n").blocks], ["paragraph"])
+        late = md.parse("| a |\n|---|\n" + "| 1 |\n" * md.MAX_TABLE_ROWS + "| 1 | 2 |\n")   # past the row cap
+        self.assertEqual([b.kind for b in late.blocks], ["paragraph"])
 
 
 class PageFolderTests(unittest.TestCase):
@@ -144,6 +178,37 @@ class PlaceTests(unittest.TestCase):
         def broken(_path):
             raise OSError("no shell")
         self.assertEqual(self.window(run, "loopback", opener=broken).outputs._show_folder("a.md", True), "failed")
+
+    def test_output_folder_that_is_a_link_is_never_handed_to_the_opener(self):
+        """CDX F2: a link, a junction or another reparse point in place of the folder leads somewhere else."""
+        run = self.host()
+        win = self.window(run, "predator")
+        asked = []
+
+        def stand_in(mode, marks):
+            def lstat(path):
+                asked.append(str(path))
+                return types.SimpleNamespace(st_mode=mode, st_file_attributes=marks)
+            return unittest.mock.patch.object(shell.Path, "lstat", lstat)
+        for mode, marks in ((0o120777, 0x400), (0o120777, 0), (0o040777, 0x410), (0o040777, 0x400)):
+            with self.subTest(mode=oct(mode), marks=marks), stand_in(mode, marks):
+                self.assertEqual(win.outputs._show_folder("a.md", True), "failed")
+        self.assertEqual((win.opened, asked), ([], [run.out] * 4))
+        with unittest.mock.patch.object(shell.Path, "lstat", side_effect=OSError("gone")):
+            self.assertEqual(win.outputs._show_folder("a.md", True), "failed")
+        self.assertEqual(win.opened, [])
+        with stand_in(0o040777, 0x10):                          # a plain folder: the stand-in is what was read
+            self.assertEqual(win.outputs._show_folder("a.md", True), "opened")
+        self.assertEqual(win.opened, [run.out])
+
+    def test_local_question_that_breaks_is_a_no(self):
+        """CDX F4: when the view cannot say where it runs, QML is told no and draws no entry."""
+        run = self.host()
+        win = self.window(run, "predator")
+        self.assertIs(self.told(win), True)
+        win.face._export_local = unittest.mock.Mock(side_effect=RuntimeError("no service"))
+        win.outputs._place_tell()
+        self.assertEqual((self.told(win), win.face._export_local.call_count), (False, 1))
 
     def test_unknown_row_and_bad_arguments_are_typed_refusals(self):
         run = self.host()
