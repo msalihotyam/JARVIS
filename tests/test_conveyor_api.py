@@ -607,5 +607,38 @@ class NewGrantTest(unittest.TestCase):
         # after the grant's end the old reading is refused as before, by the period's end
         self.refused(self.bookings(LAST.timestamp())["call"], "API credit period over")
 
+    # APICREDIT4FIX2 (CDX-APICREDIT4FIX F1/F2): the old reading is the one fault a new Console reading cures
+
+    def test_the_old_reading_refusal_has_its_own_type(self):
+        self.assertTrue(issubclass(api.OldReading, api.ApiRefused))  # every caller that refuses still refuses
+        now = datetime(2026, 12, 29, 12, tzinfo=timezone.utc).timestamp()
+        self.snap(ultra=129.6, at="2026-12-19T17:14:18Z")
+        calls = {**self.bookings(now), "credits": lambda: api._credits(self.root, now),
+                 "left": lambda: api.credit_left(self.root, now, [])}
+        for what, fn in calls.items():
+            with self.subTest(call=what), self.assertRaises(api.ApiRefused) as cm:
+                fn()
+            self.assertIs(type(cm.exception), api.OldReading, what)
+        self.assertEqual(self.sent, [])
+
+    def test_neg_no_other_snapshot_fault_is_an_old_reading(self):
+        now = datetime(2026, 12, 29, 12, tzinfo=timezone.utc).timestamp()
+        faults = {"later than now": lambda: self.snap(at="2026-12-29T12:00:01Z"),
+                  "over the grant": lambda: self.snap(ultra=200.01),
+                  "bad at": lambda: self.snap(at="2026-12-28"),
+                  "bad names": lambda: self.snap(other=1.0),
+                  "old and over the grant": lambda: self.snap(ultra=200.01, at="2026-12-19T17:14:18Z"),
+                  "not JSON": lambda: (self.root / api.CREDITS_NAME).write_text("{", encoding="utf-8")}
+        for what, write in faults.items():
+            write()
+            with self.subTest(fault=what), self.assertRaises(api.ApiRefused) as cm:
+                api._credits(self.root, now)
+            self.assertIs(type(cm.exception), api.ApiRefused, what)
+        self.snap(ultra=129.6, at="2026-12-19T17:14:18Z")  # past the grant's end the period is over, nothing to read
+        with self.assertRaises(api.ApiRefused) as cm:
+            self.bookings(LAST.timestamp())["call"]()
+        self.assertIs(type(cm.exception), api.ApiRefused)
+        self.assertEqual(self.sent, [])
+
 if __name__ == "__main__":
     unittest.main()

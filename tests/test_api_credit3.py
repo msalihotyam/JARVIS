@@ -194,6 +194,17 @@ class Nag(ApiLane):
         self.assertEqual(self.pending(), 1)
         self.assertIn("credit-nag", self.ids())
 
+    def test_an_old_grant_reading_closes_the_lane_under_its_own_name(self):  # APICREDIT4FIX2 (F2)
+        self.t = datetime(2026, 12, 29, 12, tzinfo=timezone.utc).timestamp()
+        self.snapshot("2026-12-19T17:14:18Z")  # the review's repro: read five days before the grant began
+        with mock.patch.object(api, "CREDIT_STARTS", {"ultra": datetime(2026, 12, 24, tzinfo=timezone.utc)}):
+            self.assertIsNone(self.c.api_state(self.lanes, [self.slice_()], 5.0))
+            self.assertEqual(self.c.api_last, ("CLOSED", "state unreadable: OldReading"))
+            self.snapshot("2026-12-29T13:00:00Z")  # any other snapshot fault keeps the general name
+            self.assertIsNone(self.c.api_state(self.lanes, [self.slice_()], 5.0))
+            self.assertEqual(self.c.api_last, ("CLOSED", "state unreadable: ApiRefused"))
+        self.assertEqual(self.spawned, [])
+
     def test_no_secret_in_outputs(self):
         self.snapshot("2026-12-02T00:00:00Z")
         with mock.patch.dict("os.environ", {"JARVIS_NTFY_TOPIC": TOPIC}):

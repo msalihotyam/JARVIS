@@ -111,6 +111,11 @@ class ApiRefused(Exception):
     """A guard refused the call before any request was sent."""
 
 
+class OldReading(ApiRefused):
+    """APICREDIT4FIX2: the snapshot was read before a running grant began. Still a refusal for every
+    caller; its own type lets the conveyor tell the one fault a new Console reading cures."""
+
+
 class ApiError(Exception):
     """The request was sent and failed; carries the status and the API error type only."""
 
@@ -317,7 +322,7 @@ def _credits(root, now):
             raise ApiRefused(f"{CREDITS_NAME} invalid: at later than now")
         for k, began in CREDIT_STARTS.items():  # a grant that has ended holds no money: no check
             if k in CREDIT_GRANTS and now < CREDIT_GRANTS[k][1].timestamp() and t.timestamp() < began.timestamp():
-                raise ApiRefused(f"{CREDITS_NAME} invalid: at before the {k} grant began: an old reading")
+                raise OldReading(f"{CREDITS_NAME} invalid: at before the {k} grant began: an old reading")
         return {"at": t.timestamp(), "remaining": left}
     except ApiRefused:
         raise
