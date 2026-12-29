@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import io
 import itertools
 import logging
@@ -10,6 +11,7 @@ import sys
 import threading
 import time
 import unittest
+import weakref
 from types import SimpleNamespace as NS
 from unittest import mock
 
@@ -75,6 +77,16 @@ class Remote(LocalShape):
 
 
 class WireCase(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(self.let_go)  # registered first, so it runs after every window is closed
+
+    def let_go(self):
+        """FLAKE4: a closed window's Python wrappers sit in a reference cycle. A QMetaObject wrapper among them (the
+        title test's walk makes them) still claims its freed address, and PySide would hand it out as the next window."""
+        self.win = self.face = self.meanwhile = None
+        self.seen = []
+        gc.collect()
+
     def build(self, service, answer=None):
         self.now, self.answer, self.looks, self.meanwhile = 0.0, answer, [], lambda: None
         look = mock.patch("jarvis.dora_shot.look", self.look)  # no test lists the real windows
@@ -486,6 +498,26 @@ class QuestionTest(WireCase):
         _win, _face, service = self.asked(Ask("unknown", ""))
         self.click("shotSend")
         self.assertEqual(len(service.uploads), 1)
+
+
+class LetGoTest(unittest.TestCase):
+    """FLAKE4: nothing of a closed window is left for the next one, whenever Python's own collection comes."""
+
+    def test_a_closed_window_is_gone_before_the_next_test(self):
+        left = []
+
+        class One(QuestionTest):
+            def runTest(self):
+                win, _face, _service = self.asked()
+                self.meanwhile = win.isVisible
+                left.append(weakref.ref(win))
+
+        case, result = One(), unittest.TestResult()
+        self.addCleanup(gc.enable)
+        gc.disable()
+        case.run(result)
+        self.assertEqual((result.testsRun, result.errors, result.failures), (1, [], []))
+        self.assertEqual([ref() is None for ref in left], [True])
 
 
 class ImportAllowanceTest(unittest.TestCase):
