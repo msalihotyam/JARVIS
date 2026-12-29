@@ -9496,6 +9496,34 @@ class TestCandidate(AutopilotBase):
         call = next(c for c in self.fake.bg_calls() if c[2] == "INT1-S")
         self.assertEqual(call[5:7], ["--effort", "xhigh"])
 
+    def row(self, name):
+        ap = json.loads((self.base / "autopilot.json").read_text(encoding="utf-8"))
+        (row,) = [s for part in ("slices", "chain_slices") for s in ap.get(part) or [] if s["id"] == name]
+        return row
+
+    def test_the_split_row_carries_the_judge_fields(self):  # N6SEQROW1
+        self.git.failed_log = "FAIL: test_x (tests.test_core.TestCore.test_x)\n"
+        self.git.picks_log = f"@@{SHA_A} feat: core\njarvis/core.py\n\n@@{SHA_B} feat: ui\njarvis/ui.py\n"
+        self.cand("INT1", SHA_B)
+        self.git.ci(SHA_B, "failure")
+        (self.root / ".git").mkdir()  # the git calls themselves are fakes
+        with mock.patch("scripts.n6_shadow_run._patch_ids", return_value=["d" * 40]) as ids:
+            self.c.pass_once()
+        row = self.row("INT1-S")
+        self.assertEqual({k: row.get(k) for k in (*conveyor.N6_ROW_FIELDS, "n6_missing")},
+                         {"picks": [SHA_B], "key": "auto", "protected": False, "patch_ids": ["d" * 40], "age_s": 0,
+                          "n6_missing": None})
+        self.assertEqual(ids.call_args.args[1], [SHA_B])
+
+    def test_the_rebase_row_of_a_fix_chain_says_that_all_is_missing(self):  # N6SEQROW1: its commit is not made yet
+        self.git.failed_log = "ERROR: test_y (tests.test_other.T.test_y)\n"
+        self.git.picks_log = f"@@{SHA_A} feat: core\njarvis/core.py\n@@{SHA_B} feat: ui\njarvis/ui.py\n"
+        self.cand("INT1", SHA_B)
+        self.git.ci(SHA_B, "failure")
+        self.c.pass_once()
+        self.assertEqual(self.row("INT1-R")["n6_missing"], list(conveyor.N6_ROW_FIELDS))
+        self.assertNotIn("n6_missing", self.row("INT1-AFX"))
+
     def test_unmapped_red_candidate_falls_back_to_one_fix_chain(self):
         self.git.failed_log = "ERROR: test_y (tests.test_other.T.test_y)\n"
         self.git.picks_log = f"@@{SHA_A} feat: core\njarvis/core.py\n@@{SHA_B} feat: ui\njarvis/ui.py\n"
@@ -13280,6 +13308,36 @@ class TestChain(AutopilotBase):
         why, approval, url = self.c.approval_for("INT-SRC-R1", {}, {}, self.state())
         self.assertIn(conveyor.CHAIN_KEY1, why)
         self.assertEqual((approval, url), (None, None))
+
+    def test_the_chain_int_row_and_its_rerun_carry_the_judge_fields(self):  # N6SEQROW1
+        tries = []
+
+        def ids(_root, picks, *_a, **_kw):
+            tries.append(list(picks))
+            return None if len(tries) == 1 else [f"{n:040x}" for n, _ in enumerate(picks, 1)]
+        (self.root / ".git").mkdir()  # the git calls themselves are fakes
+        with mock.patch("scripts.n6_shadow_run._patch_ids", side_effect=ids):
+            self.stale_green()
+        rows = {s["id"]: s for s in self.state()["chain_slices"]}
+        src, r1 = rows["INT-SRC"], rows["INT-SRC-R1"]
+        self.assertEqual((src["n6_missing"], "patch_ids" in src), (["patch_ids"], False))
+        self.assertEqual((r1["patch_ids"], "n6_missing" in r1), ([f"{n:040x}" for n in range(1, len(r1["picks"]) + 1)], False))
+        for name in ("picks", "key", "protected", "age_s"):
+            self.assertEqual((name, r1[name]), (name, src[name]))
+        self.assertEqual(tries, [src["picks"], r1["picks"]])
+
+    def test_neg_a_rerun_says_what_git_still_cannot_make_and_asks_only_for_what_lacks(self):  # N6SEQROW1
+        with mock.patch("scripts.n6_shadow_run._patch_ids", return_value=None):
+            self.stale_green()
+        ap = self.state()
+        r1 = next(s for s in ap["chain_slices"] if s["id"] == "INT-SRC-R1")
+        self.assertEqual((r1["n6_missing"], "patch_ids" in r1), (["patch_ids"], False))
+        r1["patch_ids"] = ["f" * 40]
+        del r1["n6_missing"]
+        with mock.patch.object(self.c, "row_patch_ids", side_effect=AssertionError("git asked again")):
+            self.assertTrue(self.c.chain_int_rerun("INT-SRC-R1", {"ci": {"sha": SHA_B, "cand": True}}, ap))
+        r2 = next(s for s in ap["chain_slices"] if s["id"] == "INT-SRC-R2")
+        self.assertEqual((r2["patch_ids"], "n6_missing" in r2), (["f" * 40], False))
 
     def test_fast_forward_green_chain_int_gets_no_rerun(self):
         self.to_green()
@@ -17736,6 +17794,7 @@ class TestTrainHold(TestChain):
                     bare = board(at)
                 row = got[0]["chain_slices"][-1]
                 self.assertEqual("age_s" in row, at == 5)
+                self.assertEqual(row.pop("n6_missing"), ["patch_ids"] if at == 5 else ["patch_ids", "age_s"])
                 self.assertEqual((row.pop("picks"), row.pop("key"), row.pop("protected")), (["2" * 40], "manual", True))
                 row.pop("age_s", None)
                 self.assertEqual(row, want)
@@ -17744,8 +17803,10 @@ class TestTrainHold(TestChain):
     def test_neg_no_key_with_the_state_doc_and_no_negative_age(self):
         b = self.mem("B", 2, ["scripts/conveyor.py"], self.t - 3)
         for doc in ("JARVIS_ACTIVE_STATE.md", " JARVIS_ACTIVE_STATE.md"):  # its key1 needs both texts of the file
-            self.assertEqual(self.judge_fields(self.mem("A", 1, ["scripts/a.py", doc], self.t), b),
-                             {"picks": ["2" * 40, "1" * 40], "age_s": 3})
+            state = self.mem("A", 1, ["scripts/a.py", doc], self.t)
+            self.assertEqual(self.judge_fields(state), {"picks": ["1" * 40], "age_s": 0})
+            self.assertEqual(self.judge_fields(state, b), {  # N6SEQROW1: b alone makes the train key 1
+                "picks": ["2" * 40, "1" * 40], "key": "manual", "protected": True, "age_s": 3})
         self.assertEqual(self.judge_fields(self.mem("A", 1, ["scripts/a.py"], self.t + 2)),
                          {"picks": ["1" * 40], "key": "auto", "protected": False})
         self.assertEqual(self.judge_fields(self.mem("A", 1, ["scripts/a.py"], self.t))["age_s"], 0)

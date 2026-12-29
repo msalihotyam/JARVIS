@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -921,6 +922,397 @@ def repos():
         REPOS.append((place, git(src, "rev-parse", "HEAD~1"), git(src, "rev-parse", "HEAD"),
                       int(git(src, "show", "-s", "--format=%ct", "HEAD"))))
     return REPOS[0]
+
+
+class WrittenRowTests(Wire, tc.AutopilotBase):
+    """N6SEQROW1: the row of an INT is written whole by the conveyor, on a real git repo with real commits; a row
+    that says what it lacks is started by the conveyor itself, once, and N6 is not asked about it."""
+
+    def setUp(self):
+        super().setUp()
+        tpl = self.root / "scripts" / "chain_templates"
+        tpl.mkdir(parents=True)
+        for f in (Path(conveyor.__file__).parent / "chain_templates").glob("*.md"):
+            (tpl / f.name).write_bytes(f.read_bytes())
+        self.base.mkdir(parents=True, exist_ok=True)
+        self.place = Path(tempfile.mkdtemp(prefix="n6row-"))
+        self.addCleanup(shutil.rmtree, self.place, True)
+        self.real = sandbox_git(self.place)  # its empty config; the repo is the conveyor's own temp root
+        self.run_git("init", "-q", "-b", "main")
+        self.main0 = self.commit("base.txt", "base\n")
+        self.origin(self.main0)
+        self.wire_git()
+        self.c.chain_pending = []
+
+    def run_git(self, *args):
+        rc, out = self.real(self.root, *args)
+        self.assertEqual(rc, 0, f"git {args}: {out}")
+        return out
+
+    def commit(self, path, text):
+        p = self.root / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8", newline="\n")
+        self.run_git("add", "--", path)
+        self.run_git("commit", "-q", "-m", path)
+        return self.run_git("rev-parse", "HEAD")
+
+    def origin(self, sha):
+        self.run_git("update-ref", "refs/remotes/origin/main", sha)
+
+    def wire_git(self):
+        """Every local git call of the conveyor meets the real repo; a push or a fetch never does."""
+        fake = self.git
+
+        def cmd(args, *a, **kw):
+            if args[0] != "git" or {"push", "fetch", "ls-remote"} & set(args) or any(
+                    tuple(args[:len(k)]) == k for k in fake.fail):
+                return fake(args, *a, **kw)
+            return self.real(self.root, *args[1:])
+        self.c.cmd = cmd
+
+    def member(self, src, path, text, **kw):
+        """A reviewed slice with one real commit on its own branch from main."""
+        self.run_git("checkout", "-q", "-b", src, self.main0)
+        sha = self.commit(path, text)
+        self.run_git("checkout", "-q", "main")
+        rep = self.root / "build" / "reports" / f"CLREV-{src}.md"  # the train waits for its last review
+        rep.parent.mkdir(parents=True, exist_ok=True)
+        rep.write_text("STATUS: PASS\n", encoding="utf-8")
+        return {**tc.TestTrainHold.mem(src, 1, [path], self.t - 90, **kw), "key": f"{src}@{sha}", "sha": sha,
+                "picks": [sha]}
+
+    def boarded(self, *members):
+        """The members ready, one pass of the train builder, its state saved: (state, the row it wrote)."""
+        ap = {"since": self.t, "train_ready": list(members)}
+        self.c.chain_train({}, ap, set())
+        self.save(ap)
+        return ap, ap["chain_slices"][-1]
+
+    def save(self, ap):
+        self.c.auto_file.write_text(json.dumps(ap), encoding="utf-8")
+
+    def choice(self, lanes=None):
+        rows, _g = self.c.load_backlog()
+        rows = [r for r in rows if r["id"].startswith("INT")]
+        return self.c.int_choice(rows[0], rows, {r["id"]: "ready" for r in rows}, lanes or {}, set())
+
+    def dispatched(self, lane):
+        return [e for e in self.ev("dispatch") if e.get("lane") == lane]
+
+    def test_a_train_the_conveyor_wrote_is_started_by_n6(self):
+        """The live INT-TRAIN889 of 29 December: ready, R31 signed, and refused 39 times for want of patch_ids."""
+        self.sign(*WIRED)
+        ap, row = self.boarded(self.member("A", "jarvis/a.py", "a\n"), self.member("B", "jarvis/b.py", "b\n"))
+        self.assertEqual(len(row["picks"]), 2)
+        self.assertNotIn("n6_missing", row)
+        for _ in range(3):
+            self.c.pass_once()
+            self.t += 60
+        self.assertEqual([(e["group"], e["who"]) for e in self.ev("n6_cede") if e["group"] == "R31"],
+                         [("R31", "n6")])
+        self.assertEqual(len(self.dispatched("INT-TRAIN1")), 1)
+        self.assertEqual(self.fake.bg_names().count("INT-TRAIN1"), 1)
+
+    held, int_told = WireTests.held, WireTests.int_told
+
+    def restarted(self):
+        WireTests.restart(self)
+        self.wire_git()
+        self.c.chain_pending = []
+
+    def r31(self):
+        return [(e["who"], e["reason"]) for e in self.ev("n6_cede") if e["group"] == "R31"]
+
+    def empty_member(self, src):
+        """A member whose commit has no diff, so git gives it no patch-id."""
+        self.run_git("checkout", "-q", "-b", src, self.main0)
+        self.run_git("commit", "-q", "--allow-empty", "-m", "nothing")
+        sha = self.run_git("rev-parse", "HEAD")
+        self.run_git("checkout", "-q", "main")
+        return {**self.member(src + "x", f"jarvis/{src}.py", "x\n"), "src": src, "key": f"{src}@{sha}", "sha": sha,
+                "picks": [sha]}
+
+    def doubled_member(self, src):
+        """A member that adds a file, takes it back and adds it again: two of its picks have one patch-id."""
+        first = self.member(src, f"jarvis/{src}.py", "x\n")
+        self.run_git("checkout", "-q", src)
+        self.run_git("rm", "-q", "--", f"jarvis/{src}.py")
+        self.run_git("commit", "-q", "-m", "back")
+        picks = [first["sha"], self.run_git("rev-parse", "HEAD"), self.commit(f"jarvis/{src}.py", "x\n")]
+        self.run_git("checkout", "-q", "main")
+        return {**first, "key": f"{src}@{picks[-1]}", "sha": picks[-1], "picks": picks}
+
+    def lacking(self):
+        """R31 signed, and a train whose row says that it has no patch-ids."""
+        self.sign(*WIRED)
+        ap, row = self.boarded(self.doubled_member("A"))
+        self.assertEqual((row["n6_missing"], "patch_ids" in row), (["patch_ids"], False))
+        return ap, row
+
+    def test_neg_a_row_with_a_missing_field_is_started_by_the_conveyor_once(self):
+        self.lacking()
+        for _ in range(3):
+            self.c.pass_once()
+            self.t += 60
+        self.assertEqual(self.r31(), [("conveyor", "n6_missing: patch_ids")])
+        self.assertEqual(len(self.dispatched("INT-TRAIN1")), 1)
+        self.assertEqual(self.fake.bg_names().count("INT-TRAIN1"), 1)
+        self.assertEqual(self.held(), ["INT-TRAIN1"])
+        self.assertIsNone(self.choice())  # asked again although it runs: the claim answers
+        self.restarted()  # the claim outlives the process
+        self.assertIsNone(self.choice())
+        self.assertEqual(self.r31()[1:], [("nobody", n6_cede.ALREADY)] * 2)
+
+    def test_a_missing_field_row_that_did_not_start_is_free_and_starts_later(self):
+        self.lacking()
+        with mock.patch.object(self.c, "cap_full", side_effect=lambda *_a: True):
+            self.c.pass_once()
+        self.assertEqual(self.r31()[0], ("conveyor", "n6_missing: patch_ids"))  # it was claimed, then given back
+        self.assertEqual((self.held(), self.c.int_open), ([], None))
+        self.assertNotIn("INT-TRAIN1", self.fake.bg_names())
+        for _ in range(2):
+            self.t += 60
+            self.c.pass_once()
+        self.assertEqual(self.fake.bg_names().count("INT-TRAIN1"), 1)
+        self.assertEqual(self.held(), ["INT-TRAIN1"])
+
+    def test_an_older_doubt_does_not_keep_the_claim_of_a_start_that_never_was(self):
+        self.lacking()
+        self.c.start_doubt.add("INT-TRAIN1")
+        self.assertEqual(self.choice()["id"], "INT-TRAIN1")
+        self.assertEqual(self.held(), ["INT-TRAIN1"])
+        self.c.int_release()  # the turn ended without a start
+        self.assertEqual(self.held(), [])
+
+    def test_a_claim_a_dead_process_left_before_the_start_is_freed_for_a_missing_field_row(self):
+        self.lacking()
+        self.assertEqual(self.choice()["id"], "INT-TRAIN1")
+        self.assertEqual(self.held(), ["INT-TRAIN1"])
+        self.restarted()  # it died between the claim and the start
+        self.assertEqual(self.choice()["id"], "INT-TRAIN1")
+        self.assertEqual(self.r31(), [("conveyor", "n6_missing: patch_ids")] * 2)
+
+    def test_a_desk_that_cannot_be_read_leaves_the_start_with_the_conveyor_and_is_reported(self):
+        """The fallback of cede(), as for every other row: no exception leaves the choice, nothing is claimed."""
+        self.lacking()
+        with mock.patch.object(n6_cede, "desk_at", side_effect=OSError("disk")):
+            self.assertEqual(self.choice()["id"], "INT-TRAIN1")
+        self.assertEqual((self.held(), self.r31()), ([], []))
+        (ev,) = self.ev("error")
+        self.assertIn("n6_cede R31: OSError: disk", json.dumps(ev))
+
+    def test_an_old_row_without_patch_ids_is_started_by_the_conveyor(self):
+        self.sign(*WIRED)
+        ap, row = self.boarded(self.member("A", "jarvis/a.py", "a\n"))
+        del row["patch_ids"]  # as every row before this change; the other fields stand
+        self.assertNotIn("n6_missing", row)
+        self.save(ap)
+        for _ in range(3):
+            self.c.pass_once()
+            self.t += 60
+        self.assertEqual(self.r31(), [("conveyor", "n6_missing: patch_ids")])
+        self.assertEqual(len(self.dispatched("INT-TRAIN1")), 1)
+
+    def test_neg_a_second_caller_between_the_check_and_the_start_gets_nothing(self):
+        self.lacking()
+        real, first = n6_cede.conveyor_first, []
+
+        def raced(desk, key, *a):
+            if not first:
+                first.append(real(desk, (*key, "other") if isinstance(key, tuple) else f"{key}-other", *a).who)
+            return real(desk, key, *a)
+        with mock.patch.object(n6_cede, "conveyor_first", raced):
+            self.assertIsNone(self.choice())
+            self.assertEqual(first, ["conveyor"])
+            self.assertIsNone(self.choice())  # known in memory now: not claimed, not told again
+        self.assertEqual(self.r31(), [("conveyor", "n6_missing: patch_ids"), ("nobody", n6_cede.ALREADY)])
+        self.assertEqual(self.int_told(), [("left_out", "INT-TRAIN1", n6_cede.ALREADY)])
+
+    def test_neg_no_claim_no_start(self):
+        self.lacking()
+        with mock.patch.object(n6_cede.Claims, "claim", side_effect=OSError("disk")):
+            self.assertIsNone(self.choice())
+        self.assertEqual(self.r31(), [("nobody", "claim_OSError")])
+        with mock.patch.object(self.c, "main_head", lambda: ""):
+            self.assertIsNone(self.choice())
+        self.assertEqual(self.r31()[1:], [("nobody", "main_unknown")])
+        self.assertEqual(self.held(), [])
+        self.assertEqual(self.choice()["id"], "INT-TRAIN1")  # nothing was taken: the next turn starts it
+
+    def test_neg_an_event_store_that_raises_after_the_claim_starts_it_once(self):
+        self.lacking()
+        real = self.c.event
+
+        def broken(kind, **kw):
+            if kind == "n6_cede":
+                raise OSError("disk")
+            return real(kind, **kw)
+        with mock.patch.object(self.c, "event", broken):
+            self.assertEqual(self.choice()["id"], "INT-TRAIN1")
+            self.assertEqual(self.held(), ["INT-TRAIN1"])
+        self.restarted()
+        self.assertIsNone(self.choice())
+
+    def test_a_missing_field_changes_nothing_while_r31_is_not_signed(self):
+        self.boarded(self.doubled_member("A"))
+        with mock.patch.object(n6_cede, "conveyor_first", side_effect=AssertionError("asked")):
+            self.assertEqual(self.choice()["id"], "INT-TRAIN1")
+        self.assertEqual(self.held(), [])
+
+    def test_the_row_says_what_it_lacks_in_any_form(self):
+        ids = {"patch_ids": ["a" * 40]}
+        for row, want in (({}, ["patch_ids"]), ({"patch_ids": []}, ["patch_ids"]), (ids, []),
+                          ({**ids, "n6_missing": []}, []), ({**ids, "n6_missing": ["age_s", "key"]}, ["key", "age_s"]),
+                          ({**ids, "n6_missing": "age_s"}, ["unreadable n6_missing"]),
+                          ({**ids, "n6_missing": {"age_s": 1}}, ["unreadable n6_missing"]),
+                          ({**ids, "n6_missing": ["evil\ntext", 7]}, ["unreadable n6_missing"])):
+            with self.subTest(row=row):
+                self.assertEqual(self.c.int_missing(row), want)
+
+    def test_neg_a_whole_row_that_n6_refuses_stays_refused(self):
+        self.sign(*WIRED)
+        ap, row = self.boarded(self.member("A", "jarvis/a.py", "a\n"))
+        good = json.loads(json.dumps(row))
+        for name, change in (("unknown", {"key": "odd"}), ("two ids for one pick", {"patch_ids": ["a" * 40, "b" * 40]}),
+                             ("needs_rebase", {"base": self.main0})):
+            with self.subTest(name):
+                row.clear()
+                row.update({**good, **change})
+                self.save(ap)
+                if name == "needs_rebase":  # main went on; the row and its prompt still name the old one
+                    prompt = self.c.slice_text
+                    with mock.patch.object(self.c, "slice_text", lambda x, ln: (prompt(x, ln)[0], "c" * 40)):
+                        self.assertIsNone(self.choice())
+                else:
+                    self.assertIsNone(self.choice())
+                self.assertEqual(self.held(), [])
+        self.assertNotIn("conveyor", [who for who, _r in self.r31()])
+
+    def test_the_written_patch_ids_equal_the_shadow_ones(self):
+        from scripts import n6_shadow_run
+        _ap, row = self.boarded(self.member("A", "jarvis/a.py", "a\n"), self.member("B", "jarvis/b.py", "b\n"))
+        self.assertEqual(row["patch_ids"], n6_shadow_run._patch_ids(self.root, row["picks"], 60.0, lambda: 0.0))
+        by_hand = []
+        for p in row["picks"]:
+            diff = subprocess.run(["git", "-C", str(self.root), "diff-tree", "-p", p], capture_output=True, check=True)
+            out = subprocess.run(["git", "patch-id", "--stable"], input=diff.stdout, capture_output=True, check=True)
+            by_hand.append(out.stdout.decode().split()[0])
+        self.assertEqual(row["patch_ids"], by_hand)
+        self.assertEqual(len(set(by_hand)), 2)
+
+    def test_the_shadow_judges_the_row_the_conveyor_wrote(self):
+        from scripts import n6_shadow_run
+        self.sign(*WIRED)
+        (self.n6 / "SHADOW_ON").touch()  # in the test's own root
+        _ap, row = self.boarded(self.member("A", "jarvis/a.py", "a\n"))
+        self.c.pass_once()
+        self.assertEqual(n6_shadow_run.intseq_inbox(self.root), 1)
+        lines = (self.n6 / n6_shadow_run.PHASE4_INBOX).read_text(encoding="utf-8").splitlines()
+        given = json.loads(lines[-1])["inputs"]["intseq"]
+        self.assertEqual(given["candidates"][0]["patch_ids"], row["patch_ids"])
+        self.assertNotIn("n6_missing", given["candidates"][0])
+        self.assertIsNotNone(n6_shadow_run._intseq(given))
+
+    def test_neg_the_writer_names_every_field_it_cannot_make(self):
+        a = self.member("A", "jarvis/a.py", "same\n")["sha"]
+        self.run_git("checkout", "-q", "-b", "twin", self.main0)
+        (self.root / "jarvis").mkdir(exist_ok=True)
+        (self.root / "jarvis" / "a.py").write_text("same\n", encoding="utf-8", newline="\n")
+        self.run_git("add", "--", "jarvis/a.py")
+        self.run_git("commit", "-q", "-m", "another message")
+        twin = self.run_git("rev-parse", "HEAD")
+        self.run_git("checkout", "-q", "main")
+        self.assertNotEqual(a, twin)
+        empty, at = self.empty_member("E")["sha"], [{"at": self.t - 5}]
+        code, state = ["jarvis/a.py"], conveyor.STATE_DOC
+        for name, picked, picks, files, want in (
+                ("whole", at, [a], code, None),
+                ("a pick without a diff", at, [a, empty], code, ["patch_ids"]),
+                ("two picks, one patch-id", at, [a, twin], code, ["patch_ids"]),
+                ("git knows no such commit", at, ["d" * 40], code, ["patch_ids"]),
+                ("no pick", at, [], code, ["picks", "patch_ids"]),
+                ("picks that are no list", at, None, code, ["picks", "patch_ids"]),
+                ("no time", [{}], [a], code, ["age_s"]),
+                ("a time that is no number", [*at, {"at": "12:00"}], [a], code, ["age_s"]),
+                ("a time that is true", [{"at": True}], [a], code, ["age_s"]),
+                ("a time to come", [{"at": self.t + 60}], [a], code, ["age_s"]),
+                ("the state doc alone", at, [a], [state], ["key", "protected"]),
+                ("the state doc and a key-1 file", at, [a], [state, "scripts/conveyor.py"], None)):
+            with self.subTest(name):
+                row = self.c.train_judge_fields(picked, picks, files)
+                self.assertEqual(row.get("n6_missing"), want)
+                self.assertEqual({"key", "protected", "patch_ids", "age_s"} - set(row), set(want or []) - {"picks"})
+
+    def test_neg_a_git_that_raises_leaves_the_ids_missing(self):
+        from scripts import n6_shadow_run
+        for fault in (mock.Mock(side_effect=OSError("git")), mock.Mock(return_value=None),
+                      mock.Mock(return_value=[])):
+            with self.subTest(fault=fault), mock.patch.object(n6_shadow_run, "_patch_ids", fault):
+                self.assertIsNone(self.c.row_patch_ids([self.main0]) or None)
+                _r = self.c.train_judge_fields([{"at": self.t}], [self.main0], ["jarvis/a.py"])
+                self.assertEqual((_r["n6_missing"], "patch_ids" in _r), (["patch_ids"], False))
+
+    def test_neg_a_root_without_a_repository_starts_no_git(self):
+        from scripts import n6_shadow_run
+        pick = self.commit("one.txt", "1\n")
+        self.assertEqual(len(self.c.row_patch_ids([pick])), 1)
+        (self.root / ".git").rename(self.root / "gone")
+        with mock.patch.object(n6_shadow_run, "_patch_ids", return_value=["d" * 40]) as ids:
+            self.assertIsNone(self.c.row_patch_ids([pick]))
+            self.assertEqual(ids.call_count, 0)
+            (self.root / ".git").write_text("gitdir: gone\n", encoding="utf-8")  # a worktree has a file
+            self.assertEqual(self.c.row_patch_ids([pick]), ["d" * 40])
+
+    def trains(self, ap):
+        return [r["id"] for r in ap["chain_slices"]
+                if isinstance(r, dict) and r["id"].startswith("INT-TRAIN")]
+
+    def main_moves(self):
+        self.moves = getattr(self, "moves", 0) + 1
+        self.origin(self.commit(f"main{self.moves}.txt", "2\n"))
+
+    def test_neg_a_superseded_train_leaves_no_second_ready_row(self):
+        self.sign(*WIRED)
+        ap, _row = self.boarded(self.member("A", "jarvis/a.py", "a\n"))
+        ap["chain_slices"].insert(0, {"id": "OTHER", "depends_on": []})
+        ap["chain_slices"].insert(0, "odd")  # one row that is no row stops no drop
+        self.main_moves()
+        for _ in range(3):
+            self.c.chain_train({}, ap, set())
+            self.assertLessEqual(len(self.trains(ap)), 1)  # in no state that is written are there two
+            self.t += 60
+        self.assertEqual(self.trains(ap), ["INT-TRAIN2"])
+        self.assertEqual(ap["chain_slices"].pop(0), "odd")
+        self.assertIn("OTHER", [r["id"] for r in ap["chain_slices"]])
+        self.assertIn("TRAIN-INVALID", json.dumps([str(x) for x in self.c.chain_pending]))
+        self.save(ap)
+        self.c.pass_once()
+        self.assertEqual(self.dispatched("INT-TRAIN1"), [])
+
+    def test_neg_a_train_that_started_or_may_have_keeps_its_row(self):
+        for name, lanes, doubt in (("started", {"INT-TRAIN1": {"name": "INT-TRAIN1", "started_at": self.t}}, False),
+                                   ("in doubt", {}, True)):
+            with self.subTest(name):
+                self.c.start_doubt.clear()
+                self.origin(self.main0)
+                src = "S" + str(len(name))
+                ap, row = self.boarded(self.member(src, f"jarvis/{src}.py", "a\n"))
+                tid = row["id"]
+                if doubt:
+                    self.c.start_doubt.add(tid)
+                lanes = {tid: {**ln, "name": tid} for ln in lanes.values()}
+                self.main_moves()
+                self.c.chain_train(lanes, ap, set())
+                self.assertIn(tid, self.trains(ap))
+
+    def test_neg_rows_that_are_no_list_stop_no_drop(self):
+        ap, _row = self.boarded(self.member("A", "jarvis/a.py", "a\n"))
+        ap["chain_slices"] = {"odd": 1}
+        self.main_moves()
+        self.c.chain_train({}, ap, set())
+        self.assertIsNone(ap["train_open"])
+        self.assertEqual(ap["chain_slices"], {"odd": 1})
 
 
 class TempRemote:

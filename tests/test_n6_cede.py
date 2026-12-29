@@ -1542,6 +1542,66 @@ class PassBackTests(Base):
         self.assertEqual(self.ran, ["conveyor"])
 
 
+class ConveyorFirstTests(Base):
+    """N6SEQROW1: the conveyor starts a row that lacks a field, under the claim N6's own dispatch takes."""
+
+    MAIN = "a" * 40
+
+    def setUp(self):
+        super().setUp()
+        (self.receipts / n6_cede.SEQ).mkdir()
+
+    def first(self, main: object = MAIN, desk=None):
+        got = n6_cede.conveyor_first(desk or self.desk(), "k", "INT-A", main, ["patch_ids", "age_s"])
+        return got.who, got.reason
+
+    def claims(self):
+        return n6_cede.open_claims(self.desk())
+
+    def test_it_starts_once_and_the_event_names_the_missing_fields(self):
+        self.assertEqual(self.first(), ("conveyor", "n6_missing: patch_ids, age_s"))
+        self.assertEqual(self.first(), ("nobody", n6_cede.ALREADY))
+        self.assertEqual([(e["group"], e["who"], e["reason"]) for e in self.events],
+                         [("R31", "conveyor", "n6_missing: patch_ids, age_s"), ("R31", "nobody", n6_cede.ALREADY)])
+        self.assertEqual(self.claims(), ([("INT-A", self.MAIN)], []))
+
+    def test_neg_an_unreadable_main_starts_nothing_and_claims_nothing(self):
+        for main in (None, "", "a" * 39, "A" * 40, "a" * 40 + "\n", 7, ["a" * 40]):
+            with self.subTest(main=main):
+                self.assertEqual(self.first(main), ("nobody", "main_unknown"))
+        self.assertEqual(self.claims(), ([], []))
+
+    def test_neg_a_claim_that_cannot_be_made_starts_nothing(self):
+        with mock.patch.object(n6_cede.Claims, "claim", side_effect=PermissionError("x")):
+            self.assertEqual(self.first(), ("nobody", "claim_PermissionError"))
+        self.assertEqual(self.first()[0], "conveyor")
+
+    def test_neg_an_event_that_fails_after_the_claim_keeps_the_claim(self):
+        def broken(*_a, **_kw):
+            raise OSError("disk full")
+        self.assertEqual(self.first(desk=self.desk(event=broken))[0], "conveyor")
+        self.assertEqual(self.first(), ("nobody", n6_cede.ALREADY))
+
+    def test_reopen_frees_it_and_another_main_is_another_claim(self):
+        self.first()
+        self.assertEqual(self.first("b" * 40)[0], "conveyor")
+        n6_cede.reopen(self.desk(), "INT-A", self.MAIN)
+        self.assertEqual(self.first()[0], "conveyor")
+
+    def test_neg_of_eight_callers_at_once_one_starts(self):
+        start, who = threading.Barrier(8), []
+
+        def call():
+            start.wait(30)
+            who.append(self.first()[0])
+        threads = [threading.Thread(target=call) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertEqual(sorted(who), ["conveyor"] + ["nobody"] * 7)
+
+
 class BoundaryTests(unittest.TestCase):
     def test_every_group_is_named_once(self):
         self.assertEqual(sorted([*ADAPTERS, *NOT_WIRED]), sorted(GROUPS))

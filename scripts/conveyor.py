@@ -409,6 +409,8 @@ MIN_LANES = 2  # pace.json min_lanes default (not written; capped by the lane ca
 INT_RE = re.compile(r"(?i)^int(?![a-z])")
 # N6P4INBOX3: the R31 snapshot at an INT dispatch (shadow only; jarvis/n6_intseq.py candidate keys)
 INTSEQ_FIELDS = ("id", "picks", "files", "key", "protected", "patch_ids", "age_s", "base", "contracts")
+# N6SEQROW1: what the row of an INT carries of them itself; its id and files are always there, int_choice adds the base
+N6_ROW_FIELDS = ("picks", "key", "protected", "patch_ids", "age_s")
 N6_READS = ("BLOCKED", "STUCK")  # N6CEDEWIRE1: the statuses jarvis/n6_reader2.py judges (STATUS_WORDS); a test holds them equal
 INTSEQ_MAX_CANDIDATES = 24
 INTSEQ_SNAPSHOT_MAX_BYTES = 32 * 1024  # integration lanes (INT7, int-x): one at a time
@@ -7387,6 +7389,10 @@ class Conveyor:
                 self.int_taken.add((head, main))
             self.int_note("left_out", head, main, why)
 
+        if missing := self.int_missing(s):
+            mine = self.int_unjudged(s["id"], main, missing)
+            if mine is not None:
+                return s if mine else None
         while True:  # each further turn has one candidate less
             picked, before = [], len(out)
             who, answer = self.cede("R31", (main, s["id"], self.now(), next(self.cede_n)), lambda: s, facts)
@@ -7398,6 +7404,40 @@ class Conveyor:
                 return by_id[picked[0]]
             if len(out) == before:
                 return None
+
+    @staticmethod
+    def int_missing(s):
+        """The fields N6 needs and this row's writer could not make; a row of before N6SEQROW1 has no patch_ids."""
+        said = s.get("n6_missing")
+        if said:  # an odd value still says that the writer missed something
+            return [k for k in N6_ROW_FIELDS if isinstance(said, list) and k in said] or ["unreadable n6_missing"]
+        return [] if s.get("patch_ids") else ["patch_ids"]
+
+    def int_unjudged(self, head, main, missing):
+        """R31 signed, but N6 cannot judge this row: the conveyor starts it (True), once per main by the claim
+        N6's own dispatch takes, or not (False). None: nobody signed, or cede() has to say what is wrong."""
+        try:
+            if str(ROOT) not in sys.path:
+                sys.path.append(str(ROOT))
+            from scripts import n6_cede
+            desk = n6_cede.desk_at(self.root, self.now, self.event)
+            if not n6_cede.ceded("R31", desk).on:
+                return None
+            key = n6_cede.event_key(main, head, self.now(), next(self.cede_n))
+            self.int_leftovers()
+        except Exception:  # noqa: BLE001 - the same step fails in cede(), which reports it
+            return None
+        if (head, main) in self.int_taken:
+            return False
+        turn = n6_cede.conveyor_first(desk, key, head, main, missing)
+        if turn.who != "conveyor":
+            if turn.reason == n6_cede.ALREADY:
+                self.int_taken.add((head, main))
+            self.int_note("left_out", head, main, turn.reason)
+            return False
+        self.int_open = (head, main)
+        self.start_doubt.discard(head)  # a doubt of an older start is not about this claim
+        return True
 
     def int_note(self, state, head, main, reason=None):
         """One n6_int_claim event per state, INT, main and reason in this process."""
@@ -9187,6 +9227,10 @@ class Conveyor:
                     kind = "TRAIN-PARKED"
                 red = {"red": self.train_red(tid, ln)}  # N6TRAINIDS1: one field, event() has its own `kind`
             ap["train_open"] = None
+            if ln is None and tid not in self.start_doubt and isinstance(ap.get("chain_slices"), list):
+                # N6SEQROW1: never started, so its row goes in the same write: its members come in a new train
+                ap["chain_slices"] = [x for x in ap["chain_slices"]
+                                      if not (isinstance(x, dict) and x.get("id") == tid)]
             self.chain_pending.append(dict(src=",".join(k.split("@")[0] for k in keys), step=kind, id=tid,
                                            sha=open_["start"], main=om, **red))
             return
@@ -9324,19 +9368,43 @@ class Conveyor:
         self.chain_pending.append(dict(src=",".join(m["src"] for m in picked), step="TRAIN", id=tid, sha=om))
 
     def train_judge_fields(self, picked, picks, files):
-        """N6INBOXPACK1: what the R31 shadow judge needs of a train row; nothing here acts on them. Never
-        raises: a field that cannot be told is left out, so the judge says unknown."""
+        """N6SEQROW1: what jarvis/n6_intseq.py needs of an INT row beside its id, files and base; every writer
+        of such a row asks here. Never raises: a field that cannot be told is left out and named in
+        "n6_missing", and then the conveyor starts the row itself (int_choice)."""
         out = {"picks": picks}
         try:
-            if STATE_DOC not in [f.strip().replace("\\", "/") for f in files]:
-                protected = any(key1_path(f) for f in files)
+            code = [f for f in files if f.strip().replace("\\", "/") != STATE_DOC]
+            protected = any(key1_path(f) for f in code)
+            if protected or len(code) == len(files):  # STATE_DOC alone needs both its texts to be judged
                 out.update(key="manual" if protected else "auto", protected=protected)
+        except Exception:
+            pass
+        try:
             now, ats = self.now(), [m["at"] for m in picked]
             if all(type(a) in (int, float) and a <= now for a in ats):  # no bool, no NaN, none ahead of now
                 out["age_s"] = int(now - min(ats))
         except Exception:
             pass
+        if ids := self.row_patch_ids(picks):
+            out["patch_ids"] = ids
+        if missing := [k for k in N6_ROW_FIELDS if out.get(k) in (None, [])]:
+            out["n6_missing"] = missing
         return out
+
+    def row_patch_ids(self, picks):
+        """One `git patch-id --stable` per pick, by the shadow run's own function (local objects, no lazy
+        fetch); None when git cannot tell every one or two are equal, and without a repository at the root:
+        `git -C` would look for one above it. Never raises."""
+        try:
+            if not (self.root / ".git").exists():  # a worktree has a file there
+                return None
+            if str(ROOT) not in sys.path:
+                sys.path.append(str(ROOT))
+            from scripts.n6_shadow_run import _patch_ids
+            until = time.monotonic() + FACT_GIT_TIMEOUT_S * len(picks)
+            return _patch_ids(self.root, list(picks), until, time.monotonic) or None
+        except Exception:  # noqa: BLE001 - the row is written without them
+            return None
 
     def stamp_check(self, sha):
         """VERIFYSTAMP1: stamp_problem for commit sha, read once with git (no shell). A git failure raises
@@ -9802,6 +9870,8 @@ class Conveyor:
             ap["train_ready"] = [m for m in ap.get("train_ready", []) if m.get("key") != key] + [member]
             event["step"] = "TRAIN-READY"
         else:
+            if step == "INT":  # its lane is done now: age 0 on this pass
+                new.update(self.train_judge_fields([{"at": self.now()}], [*(stack or []), sha], list(files)))
             ap["chain_slices"] = ap.get("chain_slices", []) + [new]
         ap.setdefault("chain", {})[key] = record
         if rerun:  # CODEXQUOTA1FIX3: in the same write as the row, so attention() knows the source of this id
@@ -10171,6 +10241,12 @@ class Conveyor:
             text = text.replace(hdr.group(1), main)
             new = {**old, "id": nid, "title": f"{old.get('title', base)} (rerun {n})",
                    "prompt": f"build/conveyor/prompts/{nid}.md"}
+            if not new.get("patch_ids"):  # N6SEQROW1: a row of before, or git failed then
+                new.pop("n6_missing", None)
+                if ids := self.row_patch_ids(new.get("picks")):
+                    new["patch_ids"] = ids
+                if missing := [k for k in N6_ROW_FIELDS if new.get(k) in (None, [])]:
+                    new["n6_missing"] = missing
             dest = self.root / new["prompt"]
             h, why = check_header(text, main)
             why = why or validate_slice(new) or (None if h and h["lane"] == nid else "rerun header rendered wrong")
@@ -10801,6 +10877,8 @@ class Conveyor:
                   {"id": r, "title": f"re-run {name}", "model": ln.get("model"),
                    "effort": effort, "tier": "T1", "files": ln.get("files", []),
                    "depends_on": [afx], "prompt": rel.format(r)}]
+        if INT_RE.match(r):  # N6SEQROW1: it takes the fix commit too, which nobody has made yet
+            slices[1]["n6_missing"] = list(N6_ROW_FIELDS)
         bad = next((f"{s['id']}: {w}" for s in slices if (w := validate_slice(s))), None)
         if bad:
             return f"slice invalid: {bad}", None
@@ -10867,6 +10945,9 @@ class Conveyor:
         slices = [{"id": s_id, "title": f"split re-run {name}", "model": ln.get("model"),
                    "effort": effort, "tier": "T1", "files": ln.get("files", []),
                    "depends_on": [], "prompt": rel.format(s_id)}]
+        if INT_RE.match(s_id):
+            slices[0].update(self.train_judge_fields([{"at": self.now()}], [p[0] for p in keep],
+                                                     sorted({f for p in keep for f in p[2]})))
         for i, p in enumerate(bad, 1):
             afx = f"{name}-{i}-AFX"
             fkw = {"INT": name, "AFX": afx, "R": "the orchestrator", "REPORT": ln["report"], "MAIN": main,

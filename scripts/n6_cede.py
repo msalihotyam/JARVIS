@@ -573,6 +573,20 @@ def reopen(desk: Desk, head: str, main_sha: str) -> None:
         Claims(desk.receipts / SEQ).release(event_key(head, main_sha))
 
 
+def conveyor_first(desk: Desk, key: object, head: str, main_sha: object, missing: list[str]) -> Turn:
+    """R31 is signed, but the row lacks a field N6 needs: the conveyor starts it, once per main. It takes the
+    claim that N6's own dispatch takes, before the start; ``reopen`` frees it when the lane did not start."""
+    if not (type(main_sha) is str and re.fullmatch(r"[0-9a-f]{40}", main_sha)):
+        return _told(desk, "R31", key, Turn("nobody", "main_unknown"))
+    try:
+        free = Claims(desk.receipts / SEQ).claim(event_key(head, main_sha))
+    except Exception as exc:  # noqa: BLE001 - no claim, no start
+        return _told(desk, "R31", key, Turn("nobody", f"claim_{type(exc).__name__}"))
+    if not free:
+        return _told(desk, "R31", key, Turn("nobody", ALREADY))
+    return _told(desk, "R31", key, Turn("conveyor", "n6_missing: " + ", ".join(missing)))
+
+
 def open_claims(desk: Desk) -> tuple[list[tuple[str, str]], list[str]]:
     """The (lane, main sha) of every R31 claim there is, and the names of files that are no such claim.
     Raises OSError when the folder cannot be read. Nothing is removed here."""
