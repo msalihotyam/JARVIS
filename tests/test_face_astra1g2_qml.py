@@ -85,6 +85,17 @@ class CardTests(unittest.TestCase):
             QTest.qWait(10)
         self.fail("Window animation did not finish")
 
+    def hold(self, win):
+        """Every slide of the window stands still at its start, however slow the machine, until resume()."""
+        slide, = (o for o in win.findChildren(QObject)
+                  if o.inherits("QQuickNumberAnimation") and o.property("property") == "p")
+        slide.runningChanged.connect(lambda: slide.property("running") and QMetaObject.invokeMethod(slide, "pause"))
+        return slide
+
+    def resume(self, slide):
+        self.assertTrue(slide.property("paused"))
+        self.assertTrue(QMetaObject.invokeMethod(slide, "resume"))
+
     def move(self, win, dx, dy=0):
         p = point(win, "cardDrag")
         QTest.mousePress(win, LEFT, NONE, p)
@@ -120,6 +131,7 @@ class CardTests(unittest.TestCase):
     def test_animated_drop_both_ways(self):
         win = self.open()
         win.setProperty("reducedMotion", False)
+        slide = self.hold(win)
         drops = QSignalSpy(win.cardDropped)
         with patch.object(self.store, "save_card", wraps=self.store.save_card) as save:
             for dx, goal, card in ((300, RIGHT, DOCKED), (-300, CENTER, DEFAULT)):
@@ -131,6 +143,7 @@ class CardTests(unittest.TestCase):
                 self.assertTrue(win.property("animating"))
                 self.assertEqual([x], drops.at(drops.count() - 1))
                 self.assertEqual((x, 107, 768, 848), rect(win))
+                self.resume(slide)
                 self.settle(win)
                 self.assertEqual((goal, card), (rect(win), self.store.load_card()))
                 save.assert_called_once_with(card)
@@ -152,10 +165,8 @@ class CardTests(unittest.TestCase):
             save.assert_called_once_with(DEFAULT)
             self.assertEqual(CENTER, rect(win))
             win.setProperty("reducedMotion", False)
+            slide = self.hold(win)
             self.drag(win, 300, 24)
-            anim = next(o for o in win.findChildren(QObject)
-                        if o.inherits("QQuickNumberAnimation") and o.property("property") == "p" and o.property("running"))
-            self.assertTrue(QMetaObject.invokeMethod(anim, "pause"))
             before = rect(win)
             self.assertNotEqual(RIGHT, before)
             save.reset_mock()
@@ -163,7 +174,7 @@ class CardTests(unittest.TestCase):
             QTest.mouseRelease(win, LEFT, NONE, p)
             self.assertEqual(before, rect(win))
             self.assertEqual(2, drops.count())
-            self.assertTrue(QMetaObject.invokeMethod(anim, "resume"))
+            self.resume(slide)
             self.settle(win)
             self.assertEqual(RIGHT, rect(win))
             save.assert_not_called()
@@ -353,9 +364,11 @@ class CardTests(unittest.TestCase):
         local._face.setConnection("local", "")
         remote._face.setConnection("remote", "192.0.2.1")
         local.setProperty("reducedMotion", False)
+        slide = self.hold(local)
         self.drag(local, 300)
         self.assertTrue(local.property("animating"))
         remote.go("full")
+        self.resume(slide)
         self.settle(local)
         self.assertEqual((RIGHT, DOCKED), (rect(local), local._store.load_card()))
         self.assertEqual((AREA, {"slot": "center", "panel": "full"}), (rect(remote), remote._store.load_card()))
