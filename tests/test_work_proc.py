@@ -1655,7 +1655,7 @@ class JobsViewAcceptanceTest(Tmp):
         report = folder / f"{job}.json"
         report.write_text(json.dumps({"end": "failed", "runs": [], "reason": "live: ports_failed: OSError",
                                       "ports_error": "OSError: MARK77", "error_tail": "MARK77"}), "utf-8")
-        with self.assertNoLogs():
+        with self.assertNoLogs(level="DEBUG"):
             run.child.live = False
             for name, side in run.sides:
                 self.assertTrue(until(lambda: pane(side(), "done") == self.FAILED), name)
@@ -2463,7 +2463,7 @@ class LiveChildTest(tlc.Chain):
         self.ready()
         self.noisy("codex", "unexpected argument MARK77\n", 2)  # claude ran well before it
         out, err = io.StringIO(), io.StringIO()
-        with self.assertNoLogs(), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        with self.assertNoLogs(level="DEBUG"), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             got = self.child()
         self.assertEqual("unexpected argument MARK77", self.raw()["error_tail"])
         self.assertEqual("", out.getvalue() + err.getvalue())
@@ -2538,56 +2538,167 @@ class CauseTextTest(unittest.TestCase):
     def test_the_caps_agree(self):
         self.assertEqual({2000}, {work_proc.TAIL_CAP, work_intake.ERROR_CAP, job_sources.TAIL_CAP})
 
+    def assertWithheld(self, text, *gone, data=None, cut=False):
+        """Withheld by _clean and through _Live.cause: nothing of ``gone`` is in it, only our own words."""
+        live = self.live()
+        live._last = lambda: (text.encode() if data is None else data, cut, 3)
+        for said in (work_proc._clean(text, cut), self.notes(live)["error_tail"]):
+            self.assertTrue(said.startswith(work_proc.WITHHELD), ascii(said)[:80])
+            for word in gone:
+                self.assertNotIn(word, said)
+        self.assertIn("; \u00e7\u0131k\u0131\u015f kodu 3, ", said)
+
     def test_neg_a_secret_line_is_dropped_from_the_tail(self):
         for line in ("ANTHROPIC_API_KEY=abc12", "Token: abc12", "password is abc12", "Authorization: Basic abc12",
                      "to\x1b[31mken abc12", "\uff54oken abc12", "to\u200bken abc12", "passphrase abc12",
                      "client secret abc12", "Bearer abc12", "credential abc12", "anahtar abc12", "parola abc12",
                      "\u015fifre abc12", "authorisation abc12"):
             with self.subTest(line):
+                self.assertWithheld(f"before\n{line}\nafter", "abc12", "before", "after")
+
+    def test_neg_the_spellings_of_the_reviews_are_withheld(self):
+        bad = b"password: \xff\nhunter2zq"
+        for text in ("\u015e\u0130FRE hunter2zq", "GE\u00c7ERS\u0130Z \u015e\u0130FRE hunter2zq",
+                     "\u015e\u0130fre hunter2zq", "S\u0130FRE hunter2zq", "sifre hunter2zq", "SIFRE hunter2zq",
+                     "pwd hunter2zq", "AUTHOR\u0130ZAT\u0130ON hunter2zq", "password: |\n  hunter2zq",
+                     "token:\nfirst\nhunter2zq", "pass\\u0077ord hunter2zq", "pass\x1b]0;title\x07word hunter2zq",
+                     "pass\x1b]8;;x\x1b\\word hunter2zq", "to\\u006ben:\nhunter2zq"):
+            with self.subTest(text):
+                self.assertWithheld(text, "hunter2zq")
+        self.assertWithheld(bad.decode("utf-8", "replace"), "hunter2zq", data=bad)
+
+    def test_neg_spellings_no_review_named_are_withheld(self):
+        for text in ("p-a-s-s-w-o-r-d hunter2zq", "pass\nword hunter2zq", "\\xc5\\x9fifre hunter2zq",
+                     "\\xdeifre hunter2zq", "\x1b[pwd hunter2zq", "\x1b]0;password\x07 hunter2zq",
+                     "\\ud835\\udc29assword hunter2zq", "p\0a\0s\0s\0w\0o\0r\0d\0 hunter2zq",
+                     "pass\x1bPq\x1b\\word hunter2zq", "Set-Cookie sid hunter2zq", "session key hunter2zq",
+                     "PASSW hunter2zq", "BEGIN the KEY\nhunter2zq", "pass\u2028word hunter2zq",
+                     "s\u0327ifre hunter2zq", "p\\x1b[31massword hunter2zq",
+                     "s\u0131fre hunter2zq", "\u015f\u0131fre hunter2zq", "pa\ufffdssword hunter2zq"):
+            with self.subTest(text):
+                self.assertWithheld(text, "hunter2zq")
+        for raw in ("\u015e\u0130FRE hunter2zq".encode("cp1254"), "password hunter2zq".encode("utf-16")):
+            with self.subTest(raw):
+                self.assertWithheld(raw.decode("utf-8", "replace"), "hunter2zq", data=raw)
+        self.assertWithheld("BEGIN SSH2 KEY\nqwertzui", "qwertzui")  # no word like a value on the next line
+
+    def test_neg_a_token_or_a_key_with_something_like_a_value_is_withheld(self):
+        for text in ("token abc1", "token\n\n  abc1", "token x = qq", "token\n: qq", "token " + "abcdefgh" * 2, "key 'abc1'",
+                     "x\ntokens ok\ntoken abc1", "to\nken abc1", "token\n|", "key: errorabc1", "key = boardabc1",
+                     "ssh key: wordabc1", "key errors: abc1"):
+            with self.subTest(text):
+                self.assertWithheld(text, "abc1", "abcdefgh", "qq")
+        for text in ("max tokens exceeded", "the token limit", "tokens exceeded\nstopped", "bad keyword: x",
+                     "keyboard: x", "KeyError: 'x'"):
+            with self.subTest(text):
+                self.assertEqual(text, work_proc._clean(text))
+
+    def test_neg_a_key_without_its_boundary_lines_is_withheld(self):
+        body = "\n".join(("aB3+/" * 13)[:64] for _ in range(40))
+        self.assertWithheld(body[-2000:], "aB3", cut=True)
+        self.assertWithheld(body[-1949:], "aB3")
+        self.assertWithheld("x\n" + "aB3+" * 6 + "\n\n" + "aB3+" * 6 + "\ny", "aB3")
+        real = "PRIVATE " + "KEY"
+        for head in ("-----BE\x1b[31mGIN X-----", "-----BE\u200bGIN X-----", f"-----BE\x1b[31mGIN {real}-----",
+                     f"-----BE\u200bGIN {real}-----", f"-----BE\x1b[31mGIN RSA {real}-----"):
+            with self.subTest(head):
+                self.assertWithheld(f"{head}\nabc12\n{head.replace('BE', 'E').replace('GIN', 'ND')}", "abc12")
+
+    def test_neg_a_long_run_is_replaced(self):
+        run, sig, hidden = "aB3+" * 6, "a1b2c3d4e5/" * 3, work_proc.LONG_RUN
+        for text, want in ((f"id {run} x", f"id {hidden} x"), (f"id {run[:23]} x", None), ("e" * 60, None),
+                           ("7" * 60, None), (f"{run}\nplain\n{run}", f"{hidden}\nplain\n{hidden}"),
+                           ("a1/" * 12, hidden),
+                           (f'{{"sig":"{sig}","v":"1.0"}}', f'{{"sig":"{hidden}","v":"1.0"}}'),
+                           (f"https://x.example/a?sig={sig}&f=a.txt", f"https://x.example/a?{hidden}&f=a.txt"),
+                           ("C:/a1/b2/c3/d4/e5/f6/g7/h8/i9/x.py:7", None),
+                           ("/a1/b2/c3/d4/e5/f6/g7/h8/i9/x.py:7:", None), ("C:/x/" + "a1" * 12, "C:/x/" + hidden)):
+            with self.subTest(text[:30]):
+                self.assertEqual(want or text, work_proc._clean(text))
+
+    def test_a_plain_error_keeps_its_cause(self):
+        root = r"C:\dev\JARVIS\.claude\worktrees\TRIALCAUSE1FIX\jarvis"
+        trace = (f'Traceback (most recent call last):\n  File "{root}\\work_proc.py", line 7, in run\n    go()\n'
+                 f'  File "{root.replace(chr(92), "/")}/work_intake.py", line 9, in go\n    raise OSError(2)\n'
+                 "OSError: [Errno 2] no such file")
+        for text in ("API Error: 529 overloaded", "max tokens exceeded", "FileNotFoundError: claude", trace):
+            with self.subTest(text[:30]):
                 live = self.live()
-                live._last = lambda line=line: (f"before\n{line}\nafter".encode(), False)
-                said = self.notes(live)["error_tail"]
-                self.assertNotIn("abc12", said)
-                self.assertEqual(["before", "after"], said.split("\n")[:2])
-                self.assertIn("[1 sat\u0131r at\u0131ld\u0131", said)
+                live._last = lambda text=text: (text.encode(), False, 1)
+                self.assertEqual(text, work_proc._clean(text))
+                self.assertEqual({"error_tail": text}, self.notes(live))
+
+    def test_a_kept_text_is_the_view_that_was_judged(self):
+        self.assertEqual("cafe acik", work_proc._clean("caf\u00e9 a\u00e7\u0131k"))
+
+    def test_a_withheld_text_says_the_known_causes_and_nothing_else(self):
+        head = work_proc.WITHHELD
+        for text, want in (("password x, Rate-Limit hit", "rate limit"), ("password x 529 overloaded_error", "overloaded"),
+                           ("password x timed out", "timeout"), ("password FileNotFoundError", "not found"),
+                           ("password PermissionError", "permission denied"), ("secret invalid x-api-key", "invalid api key"),
+                           ("password prompt is too long", "context too long"), ("password ECONN Connection refused", "network"),
+                           ("password you hit your limit", "usage limit"), ("password max_tokens", "max tokens"),
+                           ("Error: max tokens 4096 reached", "max tokens"), ("token limit 200000 exceeded", "max tokens"),
+                           ("exceeded the 32000 output token maximum: 7", "max tokens"),
+                           ("password authentication_error", "authentication failed")):
+            with self.subTest(want):
+                self.assertEqual(f"{head}; 7 bayt; neden: {want}", work_proc._clean(text, facts="7 bayt"))
+        self.assertEqual(head, work_proc._clean("password hunter2zq"))
+        every = work_proc._clean("password " + " ".join(form for forms in work_proc._CAUSES.values() for form in forms))
+        self.assertEqual(f"{head}; neden: {', '.join(work_proc._CAUSES)}", every)
+        self.assertLess(len(every), work_proc.MESSAGE_CAP - 40)
+
+    def test_neg_a_failed_check_is_judged_before_it_is_cut(self):
+        live = self.live()
+        text = "password:\n" + "plain words\n" * 300 + "hunter two"
+        live._checked(lambda argv: NS(exit_code=5, timed_out=False, stderr=text))(["a"])
+        self.assertEqual({"error_tail": f"{work_proc.WITHHELD}; \u00e7\u0131k\u0131\u015f kodu 5, {len(text)} bayt"},
+                         self.notes(live))
+        live._last = lambda: (b"plain words\n" * 300, False, 5)
+        said = self.notes(live)["error_tail"]
+        self.assertEqual("\n".join(["plain words"] * 166), said)  # whole lines only
 
     def test_neg_the_value_under_a_naming_line_goes_too(self):
         for text in ("token:\nabc12\nafter", "token =\nabc12\nafter", "token:\n\nabc12\nafter"):
             with self.subTest(text):
-                said = work_proc._clean(text)
-                self.assertNotIn("abc12", said)
-                self.assertTrue(said.startswith("after\n"), said)
+                self.assertWithheld(text, "abc12", "after")
 
     def test_neg_a_line_that_was_cut_is_not_shown(self):
-        self.assertEqual("after", work_proc._clean("bc12 of a name nobody sees\nafter", True))
+        self.assertEqual("after", work_proc._clean("bc12 of a name nobody sees\nnext\nafter", True))
+        for text in ("word:\nabc12\nafter", ":\nabc12\nafter", "ken\n\nabc12\nafter"):  # the line it may have named
+            self.assertEqual("after", work_proc._clean(text, True))
         self.assertEqual("bc12\nafter", work_proc._clean("bc12\nafter"))
         self.assertEqual("after", work_proc._clean("\nabc12\nafter", True))  # its label may be the line before the cut
-        self.assertTrue(work_proc._clean("x\ntoken: abc12\nafter", True).startswith("after\n[1 sat\u0131r"))
-        said = work_proc._clean("x\ntoken:\nabc12\nafter", True)  # only the first line is the cut one
-        self.assertTrue(said.startswith("after\n[2 sat\u0131r"), said)
-        self.assertEqual(work_proc.UNREADABLE, work_proc._clean("one line without an end", True))
+        self.assertWithheld("x\ntoken: abc12\nafter", "abc12", "after", cut=True)
+        self.assertWithheld("x\ntoken:\nabc12\nafter", "abc12", "after", cut=True)
+        self.assertWithheld("one line without an end", "one", "end", cut=True)
 
     def test_neg_a_key_block_goes_whole(self):
-        said = work_proc._clean("a\n-----BEGIN X-----\nabc12\n-----END X-----")
-        self.assertEqual("[gizli i\u00e7erik at\u0131ld\u0131]", said)
+        self.assertWithheld("a\n-----BEGIN X-----\nabc12\n-----END X-----", "abc12", "BEGIN", "END")
+        self.assertWithheld("abc12\n----- end X-----", "abc12")
 
     def test_what_is_no_text_is_unreadable(self):
         self.assertEqual("okunamad\u0131\nplain", work_proc._clean(b"\xff\xfe\x80\nplain".decode("utf-8", "replace")))
-        self.assertEqual("okunamad\u0131\nplain", work_proc._clean("a\0b\nplain"))
-        self.assertEqual("a b", work_proc._clean("a\x07b"))
+        self.assertEqual("okunamad\u0131", work_proc._clean("\0\x07"))
+        self.assertEqual("ab\nplain", work_proc._clean("a\0b\nplain"))
+        self.assertEqual("ab", work_proc._clean("a\x07b"))
         self.assertEqual("red", work_proc._clean("\x1b[31mred\x1b[0m"))
         self.assertEqual("", work_proc._clean(" \n"))
 
     def test_neg_the_redactor_has_the_last_word(self):
         for how, want in (({"return_value": NS(text="fixed")}, "fixed"),
-                          ({"return_value": NS(reason="too_long")}, "okunamad\u0131"),
-                          ({"side_effect": RuntimeError("broken")}, "okunamad\u0131")):
+                          ({"return_value": NS(reason="too_long")}, work_proc.WITHHELD),
+                          ({"side_effect": RuntimeError("broken")}, work_proc.WITHHELD)):
             with self.subTest(want), mock.patch.object(work_proc, "_redact", **how) as redact:
                 self.assertEqual(want, work_proc._clean("plain"))
                 redact.assert_called_once_with("plain")
+        with mock.patch.object(work_proc, "_view", side_effect=RuntimeError("broken")):
+            self.assertEqual(work_proc.WITHHELD + "; 5 bayt", work_proc._clean("plain", facts="5 bayt"))
         raw = "id 12345 sk-ant-" + "a1B2" * 10
         self.assertEqual(real_redact(raw).text, work_proc._clean(raw))
         self.assertNotIn("a1B2", work_proc._clean(raw))
+        self.assertEqual(f"{real_redact(raw).text}; 7 bayt; neden: timeout",
+                         work_proc._clean(raw + " timed out", facts="7 bayt"))
 
     def test_the_message_is_capped_and_cleaned(self):
         for exc, want in ((OSError("x" * 900), "OSError: " + "x" * 300), (ValueError("a\nb"), "ValueError: a b"),
@@ -2617,13 +2728,15 @@ class CauseTextTest(unittest.TestCase):
         self.assertEqual({"end": "failed", "runs": full}, json.loads(self.path.read_bytes()))
 
     def test_the_written_tail_with_its_marker_stays_under_the_cap(self):
-        live = self.live()
-        live._last = lambda: (b"token a\n" + b"e" * 1992, False)
-        notes = self.notes(live)
-        self.assertEqual(2000, len(notes["error_tail"]))
-        self.assertTrue(notes["error_tail"].endswith("]"))  # the marker is there, the oldest text gave way
-        self.assertTrue(work_proc._report(self.path, "failed", [], notes))
-        self.assertEqual({"end": "failed", "runs": []}, job_sources.read_work_report(self.path))
+        for data in (b"token: a\n" + b"e" * 1991, b"e" * 2000, b"plain " * 500):
+            with self.subTest(data[:9]):
+                live = self.live()
+                live._last = lambda data=data: (data, False, 1)
+                notes = self.notes(live)
+                self.assertLessEqual(len(notes["error_tail"]), work_proc.TAIL_CAP)
+                self.assertEqual(data[:1] == b"t", notes["error_tail"].startswith(work_proc.WITHHELD))
+                self.assertTrue(work_proc._report(self.path, "failed", [], notes))
+                self.assertEqual({"end": "failed", "runs": []}, job_sources.read_work_report(self.path))
 
     def test_only_an_answer_with_a_good_end_is_no_failure(self):
         good = {"type": "result", "subtype": "success", "is_error": False}

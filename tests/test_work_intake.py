@@ -1227,8 +1227,12 @@ class IntakeRunnerTests(unittest.TestCase):
                 "stdout=subprocess.DEVNULL);sys.exit(3)", child, str(free))
             try:
                 self.assertEqual(3, handle[0].wait(60))
-                while not handle[4][0][0]:  # the reader has the words soon after they were written
+                for _ in range(6000):  # the reader has the words soon after they were written
+                    if handle[4][0][0]:
+                        break
                     handle[3].join(0.01)
+                else:
+                    self.fail("the reader never got the words")
                 with mock.patch.object(work_intake, "_ERROR_S", 0.05):
                     self.assertEqual((b"last words", False), runner.error_tail(handle))
                 self.assertTrue(handle[3].is_alive())  # answered while the handle was still open
