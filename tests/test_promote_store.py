@@ -444,14 +444,43 @@ class InsertOnlyTest(_DbCase):
         self.assertEqual(ps.EVENTS, {"approved_ok", "approved_failed", "rejected", "promoted", "revoked"})
 
 
+class _LateWakeBarrier(threading.Barrier):
+    """Holds the released waiter of the last row until the other writer has ended (FLAKE2FIX F1).
+
+    Barrier.wait raises when the barrier is broken by the time the waiter runs again; so does this one.
+    """
+
+    def __init__(self, rows):
+        super().__init__(2)
+        self.rows, self.met, self.held = rows, {}, []
+
+    def wait(self, timeout=None):
+        me = threading.current_thread()
+        self.met[me] = self.met.get(me, 0) + 1
+        index = super().wait(timeout)
+        if index == 0 and self.met[me] == self.rows:  # 0: came first, so it was the one waiting
+            for other in [t for t in self.met if t is not me]:
+                other.join(30)
+                self.held.append(not other.is_alive())
+            if self.broken:
+                raise threading.BrokenBarrierError
+        return index
+
+
+class _AbortSpyBarrier(threading.Barrier):
+    def __init__(self):
+        super().__init__(2)
+        self.aborted_by = []
+
+    def abort(self):
+        self.aborted_by.append(threading.current_thread())
+        super().abort()
+
+
 class ConcurrencyTest(_DbCase):
-    def test_two_writers_keep_every_row(self):
-        keys = [typed_ops.shape_key(typed_ops.ListDir(), wd, TRUSTED) for wd in ("C:\\a", "C:\\b")]
-        self.assertEqual(keys, ["op:list_dir|in:C:\\A", "op:list_dir|in:C:\\B"])
+    def write_both(self, keys, turn):
+        """One thread per key writes 20 rows; returns what ps.record gave."""
         results = []
-        # FLAKE2: the writers meet before every row, so each of the 20 rows is written against the other
-        # writer and neither can run a burst that outlasts the other's 5 s busy wait (slow disk: CI)
-        turn = threading.Barrier(2)
 
         def work(key):
             conn = ps.connect(self.path)
@@ -459,8 +488,12 @@ class ConcurrencyTest(_DbCase):
                 for _ in range(20):
                     turn.wait(30)
                     results.append(ps.record(conn, key, "approved_ok", TS))
+            except BaseException:
+                # only a writer that stops early wakes the other; after a normal end the other may still
+                # be on its way out of turn.wait() for the last row and an abort would cost it that row
+                turn.abort()
+                raise
             finally:
-                turn.abort()  # a writer that stops early wakes the other instead of leaving it waiting
                 conn.close()
 
         threads = [threading.Thread(target=work, args=(k,)) for k in keys]
@@ -468,10 +501,49 @@ class ConcurrencyTest(_DbCase):
             t.start()
         for t in threads:
             t.join(30)
+        return results
+
+    def test_two_writers_keep_every_row(self):
+        keys = [typed_ops.shape_key(typed_ops.ListDir(), wd, TRUSTED) for wd in ("C:\\a", "C:\\b")]
+        self.assertEqual(keys, ["op:list_dir|in:C:\\A", "op:list_dir|in:C:\\B"])
+        # FLAKE2: the writers meet before every row, so each of the 20 rows is written against the other
+        # writer and neither can run a burst that outlasts the other's 5 s busy wait (slow disk: CI)
+        results = self.write_both(keys, threading.Barrier(2))
         self.assertTrue(all(type(r) is int for r in results), results)
         self.assertEqual(len(set(results)), 40)
         for key in keys:
             self.assertEqual(ps.count_since_revoke(self.conn, key), 20)
+
+    def test_late_waiter_of_the_last_row_keeps_its_row(self):
+        keys = [typed_ops.shape_key(typed_ops.ListDir(), wd, TRUSTED) for wd in ("C:\\a", "C:\\b")]
+        turn = _LateWakeBarrier(20)
+        errors = []
+        with mock.patch.object(threading, "excepthook", lambda args: errors.append(args.exc_type)):
+            results = self.write_both(keys, turn)
+        self.assertEqual(turn.held, [True])  # one waiter was held, and the other writer had ended by then
+        self.assertEqual(errors, [])
+        self.assertEqual(len(set(results)), 40)
+        for key in keys:
+            self.assertEqual(ps.count_since_revoke(self.conn, key), 20)
+
+    def test_writer_that_stops_early_wakes_the_other(self):
+        keys = [typed_ops.shape_key(typed_ops.ListDir(), wd, TRUSTED) for wd in ("C:\\a", "C:\\b")]
+        turn = _AbortSpyBarrier()
+        real, stopped, errors = ps.record, [], []
+
+        def record(conn, key, event, ts):
+            if key == keys[0]:
+                stopped.append(threading.current_thread())
+                raise RuntimeError("writer stops early")
+            return real(conn, key, event, ts)
+
+        with mock.patch.object(ps, "record", record), \
+                mock.patch.object(threading, "excepthook", lambda args: errors.append(args.exc_type)):
+            results = self.write_both(keys, turn)
+        self.assertEqual(turn.aborted_by[:1], stopped)  # woken by the abort, not by the 30 s bound
+        self.assertCountEqual(errors, [RuntimeError, threading.BrokenBarrierError])
+        self.assertLessEqual(len(results), 1)
+        self.assertIs(turn.broken, True)
 
 
 class LivePathTest(unittest.TestCase):
