@@ -1,6 +1,8 @@
 """JOBPROC1: a work-run in its own job-object child (jarvis.work_proc), the work_run kind, start-up recovery."""
 import ast
+import contextlib
 import dataclasses
+import io
 import itertools
 import json
 import os
@@ -19,7 +21,7 @@ from types import SimpleNamespace as NS
 from unittest import mock
 
 from jarvis import (job_registry as jr, job_sources, n6_lease, owned_process, work_card, work_checks, work_deliver, work_finish,
-                    work_inbox, work_live_boot, work_live_finish, work_live_ports, work_ports, work_proc,
+                    work_inbox, work_intake, work_live_boot, work_live_finish, work_live_ports, work_ports, work_proc,
                     work_provider)
 from jarvis.clarify import MAX_EXAMPLES, AcceptanceExample
 from jarvis.contracts import MAX_JOB_LEASE
@@ -1646,6 +1648,26 @@ class JobsViewAcceptanceTest(Tmp):
         self.assertEqual(run.host._work.start("r").reason, "busy")
         self.assertEqual([pane(side(), "running") for _n, side in run.sides], [self.RUNNING] * 2)
 
+    def test_neg_the_tail_never_reaches_the_row_the_ledger_or_the_phone(self):
+        run = self.started()
+        (folder,) = (path for path in self.root.rglob("work_runs") if path.is_dir())
+        (job,) = [item["id"] for item in run.sides[1][1]()["running"]]
+        report = folder / f"{job}.json"
+        report.write_text(json.dumps({"end": "failed", "runs": [], "reason": "live: ports_failed: OSError",
+                                      "ports_error": "OSError: MARK77", "error_tail": "MARK77"}), "utf-8")
+        with self.assertNoLogs():
+            run.child.live = False
+            for name, side in run.sides:
+                self.assertTrue(until(lambda: pane(side(), "done") == self.FAILED), name)
+        status, body = run.ask(req("GET", "/view?since=0", key=run.key))
+        self.assertEqual(200, status)
+        self.assertNotIn(b"MARK77", body)
+        self.assertNotIn("MARK77", repr(run.host._service.view(port.LOCAL_DEVICE)))
+        said = json.dumps(run.sides[1][1](), ensure_ascii=False)
+        self.assertIn(job_sources.live_why("live: ports_failed: OSError"), said)
+        holders = [path.name for path in self.root.rglob("*") if path.is_file() and b"MARK77" in path.read_bytes()]
+        self.assertEqual([report.name], holders)  # it stays for the operator, and no other file got a word of it
+
     def test_ck10_remote_and_local_read_together_see_one_work_run(self):
         run = self.started()
         seen, problems = [], []
@@ -2414,6 +2436,258 @@ class LiveChildTest(tlc.Chain):
     def test_the_two_sides_agree_on_flags_and_the_row_lease_fits(self):
         self.assertEqual(tuple(work_proc._LIVE), job_sources.LIVE_FLAGS)
         self.assertEqual(timedelta(seconds=work_proc.ROW_LEASE_S), MAX_JOB_LEASE)
+
+    # -- TRIALCAUSE1: the cause of a failed run, in the report file only --
+
+    def raw(self):
+        """The report file as it is, for the keys that read_work_report drops."""
+        return json.loads(self.report.read_bytes())
+
+    def noisy(self, name, said, code=None):
+        """The fake program ``name`` writes ``said`` to its error output first; with ``code`` it ends there."""
+        path = self.fakes / f"{name}.py"
+        end = "" if code is None else f"sys.stdin.read(); sys.exit({code})\n"
+        path.write_text(f"import sys\nsys.stderr.buffer.write({said.encode()!r})\nsys.stderr.flush()\n{end}"
+                        + path.read_text("utf-8"), "utf-8")
+
+    def test_a_failed_program_leaves_its_last_error_bytes_in_the_report_file(self):
+        self.ready()
+        self.noisy("claude", "old line\n" * 400 + "weekly limit reached MARK77\n", 3)
+        self.assertEqual("failed", self.child()["end"])
+        tail = self.raw()["error_tail"]
+        self.assertTrue(tail.endswith("old line\nweekly limit reached MARK77"), tail[-80:])
+        self.assertLessEqual(len(tail), work_proc.TAIL_CAP)
+        self.assertLessEqual(self.report.stat().st_size, work_proc.REPORT_CAP)
+
+    def test_neg_the_tail_reaches_no_model_no_ledger_and_no_log(self):
+        self.ready()
+        self.noisy("codex", "unexpected argument MARK77\n", 2)  # claude ran well before it
+        out, err = io.StringIO(), io.StringIO()
+        with self.assertNoLogs(), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            got = self.child()
+        self.assertEqual("unexpected argument MARK77", self.raw()["error_tail"])
+        self.assertEqual("", out.getvalue() + err.getvalue())
+        self.assertEqual({"end", "runs", "reason"}, set(got))
+        self.assertNotIn("MARK77", json.dumps(got))
+        self.assertTrue(self.starts("claude"))
+        # ledger, prompts, stages, work folders; the slot lock is held and empty
+        holders = [str(path.relative_to(self.root)) for path in self.root.rglob("*")
+                   if path.is_file() and path.stat().st_size and b"MARK77" in path.read_bytes()]
+        self.assertEqual([str(Path("fakes", "codex.py")), "rep.json"], sorted(holders))
+
+    def test_a_good_run_leaves_no_tail(self):
+        self.ready()
+        self.noisy("claude", "a warning MARK77\n")
+        self.noisy("codex", "a warning MARK77\n")
+        self.assertEqual("done", self.child()["end"])
+        self.assertEqual({"end", "runs"}, set(self.raw()))
+
+    def test_neg_a_stopped_run_leaves_no_tail(self):
+        self.ready()
+        self.scenario(hang=True)
+        self.noisy("claude", "a warning MARK77\n")
+
+        def stop():
+            if self.starts("claude"):
+                self.on_sleep = lambda: None
+                self.assertIsNone(jr.FileStopMarkStore(self.state).append("work_run-1"))
+
+        self.on_sleep = stop
+        self.assertEqual("interrupted", self.child()["end"])
+        self.assertNotIn("error_tail", self.raw())
+
+    def test_failed_tests_leave_their_error_text(self):
+        self.ready()
+        self.scenario({"adder.py": tlc.WRONG, "tests/test_adder.py": tlc.TEST})
+        self.assertEqual("failed", self.child()["end"])
+        self.assertIn("FAILED (failures=1)", self.raw()["error_tail"])
+
+    def test_a_ports_failure_names_its_message_in_the_report_file(self):
+        self.ready()
+        for name, where in (("prepare", (work_proc, "_live_world")), ("deps", (work_live_boot, "boot_ports"))):
+            with self.subTest(name), mock.patch.object(*where, side_effect=OSError("X:\\a")):
+                got = self.child()
+                self.assertEqual("live: ports_failed: OSError", got["reason"])  # the word of the row, as before
+                self.assertEqual("live: ports_failed: OSError", self.raw()["reason"])
+                self.assertEqual("OSError: X:\\a", self.raw()["ports_error"])
+                self.assertNotIn("ports_error", got)
+                self.assertFalse([p for p in self.root.glob("ledger.db*") if b"X:\\a" in p.read_bytes()])
+
+
+class Unspeakable(Exception):
+    def __str__(self):
+        raise RuntimeError("no text")
+
+
+class CauseTextTest(unittest.TestCase):
+    """TRIALCAUSE1: what the report file may hold of an error text, and what a reader makes of it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "rep.json"
+
+    def live(self):
+        return work_proc._Live({}, {})
+
+    def notes(self, live):
+        notes = {}
+        live.cause(notes)
+        return notes
+
+    def test_the_caps_agree(self):
+        self.assertEqual({2000}, {work_proc.TAIL_CAP, work_intake.ERROR_CAP, job_sources.TAIL_CAP})
+
+    def test_neg_a_secret_line_is_dropped_from_the_tail(self):
+        for line in ("ANTHROPIC_API_KEY=abc12", "Token: abc12", "password is abc12", "Authorization: Basic abc12",
+                     "to\x1b[31mken abc12", "\uff54oken abc12", "to\u200bken abc12", "passphrase abc12",
+                     "client secret abc12", "Bearer abc12", "credential abc12", "anahtar abc12", "parola abc12",
+                     "\u015fifre abc12", "authorisation abc12"):
+            with self.subTest(line):
+                live = self.live()
+                live._last = lambda line=line: (f"before\n{line}\nafter".encode(), False)
+                said = self.notes(live)["error_tail"]
+                self.assertNotIn("abc12", said)
+                self.assertEqual(["before", "after"], said.split("\n")[:2])
+                self.assertIn("[1 sat\u0131r at\u0131ld\u0131", said)
+
+    def test_neg_the_value_under_a_naming_line_goes_too(self):
+        for text in ("token:\nabc12\nafter", "token =\nabc12\nafter", "token:\n\nabc12\nafter"):
+            with self.subTest(text):
+                said = work_proc._clean(text)
+                self.assertNotIn("abc12", said)
+                self.assertTrue(said.startswith("after\n"), said)
+
+    def test_neg_a_line_that_was_cut_is_not_shown(self):
+        self.assertEqual("after", work_proc._clean("bc12 of a name nobody sees\nafter", True))
+        self.assertEqual("bc12\nafter", work_proc._clean("bc12\nafter"))
+        self.assertEqual("after", work_proc._clean("\nabc12\nafter", True))  # its label may be the line before the cut
+        self.assertTrue(work_proc._clean("x\ntoken: abc12\nafter", True).startswith("after\n[1 sat\u0131r"))
+        said = work_proc._clean("x\ntoken:\nabc12\nafter", True)  # only the first line is the cut one
+        self.assertTrue(said.startswith("after\n[2 sat\u0131r"), said)
+        self.assertEqual(work_proc.UNREADABLE, work_proc._clean("one line without an end", True))
+
+    def test_neg_a_key_block_goes_whole(self):
+        said = work_proc._clean("a\n-----BEGIN X-----\nabc12\n-----END X-----")
+        self.assertEqual("[gizli i\u00e7erik at\u0131ld\u0131]", said)
+
+    def test_what_is_no_text_is_unreadable(self):
+        self.assertEqual("okunamad\u0131\nplain", work_proc._clean(b"\xff\xfe\x80\nplain".decode("utf-8", "replace")))
+        self.assertEqual("okunamad\u0131\nplain", work_proc._clean("a\0b\nplain"))
+        self.assertEqual("a b", work_proc._clean("a\x07b"))
+        self.assertEqual("red", work_proc._clean("\x1b[31mred\x1b[0m"))
+        self.assertEqual("", work_proc._clean(" \n"))
+
+    def test_neg_the_redactor_has_the_last_word(self):
+        for how, want in (({"return_value": NS(text="fixed")}, "fixed"),
+                          ({"return_value": NS(reason="too_long")}, "okunamad\u0131"),
+                          ({"side_effect": RuntimeError("broken")}, "okunamad\u0131")):
+            with self.subTest(want), mock.patch.object(work_proc, "_redact", **how) as redact:
+                self.assertEqual(want, work_proc._clean("plain"))
+                redact.assert_called_once_with("plain")
+        raw = "id 12345 sk-ant-" + "a1B2" * 10
+        self.assertEqual(real_redact(raw).text, work_proc._clean(raw))
+        self.assertNotIn("a1B2", work_proc._clean(raw))
+
+    def test_the_message_is_capped_and_cleaned(self):
+        for exc, want in ((OSError("x" * 900), "OSError: " + "x" * 300), (ValueError("a\nb"), "ValueError: a b"),
+                          (Unspeakable(), "Unspeakable: okunamad\u0131")):
+            with self.subTest(want[:20]):
+                live = self.live()
+                live._crashed(exc)
+                live._crashed(KeyError("later"))  # the first one is the cause
+                self.assertEqual({"ports_error": want}, self.notes(live))
+                self.assertEqual(f"live: ports_failed: {type(exc).__name__}", live._reason)
+        live = self.live()
+        live._crashed(ValueError("token abc12"))
+        self.assertNotIn("abc12", self.notes(live)["ports_error"])
+
+    def test_the_report_stays_under_its_cap_and_the_cause_gives_way(self):
+        runs, message = [f"run-{n:02}" for n in range(60)], "OSError: " + "x" * 300
+        for tail in ("e" * 2000, "\u0131" * 2000, "\U0001f600" * 2000):
+            with self.subTest(tail[:1]):
+                notes = {"ports_error": message, "error_tail": tail + "END"}
+                self.assertTrue(work_proc._report(self.path, "failed", list(runs), notes))
+                self.assertLessEqual(self.path.stat().st_size, work_proc.REPORT_CAP)
+                got = json.loads(self.path.read_bytes())
+                self.assertEqual((runs, message), (got["runs"], got["ports_error"]))
+                self.assertTrue(got["error_tail"].endswith("END"))
+        full = [f"{n:02}" + "r" * 58 for n in range(62)]
+        self.assertTrue(work_proc._report(self.path, "failed", list(full), {"ports_error": message}))
+        self.assertEqual({"end": "failed", "runs": full}, json.loads(self.path.read_bytes()))
+
+    def test_the_written_tail_with_its_marker_stays_under_the_cap(self):
+        live = self.live()
+        live._last = lambda: (b"token a\n" + b"e" * 1992, False)
+        notes = self.notes(live)
+        self.assertEqual(2000, len(notes["error_tail"]))
+        self.assertTrue(notes["error_tail"].endswith("]"))  # the marker is there, the oldest text gave way
+        self.assertTrue(work_proc._report(self.path, "failed", [], notes))
+        self.assertEqual({"end": "failed", "runs": []}, job_sources.read_work_report(self.path))
+
+    def test_only_an_answer_with_a_good_end_is_no_failure(self):
+        good = {"type": "result", "subtype": "success", "is_error": False}
+        message = {"type": "item.completed", "item": {"type": "agent_message", "text": "x"}}
+        cases = ((0, [good], True), (0, [message], True), (3, [good], False), (None, [good], False), (0, [], False),
+                 (0, [{**good, "is_error": True}], False), (0, [{**good, "subtype": "error_max_turns"}], False),
+                 (0, [message, {"type": "turn.failed"}], False), (0, [message, {"type": "error"}], False),
+                 (0, [7], False), (0, [{"item": 7}], False), (0, [{"item": {"type": "reasoning"}}], False))
+        for code, lines, want in cases:
+            with self.subTest(code=code, lines=lines):
+                out = "\n".join(["no json", *map(json.dumps, lines)]).encode()
+                self.assertIs(want, work_proc._answered((NS(poll=lambda code=code: code), None, out)))
+
+    def test_a_later_good_program_clears_the_cause_and_a_good_check_does_not_touch_it(self):
+        live, good = self.live(), json.dumps({"is_error": False, "subtype": "success"}).encode()
+        runner = NS(error_tail=lambda handle: (handle[3], False))
+        bad = (NS(poll=lambda: 1), None, b"", b"first")
+        live._started(runner, bad)
+        self.assertEqual({"error_tail": "first"}, self.notes(live))
+        seen = []
+
+        def check(result):
+            return lambda argv, **kw: seen.append((argv, kw)) or result
+        passed = NS(exit_code=0, timed_out=False, stderr="fine")
+        self.assertIs(passed, live._checked(check(passed))(["a"], stage="s"))
+        self.assertEqual([(["a"], {"stage": "s"})], seen)
+        self.assertEqual({"error_tail": "first"}, self.notes(live))
+        for code, timed_out in ((1, False), (0, True), (None, True)):
+            with self.subTest(code=code, timed_out=timed_out):
+                live._last = None
+                live._checked(check(NS(exit_code=code, timed_out=timed_out, stderr="gone" * 600 + "\nlast")))(["a"])
+                self.assertEqual({"error_tail": "last"}, self.notes(live))
+        live._started(runner, (NS(poll=lambda: 0), None, good, b"a warning"))
+        self.assertEqual({"error_tail": ""}, self.notes(live))  # an empty cause is not written: _cause
+        self.assertEqual({}, work_proc._cause(self.notes(live), 4000))
+
+    def put(self, **cause):
+        self.path.write_text(json.dumps({"end": "failed", "runs": [], "reason": "live: closed", **cause}), "utf-8")
+
+    def test_the_reader_drops_the_cause_and_keeps_only_a_file_that_has_one(self):
+        want = {"end": "failed", "runs": [], "reason": "live: closed"}
+        self.put(error_tail="limit", ports_error="OSError: disk")
+        self.assertEqual(want, job_sources.read_work_report(self.path))
+        self.assertEqual(want, job_sources._take(self.path))
+        self.assertTrue(self.path.exists())
+        self.put()
+        self.assertEqual(want, job_sources._take(self.path))
+        self.assertFalse(self.path.exists())
+
+    def test_neg_a_malformed_cause_is_no_report_and_no_file(self):
+        for bad in ({"error_tail": 7}, {"error_tail": ""}, {"ports_error": "x" * 2001}, {"error_tail": ["x"]},
+                    {"error_tail": "x", "more": 1}):
+            with self.subTest(str(bad)[:30]):
+                self.put(**bad)
+                self.assertIsNone(job_sources.read_work_report(self.path))
+                self.assertIsNone(job_sources._take(self.path))
+                self.assertFalse(self.path.exists())
+        for text in ("[1]", "7", "null", '"error_tail"', "{"):  # no object at all
+            with self.subTest(text):
+                self.path.write_text(text, "utf-8")
+                self.assertIsNone(job_sources.read_work_report(self.path))
+                self.assertIsNone(job_sources._take(self.path))
+                self.assertFalse(self.path.exists())
+        self.assertIsNone(job_sources.read_work_report(self.path))  # and no file
 
 
 class SnapshotTest(Tmp):

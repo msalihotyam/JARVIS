@@ -50,6 +50,8 @@ PLAN_MAX_S = 30 * 86_400  # a plan that lives longer is a wrong answer, not a pl
 MAX_CODES = 5  # refusal codes in one report
 MAX_RUNS = 99  # runs one item may have: each one after the first follows a rejected plan
 _END_S = 10.0  # how long a killed program and its last output are waited for
+ERROR_CAP = 2000  # last bytes of a program's error text that are kept, and only for a runner with a ``tell``
+_ERROR_S = 1.0  # how long an ended program's error text is waited for; a handle still open costs no more
 # A last name Windows gives no new folder. Blank ends are judged on the whole real path.
 _BAD_NAME = re.compile(
     r'[<>"|?*\x00-\x1f\x7f-\x9f]|\.\Z'
@@ -78,26 +80,42 @@ class _Runner:
 
     def __init__(self, cap):
         self._cap = cap  # bytes of output kept; the rest is read and dropped
+        self.tell = None  # called with the handle of each started program; without it no error text is read
 
     def start(self, argv, cwd, env, stdin, verify_cwd):
         verify_cwd()
         proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        kept = bytearray()
+                                stderr=subprocess.DEVNULL if self.tell is None else subprocess.PIPE,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        kept, last = bytearray(), [(b"", False)]
         reader = threading.Thread(target=self._read, args=(proc.stdout, kept), daemon=True)
-        handle = (proc, reader, kept)
+        errors = threading.Thread(target=self._read_last, args=(proc.stderr, last), daemon=True)
+        handle = (proc, reader, kept, errors, last)
         try:
             reader.start()
+            if self.tell is not None:
+                errors.start()
             threading.Thread(target=self._write, args=(proc.stdin, stdin.encode("utf-8")), daemon=True).start()
         except BaseException:
             self.kill(handle)
             raise
+        if self.tell is not None:
+            self.tell(handle)
         return handle
 
     def _read(self, pipe, kept):
         with pipe:
             while block := pipe.read1(65536):
                 kept += block[:self._cap - len(kept)]
+
+    @staticmethod
+    def _read_last(pipe, last):
+        """Reads to the end, so the program never waits for a full pipe, and keeps the last ERROR_CAP bytes.
+        ``last`` holds one pair (bytes, whether earlier ones were dropped), replaced whole: read it any time."""
+        with pipe:
+            while block := pipe.read1(ERROR_CAP):
+                kept, cut = last[0]
+                last[0] = ((kept + block)[-ERROR_CAP:], cut or len(kept) + len(block) > ERROR_CAP)
 
     @staticmethod
     def _write(pipe, data):
@@ -119,6 +137,13 @@ class _Runner:
         if handle[1].is_alive():
             raise OSError("output still open")
         return bytes(handle[2]).decode("utf-8", "replace")
+
+    @staticmethod
+    def error_tail(handle):
+        """(last error bytes, whether earlier ones were dropped) of a program started with a ``tell``. A child
+        of the program can keep the handle open after its end: then what came so far is the answer."""
+        handle[3].join(_ERROR_S)
+        return handle[4][0]
 
 
 class PlanModel:

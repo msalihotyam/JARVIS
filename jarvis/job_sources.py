@@ -761,6 +761,7 @@ REFUSALS_CAP = 5  # == work_intake.MAX_CODES
 REPORT_CAP = 4096
 REASON_CAP = 200
 LOST_CAP = 99
+TAIL_CAP = 2000  # characters of a cause text; == work_proc.TAIL_CAP
 RUNS_CAP = 64
 DETAIL_CAP = 8  # job_detail rows in one view
 DETAIL_AGE = 3600  # seconds; the child writes only at a checkpoint and one step may be long
@@ -792,9 +793,22 @@ def _json_of(raw, cap):
 BRIEF_CAP = 64 * 1024  # bytes; as in the intake
 
 
+def _split_cause(got):
+    """(report without its cause, whether it had one). The cause is what work_proc leaves for the operator: it is
+    dropped here, so no row, ledger, phone or log can get it. (None, False) when a key of it is malformed."""
+    if type(got) is not dict:
+        return None, False
+    cause = {key: got.pop(key) for key in ("ports_error", "error_tail") if key in got}
+    good = all(type(text) is str and 0 < len(text) <= TAIL_CAP for text in cause.values())
+    return (got, bool(cause)) if good else (None, False)
+
+
 def read_work_report(path):
     """The child's one report line, checked at byte level (another process wrote it); else None."""
-    got = _report_json(path)
+    return _checked_report(_split_cause(_report_json(path))[0])
+
+
+def _checked_report(got):
     if type(got) is not dict or not {"end", "runs"} <= set(got) <= {"end", "runs", "reason", "lost_notices"}:
         return None
     reason, lost = got.get("reason", "-"), got.get("lost_notices", 1)  # both optional: work_proc._extras
@@ -975,11 +989,14 @@ def read_intake_report(path):
 
 
 def _take(path):
-    got = read_work_report(path)
-    try:
-        Path(path).unlink(missing_ok=True)
-    except OSError:
-        pass
+    """The report, read once. Its file goes, unless it names a cause: that one stays for the operator."""
+    report, cause = _split_cause(_report_json(path))
+    got = _checked_report(report)
+    if got is None or not cause:
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            pass
     return got
 
 

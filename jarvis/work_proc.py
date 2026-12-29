@@ -23,6 +23,10 @@ notices.
 AC2LIVEWIRE1, off unless --stage-root, --work-root and --delivery-root are all given: the live ports and the
 finish step, always together. Also then nothing live is built or started without the trial mark of this one run
 (job_sources.read_trial), so an approved plan without it ends "failed" with a ``live: `` reason, never "done".
+
+TRIALCAUSE1: a live run that failed leaves its cause in the report file, cleaned of secrets: ``error_tail``, the
+last error text of the program that failed, and ``ports_error``, the message of an unexpected error in the ports.
+Both are for the operator and stay in that file: job_sources.read_work_report never hands them on.
 """
 from __future__ import annotations
 
@@ -32,9 +36,11 @@ import os
 import re
 import sys
 import time
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -50,6 +56,12 @@ RUNS_CAP = 64
 REPORT_CAP = 4096  # == job_sources.REPORT_CAP: the reader drops a longer report whole
 REASON_CAP = 200  # characters; escaped they stay far below REPORT_CAP
 LOST_CAP = 99
+TAIL_CAP = 2000  # == work_intake.ERROR_CAP and job_sources.TAIL_CAP: bytes read, and characters written
+MESSAGE_CAP = 300  # characters of an exception message, without its type name
+UNREADABLE = "okunamadı"
+_PEM = re.compile(r"-----\s*(begin|end)", re.IGNORECASE)
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_NAMING = re.compile("key|token|passw|passphrase|authori[sz]ation|secret|bearer|credential|anahtar|parola|şifre")
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", re.ASCII)
 _BOOT = re.compile(r"[0-9a-f]{16}", re.ASCII)
 _ITEM_RUN = re.compile(r"item-([0-9a-f]{16})(?:-[0-9]+)?", re.ASCII)  # the run ids of the intake
@@ -132,11 +144,70 @@ def _extras(notes):
     return {**({"reason": reason} if reason else {}), **({"lost_notices": lost} if lost else {})}
 
 
+def _redact(text):
+    from jarvis import talk_tg_wire
+
+    return talk_tg_wire.speech_redactor()(text)  # the redactor of the PC speech path
+
+
+def _plain_lines(text, cut):
+    """(readable lines, how many were dropped): a line that names a secret goes, and with it the next one when it
+    ends in a separator. ``cut``: the text starts inside a line, and what that line names may be gone already."""
+    lines = text.split("\n")
+    kept, dropped = [], 0
+    drop_next = bool(cut)
+    for raw in lines:
+        line = _ANSI.sub("", raw).rstrip()
+        view = "".join(c for c in unicodedata.normalize("NFKC", line) if c.isprintable()).casefold()
+        named = bool(_NAMING.search(view))
+        if drop_next or named:
+            drop_next = view.endswith((":", "=")) or bool(drop_next and not view)  # a blank line hides nothing
+            dropped += named or not cut
+            cut = cut and not view  # what the cut took is not counted: nobody saw it name a secret
+        elif "\ufffd" in line or "\0" in line:
+            kept.append(UNREADABLE)
+        elif line:
+            kept.append("".join(c if c.isprintable() else " " for c in line))
+    return kept, dropped
+
+
+def _clean(text, cut=False):
+    """Program or exception text as the report file may hold it: no line that names a secret, and the rest through
+    the redactor. Text that cannot be judged is UNREADABLE, never raw. Never raises."""
+    try:
+        if _PEM.search(text):  # judged whole: the line filter would drop the BEGIN line and keep the body
+            return "[gizli içerik atıldı]"
+        kept, dropped = _plain_lines(text, cut)
+        said = "\n".join(kept)
+        if said:
+            said = _redact(said).text  # a refusal has no text: that is an error here
+        elif not dropped:
+            return UNREADABLE if text.strip() else ""
+        note = f"[{dropped} satır atıldı: anahtar ya da parola adı geçiyor]" if dropped else ""
+        return "\n".join(part for part in (said, note) if part)
+    except Exception:  # noqa: BLE001 - what is not known to be clean is not written
+        return UNREADABLE
+
+
+def _cause(notes, room):
+    """The two cause keys in ``room`` bytes of JSON: the oldest error text goes first, then the message."""
+    cause = {key: notes[key] for key in ("ports_error", "error_tail") if notes.get(key)}
+    while cause and (over := len(json.dumps(cause, ensure_ascii=True)) - room) > 0:
+        tail = cause.pop("error_tail", None)
+        if tail is None:
+            return {}
+        if tail := tail[over // 12 + 1:]:  # one character is at most 12 bytes of JSON
+            cause["error_tail"] = tail
+    return cause
+
+
 def _report(path, end, runs, notes=None):
-    """One ASCII JSON line of at most REPORT_CAP bytes (the oldest run ids drop first), written whole
-    (temp file then replace); False when it cannot be."""
+    """One ASCII JSON line of at most REPORT_CAP bytes (the cause drops first, then the oldest run ids), written
+    whole (temp file then replace); False when it cannot be."""
     try:
         extras = _extras(notes or {})
+        line = json.dumps({"end": end, "runs": runs, **extras}, ensure_ascii=True) + "\n"
+        extras.update(_cause(notes or {}, REPORT_CAP - len(line)))  # its two braces are the ", " that joins it
         line = json.dumps({"end": end, "runs": runs, **extras}, ensure_ascii=True) + "\n"
         while len(line) > REPORT_CAP and runs:
             runs = runs[1:]
@@ -190,6 +261,8 @@ def main(argv, *, drive=None, steps=None, inbox=None, snapshot=None, redact=None
     if live is not None:
         try:
             end = live.end(end, notes)
+            if end == "failed":
+                live.cause(notes)
         except Exception:  # noqa: BLE001 - as above, also for a live that is none
             end = "failed"
     _report(pairs["--report"], end, runs, notes)
@@ -580,6 +653,29 @@ def _live_world():
             "jarvis_repo": Path(__file__).resolve().parents[1], "clock": time.monotonic, "sleep": time.sleep}
 
 
+def _answered(handle):
+    """Whether the program of a runner handle ended well with an answer, read as the two workers read it: the
+    result line of claude or an agent message of codex. Anything else has failed. Never waits."""
+    if handle[0].poll() != 0:
+        return False
+    good = False
+    for line in bytes(handle[2]).decode("utf-8", "replace").splitlines():
+        try:
+            said = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if type(said) is not dict:
+            continue
+        if said.get("type") in ("turn.failed", "error"):
+            return False
+        item = said.get("item")
+        if "is_error" in said:
+            good = said["is_error"] is False and said.get("subtype") == "success"
+        elif type(item) is dict and item.get("type") == "agent_message":
+            good = True
+    return good
+
+
 class _Live:
     """The live side of the one run of this child: its trial mark, its ports, its finish and the word of a refusal.
 
@@ -594,9 +690,41 @@ class _Live:
         self._pinned = None  # the hash of the plan that _load read: the ports and the finish work by that plan
         self._tried = False
         self._rows = ()  # the leased targets of the slice that runs now
+        self._last = None  # gives (error bytes, cut) of the last program or failed check: a later one replaces it
+        self._broken = None  # type name and message of the first unexpected error in the ports
 
     def _say(self, word):
         self._reason = self._reason or "live: " + word  # the first refusal is the cause of the later ones
+
+    def _crashed(self, exc):
+        """An unexpected error in the ports: the row gets its type name, only the report file its message."""
+        self._say(f"ports_failed: {type(exc).__name__}")
+        try:
+            said = " ".join(_clean(str(exc)).split("\n"))[:MESSAGE_CAP]
+        except Exception:  # noqa: BLE001 - an exception whose own text raises
+            said = UNREADABLE
+        self._broken = self._broken or f"{type(exc).__name__}: {said}"
+
+    def _started(self, runner, handle):
+        self._last = lambda: (b"", False) if _answered(handle) else runner.error_tail(handle)
+
+    def _checked(self, run_check):
+        """``run_check`` as it is; the error text of a check that failed is kept for the report file."""
+        def checked(argv, **kw):
+            result = run_check(argv, **kw)
+            if result.exit_code != 0 or result.timed_out:
+                data = result.stderr.encode("utf-8", "replace")
+                self._last = partial(tuple, (data[-TAIL_CAP:], len(data) > TAIL_CAP))
+            return result
+        return checked
+
+    def cause(self, notes):
+        """What a failed child leaves for the operator, in the report file only."""
+        if self._broken is not None:
+            notes["ports_error"] = self._broken
+        if self._last is not None:
+            data, cut = self._last()
+            notes["error_tail"] = _clean(data.decode("utf-8", "replace"), cut)[-TAIL_CAP:]
 
     def _store(self):
         if self._kept is None:
@@ -650,7 +778,7 @@ class _Live:
         try:
             self._prepare(run_id)
         except Exception as exc:  # noqa: BLE001 - a torn brief or ledger is an ending with a reason, not a crash
-            self._say(f"ports_failed: {type(exc).__name__}")
+            self._crashed(exc)
 
     def _prepare(self, run_id):
         mark = self._mark(run_id) if self.on else None
@@ -673,6 +801,8 @@ class _Live:
         if isinstance(budget, Refusal):
             return self._say(budget.code)
         world = _live_world()
+        for name in ("writer_runner", "reviewer_runner"):
+            world[name].tell = partial(self._started, world[name])
         if not world["writer_command"]:
             return self._say("no_program")
         if not world["reviewer_exe"]:
@@ -730,9 +860,10 @@ class _Live:
             if isinstance(boot, work_live_boot.BootRefused):
                 self._say(f"boot: {boot.code}")
                 return {}
+            got["run_check"] = self._checked(got["run_check"])
             return {**got, **boot, "wrap_checks": review.wrap_checks, "wrap_regress": review.wrap_regress}
         except Exception as exc:  # noqa: BLE001 - as in prepare
-            self._say(f"ports_failed: {type(exc).__name__}")
+            self._crashed(exc)
             return {}
 
     def finish(self, core, run_id, halt=None, answer=None):
@@ -853,13 +984,8 @@ def _production(argv):
 
         return work_provider.slice_steps()(core, run_id)
 
-    def redact(text):
-        from jarvis import talk_tg_wire
-
-        return talk_tg_wire.speech_redactor()(text)  # the redactor of the PC speech path
-
     # shortcut: no git runner reaches a child yet, so the preview in the snapshot is empty.
-    made = {"drive": drive, "steps": steps, "held": held, "redact": redact, "live": live,
+    made = {"drive": drive, "steps": steps, "held": held, "redact": _redact, "live": live,
             "inbox": pairs.get("--inbox"), "snapshot": pairs.get("--snapshot")}
     if live.on:
         made["finish"] = live.finish  # together with the ports, never alone

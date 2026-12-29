@@ -1190,6 +1190,69 @@ class IntakeRunnerTests(unittest.TestCase):
         self.assertIsNotNone(runner.poll(handle))
         self.assertEqual("", runner.output(handle))
 
+    def told(self, code, *args):
+        """A program of a runner that reads the error text."""
+        runner, told = work_intake._Runner(1000), []
+        runner.tell = told.append
+        handle = runner.start([sys.executable, "-I", "-S", "-c", code, *args], os.getcwd(), dict(os.environ), "",
+                              lambda: None)
+        self.addCleanup(handle[0].wait)
+        self.addCleanup(handle[0].kill)
+        self.assertEqual([handle], told)
+        return runner, handle
+
+    def test_neg_a_program_that_floods_its_error_output_is_not_blocked_and_the_tail_is_capped(self):
+        runner, handle = self.told("import sys;sys.stderr.write('x' * 3000000 + 'END');print('out')")
+        self.assertEqual(0, handle[0].wait(60))  # read to its end: a full pipe never blocks the program
+        handle[3].join(60)
+        tail, cut = runner.error_tail(handle)
+        self.assertEqual((b"x" * 1997 + b"END", True), (tail, cut))
+        self.assertEqual("out", runner.output(handle).strip())
+
+    def test_the_tail_is_whole_up_to_its_cap(self):
+        for size, cut in ((0, False), (2000, False), (2001, True)):
+            with self.subTest(size):
+                runner, handle = self.told(f"import sys;sys.stderr.write('x' * {size});sys.exit(3)")
+                self.assertEqual(3, handle[0].wait(60))
+                handle[3].join(60)
+                self.assertEqual((b"x" * min(size, 2000), cut), runner.error_tail(handle))
+
+    def test_neg_a_child_that_keeps_the_handle_open_does_not_hold_the_end(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            free = Path(tmp, "free")
+            child = "import os,sys,time\nfor _ in range(1200):\n if os.path.exists(sys.argv[1]): break\n time.sleep(.05)"
+            runner, handle = self.told(
+                "import subprocess,sys;sys.stderr.write('last words');sys.stderr.flush();"
+                "subprocess.Popen([sys.executable,'-I','-S','-c',sys.argv[1],sys.argv[2]],stdin=subprocess.DEVNULL,"
+                "stdout=subprocess.DEVNULL);sys.exit(3)", child, str(free))
+            try:
+                self.assertEqual(3, handle[0].wait(60))
+                while not handle[4][0][0]:  # the reader has the words soon after they were written
+                    handle[3].join(0.01)
+                with mock.patch.object(work_intake, "_ERROR_S", 0.05):
+                    self.assertEqual((b"last words", False), runner.error_tail(handle))
+                self.assertTrue(handle[3].is_alive())  # answered while the handle was still open
+            finally:
+                free.touch()
+                handle[3].join(60)
+            self.assertFalse(handle[3].is_alive())
+
+    def test_neg_the_end_waits_for_the_error_reader_one_second_at_most(self):
+        seen = []
+        handle = (None, None, None, mock.Mock(join=seen.append), [(b"x", True)])
+        self.assertEqual((b"x", True), work_intake._Runner.error_tail(handle))
+        self.assertEqual([1.0], seen)
+
+    def test_without_a_listener_no_error_text_is_read(self):
+        with mock.patch.object(subprocess, "Popen", side_effect=OSError("not started")) as popen:
+            for tell, want in ((None, subprocess.DEVNULL), (print, subprocess.PIPE)):
+                runner = work_intake._Runner(10)
+                self.assertIsNone(runner.tell)
+                runner.tell = tell
+                with self.assertRaises(OSError):
+                    runner.start(["x"], ".", {}, "", lambda: None)
+                self.assertEqual(want, popen.call_args.kwargs["stderr"])
+
 
 class IntakeCardAgainTests(IntakeBase):
     """The card of a waiting run after a restart, and the new start after a No."""
