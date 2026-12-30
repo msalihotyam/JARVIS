@@ -85,7 +85,8 @@ def _derive(data: object, steps: object) -> Derived | Refused:
 def _contents(raw: bytes) -> tuple[set[str], list[tuple[str, str, str, str]]]:
     """The names of the parts in a file the gate let through, and each link as (its list, its Id, type, target).
 
-    A target is given as the part it leads to, however it is written; the gate lets no link lead out of the file.
+    A target is given as the part it leads to, however it is written; the gate lets no link lead out of the file. One
+    that names a folder or has an empty step stays as written: folded, it would pass for a part it does not lead to.
     A list of links in a _rels folder is no part here: a writer makes them anew and leaves out an empty one. One that
     stands elsewhere is a part as well, for no reader takes it for a list of links.
     """
@@ -99,7 +100,9 @@ def _contents(raw: bytes) -> tuple[set[str], list[tuple[str, str, str, str]]]:
                 base = "/" + posixpath.dirname(folder)
                 left = [office_zip.MAX_ELEMENTS, office_zip.MAX_RELATIONSHIPS]
                 for _, row in office_zip._rows(box.read(name), "Relationships", left):
-                    target = posixpath.normpath(posixpath.join(base, row["Target"]))
+                    target = posixpath.join(base, row["Target"])
+                    if "//" not in target and not target.endswith(("/", "/.", "/..")):
+                        target = posixpath.normpath(target)
                     links.append((name, row["Id"], row["Type"], target))
             if not listed or posixpath.basename(folder).casefold() != "_rels":
                 parts.add(name)

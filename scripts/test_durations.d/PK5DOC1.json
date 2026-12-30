@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_docx_edit.LineTests": 1.05,
+    "tests.test_docx_derive.RefusalTests": 0.17,
+    "tests.test_pptx_verify.NotCheckedTests": 2.28
+  }
+}

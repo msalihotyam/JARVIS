@@ -228,6 +228,19 @@ class RefusalTests(unittest.TestCase):
                 self.assertEqual(office_zip.check(data, "a.docx"), "docx")
                 self.refused("not_editable:lost", data, [replace()], Turns)
 
+    def test_folded_part_is_not_called_checked(self):
+        """Folding makes each of these the name of the part, but it names a folder or another part."""
+        for target in ("styles.xml/", "styles.xml/.", "styles.xml/x/..", "/word//styles.xml", "media//../styles.xml"):
+            class Turns(FakeDocument):
+                row = rel("styles", target)
+
+                def save(self, stream):
+                    self.files["word/_rels/document.xml.rels"] = rels(self.row, rel("image", "media/image1.png", ident="rId2"))
+                    super().save(stream)
+
+            with self.subTest(target):
+                self.refused("not_editable:lost", GOOD, STEPS, Turns)
+
     def test_same_inside_target_written_in_another_way_is_kept(self):
         class Respells(FakeDocument):
             def save(self, stream):

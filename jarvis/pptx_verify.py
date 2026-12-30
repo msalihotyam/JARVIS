@@ -255,8 +255,9 @@ def _has_bad_namespace(blob: bytes) -> bool:
         else:
             tag = _TAG.match(blob, at)
             end = tag.end() if tag else at + 1
-            for before, value in _VALUES.findall(blob[at:end]):
-                name = before.partition(b"=")[0].split()[-1:]
+            for found in _VALUES.finditer(blob, at, end):  # one at a time: a list of them all takes many times the part
+                before, value = found.groups()
+                name = before.partition(b"=")[0].rsplit(None, 1)[-1:]
                 if name and (name[0] == b"xmlns" or name[0].startswith(b"xmlns:")) and (
                         len(value) > MAX_NAMESPACE + 2 or not value.isascii() or b"&#" in value):
                     return True

@@ -1329,6 +1329,44 @@ class LineTests(Case):
                     with self.subTest(number + rest):
                         self.edited(para(rest, props=listed) + para(number + rest), step)
 
+    def label_cases(self, kept, free):
+        """kept, free: (what may be the label, the rest). The list item is the rest alone, as Word stores it."""
+        listed = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'
+        for cases, seen in ((kept, True), (free, False)):
+            for label, rest in cases:
+                text = label + rest
+                for step in (delete(text), replace(text, "x"), add(text, "x")):
+                    with self.subTest(text, op=step["op"]):
+                        body = para(rest, props=listed) + para(text)
+                        if seen:
+                            self.refused("target_not_unique", body, step)
+                        else:
+                            self.edited(body, step)
+
+    def test_real_list_label_is_still_seen(self):
+        self.label_cases(kept=(
+            ("2. ", "5 kg"), ("2) ", "2024-2025"), ("2.5 ", "cmyk"), ("2.5 ", "m-files"), ("2.5 ", "ML models"),
+            ("2.5 ", "TL loans"), ("2.5 ", "%50 off"), ("2.5. ", "cm"), ("2.5.1 ", "cm"), ("2", ",5 kgs"), ("2", ",5 Item"),
+            ("12.13.2024 ", "Item"), ("32.12.2024 ", "Item"), ("0.12.2024 ", "Item"), ("12.3.24 ", "Item"),
+            ("12.3.2024.1 ", "Item"), ("12.3.20245 ", "Item"), ("12.3.1000 ", "Item"), ("2024", "-Item"),
+            ("2024", "-20255"), ("2024", "-5 Item"), ("12", "/13/2024"), ("12", "-5 Item"), ("12", "-3/2024"),
+            ("1", "/2 Item"), ("12", "/03/245 Item"), ("12", "-03-20245 Item"), ("3 ", "March 2024"),
+        ), free=())
+
+    def test_amount_with_unit_is_no_label(self):
+        units = ("kg", "cm", "TL", "%", "\u20ac", "$", "\u20ba")
+        free = [("2", f",5{blank}{unit}") for blank in ("", " ", "\u00a0") for unit in units]
+        free += [("2", ",5 KG of salt"), ("2", ",5 kg, dry"), ("1.000", ",50 TL"), ("12", ",75 mL")]
+        free += [("2.5 ", unit) for unit in ("cm", "mm of snow", "m", "km", "ml", "l")]
+        self.label_cases(kept=(), free=free)
+
+    def test_year_range_and_date_are_no_label(self):
+        ranges = [("2024", f"{sign}2025 plan") for sign in ("-", "\u2010", "\u2013", "\u2014", "/", " - ")]
+        ranges += [("2024", "-25 season"), ("1999", "-2001"), ("(2024", "-2025) plan")]
+        dates = [("12.03.2024 ", "plan"), ("1.5.2024 ", "plan"), ("31.12.1999", ": closed"), ("12.03.2024. ", "Closed")]
+        dates += [("12", "/03/2024 plan"), ("12", "-03-2024 plan"), ("12", "/03/24 plan"), ("2024", "-03-12 plan")]
+        self.label_cases(kept=(), free=ranges + dates)
+
     def test_note_number_of_four_digits_counts(self):
         for name in ("footnote", "endnote"):
             note = f'<w:r><w:{name}Reference w:id="2"/></w:r>'

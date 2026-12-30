@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import re
+import tracemalloc
 import unittest
 import zipfile
 from unittest import mock
@@ -806,6 +807,20 @@ class NotCheckedTests(Case):
                     self.assertTrue(pptx_verify._has_bad_namespace(f"<t a='>' {bad[3:-2]}>{before}</t>".encode(code)))
         for kind in ('<!DOCTYPE x [<!ENTITY a "<!--">]>', "<!DOCTYPE x>"):  # what one holds is not looked into
             self.assertTrue(pptx_verify._has_bad_namespace((kind + bad).encode()))
+
+    def test_number_scan_does_not_hold_all_matches(self) -> None:
+        bad = b' xmlns:k="&#233;"/>'
+        for what, filler in (("values", b' a=""'), ("words", b" a")):
+            for end, found in ((bad, True), (b" b='" + bad[:-2] + b"'/>", False)):
+                with self.subTest(what, found=found):
+                    blob = b"<x" + filler * 40_000 + end
+                    tracemalloc.start()
+                    try:
+                        self.assertIs(pptx_verify._has_bad_namespace(blob), found)
+                        peak = tracemalloc.get_traced_memory()[1]
+                    finally:
+                        tracemalloc.stop()
+                    self.assertLess(peak, 4 * len(blob))  # a list of them all takes over six times the blob
 
     def test_xmlns_in_slide_text_is_text(self) -> None:
         looks = ('set xmlnsVersion="\u00e9" here', "a xmlns:k='\u0436' b", ' xmlns="' + "u" * 300 + '"')

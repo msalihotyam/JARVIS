@@ -276,7 +276,11 @@ _SYMBOL, _NOTE, _LABEL = "\ufffd", "\uffff", "\ufffe"
 _NUMBER = re.compile(r"(?<![0-9])([0-9]{1,5})(?![0-9])")  # may be the number of a note; Word counts to 32767
 _LIST_NUMBER = re.compile(  # the start of a text that may be the number, letter or bullet of a list
     r"\(?(?![0-9]{4,5}\s)"  # a year or an amount, as in "2024 budget": no list writes such a number without a sign
-    r"(?![0-9]+\.[0-9]+\s*(?:[Kkm]?g|KG)(?![\w-]))"  # a weight, as in "2.1000 kg"
+    r"(?![0-9]+\.[0-9]+\s*(?:[Kkm]?g|KG|[ckm]?m|m?l)(?![\w-]))"  # a weight or a measure, as in "2.1000 kg"
+    r"(?![0-9]+(?:\.[0-9]+)*,[0-9]+\s*(?:(?i:[km]?g|[ckm]?m|m?l|tl)|[%\u20ac$\u20ba])(?![\w-]))"  # as in "2,5 kg"
+    r"(?![12][0-9]{3}\s*[-\u2013\u2014/]\s*(?:[0-9]{2}|[12][0-9]{3})(?![0-9]))"  # "2024-2025", "2024-03-12"
+    r"(?!(?:0?[1-9]|[12][0-9]|3[01])(?:\.(?:0?[1-9]|1[0-2])\.(?:19|20)[0-9]{2}(?!\.?[0-9])"  # a date: "12.03.2024"
+    r"|([-/])(?:0?[1-9]|1[0-2])\1(?:(?:19|20)[0-9]{2}|[0-9]{2})(?![0-9])))"  # and "12/03/2024", "12-03-24"
     r"[0-9]{1,5}(?![0-9])(?:\.[0-9]{1,5}(?![0-9]))*[.)]?\s*"
     r"|\(?(?:[A-Za-z]|[ivxlcdmIVXLCDM]+)[.)]\s*"
     r"|[^\w\s.,;:!?%)\]}'\"\u2019\u201d\u2026\xbb]\s+"  # no sign that ends a word or a sentence
