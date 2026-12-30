@@ -875,10 +875,16 @@ def _remove_tree(path: Path) -> bool:
             time.sleep(0.05)
         try:
             _remove_once(top)
-        except (OSError, FenceRefused):  # the second: the rights could not be taken back
+        # FenceRefused: the rights could not be taken back. ValueError: a path too long for
+        # Python, which a program makes by moving a deep folder under a long name.
+        except (OSError, FenceRefused, ValueError):
             pass
-        if not os.path.lexists(top):
+        try:
+            os.lstat(top)
+        except FileNotFoundError:
             return True
+        except OSError:  # a look that is refused does not say that it is gone
+            pass
     return False
 
 
@@ -895,11 +901,17 @@ def _clean_leftovers(root: Path) -> None:
         try:
             folder = root / name.removesuffix(".mark")
             text = _read_mark(mark)
-            if not os.path.lexists(folder):
+            try:
+                info = os.lstat(folder)
+            except FileNotFoundError:
+                info = None
+            except OSError:  # not known whether it is there: the mark stays for the next call
+                continue
+            if info is None:
                 # The crash came before the folder, perhaps before the text.
                 if text in ("", _MARK_TEXT + match[1]):
                     _drop_mark(mark)
-            elif text == _MARK_TEXT + match[1] and not _is_link(os.lstat(folder)):
+            elif text == _MARK_TEXT + match[1] and not _is_link(info):
                 if _remove_tree(folder):
                     _drop_mark(mark)
         finally:
@@ -956,8 +968,28 @@ def _end_tree(job: Any, made: Any) -> str:
 
 def _command_line(command: tuple[str, ...]) -> str:
     """One line for Windows: every argument in quotes, so none can end early or become two."""
-    doubled = (re.sub(r"\\+\Z", r"\g<0>\g<0>", re.sub(r'(\\*)"', r'\1\1\\"', a)) for a in command)
+    # A match starts only at the start of a row of backslashes, so a long row is read once.
+    doubled = (re.sub(r'(?<!\\)(\\*)("|\Z)', lambda m: m[1] * 2 + ('\\"' if m[2] else ""), a)
+               for a in command)
     return " ".join(f'"{a}"' for a in doubled)
+
+
+def _open_pipe(ours: list[Any], index: int) -> Any:
+    """Our end ``index`` of a pipe as a stream that owns it; ``ours`` then holds it no more."""
+    import msvcrt
+
+    try:
+        number = msvcrt.open_osfhandle(ours[index].value, os.O_RDONLY)
+        ours[index] = None  # the number owns the handle
+        try:
+            return open(number, "rb", buffering=0)
+        except BaseException:
+            with suppress(OSError):  # open() can have closed it before it failed
+                os.close(number)
+            raise
+    except OSError as exc:
+        raise FenceRefused("sandbox_missing",
+                           f"open an output pipe ({type(exc).__name__})") from exc
 
 
 def _in_time(passed: float, limits: Limits) -> bool:
@@ -969,8 +1001,6 @@ def _watch(token: Any, container: str, desktop: Any, command: tuple[str, ...], f
            place: str, limits: Limits, clock: Callable[[], float]) -> tuple[FenceResult, str]:
     """Run ``command`` in the folder ``place`` of the call: the result, and what
     ``_end_tree`` says of the end of the tree."""
-    import msvcrt
-
     sinks, over = (bytearray(), bytearray()), [False]
     notes = _start_lines(command[0])
     # Room for the note as well: it uses up nothing of what the program may say.
@@ -988,19 +1018,19 @@ def _watch(token: Any, container: str, desktop: Any, command: tuple[str, ...], f
                 _close(child, index)
             _close(ours, 0)  # the child reads an empty standard input
             for index, (sink, cap) in enumerate(zip(sinks, caps, strict=True), start=1):
-                stream = open(msvcrt.open_osfhandle(ours[index].value, os.O_RDONLY), "rb",
-                              buffering=0)
-                ours[index] = None
+                stream = _open_pipe(ours, index)
                 reader = threading.Thread(target=_drain, daemon=True,
                                           args=(stream, cap, sink, over))
                 readers.append((reader, stream))
                 reader.start()
-        started = clock()
+        began, started = time.monotonic(), clock()
         if not math.isfinite(started):
             raise FenceRefused("clock", "the clock gives no finite number")
         _need(_k32.ResumeThread(made.hThread) == 1, "let the process run")
         while (state := _k32.WaitForSingleObject(made.hProcess, 50)) == _WAIT_TIMEOUT:
-            if not _in_time(clock() - started, limits):
+            # The real time as well: the given clock can stand still or go back.
+            if not (_in_time(clock() - started, limits)
+                    and _in_time(time.monotonic() - began, limits)):
                 break
         # Once more after the loop: the process can end past its limit within one wait.
         duration = clock() - started
@@ -1062,7 +1092,7 @@ def _run_in(folder: Path, call: str, argv: tuple[str, ...], program: Path, runti
             _copy_runtime(runtime, folder / "runtime", limits.copy_cap)
             _copy_tree(program, folder / "program", limits.copy_cap, lambda _folder, _name: True,
                        hard_links=False)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:  # ValueError: a path too long for Python
             raise FenceRefused("copy_failed", type(exc).__name__) from exc
         command = (str(folder / "runtime" / "python.exe"), *argv[1:])
         _verify_desktop(token, container, desktop, _PREFIX + call, folder, limits, clock)

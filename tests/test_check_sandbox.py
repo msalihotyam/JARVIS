@@ -1797,3 +1797,125 @@ class EndTest(_Case):
             fence._clean_leftovers(self.root)
         read.assert_not_called()
         self.assertEqual(self.left(), before)
+
+
+class TrueEndTest(_Case):
+    """A command always ends, and what is said of its end and its clean-up is true (PK5SAND1)."""
+
+    def test_standing_clock_still_ends_the_command(self):
+        for name, clock in (("still", _gives(5.0)), ("back", itertools.count(0, -1).__next__)):
+            with self.subTest(clock=name), self.without_step():
+                result = self.go("time.sleep(20)", clock=clock, timeout_s=0.5)
+                self.assertEqual((result.timed_out, result.exit_code, result.cleaned),
+                                 (True, None, True))
+                self.assertEqual(self.left(), [])
+
+    def refusing(self, *paths):
+        """``os.lstat`` that is refused for ``paths`` alone."""
+        look, shut = os.lstat, {str(path) for path in paths}
+
+        def lstat(path, **kwargs):
+            if str(path).removeprefix("\\\\?\\") in shut:
+                raise PermissionError(13, "refused")
+            return look(path, **kwargs)
+        return mock.patch.object(fence.os, "lstat", lstat)
+
+    def test_refused_look_is_not_called_cleaned(self):
+        tree = self.top / "tree"
+        for there in (True, False):
+            with self.subTest(there=there):
+                if there:
+                    tree.mkdir()
+                with self.refusing(tree), mock.patch.object(fence.time, "sleep", _gives(None)), \
+                        mock.patch.object(fence, "_remove_once", side_effect=PermissionError):
+                    self.assertFalse(fence._remove_tree(tree))
+                self.assertTrue(fence._remove_tree(tree))
+
+    def test_neg_a_refused_look_keeps_the_mark_of_a_crashed_call(self):
+        call = "a" * 32
+        folder, mark = self.root / f"jarvis-fence-{call}", self.root / f"jarvis-fence-{call}.mark"
+        folder.mkdir()
+        mark.write_text(fence._MARK_TEXT + call, encoding="ascii")
+        with self.refusing(folder):
+            fence._clean_leftovers(self.root)
+        self.assertEqual(self.left(), [folder.name, mark.name])
+        fence._clean_leftovers(self.root)
+        self.assertEqual(self.left(), [])
+
+    def deep(self, top):
+        """Folders in ``top`` with paths of ..., 32639, 32740 characters: wherever TEMP is,
+        the last just fits and does not under a longer name."""
+        path = fence._long(top)
+        steps, first = divmod(32_740 - len(path), 101)
+        if first < 2:  # no room for a name
+            steps, first = steps - 1, first + 101
+        for step in (first, *[101] * steps):
+            path += "\\" + "d" * (step - 1)
+            os.mkdir(path)
+
+    def test_bad_folder_name_is_a_named_failure(self):
+        self.deep(self.program)  # the folder of the call has a longer name than this one
+        self.assertEqual(self.refused("copy_failed", self.go, ""), "ValueError")
+        self.assertEqual(self.left(), [])
+
+    def test_neg_a_tree_too_deep_to_remove_is_told(self):
+        short, long = self.top / "s", self.top / ("s" * 200)
+        short.mkdir()
+        self.deep(short)
+        short.rename(long)
+        with mock.patch.object(fence.time, "sleep", _gives(None)):
+            self.assertFalse(fence._remove_tree(long))
+        long.rename(short)  # so that the end of the test can remove it
+
+    def unopened(self, name, turn):
+        """The call whose ``name`` (what opens a pipe) fails the ``turn``-th time, with what
+        was given to it that time."""
+        real, given = open if name == "open" else msvcrt.open_osfhandle, []
+
+        def opened(what, *args, **kwargs):
+            if name == "open" and type(what) is not int:
+                return real(what, *args, **kwargs)
+            given.append(what)
+            if len(given) == turn:
+                raise OSError(24, "too many open files")
+            return real(what, *args, **kwargs)
+
+        patch = (mock.patch.object(fence, "open", opened, create=True) if name == "open"
+                 else mock.patch.object(msvcrt, "open_osfhandle", opened))
+        with self.without_step(), patch, \
+                mock.patch.object(fence._k32, "ResumeThread",
+                                  side_effect=AssertionError("it was started")):
+            detail = self.refused("sandbox_missing", self.go, "")
+        self.assertEqual(self.left(), [])
+        self.assertEqual(len(given), turn)
+        return detail, given[-1]
+
+    def test_pipe_that_cannot_open_is_a_named_failure(self):
+        for name in ("open_osfhandle", "open"):
+            for turn in (1, 2):
+                with self.subTest(name=name, turn=turn):
+                    self.assertEqual(self.unopened(name, turn)[0],
+                                     "open an output pipe (OSError)")
+
+    def test_neg_a_pipe_that_cannot_open_is_closed_once(self):
+        closed, close = [], os.close
+        with mock.patch.object(fence.os, "close",
+                               lambda number: (closed.append(number), close(number))):
+            _, number = self.unopened("open", 1)
+        self.assertEqual(closed.count(number), 1)
+
+    def test_neg_a_pipe_given_to_a_number_is_no_longer_ours(self):
+        with fence._pipes() as (_child, ours):
+            stream = fence._open_pipe(ours, 1)
+            kept, ours[1] = ours[1], None  # a handle kept here would be closed twice
+            stream.close()
+        self.assertIsNone(kept)
+
+    def test_long_argument_is_quoted_in_linear_time(self):
+        # Quadratic work on this length takes hours; ``beside`` gives up long before.
+        code = ("from jarvis import check_sandbox as fence\n"
+                "row = '\\\\' * 1_000_000\n"
+                "for text, quoted in ((row + 'a', row + 'a'), (row, row * 2),\n"
+                "                     (row + '\"', row * 2 + '\\\\\"')):\n"
+                "    assert fence._command_line((text,)) == '\"' + quoted + '\"'\n")
+        self.assertEqual(self.beside("quote", "-c", code, cwd=_REPO).returncode, 0)
