@@ -46,7 +46,9 @@ CEILING_NAMES = {"paragraph": "paragraf", "document": "belge"}
 # Qt takes the application down when the interpreter exits; a layout still running on a worker thread then
 # crashes the process, so the exit waits for the render that is running and no new one starts
 EXIT_WAIT = 30  # seconds
-_EXIT = {}  # "lock": held by the running render; "running"; "hooked": the exit handler is in place; "closing"
+# "lock": held by the running render; "running"; "hooked": the exit handler is in place; "closing";
+# "status": what the main module ended with, absent when it ran to its end
+_EXIT = {}
 
 
 def _texts(title, blocks):
@@ -134,6 +136,7 @@ def _render_lock():
 
 def _on_exit():
     _EXIT["closing"] = True
+    _end_watch()
     if _render_lock().acquire(timeout=EXIT_WAIT):
         _render_lock().release()
     elif "running" in _EXIT:
@@ -141,8 +144,8 @@ def _on_exit():
 
 
 def _leave():
-    """End the process now: a layout cannot be stopped, and Qt's own exit would crash it. The exit code is not
-    known here, and exit handlers registered before this one do not run."""
+    """End the process now, with the status it was ending with: a layout cannot be stopped, and Qt's own exit
+    would crash it. Exit handlers registered before this one do not run."""
     import os
     import sys
 
@@ -151,7 +154,58 @@ def _leave():
             stream.flush()
         except Exception:  # a windowed application has no streams (None), a pipe may be closed
             continue
-    os._exit(0)
+    os._exit(_EXIT.get("status", 0))
+
+
+def _status(exc):
+    """The exit status Python gives a process that ends with this exception; for Ctrl+C a plain 1."""
+    code = exc.code if isinstance(exc, SystemExit) else 1
+    if code is None:
+        return 0
+    if not isinstance(code, int):
+        return 1  # Python prints it
+    return int(code) if -(2**31) <= code < 2**31 else -1
+
+
+def _on_unwind(code, _offset, exc):
+    """An exception leaves a frame. An exit handler is not told the status, so it is noted here, when the
+    exception leaves the main module: whatever is caught before that ends nothing."""
+    import sys
+
+    if code.co_name != "<module>":
+        return
+    frame, mains = sys._getframe(1), []
+    while frame:
+        mains.append(frame.f_globals.get("__name__") == "__main__")
+        frame = frame.f_back
+    if mains[0] and not any(mains[1:]):  # code the main module runs with exec has such a frame too
+        _EXIT["status"] = _status(exc)
+
+
+def _watch_status():
+    """Python 3.12 or newer; on 3.11, or with both free tool numbers taken, a forced exit still ends with 0."""
+    import sys
+
+    monitoring = getattr(sys, "monitoring", None)
+    for number in (3, 4) if monitoring else ():  # the numbers Python leaves to anyone
+        tool = monitoring.get_tool(number)
+        if tool is None:
+            monitoring.use_tool_id(number, __name__)
+        if tool in (None, __name__):
+            monitoring.register_callback(number, monitoring.events.PY_UNWIND, _on_unwind)
+            monitoring.set_events(number, monitoring.events.PY_UNWIND)
+            return
+
+
+def _end_watch():
+    """The main module is over when exit handlers run, and a callback would fail while Python takes itself down."""
+    import sys
+
+    monitoring = getattr(sys, "monitoring", None)
+    for number in (3, 4) if monitoring else ():
+        if monitoring.get_tool(number) == __name__:
+            monitoring.set_events(number, 0)
+            monitoring.free_tool_id(number)
 
 
 def _hook_exit():
@@ -160,6 +214,7 @@ def _hook_exit():
         import atexit
 
         atexit.register(_on_exit)
+        _watch_status()
         _EXIT["hooked"] = True
 
 

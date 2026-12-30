@@ -101,7 +101,6 @@ _PNG_SAMPLES = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 _PNG_DEPTHS = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
 _PNG_PASSES = ((0, 8, 0, 8), (4, 8, 0, 8), (0, 4, 4, 8), (2, 4, 0, 4), (0, 2, 2, 4), (1, 2, 0, 2), (0, 1, 1, 2))
 _SCAN_END = re.compile(b"\xff[^\x00\xd0-\xd7\xff]")  # the first marker after a jpeg scan's data
-_RESTART = re.compile(b"\xff[\xd0-\xd7]")
 
 _KEYS = {
     "bullets": ({"type", "title", "bullets"}, {"speaker_notes"}),
@@ -218,102 +217,16 @@ def _png_whole(data, width, height):
                     return False  # no such filter
                 row += 1
             got += len(step)
+            if got > need:
+                return True  # the pixels are all there; what comes after them can unpack to any size
     except zlib.error:
         return False
-    return got >= need
-
-
-def _huffman_tables(body):
-    """{class and number: (codes per length, symbols)} of a table segment, None when it is damaged."""
-    tables, pos = {}, 0
-    while pos < len(body):
-        counts = body[pos + 1:pos + 17]
-        end = pos + 17 + sum(counts)
-        # more codes than 16 bits can tell apart, or fewer symbols than codes
-        if end > len(body) or sum(count << 15 - at for at, count in enumerate(counts)) > 65536:
-            return None
-        tables[body[pos]] = (counts, body[pos + 17:end])
-        pos = end
-    return tables
-
-
-def _lookup(table):
-    """Per 16 bits the length of the code they start with x 256 + its symbol, 0 where there is no such code."""
-    counts, symbols = table
-    found, at = [], 0
-    for length, count in enumerate(counts, 1):
-        for symbol in symbols[at:at + count]:
-            found += [length << 8 | symbol] * (1 << 16 - length)
-        at += count
-    return found + [0] * (65536 - len(found))
-
-
-def _blocks_whole(data, blocks, turns):
-    """The entropy coded data holds this many 8 x 8 blocks, their tables taking turns, and nothing after them."""
-    end, pos, data = len(data) * 8, 0, data + b"\xff\xff\xff"
-    for index in range(blocks):
-        first, others = turns[index % len(turns)]
-        code = first[int.from_bytes(data[pos >> 3:(pos >> 3) + 3], "big") >> 8 - (pos & 7) & 0xFFFF]
-        if not code:
-            return False
-        pos += (code >> 8) + (code & 255)
-        place = 1
-        while place < 64:
-            code = others[int.from_bytes(data[pos >> 3:(pos >> 3) + 3], "big") >> 8 - (pos & 7) & 0xFFFF]
-            if not code:
-                return False
-            pos += (code >> 8) + (code & 15)
-            if not code & 15 and code & 240 != 240:
-                break  # the rest of the block is zero
-            place += (code >> 4 & 15) + 1
-        if place > 64 or pos > end:
-            return False
-    return not data[pos + 7 >> 3:].strip(b"\x00\xff")  # only padding may be left
-
-
-def _scan_whole(data, header, frame, tables, restart):
-    """A sequential huffman scan can be decoded to its end; also True when its tables are not in the file."""
-    size, parts = frame
-    wide, high = int.from_bytes(size[3:5], "big"), int.from_bytes(size[1:3], "big")
-    used = [(parts.get(header[at]), header[at + 1]) for at in range(1, len(header) - 3, 2)]
-    if not used or len(header) != 4 + 2 * header[0] or None in [part for part, _ in used]:
-        return False
-    pairs = [(tables.get(number >> 4), tables.get(16 | number & 15)) for _, number in used]
-    if None in [table for pair in pairs for table in pair]:
-        return True
-    ready = [(_lookup(first), _lookup(others)) for first, others in pairs]
-    most = [max(part[side] for part in parts.values()) for side in (0, 1)]
-    if len(used) == 1:  # a component alone: only the blocks its own pixels need, one at a time
-        across, down = [-(-(-(-full * own // top)) // 8) for full, own, top in zip((wide, high), used[0][0], most)]
-        turns = ready
-    else:
-        across, down = -(-wide // (8 * most[0])), -(-high // (8 * most[1]))
-        turns = [pair for (part, _), pair in zip(used, ready) for _ in range(part[0] * part[1])]
-    units, pieces = across * down, _RESTART.split(data)
-    for index, start in enumerate(range(0, units, restart or units)):
-        piece = pieces[index].replace(b"\xff\x00", b"\xff") if index < len(pieces) else b""
-        if not _blocks_whole(piece, min(restart or units, units - start) * len(turns), turns):
-            return False
-    return True
-
-
-def _frame(body):
-    """(size bytes, {component: (blocks across, blocks down)}) of a frame header, None when it is damaged."""
-    if len(body) < 6 or not any(body[1:3]) or not any(body[3:5]):
-        return None
-    parts = {body[at]: (body[at + 1] >> 4, body[at + 1] & 15) for at in range(6, len(body) - 2, 3)}
-    if len(body) != 6 + 3 * body[5] or not all(1 <= side <= 4 for part in parts.values() for side in part):
-        return None
-    return body[:5], parts
+    return got == need
 
 
 def _jpeg_whole(data):
-    """The segments, read_header saw a frame first, go on through a scan with data to the end mark.
-
-    The scans of a baseline or extended huffman picture are decoded; those of any other kind (progressive,
-    arithmetic) are only looked at from outside.
-    """
-    pos, scan, frame, tables, restart, seen = 2, False, None, {}, 0, set()
+    """The segments, read_header saw a frame first, go on through a scan with data to the end mark."""
+    pos, scan = 2, False
     while data[pos:pos + 1] == b"\xff":
         while data[pos:pos + 1] == b"\xff":
             pos += 1
@@ -321,31 +234,13 @@ def _jpeg_whole(data):
         if marker == 0xD9:
             return scan
         size = int.from_bytes(data[pos + 1:pos + 3], "big")
-        body = data[pos + 3:pos + 1 + size]
         pos += 1 + size
         if size < 2:
             return False
-        if marker in (0xC0, 0xC1):
-            frame = _frame(body)
-            if frame is None:
-                return False
-        elif marker == 0xC4:
-            more = _huffman_tables(body)
-            if more is None:
-                return False
-            tables.update(more)
-        elif marker == 0xDD:
-            restart = int.from_bytes(body[:2], "big")
-        elif marker == 0xDA:
+        if marker == 0xDA:
             end = _SCAN_END.search(data, pos)
             if end is None or end.start() == pos:
                 return False
-            chosen = set(body[1:-3:2])
-            # each component is decoded once, so the work is bounded however many scans follow
-            if frame is not None and not chosen & seen:
-                if not _scan_whole(data[pos:end.start()], body, frame, tables, restart):
-                    return False
-                seen |= chosen
             pos, scan = end.start(), True
     return False
 

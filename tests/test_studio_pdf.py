@@ -12,7 +12,9 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -126,6 +128,19 @@ value = {"title": "T", "blocks": [{"type": "table", "rows": [["hello"] * 10] * 1
 threading.Thread(target=studio_pdf.render_pdf, args=(value,), daemon=True).start()
 if started.wait(60):
     print("quit", end="")
+"""
+
+# a render that is over, then a normal end with a generator still open: Python closes it on its way down
+SHORT_CHILD = """
+from PySide6 import QtGui
+from jarvis import studio_pdf
+app = QtGui.QGuiApplication([])
+value = {"title": "T", "blocks": [{"type": "paragraph", "text": "p"}]}
+print(isinstance(studio_pdf.render_pdf(value), bytes), end="")
+def steps():
+    yield
+left = steps()
+next(left)
 """
 
 
@@ -273,15 +288,85 @@ class GuiTests(PdfCase):
                 one.kill()
         self.assertEqual(ends, [(b"quit", 0)] * 2)
 
+    def test_exit_during_a_long_render_keeps_the_status(self):
+        """The forced end carries the status the process was ending with, and a caught exit is not one."""
+        if not self.needs_qt():
+            return
+        endings = {"raise SystemExit(0)": 0, "raise SystemExit(7)": 7, "import sys; sys.exit('text')": 1, "1 / 0": 1,
+                       **{f"try:\n    {what}\nexcept SystemExit:\n    pass": 0  # the second leaves a module frame of its own
+                      for what in ("raise SystemExit(7)", "exec('raise SystemExit(7)')")}}
+        if not hasattr(sys, "monitoring"):  # Python 3.11 cannot see the status
+            endings = dict.fromkeys(endings, 0)
+        env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
+        running = [subprocess.Popen([sys.executable, "-c", LONG_CHILD + ending], cwd=ROOT, env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) for ending in endings]
+        try:
+            ends = [(one.communicate(timeout=120)[0].strip(), one.returncode) for one in running]
+        finally:
+            for one in running:
+                one.kill()
+        self.assertEqual(dict(zip(endings, ends)), {ending: (b"quit", status) for ending, status in endings.items()})
+
+    def test_a_normal_exit_after_a_render_is_silent(self):
+        """The watch ends with the process: nothing of it runs while Python takes itself down."""
+        if not self.needs_qt():
+            return
+        env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
+        one = subprocess.run([sys.executable, "-c", SHORT_CHILD], cwd=ROOT, env=env, capture_output=True, timeout=120)
+        self.assertEqual((one.stdout, one.stderr, one.returncode), (b"True", b"", 0))
+
+    def test_status_of_an_exception(self):
+        for exc, status in ((SystemExit(), 0), (SystemExit(None), 0), (SystemExit(0), 0), (SystemExit(3), 3),
+                            (SystemExit(True), 1), (SystemExit(-1), -1), (SystemExit("text"), 1), (SystemExit(""), 1),
+                            (SystemExit(1.0), 1), (SystemExit(2**31), -1), (SystemExit(-(2**31) - 1), -1),
+                            (ValueError(0), 1), (KeyboardInterrupt(), 1)):
+            with self.subTest(exc=repr(exc)):
+                self.assertEqual(studio_pdf._status(exc), status)
+
+    def test_status_is_noted_only_when_the_main_module_ends(self):
+        def ending():  # called in place of the interpreter, on a thread: the test runner is a main module too
+            studio_pdf._on_unwind(sys._getframe().f_code.replace(co_name=name), 0, SystemExit(7))
+
+        for name, module, noted in (("<module>", "__main__", {"status": 7}), ("<module>", "other", {}),
+                                    ("main", "__main__", {})):
+            with self.subTest(name=name, module=module), mock.patch.dict(studio_pdf._EXIT, clear=True):
+                run = types.FunctionType(ending.__code__, {"__name__": module, "studio_pdf": studio_pdf, "sys": sys,
+                                                           "SystemExit": SystemExit}, "run", None, ending.__closure__)
+                thread = threading.Thread(target=run)
+                thread.start()
+                thread.join()
+                self.assertEqual(studio_pdf._EXIT, noted)
+
+    def test_status_watch_takes_one_free_tool_number(self):
+        ours, other = studio_pdf.__name__, "other"
+        for taken, used, watched in (({}, [3], 3), ({3: ours}, [], 3), ({3: other}, [4], 4),
+                                     ({3: other, 4: ours}, [], 4), ({3: other, 4: other}, [], None)):
+            with self.subTest(taken=taken):
+                held = dict(taken)
+                fake = mock.Mock(**{"get_tool.side_effect": held.get, "use_tool_id.side_effect": held.__setitem__})
+                with mock.patch.object(sys, "monitoring", fake, create=True), \
+                        mock.patch.dict(studio_pdf._EXIT, clear=True):
+                    studio_pdf._watch_status()
+                    seen = fake.set_events.call_args_list[:]
+                    studio_pdf._on_exit()
+                self.assertEqual([one.args[0] for one in fake.use_tool_id.call_args_list], used)
+                events = [] if watched is None else [mock.call(watched, fake.events.PY_UNWIND)]
+                self.assertEqual(seen, events)
+                self.assertEqual(fake.free_tool_id.call_args_list, [] if watched is None else [mock.call(watched)])
+        with mock.patch.object(sys, "monitoring", None, create=True):
+            studio_pdf._watch_status()  # Python 3.11: nothing to watch with
+
     def test_exit_leaves_only_under_a_running_render(self):
-        for free, running, leaves in ((True, True, 0), (False, False, 0), (False, True, 1)):
-            with self.subTest(free=free, running=running):
+        for free, running, leaves, status in ((True, True, 0, 7), (False, False, 0, 7), (False, True, 1, 7),
+                                              (False, True, 1, 0)):
+            with self.subTest(free=free, running=running, status=status):
                 lock = mock.Mock(**{"acquire.return_value": free})
-                state = {"lock": lock, **({"running": True} if running else {})}
+                state = {"lock": lock, **({"running": True} if running else {}),
+                         **({"status": status} if status else {})}
                 with mock.patch.dict(studio_pdf._EXIT, state, clear=True), mock.patch("os._exit") as leave, \
                         mock.patch.object(sys, "stdout", None):  # a windowed application has no streams
                     studio_pdf._on_exit()
-                self.assertEqual(leave.call_args_list, [mock.call(0)] * leaves)
+                self.assertEqual(leave.call_args_list, [mock.call(status)] * leaves)
 
     def test_a_render_is_marked_running_only_while_it_runs(self):
         if not self.needs_qt():

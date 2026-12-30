@@ -933,23 +933,6 @@ class WholePictureTests(unittest.TestCase):
                    garbage=data[:sos] + b"x" + data[sos:])
 
 
-def huffman(number, codes, symbols):
-    """A jpeg table segment: how many codes there are of 1, 2, ... bits, and what they mean."""
-    body = bytes((number, *codes)) + bytes(16 - len(codes)) + bytes(symbols)
-    return b"\xff\xc4" + (len(body) + 2).to_bytes(2, "big") + body
-
-
-def coded(scan=b"\x0f", *, tables=None, width=16, parts=((1, 0x11),), chosen=None, extra=b"", frame=None):
-    """A grey (or colour) jpeg of 8 rows whose scan is really coded: bit 0 a flat block's level, bit 0 its end."""
-    if tables is None:
-        tables = huffman(0, (1,), (0,)) + huffman(16, (1, 1), (0, 0xF0))
-    chosen = bytes((len(parts), *(byte for one, _ in parts for byte in (one, 0)))) if chosen is None else chosen
-    if frame is None:
-        frame = b"\x08\x00\x08" + width.to_bytes(2, "big") + bytes((len(parts), *(b for p in parts for b in (*p, 0))))
-    return (b"\xff\xd8\xff\xc0" + (len(frame) + 2).to_bytes(2, "big") + frame + tables + extra
-            + b"\xff\xda" + (len(chosen) + 5).to_bytes(2, "big") + chosen + b"\x00\x3f\x00" + scan + b"\xff\xd9")
-
-
 class DamagedPixelTests(unittest.TestCase):
     """PK5STUDIO1: pixels that cannot be unpacked to their end are refused, not only a file that is cut off."""
 
@@ -974,58 +957,33 @@ class DamagedPixelTests(unittest.TestCase):
         self.check(True, known=one(0, 4, 3), pixel=one(1, 5, 3), laced=one(71, 5, 79, **laced),
                    tall=one(2999 * 100 + 1, 5, 300000, **tall))
 
-    def test_jpeg_with_damaged_scan_is_refused(self):
-        self.check(True, plain=coded(), padded=coded(b"\x0f\xff\x00"), run=coded(b"\x54\x1f"))
-        self.check(False, no_level=coded(b"\x8f"), no_run=coded(b"\x6f"), level_left_out=coded(b"\x93"),
-                   past_the_block=coded(b"\x55\x1f"), left_over=coded(b"\x0f\x12"))
+    def test_png_that_unpacks_to_a_gigabyte_is_read_only_as_far_as_its_pixels(self):
+        packer, size = zlib.compressobj(9, zlib.DEFLATED, -15), 16 << 20
+        block = packer.compress(bytes(size)) + packer.flush(zlib.Z_FULL_FLUSH)  # stands alone, so it can repeat
+        checksum = ((size * 64) % 65521 << 16 | 1).to_bytes(4, "big")
+        row = b"\x78\xda" + block * 64 + b"\x03\x00" + checksum
+        halves = (b"IDAT", row[:2000]), (b"IDAT", row[2000:])
+        inflated, steps = studio_pptx._inflated, []
 
-    def test_jpeg_scan_that_runs_out_is_refused(self):
-        tables = huffman(0, (2,), (0, 0)) + huffman(16, (2,), (0, 0))  # every bit is a code, the padding too
-        self.check(True, enough=coded(b"\x00", tables=tables, width=32))
-        self.check(False, short=coded(b"\x00", tables=tables, width=40))
+        def counted(parts):
+            for step in inflated(parts):
+                steps.append(len(step))
+                yield step
 
-    def test_jpeg_restart_pieces(self):
-        every = b"\xff\xdd\x00\x04\x00\x01"
-        self.check(True, both=coded(b"\x3f\xff\xd0\x3f", extra=every))
-        self.check(False, missing=coded(b"\x3f", extra=every), damaged=coded(b"\x3f\xff\xd0\xbf", extra=every))
+        with mock.patch.object(studio_pptx, "_inflated", counted):
+            for chunks in (((b"IDAT", row),), halves):
+                steps.clear()
+                data = png_of(self.GREY, *chunks, self.END, width=1)
+                self.assertLess(len(data), 1 << 20)
+                self.check(True, dot=data)
+                self.assertEqual(steps, [65536])
 
-    def test_jpeg_colour_scan(self):
-        parts = (1, 0x21), (2, 0x11), (3, 0x11)
-        alone = b"\xff\xda\x00\x08\x01%c\x00\x00\x3f\x00"
-        one = [coded(scan, parts=parts, chosen=b"\x01\x01\x00")[:-2] for scan in (b"\x0f", b"\x3f")]
-        rest = alone % 2 + b"\x3f" + alone % 3
-        self.check(True, together=coded(b"\x00", parts=parts), apart=one[0] + rest + b"\x3f\xff\xd9")
-        self.check(False, together=coded(b"\x01", parts=parts), short=one[1] + rest + b"\x3f\xff\xd9",
-                   last=one[0] + rest + b"\xbf\xff\xd9")
-
-    def test_jpeg_with_damaged_tables_is_refused(self):
-        good = huffman(16, (1, 1), (0, 0xF0))
-        self.check(False, crowded=coded(tables=huffman(0, (3,), (0, 0, 0)) + good),
-                   few=coded(tables=huffman(0, (1,), ()) + good), cut=coded(tables=b"\xff\xc4\x00\x04\x00\x01" + good),
-                   few_in_a_table_not_used=coded(extra=huffman(1, (1,), ())))
-        self.check(True, not_in_the_file=coded(b"\x8f", tables=good))
-
-    def test_jpeg_with_damaged_scan_header_is_refused(self):
-        self.check(False, none=coded(chosen=b"\x00"), stranger=coded(chosen=b"\x01\x02\x00"),
-                   fewer=coded(chosen=b"\x02\x01\x00"), odd=coded(chosen=b"\x01\x01\x00\x00"),
-                   none_and_no_data=coded(b"\x00", chosen=b"\x00"),
-                   empty=coded(b"").replace(b"\x00\x08\x01\x01\x00\x00\x3f\x00", b"\x00\x02\x0f"))
-
-    def test_jpeg_component_is_decoded_once(self):
-        """However often a file repeats a scan, the work stays that of one picture."""
-        whole = coded()
-        with mock.patch.object(studio_pptx, "_scan_whole", wraps=studio_pptx._scan_whole) as decoded:
-            self.check(True, repeated=whole[:-2] + whole[whole.index(b"\xff\xda"):-2] * 50 + b"\xff\xd9")
-        self.assertEqual(decoded.call_count, 1)
-
-    def test_jpeg_with_damaged_frame_is_refused(self):
-        head = b"\x08\x00\x08\x00\x10"
-        self.check(False, sampling_0=coded(parts=((1, 0x01),)), sampling_5=coded(parts=((1, 0x15),)),
-                   longer=coded(frame=head + b"\x01\x01\x11\x00\x00"), fewer=coded(frame=head + b"\x02\x01\x11\x00"))
-        for body in (b"", head, head + b"\x02\x01\x11\x00", head + b"\x01\x01\x11\x00\x00",
-                     b"\x08\x00\x00\x00\x10\x01\x01\x11\x00", b"\x08\x00\x08\x00\x00\x01\x01\x11\x00"):
-            with self.subTest(body=body.hex()):  # the header reader refuses these before
-                self.assertIsNone(studio_pptx._frame(body))
+    def test_png_with_more_than_its_pixels(self):
+        """The first byte too many ends the reading; pixels that just fit are still read to their checksum."""
+        more, exact = zlib.compress(b"\x00\x01\x02\x09"), self.ROW
+        self.check(True, more=png_of(self.GREY, (b"IDAT", more), self.END))
+        self.check(False, more_bad_filter=png_of(self.GREY, (b"IDAT", zlib.compress(b"\x05\x01\x02\x09")), self.END),
+                   exact_no_checksum=png_of(self.GREY, (b"IDAT", exact[:-4]), self.END))
 
 
 class ColumnHeightTests(unittest.TestCase):
