@@ -37,6 +37,7 @@ Item {
     readonly property string notice: tab.text(face.remainingNotice)
     property string asking: ""                  // VXMARK1: the waiting job whose question is open; a refresh rebuilds the rows
     readonly property real addWidth: stopWidth * 2
+    onQueuedChanged: if (!tab.queued.some(job => job.id === tab.asking)) tab.asking = ""   // its job left the line: the question goes too
     implicitHeight: flick.contentHeight
 
     function read(value) {

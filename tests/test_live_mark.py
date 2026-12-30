@@ -6,7 +6,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
@@ -20,7 +22,7 @@ from tests.test_face_service_host import HASH, START_NOW, until
 
 ROOTS = ("live_stage_root", "live_work_root", "live_delivery_root")
 QUESTION = ("Claude bu işi tarif-defteri klasöründe yazacak ve testlerini bu bilgisayarda çalıştıracak. "
-            "En çok 3 oturum ve 2 düzeltme. Başlasın mı?")
+            "En çok 3 oturum, parça başına en çok 2 düzeltme. Başlasın mı?")
 CLOSED = "Gerçek çalıştırma henüz kapalı"
 
 
@@ -200,9 +202,213 @@ class ClickTest(LiveCase):
                 self.nothing_runs()
                 self.host.stop(5.0)
 
-    def test_the_click_in_the_built_service_reaches_the_live_ports(self):
+    # -- VXMARK1FIX: one test per guard, each red when its guard is deleted -----------------------------------
+
+    def starve(self):
+        """The queue holds every run: no memory is free."""
+        self.starts._sense = lambda: service_host.n6_sensors.Reading(free_ram_gb=0.1, commit_pct=99.0, free_disk_gb=500.0)
+
+    def shut(self, run, said):
+        """The row says why, has no button, and a press starts nothing."""
+        self.noted(run, said)
+        self.assertNotIn("go", self.row(run))
+        self.refused(run, "not_offered")
+        self.nothing_runs()
+
+    def test_neg_a_yes_that_ran_out_has_no_button(self):
         self.boot()
         run = self.offered()
+        self.now = START_NOW + 3600  # the very second of the end
+        self.shut(run, "süresi doldu; işi Kalanlar'a başka sözlerle yeniden ekle")
+
+    def test_neg_a_large_plan_has_no_button(self):
+        self.boot(intake=LiveIntake(lambda mode, facts: {**facts, "plan_size": "large"} if mode in ("intake", "show") else facts))
+        self.shut(self.approve(), "yalnız küçük bir plan")
+
+    def test_neg_a_plan_without_corrections_has_no_button(self):
+        intake = LiveIntake()
+        intake.facts = {"corrections": "0"}
+        self.boot(intake=intake)
+        self.shut(self.approve(), "düzeltme hakkı vermiyor")
+
+    def test_neg_a_missing_program_writes_no_mark(self):
+        self.boot()
+        run = self.offered()
+        for word in ("no_program", "no_reviewer"):
+            with self.subTest(word):
+                self.programs = word
+                self.click(run)
+                self.noted(run, job_sources.live_why(f"live: {word}"))
+                self.nothing_runs()
+        self.programs = None
+        self.click(run)  # the claim was given back: nothing had begun
+        self.assertTrue(until(self.runs))
+
+    def test_neg_a_second_click_during_the_checks_is_refused(self):
+        inside, go_on = threading.Event(), threading.Event()
+        self.addCleanup(go_on.set)
+        self.boot(live_programs=lambda: inside.set() or go_on.wait(30) and None)
+        run = self.offered()
+        self.click(run)
+        self.assertTrue(inside.wait(30))
+        self.noted(run, "Gerçek çalıştırma başlatılıyor")
+        self.assertNotIn("go", self.row(run))
+        self.refused(run, "going")
+        self.assertIsInstance(self.press("stop_job", job_id=run), port.Refusal)  # it is being started now
+        go_on.set()
+        self.assertTrue(until(self.runs))
+        self.assertEqual(len(self.runs()), 1)
+
+    def test_neg_eight_clicks_at_once_start_one_run(self):
+        self.boot(own={})
+        run, key, gate, got = self.offered(), self.own["key"], threading.Barrier(8), []
+
+        def press(over_http):
+            gate.wait(30)
+            got.append(self.ask(key, net_server.LOOPBACK, "work_go", job_id=run)[1] if over_http
+                       else self.press("work_go", job_id=run))
+        threads = [threading.Thread(target=press, args=(n % 2 == 0,)) for n in range(8)]
+        for step in (threading.Thread.start, threading.Thread.join):
+            for thread in threads:
+                step(thread)
+        self.assertEqual((len(got), sum(type(one) is port.Refusal for one in got)), (8, 7), got)
+        self.assertTrue(until(self.runs))
+        self.starts._pump()
+        self.assertEqual((len(self.runs()), self.mark()["run"]), (1, run))
+
+    def test_the_mark_holds_the_moment_of_the_click(self):
+        def programs():
+            self.now = START_NOW + 900  # the checks after the click took their time
+        self.boot(live_programs=programs)
+        self.now = START_NOW + 60
+        self.click(self.offered())
+        self.assertTrue(until(self.runs))
+        self.assertEqual(datetime.fromisoformat(self.mark()["at"]).timestamp(), START_NOW + 60)
+
+    def test_neg_a_cancel_in_the_queue_drops_the_mark(self):
+        self.boot()
+        run = self.offered()
+        self.starve()
+        self.click(run)
+        self.noted(run, "bellek ya da disk")
+        self.assertEqual(self.mark()["run"], run)
+        self.assertNotIsInstance(self.press("stop_job", job_id=run), port.Refusal)
+        self.nothing_runs()
+        self.assertEqual(self.row(run), {})
+
+    def test_neg_a_yes_that_runs_out_in_the_queue_drops_the_mark(self):
+        self.boot()
+        run = self.offered()
+        self.starve()
+        self.click(run)
+        self.noted(run, "bellek ya da disk")
+        self.now = START_NOW + 3600
+        self.shut(run, "süresi doldu")
+
+    def test_neg_a_yes_that_runs_out_right_before_the_start_starts_nothing(self):
+        self.boot()
+        run = self.offered()
+
+        def sense():  # asked by the queue after its own look at the expiry, right before the start
+            self.now = START_NOW + 3600
+            return tsh.room()
+        self.starts._sense = sense
+        self.click(run)
+        self.shut(run, "süresi doldu")
+        self.assertTrue(any("başlatılamadı: onayın süresi doldu" in r.text for r in self.view().rows))
+
+    def test_neg_a_queue_that_raises_leaves_a_way_out(self):
+        self.boot(names=("Tarif defteri", "Not defteri"))
+        one, two = self.offered(0), self.offered(1)
+        with mock.patch.object(self.starts._queue, "submit", side_effect=OSError("disk")):
+            self.click(one)
+            self.noted(one, job_sources.LIVE_OTHER)
+        self.assertEqual(self.mark()["run"], one)
+        self.refused(one, "going")  # once only: it may have begun
+        self.assertNotIsInstance(self.press("stop_job", job_id=one), port.Refusal)
+        self.nothing_runs()
+        self.assertEqual(self.row(one), {})
+        self.refused(one, "going")
+        self.click(two)
+        self.assertTrue(until(self.runs))
+        self.assertEqual((self.mark()["run"], len(self.runs())), (two, 1))
+
+    def test_neg_a_queue_that_raises_late_is_given_up_only_when_nothing_lives(self):
+        for held in (True, False):
+            with self.subTest(held=held):
+                self.boot()
+                run, submit = self.offered(), self.starts._queue.submit
+                if held:
+                    self.starve()
+
+                def late(run_id):
+                    submit(run_id)
+                    self.starts._queue.pump()
+                    raise OSError("disk")
+                with mock.patch.object(self.starts._queue, "submit", side_effect=late):
+                    self.click(run)
+                    self.noted(run, job_sources.LIVE_OTHER)
+                got = self.press("stop_job", job_id=run)
+                if held:
+                    self.assertNotIsInstance(got, port.Refusal)
+                    self.assertFalse(self.starts._queue.waiting())  # it can never start any more
+                    self.starts._sense = tsh.room
+                    self.nothing_runs()
+                else:  # its child lives: the mark is still in use
+                    self.assertIsInstance(got, port.Refusal)
+                    self.assertEqual((len(self.runs()), self.mark()["run"]), (1, run))
+                self.host.stop(5.0)
+
+    def test_neg_a_store_that_raises_keeps_the_claim(self):
+        self.boot()
+        run = self.offered()
+        with mock.patch.object(self.starts._runs, "open_trial", side_effect=OSError("disk")) as store:
+            self.click(run)
+            self.noted(run, job_sources.LIVE_OTHER)
+            self.refused(run, "going")
+            self.assertEqual(store.call_count, 1)
+        self.assertNotIn("go", self.row(run))
+        self.nothing_runs()
+
+    def test_neg_after_a_restart_the_start_press_says_how_to_start_it_again(self):
+        self.boot()
+        run = self.offered()
+        self.host.stop(5.0)
+        self.boot(root=self.root, intake=LiveIntake(
+            lambda mode, facts: {"end": "already_taken"} if mode in ("intake", "show") else facts))
+        self.refused(run, "not_offered")
+        self.assertTrue(until(lambda: run[5:] in (self.view().remaining_ids or ())))  # the new service has read the list
+        self.press("remaining_start", item_id=run[5:21])
+        said = "yeniden başlatmak için işi Kalanlar'a başka sözlerle yeniden ekle"
+        self.assertTrue(until(lambda: any(said in r.text for r in self.view().rows)), [r.text for r in self.view().rows])
+        self.nothing_runs()
+
+    def test_neg_without_the_folders_there_is_no_click(self):
+        self.folders.update(dict.fromkeys(ROOTS, ""))
+        self.boot()
+        run = self.approve()
+        self.assertTrue(until(self.runs))
+        self.assertIsInstance(self.press("work_go", job_id=run), port.Refusal)
+        self.assertFalse(set(job_sources.LIVE_FLAGS) & set(self.runs()[0]))
+        self.assertIsNone(self.mark())
+
+    def test_neg_a_work_or_delivery_folder_inside_the_code_is_refused(self):
+        code = self.temp / "code"
+        (code / "in").mkdir(parents=True)
+        self.patch(service_host, "CODE", code)
+        for name, said in (("live_work_root", "kayıt klasörü JARVIS koduyla iç içe"),
+                           ("live_delivery_root", "teslim klasörü JARVIS koduyla iç içe")):
+            with self.subTest(name), mock.patch.dict(self.folders, {name: str(code / "in")}):
+                self.boot()
+                self.shut(self.approve(), said)
+                self.host.stop(5.0)
+
+    def test_the_click_in_the_built_service_reaches_the_live_ports(self):
+        intake = LiveIntake()
+        intake.facts = {"until": str(START_NOW + 86400)}
+        self.boot(intake=intake)
+        run = self.offered()
+        self.now += 3 * 3600  # longer after the yes than a whole run may last
         self.click(run)
         self.assertTrue(until(self.runs))
         argv = self.runs()[0]
@@ -211,11 +417,12 @@ class ClickTest(LiveCase):
         live, seen = work_proc._Live(pairs, {"held_lease": object()}), []
         root = self.temp / "live_delivery_root" / "tarif-defteri"
         job = NS(), NS(), root
+        world = {"writer_command": "x", "reviewer_exe": "y", "writer_runner": NS(), "reviewer_runner": NS()}
         with mock.patch.object(work_proc, "_latest", return_value={"plan_hash": HASH}), \
                 mock.patch.object(work_proc._Live, "_store", return_value=object()), \
                 mock.patch.object(work_proc._Live, "_load", return_value=job), \
                 mock.patch.object(work_proc, "_finish_misfit", return_value=None), \
-                mock.patch.object(work_proc, "_live_world", return_value={"writer_command": "x", "reviewer_exe": "y"}), \
+                mock.patch.object(work_proc, "_live_world", return_value=world), \
                 mock.patch("jarvis.work_planner.brief_facts", return_value=("", {})), \
                 mock.patch("jarvis.clarify.render_readback", return_value="brief"), \
                 mock.patch("jarvis.work_live_boot.small_job_budget", return_value=object()), \
@@ -228,6 +435,7 @@ class ClickTest(LiveCase):
         self.assertEqual((shut._reason, shut._ports), ("live: closed", None))
         self.assertEqual([(kw["run_id"], kw["stage_root"], kw["work_root"]) for kw in seen],
                          [(run, Path(self.folders[ROOTS[0]]), Path(self.folders[ROOTS[1]]))])
+        self.assertEqual(work_live_ports._moment(seen[0]["started"]).timestamp(), START_NOW + 3 * 3600)  # the time counts from it
 
 
 class ChildTest(twi.IntakeBase):

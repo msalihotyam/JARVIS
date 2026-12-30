@@ -995,7 +995,8 @@ def click_facts(db: object, run_id: object, plan_hash: object) -> dict[str, str]
             return {}
     except Exception:  # noqa: BLE001 - a plan that cannot be read back names nothing
         return {}
-    return {"sessions": str(budgets.worker_sessions), "corrections": str(budgets.revisions_per_slice),
+    return {"sessions": str(min(MAX_SESSIONS, budgets.worker_sessions)),  # both as live_ports runs it
+            "corrections": str(min(MAX_REVISIONS, budgets.revisions_per_slice)),
             "until": str(until), "folder": folder}
 
 

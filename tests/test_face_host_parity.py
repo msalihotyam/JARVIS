@@ -258,6 +258,11 @@ def probe_card_line(_run, _side, view):
         and all(ids.index(f"card-line:{c}") < ids.index(f"card:{c}") for c in cards)
 
 
+def probe_work_go(_run, _side, view):
+    jobs = getattr(view, "jobs", None)  # a missing or broken pane is named by the jobs row
+    return type(jobs) is dict and any("go" in job for job in jobs.get("queued", ()))
+
+
 def probe_phone_ready(_run, _side, view):
     return view.phone_ready is True
 
@@ -297,6 +302,9 @@ ROWS = (
         "a live run's step row with its redacted preview", None, act_job_detail, probe_job_detail),
     Row("work_starts", "parts['starts'] over parts['cards'] -> WorkStarts: Başlat -> intake child -> plan card (AC2WIRE1)",
         "the one open plan card is a row of the view", None, act_start, probe_start),
+    Row("work_go", "parts['starts'] -> WorkStarts.offers -> the queued row's question (VXMARK1); shown live, with the remote "
+        "window's refusal, in test_live_mark", "an approved small plan's row carries its question",
+        "this config names no live folders: no row offers a real run", None, probe_work_go),
     Row("card_line", "parts['starts'] -> the service's own log line before the card (AC2WIRE2)",
         "each open card has one card-line row of its own above it", None, None, probe_card_line),
     Row("output_file", "parts['output_folder'] + brain.outputs_for -> output_get -> the asking device's outbox (CHATFILEWIRE1)",
@@ -404,6 +412,7 @@ class HostParityTests(ParityCase):
         self.assertEqual({"pane_feed", "proposals", "speaker", "jobs", "outbox", "dictation", "conv_receipts",
                           "workbook_state",
                           "attachments", "csv_table", "local_answer", "day_answer", "job_detail", "work_starts",
+                          "work_go",  # CHANGED ASSERT (VXMARK1FIX): the click on "Gerçekten çalıştır"
                           "card_line", "phone_ready", "topics", "alert", "output_file"}, set(names))
         for row in ROWS:
             with self.subTest(row=row.name):

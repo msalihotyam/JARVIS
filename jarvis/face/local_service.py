@@ -2355,7 +2355,7 @@ _START_TEXTS = {"unknown_item": "Bu iş Kalanlar listesinde artık yok; başlat�
                 "bad_tap": "Kart yanıtı geçersiz; işlem yapılmadı.", "unknown card": "Bu kart artık açık değil; işlem yapılmadı.",
                 # VXMARK1: the click on "Gerçekten çalıştır"
                 "waiting": "Bu iş onaylandı; satırındaki “Gerçekten çalıştır” ile başlar.",
-                "expired": "Bu işin onayının süresi doldu; işi Kalanlar'a yeniden ekle.",
+                "expired": "Bu işin onayının süresi doldu; işi Kalanlar'a başka sözlerle yeniden ekle.",
                 "going": "Bu iş zaten başlatılıyor.",
                 "not_offered": "Bu iş şu an gerçekten çalıştırılamaz; hiçbir şey başlatılmadı."}
 _ANSWER_TAKEN = "Yanıtın alındı."

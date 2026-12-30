@@ -177,7 +177,7 @@ def _work_runs(jobs, root, state, boot, live=None):
 
 def _live_roots(config):
     """The folders of a real run out of the service config (service_config.live_roots), apart from his home and this code."""
-    return service_config.live_roots(config, apart=(Path.home(), CODE))
+    return service_config.live_roots(config, apart=(Path.home(), CODE), code=CODE)
 
 
 def _live_programs():
@@ -188,8 +188,9 @@ def _live_programs():
 
 
 _GO_CLOSED = job_sources.LIVE_WHY["closed"]
-_GO_EXPIRED = "Onayın süresi doldu; işi Kalanlar'a yeniden ekle"
-_GO_UNREAD = "Planın bilgileri okunamadı; işi Kalanlar'a yeniden ekle"
+# a Kalanlar row is known by its words: the same words again would be the same, taken job
+_GO_EXPIRED = "Onayın süresi doldu; işi Kalanlar'a başka sözlerle yeniden ekle"
+_GO_UNREAD = "Planın bilgileri okunamadı; işi Kalanlar'a başka sözlerle yeniden ekle"
 _GO_LARGE = "Bu plan küçük değil; yalnız küçük bir plan gerçekten çalışır"
 _GO_NO_FIX = "Bu plan düzeltme hakkı vermiyor; yeniden planlat."
 _GO_NOW = "Gerçek çalıştırma başlatılıyor"
@@ -203,7 +204,7 @@ _ROW_CHARS = 120  # == the port's longest job title
 def _go_question(facts):
     """The question before a real run, from the facts of the approved plan."""
     return (f"Claude bu işi {facts['folder']} klasöründe yazacak ve testlerini bu bilgisayarda çalıştıracak. "
-            f"En çok {facts['sessions']} oturum ve {facts['corrections']} düzeltme. Başlasın mı?")
+            f"En çok {facts['sessions']} oturum, parça başına en çok {facts['corrections']} düzeltme. Başlasın mı?")
 
 
 _random_bytes = secrets.SystemRandom().randbytes  # from the operating system
@@ -219,7 +220,8 @@ _HOLD = {"usage_unknown": "kota okuması yok ya da eski", "usage_error": "kota o
          "slots_full": "üç iş zaten sürüyor", "live_unknown": "süren iş sayısı bilinmiyor", "closed": "servis kapanıyor"}
 _WHY = {word: text for text, words in {  # every reason word a start or its plan card can end with; _why never says the word itself
     # the intake child
-    "plan modeli bağlı değil": ("no_model",), "bu iş daha önce alınmış": ("already_taken",), "proje özeti geçersiz": ("bad_brief",),
+    "plan modeli bağlı değil": ("no_model",), "proje özeti geçersiz": ("bad_brief",),
+    "bu iş daha önce alınmış; yeniden başlatmak için işi Kalanlar'a başka sözlerle yeniden ekle": ("already_taken",),
     "hedef proje yok": ("no_target",), "plan çıkarılamadı": ("plan_failed",), "plan zamanında bitmedi": ("timeout",),
     "sonuç okunamadı": ("no_report",), "plan kartı gösterilemedi": ("not_shown",), "iş kaydı açılamadı": ("no_db",),
     "iş kaydına yazılamadı": ("ledger_refused",), "onay iş kaydına işlenemedi": ("approval_refused",),
@@ -236,7 +238,7 @@ _WHY = {word: text for text, words in {  # every reason word a start or its plan
     "satırın metni bu arada değişti; yeniden başlat": ("row_changed",),
     "onaylanan özet kaydedilemedi (hedef klasör bu bilgisayarda bulunan tam bir yol olmalı)": ("not_saved",),
     # the queue and the runner
-    "iş bulunamadı": ("unknown_run", "bad run id"), "işlem başlatılamadı": ("spawn_failed", "start_failed", "start_error", "failed"),
+    "onayın süresi doldu": ("expired",), "iş bulunamadı": ("unknown_run", "bad run id"), "işlem başlatılamadı": ("spawn_failed", "start_failed", "start_error", "failed"),
     "sıra dolu": ("queue_full",), "iş zaten sırada": ("waiting",), "iş zaten başlamış": ("started",), "iş zaten sürüyor": ("busy",),
     "servis kapanıyor": ("closed",), "iş çalıştırma bu bilgisayarda hazır değil": ("not_available",),
     "iş listesine eklenemedi": ("no_jobs",), "istek geçersiz": ("bad argument", "bad_args"),
@@ -294,16 +296,22 @@ def _why(word):
     return _WHY.get(word, "beklenmeyen bir hata oldu")
 
 
-def one_queue(runs, gate, memory, titles=None):
+def one_queue(runs, gate, memory, titles=None, may=None):
     """The one place that builds a WorkQueue, once per runner: each queue has its own lock, so a second one would count its own
-    free places (Refused second_queue). The queue holds its lock over all four callbacks (runs.start, runs.live_count, gate,
-    memory), so none of them may call back into the queue. titles: {run id: the title its running row carries}."""
+    free places (Refused second_queue). The queue holds its lock over all its callbacks (runs.start, runs.live_count, gate,
+    memory, may), so none of them may call back into the queue. titles: {run id: the title its running row carries}.
+    may(run): the last question right before a start; its Refused is the answer of that start."""
+    def to_start(run):
+        no = None if may is None else may(run)
+        if no is not None:
+            return no
+        return begin(run) if titles is None else begin(run, titles.get(run))
     try:
         with _QUEUED_LOCK:
             if runs in _QUEUED:
                 return job_sources.Refused("second_queue")
             begin = runs.start  # read here: a runner without it is refused now, not at its first run
-            queue = work_queue.WorkQueue(begin if titles is None else lambda run: begin(run, titles.get(run)), runs.live_count, gate, memory)
+            queue = work_queue.WorkQueue(to_start, runs.live_count, gate, memory)
             _QUEUED.add(runs)
             return queue
     except Exception:  # noqa: BLE001 - not a runner
@@ -355,7 +363,7 @@ class WorkStarts:
         self._waits = {}  # approved run that waits for the click -> why its last click started nothing, or ""
         self._clicked = {}  # run -> its row's sentence; claimed by one click, given back only when nothing happened
         self._offers = {}  # run -> the question of its button; no entry = no button
-        self._queue = one_queue(runs, self._gate, self._memory, self._titles)  # neither callback touches the queue
+        self._queue = one_queue(runs, self._gate, self._memory, self._titles, self._may)  # no callback touches the queue
         self.can_start = type(self._queue) is work_queue.WorkQueue
 
     def bind(self, say, show_card, changed, row_text):
@@ -503,6 +511,7 @@ class WorkStarts:
         approved run is being started for real, else Refused. A run is claimed here before anything is asked or written."""
         if type(run_id) is not str:
             return job_sources.Refused("not_offered")
+        at = self._wall()  # the moment of the click: the wall time of the run counts from it
         with self._lock:
             if self._closed:
                 return job_sources.Refused("closed")
@@ -511,7 +520,7 @@ class WorkStarts:
             if run_id not in self._waits or self._no_go(run_id) is not None:
                 return job_sources.Refused("not_offered")
             self._clicked[run_id] = _GO_NOW
-        no = self._spawn(self._go, run_id)
+        no = self._spawn(self._go, run_id, at)
         if no is not None:
             with self._lock:
                 self._clicked.pop(run_id, None)
@@ -524,11 +533,14 @@ class WorkStarts:
     def cancel(self, run_id):
         """Take this one waiting run out of the queue and say so: None, or Refused when it waits no more. Its approval is kept."""
         with self._lock:
-            held, over = type(run_id) is str and run_id in self._waits and run_id not in self._clicked, False
-            if held:
+            held, over = type(run_id) is str and run_id in self._waits and self._clicked.get(run_id) != _GO_NOW, False
+            spent = held and run_id in self._clicked  # its click raised: the claim stays for ever, the row and the mark need not
+            if held and not spent:
                 over = self._no_go(run_id) == _GO_EXPIRED
                 del self._waits[run_id]
-        no = None if held else self._queue.cancel(run_id)
+        if spent and self._give_up(run_id):
+            return None
+        no = None if held and not spent else self._queue.cancel(run_id)
         if no is not None:
             self._tell(0, "Bu iş artık sırada değil; sıradan çıkarılmadı.")
             return job_sources.Refused(_reason(no))
@@ -540,6 +552,18 @@ class WorkStarts:
         self._tell(0, f"“{self._titles.get(run_id, run_id)}” sıradan çıkarıldı; hiç başlamadı.")
         self._tell(2)
         return None
+
+    def _give_up(self, run):
+        """Close the row of a run whose click raised, and drop its mark: True when that is done, False when its child lives."""
+        self._queue.cancel(run)  # takes the queue's lock: from here on the run lives or will never start
+        with self._lock:
+            gone = not self._runs.lives(run) and self._waits.pop(run, None) is not None
+        if gone:
+            self._runs.drop_trial(run)
+            self._refresh()
+            self._tell(0, f"“{self._titles.get(run, run)}” sıradan çıkarıldı.")
+            self._tell(2)
+        return gone
 
     def waiting(self):
         """((run id, title with the reason, waiting since), ...) of the last pump; takes no lock, so a redraw never waits for a start."""
@@ -922,15 +946,16 @@ class WorkStarts:
         word = self._programs()
         return None if word is None else job_sources.live_why(f"live: {word}")
 
-    def _go(self, run):
-        """The claimed click: check, write the one mark, queue the run. The claim stays when the writing or queueing raises."""
+    def _go(self, run, at):
+        """The claimed click of the moment at: check, write the one mark, queue the run. The claim stays when the writing or queueing raises."""
         try:
             note = self._not_ready()
         except Exception:  # noqa: BLE001 - nothing was written yet
             note = job_sources.LIVE_OTHER
         if note is None:
             try:
-                no = self._runs.open_trial(run, self._facts[run]["plan_hash"], self._facts[run]["size"])
+                no = self._runs.open_trial(run, self._facts[run]["plan_hash"], self._facts[run]["size"],
+                                           datetime.fromtimestamp(at, timezone.utc))
                 if no is None:
                     with self._lock:
                         self._waits.pop(run, None)
@@ -947,6 +972,12 @@ class WorkStarts:
                 self._waits[run] = note
         self._refresh()
         self._tell(2)
+
+    def _may(self, run):
+        """The yes is asked once more right before the start: None, or Refused when it ran out. Under the queue's lock."""
+        if self._live is None or self._wall() < int(self._facts[run]["until"]):
+            return None
+        return job_sources.Refused("expired")
 
     def _submit(self, run):
         self._since[run] = int(self._wall())  # a Job takes whole seconds only
@@ -1014,6 +1045,7 @@ class WorkStarts:
             before = self._shown, self._offers
             rows, offers = [(w.run_id, self._line(w), self._since[w.run_id]) for w in self._queue.waiting()], {}
             with self._lock:
+                rows = [row for row in rows if row[0] not in self._waits]  # one row per run, also when the queueing raised late
                 for run, note in self._waits.items():
                     why = self._no_go(run)
                     if why is None:

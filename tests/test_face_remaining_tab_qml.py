@@ -161,6 +161,11 @@ class StaticContractTests(unittest.TestCase):
         contexts = set(re.findall(r"\b([a-z]\w*)\.(?:tokens|remaining)\b", code_only(self.text)))
         self.assertEqual(contexts, {"face"})
 
+    def test_the_question_goes_when_its_job_leaves_the_list(self):
+        """CLREV F5: the same job, back in the list later, must not open with the old question."""
+        self.assertIn('onQueuedChanged: if (!tab.queued.some(job => job.id === tab.asking)) tab.asking = ""',
+                      no_comments(self.text))
+
     def test_nothing_clickable_or_hoverable(self):  # CHANGED ASSERT (FACEJOBS1C, REMAININGADD1Q): the three buttons
         text = no_comments(self.text)
         self.assertEqual(len(re.findall(r"\bMouseArea\s*\{", text)), 7)  # CHANGED ASSERT (VXMARK1): was 4

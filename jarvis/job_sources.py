@@ -839,8 +839,14 @@ _TRIAL_LOCK = threading.Lock()  # one writer: reading the mark and replacing or 
 
 
 def _trial_ok(mark):
-    return type(mark) is dict and set(mark) == set(_TRIAL_FACTS) and all(
-        type(mark[k]) is str and rule.fullmatch(mark[k]) is not None for k, rule in _TRIAL_FACTS.items())
+    if type(mark) is not dict or set(mark) != set(_TRIAL_FACTS) or not all(
+            type(mark[k]) is str and rule.fullmatch(mark[k]) is not None for k, rule in _TRIAL_FACTS.items()):
+        return False
+    try:
+        datetime.fromisoformat(mark["at"])
+    except ValueError:  # the form of a moment, but no day or hour that exists
+        return False
+    return True
 
 
 def _trial(state):
@@ -901,12 +907,12 @@ def _put_trial(state, mark):
     return None
 
 
-def end_trial(state, run_id, boot=None):
-    """Take the mark away when it is the one of run_id (and of boot, when given): True when that run has none afterwards."""
+def end_trial(state, run_id, boot):
+    """Take the mark away when it is the one of run_id and boot: True when that run has none of this boot afterwards."""
     try:
         with _TRIAL_LOCK:
             got = _trial(state)
-            if got is not None and got["run"] == run_id and boot in (None, got["boot"]):
+            if got is not None and got["run"] == run_id and got["boot"] == boot:
                 (Path(state) / TRIAL_FILE).unlink(missing_ok=True)
     except (OSError, TypeError, ValueError):
         return False
@@ -940,10 +946,13 @@ LIVE_WHY = {
 LIVE_OTHER = "Beklenmeyen bir nedenle durdu"
 # VXMARK1: the part of a live job that was at work, as jarvis.work_live_ports leaves it in the work folder
 LIVE_STEPS = {"write": "Yazma", "test": "Test", "review": "İnceleme", "delivery": "Teslim"}
-_STEP_OF = {"not_delivered": "delivery", "destination_exists": "delivery",
+_STEP_OF = {"not_delivered": "delivery", "destination_exists": "delivery", "unavailable": "delivery",
+            "input": "delivery", "approval": "delivery", "brief": "delivery", "repo": "delivery",  # of the finish only
             "check_failed": "test", "check_not_run": "test"}  # these words name their own step
 _IN_STEP = frozenset({"run_failed", "unfinished", "needs_input", "paused", "stopped"})  # these end in the step that was at work
-_ROOT_NAMES = (("stage_root", "yazma klasörü"), ("work_root", "kayıt klasörü"), ("delivery_root", "teslim klasörü"),
+_ROOT_NAMES = (("work_root_in_code", "kayıt klasörü JARVIS koduyla iç içe"),  # the longer word first
+               ("delivery_root_in_code", "teslim klasörü JARVIS koduyla iç içe"),
+               ("stage_root", "yazma klasörü"), ("work_root", "kayıt klasörü"), ("delivery_root", "teslim klasörü"),
                ("project_parent", "teslim klasörü"), ("folders_overlap", "klasörler iç içe"))
 LIVE_UNKNOWN = "Teslim belirsiz"
 DELIVERY = "-teslim-"
@@ -1263,9 +1272,9 @@ class WorkRuns:
         """True when this service has the three folders of a real run."""
         return self._bad is None and bool(self._roots)
 
-    def open_trial(self, run_id, plan_hash, size):
+    def open_trial(self, run_id, plan_hash, size, at=None):
         """The click: the mark for this one job, or a typed refusal. One live job at a time; a second click on the
-        same run is "busy" from the moment its child lives."""
+        same run is "busy" from the moment its child lives. at: the moment of the click as write_trial takes it."""
         if not self.live:
             return Refused("closed")
         with self._lock:
@@ -1273,7 +1282,7 @@ class WorkRuns:
                 return Refused("closed")
             if self._live:
                 return Refused("busy")
-            no = write_trial(self._state, self._boot, run_id, plan_hash, size)
+            no = write_trial(self._state, self._boot, run_id, plan_hash, size, at)
             if no is None:
                 self._marked.discard(run_id)  # an old mark that could not be removed was replaced by this one
             return no
@@ -1282,6 +1291,11 @@ class WorkRuns:
         """The mark of a job that will not start any more; one that cannot be removed closes the next start."""
         with self._lock:
             return run_id in self._live or self._end_mark(run_id)
+
+    def lives(self, run_id):
+        """Has this work-run a live child now?"""
+        with self._lock:
+            return run_id in self._live
 
     def live_count(self):
         """How many work-runs have a live child now; one counts from the moment start() returned its id."""

@@ -1883,8 +1883,8 @@ class LiveChildTest(tlc.Chain):
         self.assertEqual(code == 0, got["end"] == "done")
         return got
 
-    def mark(self, run=None, plan=None, size="small", boot=BOOT):
-        return job_sources.write_trial(self.state, boot, run or tlc.RUN, (plan or self.plan).plan_hash, size)
+    def mark(self, run=None, plan=None, size="small", boot=BOOT, at=tlc.NOW):
+        return job_sources.write_trial(self.state, boot, run or tlc.RUN, (plan or self.plan).plan_hash, size, at)
 
     def ready(self, **kw):
         self.approve()
@@ -1976,6 +1976,19 @@ class LiveChildTest(tlc.Chain):
         self.assertEqual(("failed", "live: closed"), (got["end"], got["reason"]))
         self.assert_none_out()
 
+    def test_the_finish_step_is_told_as_the_delivery(self):
+        """CDX F10: an end inside the finish step must not be told as the review before it."""
+        self.ready()
+        seen = []
+
+        def finish(*_args, **_kw):
+            seen.append(job_sources.read_step(self.roots["--work-root"], tlc.RUN))
+            raise RuntimeError("x")
+
+        with mock.patch("jarvis.work_live_finish.finish", side_effect=finish):
+            self.child()
+        self.assertEqual(["delivery"], seen)
+
     def test_small_job_ends_done_after_delivery(self):
         self.ready()
         self.assertEqual({"end": "done", "runs": []}, {**self.child(), "runs": []})
@@ -2040,7 +2053,7 @@ class LiveChildTest(tlc.Chain):
         self.assertEqual("trial_taken", taken.reason)
         self.assertEqual(("failed", "live: closed", 1), (waiting["end"], waiting["reason"], started))
         self.assertEqual([f"adder-teslim-{first}"], [p.name for p in self.out.iterdir()])
-        self.assertTrue(job_sources.end_trial(self.state, first))
+        self.assertTrue(job_sources.end_trial(self.state, first, BOOT))
         self.assertIsNone(self.mark())
         self.assertEqual("done", self.child(run=tlc.RUN)["end"])
         self.assertEqual({f"adder-teslim-{first}", f"adder2-teslim-{tlc.RUN}"}, {p.name for p in self.out.iterdir()})
@@ -2048,7 +2061,7 @@ class LiveChildTest(tlc.Chain):
 
     def test_a_slice_that_still_runs_is_told_by_name(self):
         def act(first):
-            job_sources.end_trial(self.state, first)
+            job_sources.end_trial(self.state, first, BOOT)
             self.assertIsNone(self.mark())
             return self.child(run=tlc.RUN), len(self.claude.started)
 
@@ -2075,7 +2088,7 @@ class LiveChildTest(tlc.Chain):
                 self.assertIsNone(self.mark(size=case.get("size", "small")))
                 self.world = {**world, **case.get("world", {})}
                 self.assert_untouched(self.child(roots=case.get("roots", roots)), reason)
-                self.assertTrue(job_sources.end_trial(self.state, tlc.RUN))
+                self.assertTrue(job_sources.end_trial(self.state, tlc.RUN, BOOT))
 
     # AC2LIVEWIRE1RLFIX F1/F3: the leases of a slice live as long as its writer and its reviewer.
     def pass_time(self, seconds):

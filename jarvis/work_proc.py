@@ -851,7 +851,8 @@ class _Live:
             project_name=root.name, stage_root=Path(self._pairs["--stage-root"]),
             work_root=Path(self._pairs["--work-root"]), store=self._store(), usage=lambda run: run_usage(db, run),
             fixtures={}, max_budget_usd=LIVE_USD, time_limit_s=LIVE_SESSION_S, stop_requested=stop_requested,
-            renew_lease=renew_lease, now=_utc_now, **world)
+            renew_lease=renew_lease, now=_utc_now,
+            started=mark["at"], **world)  # the time of the job counts from the click
         if isinstance(got, work_live_ports.Refused):
             return self._say(_live_word(got.reason))
         self._ports, self.budget = got, budget
@@ -890,7 +891,7 @@ class _Live:
 
     def finish(self, core, run_id, halt=None, answer=None):
         """The finish step of main. It runs the checks of the written program again, so it needs the mark too."""
-        from jarvis import work_live_finish
+        from jarvis import work_live_finish, work_live_ports
         from jarvis.notify import NotificationCore
         from jarvis.work_plan import Refusal
 
@@ -910,6 +911,8 @@ class _Live:
             word = None if halt is None else halt(seconds)
             return word if word is not None or self._open(run_id) else "closed"
 
+        work_live_ports._tell_step(  # pyright: ignore[reportPrivateUsage] - every end from here on is one of this step
+            Path(self._pairs["--work-root"], "projects"), run_id, "delivery")
         plan, brief, root = self._load(run_id)
         state = Path(self._pairs["--state"])
         got = work_live_finish.finish(

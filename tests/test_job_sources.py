@@ -1190,11 +1190,12 @@ class TrialMarkTest(Base):
         for bad in ({**good, "size": "tiny"}, {**good, "more": 1}, {k: v for k, v in good.items() if k != "size"},
                     {k: v for k, v in good.items() if k != "at"}, {**good, "at": None}, {**good, "at": "yarın"},
                     {**good, "at": "2026-12-30T09:00:00"}, {**good, "at": good["at"] + "\n"},
+                    {**good, "at": "2026-02-30T09:00:00+00:00"}, {**good, "at": "2026-13-01T09:00:00+00:00"},
                     [good], None, 7):
             with self.subTest(file=bad):
                 self.mark.write_text(json.dumps(bad), encoding="utf-8")
                 self.assertIsNone(src.read_trial(self.state, self.BOOT, self.RUN))
-                self.assertTrue(src.end_trial(self.state, self.RUN))
+                self.assertTrue(src.end_trial(self.state, self.RUN, self.BOOT))
         self.mark.write_bytes(b"\xff{")
         self.assertIsNone(src.read_trial(self.state, self.BOOT, self.RUN))
         self.assertIsNone(self.write())  # a file that is no mark does not block the next one
@@ -1204,6 +1205,7 @@ class TrialMarkTest(Base):
         """CDX F7: the same run may be started again after a restart; the old end must not take its mark."""
         self.assertIsNone(self.write())
         src.end_trial(self.state, self.RUN, "f" * 16)
+        src.end_trial(self.state, self.RUN, None)  # no boot is not any boot
         self.assertTrue(self.mark.exists())
         self.assertTrue(src.end_trial(self.state, self.RUN, self.BOOT))
         self.assertFalse(self.mark.exists())
@@ -1250,6 +1252,11 @@ class TrialMarkTest(Base):
         runs.close_all()
         self.assertEqual(runs.open_trial(self.RUN, self.HASH, "small"), src.Refused("closed"))
 
+    def test_the_mark_takes_the_moment_it_is_given(self):
+        """CDX F2: the moment of the click, not of the writing."""
+        self.assertIsNone(self.live_runs().open_trial(self.RUN, self.HASH, "small", datetime(2026, 12, 30, 9, 0, tzinfo=timezone.utc)))
+        self.assertEqual(json.loads(self.mark.read_bytes())["at"], "2026-12-30T09:00:00+00:00")
+
     def test_neg_no_second_mark_while_a_job_runs(self):
         runs = self.live_runs()
         self.assertIsNone(runs.open_trial(self.RUN, self.HASH, "small"))
@@ -1294,6 +1301,13 @@ class TrialMarkTest(Base):
                 ("live: never_heard", None, src.LIVE_OTHER), ("live: ", None, src.LIVE_OTHER),
                 ("live: never_heard", "test", "Test adımında: " + src.LIVE_OTHER),
                 ("live: never_heard", "elsewhere", src.LIVE_OTHER), ("live: never_heard", ["test"], src.LIVE_OTHER),
+                *((f"live: {code}", "delivery", "Teslim adımında: " + src.LIVE_OTHER)  # CDX F10: the codes of the finish step
+                  for code in ("unavailable", "input", "approval", "brief", "repo")),
+                *((f"live: {code}", "review", "Teslim adımında: " + src.LIVE_OTHER)
+                  for code in ("unavailable", "input", "approval", "brief", "repo")),
+                ("live: stopped", "delivery", "Teslim adımında: " + src.LIVE_WHY["stopped"]),
+                ("live: root_invalid: work_root_in_code", None, "Klasör uygun değil: kayıt klasörü JARVIS koduyla iç içe"),
+                ("live: root_invalid: delivery_root_in_code", None, "Klasör uygun değil: teslim klasörü JARVIS koduyla iç içe"),
                 ("live: root_invalid: stage_root", None, "Klasör uygun değil: yazma klasörü"),
                 ("live: root_invalid: work_root_x", None, "Klasör uygun değil: kayıt klasörü"),
                 ("live: root_invalid: delivery_root", None, "Klasör uygun değil: teslim klasörü"),
@@ -1328,7 +1342,7 @@ class TrialMarkTest(Base):
         self.mark.mkdir(parents=True)  # opens with an error that is not "missing"
         self.assertEqual(self.write(), src.Refused("io"))
         self.assertIsNone(src.read_trial(self.state, self.BOOT, self.RUN))
-        self.assertIs(src.end_trial(self.state, self.RUN), False)
+        self.assertIs(src.end_trial(self.state, self.RUN, self.BOOT), False)
 
     def test_the_mark_goes_when_the_child_dies_or_never_starts(self):
         def boom(_argv):
@@ -1400,7 +1414,7 @@ class TrialMarkTest(Base):
                 self.assertEqual(runs.start(self.RUN), src.Refused(word))
                 self.assertFalse(self.mark.exists())
                 self.assertIsNone(self.write(self.OTHER))  # the next job may have one
-                src.end_trial(self.state, self.OTHER)
+                src.end_trial(self.state, self.OTHER, self.BOOT)
         self.assertEqual(self.sent, [])
 
     def test_neg_a_begin_that_raises_is_a_start_that_began_no_job(self):
@@ -1430,7 +1444,7 @@ class TrialMarkTest(Base):
         runs, held = self.runs(live=roots), [9]
         real = src.end_trial
 
-        def end_trial(state, run_id, boot=None):
+        def end_trial(state, run_id, boot):
             held[0] -= 1
             return False if held[0] >= 0 else real(state, run_id, boot)
         with mock.patch.object(src, "end_trial", end_trial):
@@ -1459,7 +1473,7 @@ class TrialMarkTest(Base):
             held.__enter__.return_value.read.side_effect = OSError("a read fault")
             return held
         with mock.patch.object(src, "open", torn, create=True):
-            self.assertIs(src.end_trial(self.state, self.RUN), False)
+            self.assertIs(src.end_trial(self.state, self.RUN, self.BOOT), False)
             self.ended(runs, "done")
             self.assertEqual(runs.start(self.RUN), src.Refused("spawn_failed"))
         self.assertTrue(self.mark.exists())
@@ -1467,7 +1481,7 @@ class TrialMarkTest(Base):
     def test_a_mark_is_tried_a_second_time(self):
         real, tries = src.end_trial, []
 
-        def end_trial(state, run_id, boot=None):
+        def end_trial(state, run_id, boot):
             tries.append(run_id)
             return len(tries) > 1 and real(state, run_id, boot)
         with mock.patch.object(src, "end_trial", end_trial):

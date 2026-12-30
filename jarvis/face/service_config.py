@@ -101,13 +101,14 @@ def _plain_folder(path: str) -> bool:
     return all(_valid_part(part) for part in path[3:].split("\\"))
 
 
-def live_roots(config: object, *, apart: tuple[object, ...] = ()) -> tuple[str, str, str] | str | None:
+def live_roots(config: object, *, apart: tuple[object, ...] = (), code: object = None) -> tuple[str, str, str] | str | None:
     """The three folders of a real run (stage, work, delivery), read from the service config here and nowhere else.
 
     None when the config names none of them: no real run, everything as before. A word when one of them is
     missing or cannot be used (stage_root, work_root, delivery_root, folders_overlap): no real run either, and
     the row can say which. Each one must be there, must be no link, and must lie apart from the other two; the
-    stage must lie apart from ``apart`` as well."""
+    stage must lie apart from ``apart`` as well, the other two from ``code``, the folder of this program
+    (work_root_in_code, delivery_root_in_code): the run itself would refuse them only after the click."""
     names = [(field.removeprefix("live_"), getattr(config, field, ""), getattr(config, field + "_ignored", False))
              for field in _LIVE_ROOTS]
     if all(value == "" and ignored is False for _, value, ignored in names):
@@ -119,6 +120,9 @@ def live_roots(config: object, *, apart: tuple[object, ...] = ()) -> tuple[str, 
     stage, work, delivery = (value for _, value, _ in names)
     if any(_overlap(stage, os.path.realpath(str(place))) for place in apart):
         return "stage_root"
+    for word, value in (("work_root_in_code", work), ("delivery_root_in_code", delivery)):
+        if code is not None and _overlap(value, os.path.realpath(str(code))):
+            return word
     if _overlap(stage, work) or _overlap(stage, delivery) or _overlap(work, delivery):
         return "folders_overlap"
     return stage, work, delivery

@@ -2502,7 +2502,8 @@ class WorkStartsEndsTest(StartCase):
         def odd(**change):
             return IntakeLaunch(lambda _mode, facts: {**facts, **change})
         cases = (({"intake": IntakeLaunch(lambda *_a: {"end": "no_model"})}, "plan modeli bağlı değil"),
-                 ({"intake": IntakeLaunch(lambda *_a: {"end": "already_taken"})}, "bu iş daha önce alınmış"),
+                 ({"intake": IntakeLaunch(lambda *_a: {"end": "already_taken"})},
+                  "bu iş daha önce alınmış; yeniden başlatmak için işi Kalanlar'a başka sözlerle yeniden ekle"),
                  ({"intake": IntakeLaunch(lambda *_a: None)}, "sonuç okunamadı"),
                  ({"intake": odd(run="item-" + "0" * 16)}, "sonuç okunamadı"),
                  ({"intake": odd(plan_size="huge")}, "sonuç okunamadı"),

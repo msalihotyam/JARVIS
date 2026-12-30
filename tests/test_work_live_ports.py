@@ -443,6 +443,19 @@ class StepTests(_Case):
 
 
 class ValueTests(_Case):
+    def test_the_question_of_the_click_shows_the_limits_the_run_uses(self):
+        """CDX F9: the run clamps both numbers of the plan, so the question must not promise the raw ones."""
+        for given, want in (((50, 9), ("10", str(MAX_REVISIONS))), ((4, 2), ("4", "2"))):
+            made = plan(budgets={"worker_sessions": given[0], "revisions_per_slice": given[1]})
+            events = [SimpleNamespace(payload_json=json.dumps(facts)) for facts in (
+                {"plan": {}, "project_root": "C:/x/kutu"}, {"approval": {"expires_at": 1798620000}})]
+            with self.subTest(given=given), \
+                    patch("jarvis.work_intake.read_approval", return_value=SimpleNamespace(said="approved")), \
+                    patch("jarvis.work_intake._ReadOnlyStore", return_value=SimpleNamespace(work_events=lambda _run: events)), \
+                    patch.object(work_live_ports.Plan, "from_dict", return_value=made):
+                got = work_live_ports.click_facts(self.root / "x.db", RUN, LOCK)
+            self.assertEqual((got.get("sessions"), got.get("corrections")), want)
+
     def test_changed_locked_fixture_refused(self):
         text = b"assert True\n"
         ports = self.ports(fixtures={"tests/a.py": hashlib.sha256(text).hexdigest()})
