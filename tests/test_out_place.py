@@ -164,6 +164,27 @@ class PlaceTests(unittest.TestCase):
                 self.assertEqual(win.outputs._show_folder(name, True), "failed")
         self.assertEqual(win.opened, [])
 
+    def test_removed_folder_says_gone(self):
+        run = self.host()
+        win = self.window(run, "predator")
+        os.rename(run.out, run.out + "-taşındı")
+        self.assertEqual((self.show(win, run.row), win.opened), ("Dosya artık yok", []))
+
+    def test_opener_that_finds_no_program_is_not_a_removed_folder(self):
+        run = self.host()
+
+        def opener(_path):
+            raise FileNotFoundError
+        win = self.window(run, "predator", opener=opener)
+        self.assertEqual(self.show(win, run.row), "İşlem yapılamadı")
+
+    def test_folder_that_cannot_be_looked_at_is_not_a_removed_one(self):
+        run = self.host()
+        win = self.window(run, "predator")
+        with unittest.mock.patch.object(Path, "lstat", side_effect=PermissionError):
+            self.assertEqual(win.outputs._show_folder("a.md", True), "failed")
+        self.assertEqual(win.opened, [])
+
     def test_file_that_left_the_folder_is_said(self):
         run = self.host()
         win = self.window(run, "predator")

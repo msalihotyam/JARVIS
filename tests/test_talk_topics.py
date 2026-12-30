@@ -178,6 +178,16 @@ class TopicTests(_Case):
         self.assertEqual(store.open("a."), Focus(None, "A."))
         self.assertEqual(store.open("a"), Focus(None, "A"))
 
+    def test_alike_topics_are_never_guessed(self):  # PK5JOBS1
+        doc = {"version": 1, "topics": ["Genel", "A", "A."], "current": 0, "bound": {}}
+        self.put(json.dumps(doc).encode())
+        store, before = self.healthy(), self.raw()
+        self.refused(store.open("a!"), "topic_unclear")
+        self.assertEqual(store.apply(chat("a!"), ()), Decision(Action.ASK, Focus(None, "Genel"), question="Which topic?"))
+        self.assertEqual(store.apply(chat("a!", candidates=("p",)), ("p",)).focus, Focus(None, "Genel"))
+        self.assertEqual((self.raw(), store.focus, store.topics), (before, Focus(None, "Genel"), ("Genel", "A", "A.")))
+        self.assertEqual(store.apply(chat("a."), ()).focus, Focus(None, "A."))  # its own name is no guess
+
     def test_titles_of_marks_only_stay_apart(self):  # FUVOICE1
         store = self.healthy()
         store.open("...")

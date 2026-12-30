@@ -164,9 +164,12 @@ def _join(first, row, older=False):
     """first and the row read after it as one row; older = row tells of an earlier state than first.
 
     A clock set back can put the end of last before the first start; then last keeps its own start.
+    An older row that began before first is the job's first start.
     """
     last = first if older or first[1] == jr.UNKNOWN_OUTCOME else row  # unknown is final
     start = last[2] if last[3] is not None and last[3] < first[2] else first[2]
+    if older and row[2] < start:
+        start = row[2]
     return first[0] or row[0], last[1], start, last[3]
 
 

@@ -122,6 +122,25 @@ class ContractTests(Base):
         ms = (midnight + 5) * 1000
         self.assertEqual(rows, [("kahve listesi", s, ms, ms + 5) for s in ("done", "failed", "stopped", "unknown_outcome")])
 
+    def test_merged_day_keeps_the_first_start(self):
+        """The clock is set back over midnight: the job's first row lies in the file that is read last."""
+        midnight = NOON - 43_200
+        for state in ("running", "done"):
+            with self.subTest(state=state):
+                self.put(job(state, state, start=midnight + 50), wall=midnight - 60)
+                self.put(job(state, start=midnight + 5), wall=midnight + 5)
+        first, ms = (midnight + 5) * 1000, (midnight + 50) * 1000
+        self.assertEqual([r[1:] for r in job_day.load(self.dir, NOON)],
+                         [("running", first, None), ("done", first, ms + 5)])
+
+    def test_newer_row_with_an_earlier_start_does_not_move_the_first(self):
+        self.put(job(start=NOON), wall=NOON - DAY)
+        self.put(job(state="done", start=NOON - 1), job(start=NOON - 9))
+        done = dataclasses.replace(job("b", "done", start=NOON - 9), ended=NOON * 1000 + 7)
+        self.put(job("b", start=NOON), wall=NOON - DAY)
+        self.put(done)
+        self.assertEqual(job_day.load(self.dir, NOON)[1][1:], ("done", NOON * 1000, NOON * 1000 + 7))
+
     def test_unknown_in_the_later_file_stays_final(self):
         self.put(job(state="done", start=NOON), wall=NOON - DAY)
         self.put(job(state="unknown_outcome", start=NOON - 9))

@@ -267,6 +267,12 @@ class LongUse(unittest.TestCase):
         with self.record.open("ab") as handle:
             handle.write(b"".join(lines))
 
+    def room(self, rows):
+        """A full file less its last rows: a long message does not fit, short rows of another writer do."""
+        data = b"".join(self.fill().splitlines(True)[:-rows])
+        self.file.write_bytes(data)
+        return data
+
     def stays(self, first):
         """A message at the cap goes in, and of the old rows exactly first is still there."""
         self.assertIsNone(self.links.append("in:pc:now", "job-now"))
@@ -373,12 +379,6 @@ class RenewNegativeTest(LongUse):
                             self.assertEqual(self.links.append("in:pc:cut", "job-cut"), tj.Refused("io"))
                     self.assertEqual(self.file.read_bytes(), first if hit is after else data)
                     self.stays(first)
-
-    def room(self, rows):
-        """A full file less its last rows: a long message does not fit, short rows of another writer do."""
-        data = b"".join(self.fill().splitlines(True)[:-rows])
-        self.file.write_bytes(data)
-        return data
 
     def writer(self, times):
         """fsync after which another writer that does not know the lock file has added a row, that many times."""
@@ -569,6 +569,128 @@ class ShortReadTest(LongUse):
             self.assertEqual(self.links.append("in:pc:now", "job-now"), tj.Refused("io"))
         self.assertEqual(self.file.read_bytes(), data)
         self.assertFalse(self.new.exists())
+
+
+class TwoWritersTest(LongUse):
+    """A writer that does not hold the lock file (an older build) adds a row while the full file is made new."""
+
+    def setUp(self):
+        super().setUp()
+        self.old = self.dir / tj.OLD_FILE
+
+    def replaced(self, before):
+        """os.replace with before() run right in front of the real one, the first time."""
+        real, calls = os.replace, []
+
+        def replace(src, dst):
+            calls.append(dst)
+            if len(calls) == 1:
+                before()
+            return real(src, dst)
+        return mock.patch.object(tj.os, "replace", replace)
+
+    def late(self, line):
+        with self.file.open("ab") as handle:
+            handle.write(line)
+
+    def alone(self):
+        self.assertEqual((self.new.exists(), self.old.exists()), (False, False))
+
+    def test_two_writers_lose_no_row(self):
+        self.room(1)
+        with self.replaced(lambda: self.late(row("in:pc:late"))):
+            self.assertIsNone(self.links.append(LONG_TURN, "r" * 60))
+        self.assertEqual(self.file.read_bytes(), row("in:pc:late") + row(LONG_TURN, "r" * 60))
+        self.alone()
+
+    def test_neg_a_writer_that_comes_in_the_gap_is_refused_not_lost(self):
+        self.fill()
+        got = []
+        with self.replaced(lambda: got.append(jr._open_plain(str(self.file), os.O_RDWR))):
+            self.assertIsNone(self.links.append("in:pc:now", "job-now"))
+        self.assertIs(type(got[0]), tj.Refused)
+        self.assertEqual(self.file.read_bytes(), row("in:pc:now", "job-now"))
+        self.alone()
+
+    def test_neg_a_late_row_that_cannot_be_kept_is_told(self):
+        self.room(1)
+        write = self.links._write
+
+        def refuse(line):
+            return tj.Refused("io") if b"in:pc:late" in line else write(line)
+        with self.replaced(lambda: self.late(row("in:pc:late"))), mock.patch.object(self.links, "_write", refuse):
+            self.assertEqual(self.links.append(LONG_TURN, "r" * 60), tj.Refused("io"))
+        self.assertNotIn(LONG_TURN.encode(), self.file.read_bytes())
+        self.alone()
+
+    def test_neg_late_rows_past_the_cap_are_told_never_half_a_row(self):
+        self.fill()
+        with self.replaced(lambda: self.late(row("in:pc:late") * 2)):
+            self.assertEqual(self.links.append("in:pc:now", "job-now"), tj.Refused("io"))
+        self.assertEqual(self.file.read_bytes(), b"")
+        self.alone()
+
+    def test_neg_a_replace_that_fails_keeps_the_file_under_one_name(self):
+        data = self.fill()
+        with mock.patch.object(tj.os, "replace", side_effect=OSError):
+            self.assertEqual(self.links.append("in:pc:now", "job-now"), tj.Refused("io"))
+        self.assertEqual((self.file.read_bytes(), self.old.exists(), os.stat(self.file).st_nlink), (data, False, 1))
+
+    def test_a_cut_between_the_names_is_cleared_by_the_next_message(self):
+        self.file.write_bytes(row("in:pc:open"))
+        os.link(self.file, self.old)
+        self.assertIsNone(self.links.append("in:pc:now", "job-now"))
+        self.assertEqual(self.file.read_bytes(), row("in:pc:open") + row("in:pc:now", "job-now"))
+        self.alone()
+
+    def test_a_busy_file_is_tried_again_and_a_row_added_meanwhile_stays(self):
+        self.room(1)
+
+        def busy():
+            self.late(row("in:pc:late"))
+            raise PermissionError
+        with self.replaced(busy), mock.patch("jarvis.talk_remaining.time.sleep"):
+            self.assertIsNone(self.links.append(LONG_TURN, "r" * 60))
+        self.assertEqual(self.file.read_bytes(), row("in:pc:late") + row(LONG_TURN, "r" * 60))
+        self.alone()
+
+    def test_a_file_busy_for_more_tries_than_renewals_is_still_replaced(self):
+        self.room(1)
+        real, calls = os.replace, []
+
+        def replace(src, dst):
+            calls.append(dst)
+            if len(calls) <= tj.RENEW_TRIES:
+                raise PermissionError
+            return real(src, dst)
+        with mock.patch.object(tj.os, "replace", replace), mock.patch("jarvis.talk_remaining.time.sleep"):
+            self.assertIsNone(self.links.append(LONG_TURN, "r" * 60))
+        self.assertEqual(self.file.read_bytes(), row(LONG_TURN, "r" * 60))
+        self.alone()
+
+
+class LongReplyTest(LongUse):
+    """A reply line past RECORD_LINE: its time is not read, so its turn is not taken for an ended one."""
+
+    def test_overlong_reply_still_counts_for_the_age(self):
+        first = row("in:pc:long") + row("in:pc:only")
+        over = {"text": "x" * tj.RECORD_LINE}
+        for order in (1, -1):
+            with self.subTest(order=order):
+                self.fill(first)
+                self.say(*[reply("in:pc:long", OLD), reply("in:pc:long", YOUNG, **over)][::order],
+                         reply("in:pc:only", YOUNG, **over))
+                self.stays(first)
+
+    def test_a_name_across_the_cut_of_a_long_line_is_found(self):
+        first = row("in:pc:long")
+        for back in range(1, 20, 6):
+            with self.subTest(back=back):
+                self.fill(first)
+                head = b'{"text": "'
+                line = head + b"x" * (tj.RECORD_LINE + 1 - back - len(head) - 3) + b'", "key": "reply:long"}\n'
+                self.say(reply("in:pc:long", OLD), line)
+                self.stays(first)
 
 
 class StaticTest(unittest.TestCase):

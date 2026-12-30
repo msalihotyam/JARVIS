@@ -632,7 +632,11 @@ class Outputs:
         if not folder or Path(name).name != name:
             return "failed"
         try:
-            if _redirected(Path(folder).lstat()):       # a link or junction put in its place shows another folder
+            try:
+                place = Path(folder).lstat()
+            except FileNotFoundError:                   # the folder itself was removed, the output with it
+                return "gone"
+            if _redirected(place):                      # a link or junction put in its place shows another folder
                 return "failed"
             if not Path(folder, name).is_file():
                 return "gone"

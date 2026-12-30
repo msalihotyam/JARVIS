@@ -32,7 +32,7 @@ from dataclasses import dataclass, replace
 
 from jarvis import talk_label, talk_topics_src
 from jarvis.talk_boundary import KEY_RE
-from jarvis.talk_focus import Action, Focus, Intent, Proposal, decide
+from jarvis.talk_focus import Action, Decision, Focus, Intent, Proposal, decide
 from jarvis.talk_remaining import _retry_busy
 from jarvis.talk_tg_media_queue import _lock_writer, _unlock_writer
 
@@ -114,7 +114,9 @@ class _TopicStore:
         return state if type(state) is Refused else _focus(state)
 
     def open(self, title):
-        """Make title the current topic, new or existing (case and end marks aside): the Focus, or a Refused."""
+        """Make title the current topic, new or existing (case and end marks aside): the Focus, or a Refused.
+
+        "topic_unclear" when title is none of the topics itself and sounds like more than one: none is guessed."""
         def step(state):
             new = _opened(state, title, state.project)
             return new if type(new) is Refused else (new, _focus(new))
@@ -140,6 +142,8 @@ class _TopicStore:
             if decision.action is Action.ASK:
                 return state, decision
             new = _opened(state, asked.topic, decision.focus.project)
+            if new == Refused("topic_unclear"):
+                return state, Decision(Action.ASK, _focus(state), question="Which topic?")
             return new if type(new) is Refused else (new, replace(decision, focus=_focus(new)))
         return self._change(step)
 
@@ -244,7 +248,10 @@ def _opened(state, title, project):
     key = talk_label._key(title)
     if key not in keys:  # speech writes one spoken title with and without a full stop: still one topic
         bare = talk_topics_src.said_key(title)
-        key = next((k for t, k in zip(topics, keys) if bare and talk_topics_src.said_key(t) == bare), key)
+        alike = [k for t, k in zip(topics, keys) if bare and talk_topics_src.said_key(t) == bare]
+        if len(alike) > 1:
+            return Refused("topic_unclear")
+        key = alike[0] if alike else key
     if key not in keys:
         if len(topics) >= MAX_TOPICS:
             return Refused("topics_full")

@@ -27,6 +27,7 @@ from jarvis.talk_remaining import _retry_busy
 LINKS_FILE = "turn_jobs.jsonl"
 LOCK_FILE = LINKS_FILE + ".lock"  # held by every writer: Windows replaces no open file, so its own lock cannot cover that
 NEW_FILE = LINKS_FILE + ".new"
+OLD_FILE = LINKS_FILE + ".old"  # a second name of the file while it is replaced, so that a late row is still found
 RECORD_FILE = "pc_keyed.jsonl"  # the talk record beside <talk_state>, only read here
 RECORD_CAP = 256 * 1024 * 1024  # a larger record is not read: then no turn counts as ended
 RECORD_LINE = 12 * tb.REPLY_CAP + 1024  # a reply at its cap, each character as two \uXXXX, and the other fields
@@ -40,6 +41,8 @@ NOTE_KEY = "note:recover:"
 Refused = jr.Refused
 _TURN = re.compile(r"in:pc:[0-9a-z.-]{1,40}", re.ASCII)
 _NAMED = re.compile(rb'"turn"\s*:\s*"(in:pc:[0-9a-z.-]{1,40})"')  # the turn a corrupt line still names
+_REPLIED = re.compile(rb'"key"\s*:\s*"reply:([0-9a-z.-]{1,40})"')  # the turn a reply line past RECORD_LINE names
+_NAME_SPAN = 128  # bytes kept from one part of such a line to the next: a name may lie across the cut
 _CORRUPT = object()
 _APPEND_LOCK = threading.Lock()
 _log = logging.getLogger(__name__)
@@ -102,6 +105,7 @@ class FileTurnLinks:
                 try:
                     jr._lock(held)
                     try:
+                        self._drop(OLD_FILE)  # after a cut the file has two names, and no reader or writer takes it
                         out = self._write(line)
                         if out == Refused("too large") and self._renew():
                             out = self._write(line)
@@ -144,7 +148,8 @@ class FileTurnLinks:
 
         Every other row stays byte for byte and in order: a corrupt one, and each row of a turn a corrupt
         one names. The old file is whole until os.replace; a cut before that leaves only NEW_FILE, which the next call
-        removes. A file that another writer changed since it was read is read again, RENEW_TRIES times in all."""
+        removes. A file that another writer changed since it was read is read again, RENEW_TRIES times in all.
+        A row that comes even later, before the replace, is put behind the kept ones."""
         over = self._ended()  # the long read comes first, not between the read of the file and its replace
         for _ in range(RENEW_TRIES):
             raw = self._raw()
@@ -171,13 +176,16 @@ class FileTurnLinks:
         finally:
             os.close(fd)
 
+    def _drop(self, name):
+        try:
+            os.unlink(self._path(name))
+        except FileNotFoundError:
+            pass
+
     def _swap(self, raw, data):
         """True once data is in the place of a file that still holds raw; False when it holds something else."""
         new = self._path(NEW_FILE)
-        try:
-            os.unlink(new)  # what a cut left behind
-        except FileNotFoundError:
-            pass
+        self._drop(NEW_FILE)  # what a cut left behind
         with open(new, "xb") as handle:
             handle.write(data)
             handle.flush()
@@ -186,21 +194,35 @@ class FileTurnLinks:
                 raise OSError("short write")
 
         def put():
+            self._drop(OLD_FILE)  # of the try before
             if self._raw() != raw:
                 return False
+            os.link(self._path(), self._path(OLD_FILE))  # from here a new writer is refused: not a plain file
             os.replace(new, self._path())
             return True
-        if _retry_busy(put):
+        try:
+            if not _retry_busy(put):
+                os.unlink(new)
+                return False
+            with open(self._path(OLD_FILE), "rb") as handle:  # nobody has it open now: replace refuses an open file
+                whole = handle.read(jr.FILE_CAP + 1)
+            if len(whole) > jr.FILE_CAP:  # no writer of ours goes past the cap: never half a row
+                raise OSError("late rows past the cap")
+            late = whole[len(raw):]
+            if late and self._write(late) is not None:
+                raise OSError("late rows not written")
             return True
-        os.unlink(new)
-        return False
+        finally:
+            self._drop(OLD_FILE)
 
     def _ended(self):
-        """The turns whose reply line in the talk record is older than KEEP_S; empty when it cannot be read."""
+        """The turns whose reply line in the talk record is older than KEEP_S; empty when it cannot be read.
+
+        The time in a line past RECORD_LINE is not read: a turn that has such a reply is not ended."""
         fd = jr._open_plain(self._path(os.pardir, RECORD_FILE), os.O_RDONLY)
         if fd is None or isinstance(fd, Refused):
             return set()
-        ends = {}
+        ends, undated = {}, set()
         with os.fdopen(fd, "rb") as handle:
             size = os.fstat(fd).st_size
             if size > RECORD_CAP:
@@ -208,8 +230,13 @@ class FileTurnLinks:
                 return set()
             while raw := handle.readline(RECORD_LINE + 1):  # splits on b"\n" only
                 if len(raw) > RECORD_LINE:
-                    while raw and not raw.endswith(b"\n"):
+                    part = raw
+                    while True:
+                        undated.update("in:pc:" + name.decode("ascii") for name in _REPLIED.findall(part))
+                        if not raw or raw.endswith(b"\n"):
+                            break
                         raw = handle.readline(RECORD_LINE + 1)
+                        part = part[-_NAME_SPAN:] + raw
                     continue
                 try:
                     held = tb._line(json.loads(raw.decode("ascii"), object_pairs_hook=jr._no_dupes,
@@ -223,7 +250,7 @@ class FileTurnLinks:
                 _log.warning("turn jobs: konuşma kaydı sonuna kadar okunamadı")
                 return set()
         before = (self._clock() - KEEP_S) * 1000
-        return {turn for turn, at in ends.items() if at < before}
+        return {turn for turn, at in ends.items() if at < before} - undated
 
     def load(self):
         """({turn: root}, corrupt line count), or Refused."""
