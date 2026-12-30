@@ -37,6 +37,18 @@ COPY_NOTICE = "Kopyalandı"
 SERVICE_OFF_SCREEN = True  # LOCALOFF1 rollback: False = the in-process _NoBrain local fallback exactly as before
 BUSY = "JARVIS zaten açık."
 ENDED = "JARVIS yanıt verirken kapandı. Yeniden başlat."
+NO_HOME = "JARVIS açılamadı: bu sürümün ana klasörü bulunamadı."
+
+
+def data_root():
+    """The folder that owns talk/ and data/: ROOT, or for a marked copy the checkout its marker names; None when
+    that marker cannot be trusted. ROOT itself stays the code folder."""
+    try:
+        import jarvis.app_home as app_home  # lazy: the client-only face pack ships without it and is never a copy
+    except ImportError:
+        return ROOT
+    home = app_home.find(ROOT)
+    return home.path if type(home) is app_home.Home else None
 
 
 def say(text):
@@ -441,7 +453,10 @@ def _pick(path, root, home):
     if any(_bad(part) for part in Path(raw).parts[1:] + target.parts[1:]):
         return "bad_path"
     home = Path.home() if home is None else Path(home)
-    for guard in (Path(root), Path(root) / "data", home / ".jarvis"):
+    own = data_root()                                   # a marked copy: the main checkout is as protected as the copy
+    if own is None:
+        return "protected"
+    for guard in (Path(root), Path(root) / "data", own, own / "data", home / ".jarvis"):
         guard = guard.resolve()
         if target == guard or guard in target.parents:
             return "protected"
@@ -906,13 +921,14 @@ def wire_ctl(app, win, launch, recorded):
         nonlocal done
         if done:                                        # one Evet, one process: the window is already on its way out
             return
-        proc, script = None, ROOT / "scripts" / "jarvis_ctl.py"
-        if recorded and script.is_file():               # without our own record ctl could not tell which window to wait for
+        proc, own = None, data_root()                   # ctl runs from the main checkout, also for a marked copy
+        script = own and own / "scripts" / "jarvis_ctl.py"
+        if recorded and script and script.is_file():    # without our own record ctl could not tell which window to wait for
             if win.quietMic() is not True:              # WINTRAY2D: a stop that fails keeps the window; Evet can be asked again
                 return
             python = Path(sys.executable).with_name("pythonw.exe")
             proc = launch._start(launch.run, [str(python if python.is_file() else sys.executable), str(script), cmd,
-                                              "--root", str(ROOT), "--from-window", str(app.applicationPid())])
+                                              "--root", str(own), "--from-window", str(app.applicationPid())])
         if proc is None or type(proc) is launch.Refused or launch._exited(proc):
             win.setProperty("notice", CTL_FAIL)
             return
@@ -1056,7 +1072,10 @@ def main(argv=None) -> int:
             print("--first-log: refused path", file=sys.stderr)
             return 2
     instance = None
-    root = ROOT
+    root = data_root()
+    if root is None:                                    # before any lock or file: nothing may land in the copy
+        say(NO_HOME)
+        return 2
     if isinstance(app, _REAL_APP):   # WINTRAY2: a stubbed app (tests) owns no lock, note or tray
         try:
             import jarvis.face.tray as tray  # lazy: the client-only pack may lack it
@@ -1078,8 +1097,8 @@ def main(argv=None) -> int:
             # lazy + ImportError: the client-only face pack (dev/face_pack) ships without local_service
             from jarvis.face import local_service
             if not SERVICE_OFF_SCREEN:
-                return local_service.LocalService.default(ROOT, _NoBrain())
-            lock = local_service.InstanceLock.take(ROOT / "talk" / "state", "face-probe")  # LOCALOFF1: probe only
+                return local_service.LocalService.default(root, _NoBrain())
+            lock = local_service.InstanceLock.take(root / "talk" / "state", "face-probe")  # LOCALOFF1: probe only
             if type(lock) is not local_service.InstanceLock:
                 return lock  # held: a running service or another window owns talk/state
             lock.release()  # free: no service runs, and the window builds none itself
@@ -1095,8 +1114,9 @@ def main(argv=None) -> int:
         return 3
     lock = None
     if choice.mode != "local":                          # remote, unpaired and sample windows hold the window lock
-        SAMPLE_LOCK.parent.mkdir(parents=True, exist_ok=True)
-        lock = QLockFile(str(SAMPLE_LOCK))
+        window_lock = SAMPLE_LOCK if root == ROOT else root / "talk" / "state" / SAMPLE_LOCK.name
+        window_lock.parent.mkdir(parents=True, exist_ok=True)
+        lock = QLockFile(str(window_lock))
         if not lock.tryLock(0):
             say(BUSY)
             return 3
@@ -1106,7 +1126,7 @@ def main(argv=None) -> int:
         run_registry = None
     recorded = False
     if run_registry is not None:                        # WINCLOSE2: only a window that will show; Kapat ends it by identity
-        registered = run_registry.register(ROOT, "shell")
+        registered = run_registry.register(root, "shell")
         if type(registered) is run_registry.Refused:
             print(f"run_registry: {registered.reason}", file=sys.stderr)
         else:
@@ -1120,7 +1140,7 @@ def main(argv=None) -> int:
         except OSError:
             print("--first-log: the file already exists or cannot be created, nothing is recorded", file=sys.stderr)
     win, _face = build(engine, choice.service, time.monotonic,
-                       FileStore(ROOT / "talk" / "state" / "ring.json"), sample=choice.mode == "sample", wall=time.time,
+                       FileStore(root / "talk" / "state" / "ring.json"), sample=choice.mode == "sample", wall=time.time,
                        first=first, outputs=None if choice.mode == "sample" else user_outputs())
     win.setProperty("connectMode", choice.mode)
     win.setProperty("connectAddress", choice.address)
@@ -1132,7 +1152,7 @@ def main(argv=None) -> int:
         launch = None
     if _face is not None and launch is not None:
         def start_service():  # worker thread: the SVCLAUNCH1 service start, "" once loopback answers
-            port = launch.start(ROOT, launch.run, time.monotonic, launch.probe, time.sleep)
+            port = launch.start(root, launch.run, time.monotonic, launch.probe, time.sleep)
             return launch.FAIL.format(port.reason) if type(port) is launch.Refused else ""
 
         def switch_service():  # Qt thread: re-choose; the started service paired this machine on loopback
@@ -1162,7 +1182,7 @@ def main(argv=None) -> int:
                 _face.setDictation(_mic, callable(getattr(service, "upload", None)))
 
         _face.setPairSwitch(switch_paired, dictate)
-        _face.setDoorReader(lambda: network_door(launch, ROOT / "talk" / "state" / "service.json"))
+        _face.setDoorReader(lambda: network_door(launch, root / "talk" / "state" / "service.json"))
     binding, hotkey_bind = None, None
     try:                                                # a pack without the Qt mic or the key binder keeps the button off
         import jarvis.face.mic as mic
@@ -1176,7 +1196,7 @@ def main(argv=None) -> int:
     except Exception:                                   # ImportError, or a broken Qt DLL raising otherwise: window still starts
         mic = None
     if _face is not None and mic is not None:
-        talk = ROOT / "talk"
+        talk = root / "talk"
 
         def _mic():
             spool = talk / "mic"

@@ -362,7 +362,7 @@ class StaticTests(unittest.TestCase):
                 used |= {a.name for a in node.names}
             elif isinstance(node, ast.ImportFrom):
                 used.add(node.module)
-        self.assertEqual(used, {"__future__", "sys", "dataclasses", "pathlib", "winreg"})
+        self.assertEqual(used, {"__future__", "sys", "dataclasses", "pathlib", "winreg", "jarvis.app_home"})
         top = [n for n in ast.parse(SRC).body if isinstance(n, ast.Import) and any(a.name == "winreg" for a in n.names)]
         self.assertEqual(top, [])
 

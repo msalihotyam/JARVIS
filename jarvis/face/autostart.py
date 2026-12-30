@@ -12,6 +12,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+import jarvis.app_home as app_home
+
 ROOT = Path(__file__).resolve().parents[2]  # the same rule as launch.ROOT
 WATCH = Path(__file__).resolve().with_name("watch.py")  # run as a file: a Run value has no working directory
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -41,10 +43,18 @@ def _one_line(data) -> str:
 
 def command(python_exe=None, root=None) -> str | Refused:
     """The Run value data: "<pythonw>" "<watch.py>" --root "<root>", every path quoted; a path with a
-    quote, a line break or a NUL is refused. Not -m: a logon start has no cwd to find jarvis in."""
+    quote, a line break or a NUL is refused. Not -m: a logon start has no cwd to find jarvis in.
+
+    Run from a marked copy (a stored version), it is that version's watch.py with the copy's home as root, and
+    no other root; `add` from the version that is active replaces the value of the one before it."""
     try:
+        home = app_home.find(ROOT)
+        if type(home) is not app_home.Home:
+            return Refused("root")
         pythonw = Path(python_exe or sys.executable).with_name("pythonw.exe")
-        root = Path(root or ROOT)
+        root = Path(root or home.path)
+        if home.marked and root != home.path:
+            return Refused("root")
         if any(c in str(p) for p in (pythonw, WATCH, root) for c in '"\r\n\0'):
             return Refused("path")
         if not pythonw.is_file():
