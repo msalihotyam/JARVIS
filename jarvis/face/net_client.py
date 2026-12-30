@@ -179,6 +179,7 @@ class RemoteService:
         self.pairing = None  # connect.choose: (address, port, code, name) -> a pairing that replaces the stored key
         self.keep = None  # PK5NET1, connect.choose: (mark) -> None once it is stored; recall() takes it at the next start
         self._marked = ""  # the mark in the store
+        self._unread = False  # recall(None): the store may hold a mark that could not be read
         self._mark_lock = threading.Lock()  # around the write: the newest mark is written last
         self._held = False  # recall(): the first ask of a window opened anew waits as after the refusal itself
 
@@ -193,10 +194,15 @@ class RemoteService:
             self._key, self._refused_key = key, None
         if self._key == key and self._refusals == refusals:
             self._refusals = 0
+            if self._unread:  # what the store holds is over too: _remember() empties it
+                self._marked, self._unread = None, False
 
     def recall(self, mark):
-        """The refusals of this key before the window was opened anew; any other text counts nothing."""
+        """The refusals of this key before the window was opened anew; any other text counts nothing.
+
+        None: there may be a mark that cannot be read; the first accepted answer empties it."""
         with self._lock:
+            self._unread = mark is None
             for refusals in range(1, REFUSED_MOST + 1) if self._key is not None else ():
                 if mark == _mark(self._key, refusals):
                     self._key, self._refused_key, self._refusals = None, self._key, refusals

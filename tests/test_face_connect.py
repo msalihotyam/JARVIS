@@ -596,14 +596,80 @@ class PairOverTests(unittest.TestCase):  # NITROWORD1FIX: the stored key stays u
             self.assertEqual("save_failed", service.pair(*self.THERE, "123456", "Nitro").reason)
         self.assertEqual([("server.json", False), ("device.key", False)], seen[-2:])  # a cut leaves no mixed pair
 
-    def real(self, store):
-        """(service, asks) of a start with the real client; asks: the keys sent, each answered 401."""
+    def stuck_key(self, times):
+        """While device.key cannot be deleted, `times` times; the rest of the disk works."""
+        unlink, left = os.unlink, [times]
+
+        def held(path, *args, **kwargs):
+            if os.path.basename(path) == "device.key" and left[0]:
+                left[0] -= 1
+                raise PermissionError(13, "in use")
+            return unlink(path, *args, **kwargs)
+        return mock.patch.object(os, "unlink", held)
+
+    def test_neg_a_new_key_that_cannot_be_deleted_never_gets_the_old_address(self):  # CLREV-PK5NET1 F1
+        for times, sent in ((1, self.OLD_PAIR), (2, self.OLD_PAIR), (99, self.NEW_PAIR)):
+            with self.subTest(refused=times):
+                store = self.disk()
+                service, seen, write = self.held_tie(store), [], store._write
+
+                def watch(name, data):
+                    result = write(name, data)
+                    seen.append(self.pair_state(store))
+                    return result
+                with self.stuck_key(times), mock.patch.object(self.Disk, "_write", lambda _, name, data: watch(name, data)):
+                    self.assertEqual("save_failed", service.pair(*self.THERE, "123456", "Nitro").reason)
+                self.assertNotIn((self.NEW, self.HERE), seen[1:])  # [0]: the new key, before its own address follows
+                self.assertEqual(sent, self.pair_state(store))
+                os.rmdir(store._place("pair.old", False))  # the tie was held only for a while
+                self.assertEqual([sent], self.start(store)[1])
+
+    def test_neg_a_new_key_without_its_address_that_cannot_be_deleted_is_tied_to_its_own_server(self):
+        for old in ("unreadable", "missing"):  # and its address is still there
+            with self.subTest(old=old):
+                store = self.disk()
+                if old == "unreadable":
+                    self.assertIsNone(store._write("device.key", b"\xff" * 40))
+                else:
+                    os.unlink(store._place("device.key", False))
+                service, write = self.start(store)[2], store._write
+
+                def flaky(name, data):
+                    return keystore.Refusal("disk") if name == "server.json" else write(name, data)
+                with self.stuck_key(99), mock.patch.object(self.Disk, "_write", lambda _, name, data: flaky(name, data)):
+                    self.assertEqual("save_failed", service.pair(*self.THERE, "123456", "Nitro").reason)
+                self.assertEqual((self.NEW, self.HERE), self.pair_state(store))
+                self.assertEqual([self.NEW_PAIR], self.start(store)[1])
+
+    def test_an_accepted_answer_empties_a_mark_that_could_not_be_read_at_the_start(self):  # CLREV-PK5NET1 F2
+        store = self.disk()
+        mark, unprotect = net_client._mark(KEY, 3), store._unprotect
+        self.assertIsNone(connect._keep_mark(store, mark))
+
+        def not_now(blob):
+            if (plain := unprotect(blob)) == mark.encode():
+                raise OSError("not now")
+            return plain
+        for status, asks_after in ((503, 0), (204, 3)):  # only an accepted key ends the count
+            with self.subTest(status=status):
+                store._unprotect = not_now
+                service, _ = self.real(store, status, once=True)
+                store._unprotect = unprotect
+                service._poll()
+                service, asks = self.real(store)
+                service._poll()
+                self.assertEqual(asks_after, len(asks))
+
+    def real(self, store, status=401, once=False):
+        """(service, asks) of a start with the real client; asks: the keys sent, each answered `status`."""
         asks = []
 
         def refuse(req, timeout):
             asks.append(req.get_header("Authorization"))
+            if once:
+                choice.service.close()
             return mock.MagicMock(__enter__=lambda resp: mock.Mock(
-                status=401, getheader=lambda name: "0", read=lambda *a: b"", read1=lambda *a: b""))
+                status=status, getheader=lambda name: "0", read=lambda *a: b"", read1=lambda *a: b""))
         choice = connect.choose(store, lambda *a: net_client.RemoteService(
             *a, opener=mock.Mock(open=refuse), clock=lambda delay: None), boom)
         self.assertEqual("remote", choice.mode)
@@ -645,7 +711,7 @@ class PairOverTests(unittest.TestCase):  # NITROWORD1FIX: the stored key stays u
         self.assertEqual("", connect._mark_of(store))
         os.unlink(store._place(connect.MARK_FILE, False))
         os.mkdir(store._place(connect.MARK_FILE, False))
-        self.assertEqual("", connect._mark_of(store))
+        self.assertIsNone(connect._mark_of(store))  # there may be one
         service, asks = self.real(store)
         service._poll()  # the mark cannot be written either: this window still counts
         self.assertEqual(3, len(asks))

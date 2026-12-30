@@ -1756,6 +1756,19 @@ class PairAgainTests(_Base):  # PK5NET1: a pairing over a refused key starts cle
         self.asked(svc)
         self.assertEqual((kept[1:], svc._key), ([""], KEY))  # written once, not at each answer
 
+    def test_only_an_accepted_key_empties_a_mark_that_could_not_be_read(self):
+        good = (200, {}, wire.encode_view("b", 1, VIEW))
+        for name, first, mark, written in (("accepted", good, None, [""]), ("no mark", good, "", []),
+                                           ("failed", (503, {}, b""), None, [])):
+            with self.subTest(answer=name):
+                fake, kept = _Fake(self), []
+                svc = self.service(fake, clock=lambda delay: svc.close())
+                svc.keep = kept.append
+                svc.recall(mark)
+                fake.routes["/view"] = answers(first, self.closer(svc))
+                svc._poll()
+                self.assertEqual(kept, written)  # once, not at each answer
+
     def test_neg_a_mark_that_cannot_be_kept_is_tried_again_and_never_raises(self):
         for name, fail in (("raises", mock.Mock(side_effect=OSError)), ("refused", mock.Mock(return_value=7))):
             with self.subTest(keep=name):

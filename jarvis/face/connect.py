@@ -75,13 +75,15 @@ def _tie_down(store, key, server):
 
 
 def _mark_of(store):
-    """PK5NET1: the kept mark of a refused key, "" without a readable one."""
+    """PK5NET1: the kept mark of a refused key, "" without one, None when there may be one that cannot be read."""
     try:
         with open(store._place(MARK_FILE, False), "rb") as file:
             blob = file.read(keystore.KEY_BLOB_CAP + 1)
-        return store._unprotect(blob).decode("ascii")
-    except Exception:  # none there, or not ours: the service counts from the start
+        return store._unprotect(blob).decode("ascii") if blob else ""
+    except FileNotFoundError:
         return ""
+    except Exception:  # the service counts from the start, and empties it once the key is accepted
+        return None
 
 
 def _keep_mark(store, mark):
@@ -95,7 +97,8 @@ def _keep_mark(store, mark):
 def _put_back(store, write, old, address):
     """PK5NET1: the pair stored before, else none; write puts the key back, last and never without its address."""
     for _ in range(RESTORE_TRIES):
-        _try(store.clear)
+        if _try(store.clear) is not None:
+            continue  # the new key may still be there: the old address never goes beside it
         if type(address) is tuple and _try(store.save_address, *address) is None \
                 and _try(lambda: write(old.reveal())) is None:
             return
@@ -178,7 +181,8 @@ class UnpairedService:
                 # NITROWORD1FIX: a readable old key goes back
                 if type(old) is not keystore.DeviceKey or all(
                         _try(lambda: write(old.reveal())) is not None for _ in range(RESTORE_TRIES)):
-                    _try(store.clear)  # never leave a key without its address
+                    if _try(store.clear) is not None:  # never leave a key without its address: one that cannot be
+                        _try(_tie_down, store, answer[1], server)  # deleted is tied to its own, not to a leftover one
                 return face_port.Refusal("save_failed")
             if _refused(_tie(store)) and _try(lambda: store._write(TIE_FILE, b"")) is not None:
                 _put_back(store, write, old, kept)  # the tie stays unreadable, so the next start is unpaired as before
