@@ -73,6 +73,8 @@ _MARK = re.compile("[\u0302\u0306-\u0308\u0327]")  # takes no width of its own
 # closed lists of the characters at most one and at most two CHAR_WIDTH wide (Calibri, bold too); any other
 # one counts as four
 _ONE = re.compile("[ -$'-?\\[-ln-vx-~\u00e2\u00e7\u00ee\u00f6\u00fb\u00fc\u011f\u0131\u015f]")
+# capitals other than M and W: 0.6875 em is the most one takes in the template's font
+_CAPITAL = re.compile("[A-LN-VX-Z\u00c2\u00c7\u00ce\u00d6\u00db\u00dc\u011e\u0130\u015e]")
 _TWO = re.compile(
     "[\\x20-\u017f\u0386-\u045f\u2000-\u200a\u202f\u205f\u2010-\u2026\u20ac\u20ba\u2212\u2248\u2260\u2264\u2265]"
 )
@@ -99,6 +101,7 @@ _PNG_SAMPLES = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 _PNG_DEPTHS = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
 _PNG_PASSES = ((0, 8, 0, 8), (4, 8, 0, 8), (0, 4, 4, 8), (2, 4, 0, 4), (0, 2, 2, 4), (1, 2, 0, 2), (0, 1, 1, 2))
 _SCAN_END = re.compile(b"\xff[^\x00\xd0-\xd7\xff]")  # the first marker after a jpeg scan's data
+_RESTART = re.compile(b"\xff[\xd0-\xd7]")
 
 _KEYS = {
     "bullets": ({"type", "title", "bullets"}, {"speaker_notes"}),
@@ -160,15 +163,26 @@ def _bullets(bullets, field, budget):
     return [_bullet(bullet, budget) for bullet in bullets]
 
 
-def _png_size(width, height, bits, interlaced):
-    """Bytes the pixels take before compression, a filter byte in front of every row."""
-    passes = _PNG_PASSES if interlaced else ((0, 1, 0, 1),)
-    total = 0
-    for left, right, top, down in passes:
+def _png_rows(width, height, bits, interlaced):
+    """(rows, bytes of a row) of every pass before compression, a filter byte in front of every row."""
+    for left, right, top, down in _PNG_PASSES if interlaced else ((0, 1, 0, 1),):
         wide, high = (width - left + right - 1) // right, (height - top + down - 1) // down
         if wide > 0 and high > 0:
-            total += high * (1 + (wide * bits + 7) // 8)
-    return total
+            yield high, 1 + (wide * bits + 7) // 8
+
+
+def _inflated(parts):
+    """The decompressed bytes in small steps; zlib.error if damaged, cut off or not matching their checksum."""
+    stream = zlib.decompressobj()
+    for part in parts:
+        while part and not stream.eof:
+            yield stream.decompress(part, 65536)
+            part = stream.unconsumed_tail
+    while not stream.eof:
+        more = stream.decompress(b"", 65536)
+        if not more and not stream.eof:
+            raise zlib.error("cut off")
+        yield more
 
 
 def _png_whole(data, width, height):
@@ -192,28 +206,114 @@ def _png_whole(data, width, height):
     depth, colour, interlaced = data[24], data[25], data[28]
     if depth not in _PNG_DEPTHS.get(colour, ()) or colour == 3 and not palette:
         return False
-    need = _png_size(width, height, depth * _PNG_SAMPLES[colour], interlaced)
-    stream, got = zlib.decompressobj(), 0
+    starts, need = [], 0  # where the filter byte of every row is
+    for high, size in _png_rows(width, height, depth * _PNG_SAMPLES[colour], interlaced):
+        starts += range(need, need + high * size, size)
+        need += high * size
+    row, got = 0, 0
     try:
-        for part in parts:
-            while part and got < need:
-                got += len(stream.decompress(part, 65536))  # counted, never kept
-                part = stream.unconsumed_tail
-                if stream.eof:
-                    return got >= need
-        while got < need:
-            more = len(stream.decompress(b"", 65536))
-            if not more:
-                return False
-            got += more
+        for step in _inflated(parts):  # counted, never kept
+            while row < len(starts) and starts[row] < got + len(step):
+                if step[starts[row] - got] > 4:
+                    return False  # no such filter
+                row += 1
+            got += len(step)
     except zlib.error:
         return False
+    return got >= need
+
+
+def _huffman_tables(body):
+    """{class and number: (codes per length, symbols)} of a table segment, None when it is damaged."""
+    tables, pos = {}, 0
+    while pos < len(body):
+        counts = body[pos + 1:pos + 17]
+        end = pos + 17 + sum(counts)
+        # more codes than 16 bits can tell apart, or fewer symbols than codes
+        if end > len(body) or sum(count << 15 - at for at, count in enumerate(counts)) > 65536:
+            return None
+        tables[body[pos]] = (counts, body[pos + 17:end])
+        pos = end
+    return tables
+
+
+def _lookup(table):
+    """Per 16 bits the length of the code they start with x 256 + its symbol, 0 where there is no such code."""
+    counts, symbols = table
+    found, at = [], 0
+    for length, count in enumerate(counts, 1):
+        for symbol in symbols[at:at + count]:
+            found += [length << 8 | symbol] * (1 << 16 - length)
+        at += count
+    return found + [0] * (65536 - len(found))
+
+
+def _blocks_whole(data, blocks, turns):
+    """The entropy coded data holds this many 8 x 8 blocks, their tables taking turns, and nothing after them."""
+    end, pos, data = len(data) * 8, 0, data + b"\xff\xff\xff"
+    for index in range(blocks):
+        first, others = turns[index % len(turns)]
+        code = first[int.from_bytes(data[pos >> 3:(pos >> 3) + 3], "big") >> 8 - (pos & 7) & 0xFFFF]
+        if not code:
+            return False
+        pos += (code >> 8) + (code & 255)
+        place = 1
+        while place < 64:
+            code = others[int.from_bytes(data[pos >> 3:(pos >> 3) + 3], "big") >> 8 - (pos & 7) & 0xFFFF]
+            if not code:
+                return False
+            pos += (code >> 8) + (code & 15)
+            if not code & 15 and code & 240 != 240:
+                break  # the rest of the block is zero
+            place += (code >> 4 & 15) + 1
+        if place > 64 or pos > end:
+            return False
+    return not data[pos + 7 >> 3:].strip(b"\x00\xff")  # only padding may be left
+
+
+def _scan_whole(data, header, frame, tables, restart):
+    """A sequential huffman scan can be decoded to its end; also True when its tables are not in the file."""
+    size, parts = frame
+    wide, high = int.from_bytes(size[3:5], "big"), int.from_bytes(size[1:3], "big")
+    used = [(parts.get(header[at]), header[at + 1]) for at in range(1, len(header) - 3, 2)]
+    if not used or len(header) != 4 + 2 * header[0] or None in [part for part, _ in used]:
+        return False
+    pairs = [(tables.get(number >> 4), tables.get(16 | number & 15)) for _, number in used]
+    if None in [table for pair in pairs for table in pair]:
+        return True
+    ready = [(_lookup(first), _lookup(others)) for first, others in pairs]
+    most = [max(part[side] for part in parts.values()) for side in (0, 1)]
+    if len(used) == 1:  # a component alone: only the blocks its own pixels need, one at a time
+        across, down = [-(-(-(-full * own // top)) // 8) for full, own, top in zip((wide, high), used[0][0], most)]
+        turns = ready
+    else:
+        across, down = -(-wide // (8 * most[0])), -(-high // (8 * most[1]))
+        turns = [pair for (part, _), pair in zip(used, ready) for _ in range(part[0] * part[1])]
+    units, pieces = across * down, _RESTART.split(data)
+    for index, start in enumerate(range(0, units, restart or units)):
+        piece = pieces[index].replace(b"\xff\x00", b"\xff") if index < len(pieces) else b""
+        if not _blocks_whole(piece, min(restart or units, units - start) * len(turns), turns):
+            return False
     return True
 
 
+def _frame(body):
+    """(size bytes, {component: (blocks across, blocks down)}) of a frame header, None when it is damaged."""
+    if len(body) < 6 or not any(body[1:3]) or not any(body[3:5]):
+        return None
+    parts = {body[at]: (body[at + 1] >> 4, body[at + 1] & 15) for at in range(6, len(body) - 2, 3)}
+    if len(body) != 6 + 3 * body[5] or not all(1 <= side <= 4 for part in parts.values() for side in part):
+        return None
+    return body[:5], parts
+
+
 def _jpeg_whole(data):
-    """The segments, read_header saw a frame first, go on through a scan with data to the end mark."""
-    pos, scan = 2, False
+    """The segments, read_header saw a frame first, go on through a scan with data to the end mark.
+
+    The scans of a baseline or extended huffman picture are decoded; those of any other kind (progressive,
+    arithmetic) are only looked at from outside.
+    """
+    pos, scan, frame, tables, restart, seen = 2, False, None, {}, 0, set()
     while data[pos:pos + 1] == b"\xff":
         while data[pos:pos + 1] == b"\xff":
             pos += 1
@@ -221,13 +321,31 @@ def _jpeg_whole(data):
         if marker == 0xD9:
             return scan
         size = int.from_bytes(data[pos + 1:pos + 3], "big")
+        body = data[pos + 3:pos + 1 + size]
         pos += 1 + size
         if size < 2:
             return False
-        if marker == 0xDA:
+        if marker in (0xC0, 0xC1):
+            frame = _frame(body)
+            if frame is None:
+                return False
+        elif marker == 0xC4:
+            more = _huffman_tables(body)
+            if more is None:
+                return False
+            tables.update(more)
+        elif marker == 0xDD:
+            restart = int.from_bytes(body[:2], "big")
+        elif marker == 0xDA:
             end = _SCAN_END.search(data, pos)
             if end is None or end.start() == pos:
                 return False
+            chosen = set(body[1:-3:2])
+            # each component is decoded once, so the work is bounded however many scans follow
+            if frame is not None and not chosen & seen:
+                if not _scan_whole(data[pos:end.start()], body, frame, tables, restart):
+                    return False
+                seen |= chosen
             pos, scan = end.start(), True
     return False
 
@@ -303,21 +421,21 @@ def _width(char):
     return 1 if _ONE.match(char) else 2 if _TWO.match(char) else 4
 
 
-def _lines(text, fit, pieces):
-    """Lines the text takes at fit units a line, with a long word broken by the pieces rule.
+def _lines(text, fit, pieces, width=_width):
+    """Lines the text takes at fit units (those of width) a line, with a long word broken by the pieces rule.
 
     A word that does not fit in the rest of a line moves down whole; only one wider than a line is cut.
     """
     lines, used, before = 1, 0, " "
     for word in _WORD.findall(text.replace("\t", _TAB)):
         if word == " " and before != " ":
-            used += 1  # the space after a word hangs over the edge
+            used += width(" ")  # the space after a word hangs over the edge
         else:
-            wide = sum(map(_width, word)) > fit
+            wide = sum(map(width, word)) > fit
             if wide and used:
                 lines, used = lines + 1, 0
             for piece in pieces.findall(word) if wide else [word]:
-                sizes = [_width(char) for char in piece]
+                sizes = [width(char) for char in piece]
                 if used and used + sum(sizes) > fit:
                     lines, used = lines + 1, 0
                 for size in sizes:
@@ -367,6 +485,11 @@ def _measured(char):
     return char if _width(char) < 4 else "W" if char < "\U0001f000" else "WW"
 
 
+def _fine(char):
+    """The width of a character _measured gave, in twentieths of a CHAR_WIDTH unit, a capital closer to its own."""
+    return 25 if _CAPITAL.match(char) else 20 * _width(char)
+
+
 def _column_height(bullets, scale):
     """Upper estimate of the height the bullets take at scale per cent of the template's text size."""
     height = 0
@@ -377,7 +500,7 @@ def _column_height(bullets, scale):
         fit = (COLUMN_WIDTH - indent) // unit
         tab = " " * max(8, EMU_PER_INCH // unit + 1)
         lines = _LINE_BREAK.split(_MARK.sub("", text).replace("\t", tab))
-        count = sum(_lines("".join(map(_measured, line)), fit, _PIECES[0]) for line in lines)
+        count = sum(_lines("".join(map(_measured, line)), fit * 20, _PIECES[0], _fine) for line in lines)
         height += count * size * 6 // 5 + size // 5  # line spacing, and the space before a paragraph
     return height
 

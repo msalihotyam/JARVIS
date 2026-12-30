@@ -698,6 +698,15 @@ class RichContractTests(unittest.TestCase):
         for text in ("W" * 150, "a\tb\tc", "a" + "\t" * 20 + "b", ("kelime " * 21).strip(), "\u4e2d" * 150):
             self.accepted({**doc(), "page_header": text, "page_footer": text})
 
+    def test_capital_footer_that_fits_is_accepted(self):
+        """Nine long words in capitals are three lines in the PDF; words of the two widest letters are not."""
+        fits = " ".join(["\u0130Y\u0130LE\u015eT\u0130R\u0130LECEK"] * 9)
+        self.assertEqual(len(fits), 143)
+        self.accepted({**doc(), "page_header": fits, "page_footer": fits})
+        for letter in "MW":
+            wide = " ".join([letter * 15] * 9)
+            self.check({**doc(), "page_footer": wide}, bad("page_footer"))
+
     def test_page_text_with_a_character_qt_breaks_at_is_refused(self):
         for char in "\ufdd0", "\ufdd1":
             with self.subTest(char=ascii(char)):
@@ -871,6 +880,11 @@ class RichRenderTests(unittest.TestCase):
         cell = body[4].rows[0].cells[0].text
         self.assertEqual([body[1][1], body[2].text, body[3].text, cell], ["bir\niki"] * 4)
         self.assertEqual(self.build(doc(para("bir\n\niki"))).body[1].text, "bir\n\niki")
+
+    def test_cr_before_a_crlf_is_a_break_of_its_own(self):
+        text = "bir\r\r\niki"
+        body = self.build(doc(head(text), para(text), listing({"runs": [{"text": "bir\r"}, {"text": "\r\niki"}]}))).body
+        self.assertEqual([body[1][1], body[2].text, body[3].text.replace("\r", "\n")], ["bir\n\niki"] * 3)
 
     def test_marked_runs(self):
         made = self.build(RICH).body[1]

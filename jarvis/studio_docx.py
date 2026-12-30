@@ -46,6 +46,7 @@ PAGE_LINES = 4  # what the PDF margin holds
 PAGE_WIDTHS = {"page_header": 461, "page_footer": 405}  # A4 less the margins; a footer leaves room for the number
 PAGE_TAB = 60
 _SMALL = re.compile("[ -$'-?\\[-ln-vx-~\u00e0-\u00e5\u00e7-\u00f6\u00f8-\u00ff\u011f\u0131\u015f]")
+_CAPITAL = re.compile("[A-LN-VX-Z\u00c2\u00c7\u00ce\u00d6\u00db\u00dc\u011e\u0130\u015e]")  # at most 0.76 em
 _PAGE_WORD = re.compile("\t| +|[\u2e80-\ud7ff\uf900-\ufaff\uff00-\uffef\U0001f000-\U0010ffff]"
                         "|[^\t \u2e80-\ud7ff\uf900-\ufaff\uff00-\uffef\U0001f000-\U0010ffff]+")
 
@@ -151,7 +152,7 @@ def _item(item, budget):
 
 
 def _page_char(char):
-    return 5.6 if _SMALL.match(char) else 9.7 if char < "\U0001f000" else 12.6
+    return 5.6 if _SMALL.match(char) else 7.0 if _CAPITAL.match(char) else 9.7 if char < "\U0001f000" else 12.6
 
 
 def _page_lines(text, room):
@@ -275,7 +276,8 @@ def _numbering_xml(number, ordered):
 
 
 def _one_break(text):
-    return text.replace("\r\n", "\n")  # python-docx makes a line break of each of the two
+    # python-docx makes a line break of each of the two; a lone CR left before an LF would be one break for Qt
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def join_breaks(runs):

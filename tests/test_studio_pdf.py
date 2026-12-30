@@ -110,6 +110,24 @@ if started.wait(60):
     print("quit", flush=True)
 """
 
+# a render that never ends, and an exit that waits for it only a moment; the text is still unflushed then
+LONG_CHILD = """
+import threading
+from PySide6 import QtGui
+from jarvis import studio_pdf
+app = QtGui.QGuiApplication([])
+write, started = studio_pdf._write, threading.Event()
+def slow(title, blocks):
+    started.set()
+    while True:
+        write(title, blocks)
+studio_pdf._write, studio_pdf.EXIT_WAIT = slow, 0.1
+value = {"title": "T", "blocks": [{"type": "table", "rows": [["hello"] * 10] * 100}]}
+threading.Thread(target=studio_pdf.render_pdf, args=(value,), daemon=True).start()
+if started.wait(60):
+    print("quit", end="")
+"""
+
 
 def lib_missing():
     """find_spec reports every module missing: the real require() refuses."""
@@ -240,6 +258,45 @@ class GuiTests(PdfCase):
             for one in running:
                 one.kill()
         self.assertEqual(ends, [(b"quit", 0)] * 2)
+
+    def test_exit_during_a_long_render_is_clean(self):
+        """The render outlasts the wait: the process ends at once, without Qt's exit under a running layout."""
+        if not self.needs_qt():
+            return
+        env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
+        running = [subprocess.Popen([sys.executable, "-c", LONG_CHILD], cwd=ROOT, env=env, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL) for _ in range(2)]
+        try:
+            ends = [(one.communicate(timeout=120)[0].strip(), one.returncode) for one in running]
+        finally:
+            for one in running:
+                one.kill()
+        self.assertEqual(ends, [(b"quit", 0)] * 2)
+
+    def test_exit_leaves_only_under_a_running_render(self):
+        for free, running, leaves in ((True, True, 0), (False, False, 0), (False, True, 1)):
+            with self.subTest(free=free, running=running):
+                lock = mock.Mock(**{"acquire.return_value": free})
+                state = {"lock": lock, **({"running": True} if running else {})}
+                with mock.patch.dict(studio_pdf._EXIT, state, clear=True), mock.patch("os._exit") as leave, \
+                        mock.patch.object(sys, "stdout", None):  # a windowed application has no streams
+                    studio_pdf._on_exit()
+                self.assertEqual(leave.call_args_list, [mock.call(0)] * leaves)
+
+    def test_a_render_is_marked_running_only_while_it_runs(self):
+        if not self.needs_qt():
+            return
+        for end in ({"return_value": b"%PDF"}, {"side_effect": RuntimeError("boom")}):
+            seen = []
+            built = mock.Mock(**end)
+
+            def write(title, blocks):
+                seen.append("running" in studio_pdf._EXIT)
+                return built()
+
+            with mock.patch.object(studio_pdf, "_write", write):
+                render(SAMPLE)
+            self.assertEqual((seen, "running" in studio_pdf._EXIT), ([True], False))
 
     def test_no_render_starts_once_the_exit_began(self):
         if not self.needs_qt():
@@ -899,6 +956,55 @@ class WholePagesTests(PdfCase):
         self.assertEqual(data, Refused("render_failed"))
         self.assertGreater(highest, margin * 0.8)  # so high that the usual gap would push it off
 
+    def test_footer_the_font_cannot_draw_is_refused_early(self):
+        """A character no font has is refused by the name of its field, before the document is laid out."""
+        if not self.needs_qt():
+            return
+        late = mock.patch.object(studio_pdf, "_document", side_effect=AssertionError("laid out"))
+        glyphs = mock.patch.object(studio_pdf, "_glyphs", lambda text: [7, 0, 9] if "\u4e2d" in text else [7])
+        for field in ("page_header", "page_footer"):
+            with self.subTest(field=field), glyphs, late:
+                self.assertEqual(render({**doc(para()), field: "a\u4e2d"}), bad(field))
+        with glyphs:
+            self.assert_pdf(render({**doc(para("\u4e2d")), "page_header": "a", "page_footer": "b"}))
+
+    def test_page_text_in_a_font_too_high_is_refused_early(self):
+        """The lines fit, but the font that stands in for the script is higher than the page font."""
+        if not self.needs_qt():
+            return
+        strip = studio_pdf._strip
+
+        def high(writer, text, *args):
+            made = strip(writer, text, *args)
+            if text == "tall":
+                fmt = QtGui.QTextCharFormat()
+                fmt.setFontPointSize(60)
+                cursor = QtGui.QTextCursor(made)
+                cursor.select(QtGui.QTextCursor.SelectionType.Document)
+                cursor.mergeCharFormat(fmt)
+            return made
+
+        late = mock.patch.object(studio_pdf, "_document", side_effect=AssertionError("laid out"))
+        with mock.patch.object(studio_pdf, "_strip", high):
+            for field in ("page_header", "page_footer"):
+                with self.subTest(field=field), late:
+                    self.assertEqual(render({**doc(para()), field: "tall"}), bad(field))
+            self.assert_pdf(render({**doc(para()), "page_header": "low", "page_footer": "low"}))
+
+    def test_glyphs_of_a_text(self):
+        if not self.needs_qt():
+            return
+        families = mock.patch.object(QtGui.QFontDatabase, "families", return_value=[])
+        with families, mock.patch.object(QtGui, "QTextLayout", side_effect=AssertionError("asked without a font")):
+            self.assertEqual(studio_pdf._glyphs("a"), [])
+        run = mock.Mock(**{"glyphIndexes.return_value": [3, 0]})
+        layout = mock.Mock(**{"createLine.return_value.isValid.side_effect": [True, False],
+                              "glyphRuns.return_value": [run, run]})
+        with mock.patch.object(QtGui.QFontDatabase, "families", return_value=["x"]), \
+                mock.patch.object(QtGui, "QTextLayout", return_value=layout):
+            self.assertEqual(studio_pdf._glyphs("ab"), [3, 0, 3, 0])
+        layout.setCacheEnabled.assert_called_once_with(True)  # without it Qt gives no runs
+
     def test_noncharacter_does_not_fail_the_render(self):
         if not self.needs_qt():
             return
@@ -919,6 +1025,19 @@ class WholePagesTests(PdfCase):
                 with self.subTest(pieces=pieces):
                     self.assertEqual(undated(render(doc(make(*pieces)))), want)
             self.assertNotEqual(undated(render(doc(make("bir\n\n", "iki")))), want)
+
+    def test_double_return_keeps_both_breaks(self):
+        """CR CR LF is two breaks; the CR left of the first must not make one break of the second."""
+        if not self.needs_qt():
+            return
+        for make in (lambda *pieces: runs(*[(piece,) for piece in pieces]),
+                     lambda *pieces: {"type": "list", "items": [{"runs": [{"text": piece} for piece in pieces]}]},
+                     lambda *pieces: para("".join(pieces)), lambda *pieces: table([["".join(pieces)]])):
+            for pieces in (("A\r\r\nB",), ("A\r", "\r\nB"), ("A\r\r", "\nB")):
+                with self.subTest(pieces=pieces):
+                    title, blocks = studio_docx.validate(doc(make(*pieces)))
+                    text = studio_pdf._document(title, blocks).toPlainText()
+                    self.assertIn("A\n\nB", text)
 
 
 class StaticTests(unittest.TestCase):

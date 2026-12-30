@@ -46,7 +46,7 @@ CEILING_NAMES = {"paragraph": "paragraf", "document": "belge"}
 # Qt takes the application down when the interpreter exits; a layout still running on a worker thread then
 # crashes the process, so the exit waits for the render that is running and no new one starts
 EXIT_WAIT = 30  # seconds
-_EXIT = {}  # "lock": held by the running render; "hooked": the exit handler is in place; "closing"
+_EXIT = {}  # "lock": held by the running render; "running"; "hooked": the exit handler is in place; "closing"
 
 
 def _texts(title, blocks):
@@ -136,6 +136,22 @@ def _on_exit():
     _EXIT["closing"] = True
     if _render_lock().acquire(timeout=EXIT_WAIT):
         _render_lock().release()
+    elif "running" in _EXIT:
+        _leave()
+
+
+def _leave():
+    """End the process now: a layout cannot be stopped, and Qt's own exit would crash it. The exit code is not
+    known here, and exit handlers registered before this one do not run."""
+    import os
+    import sys
+
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:  # a windowed application has no streams (None), a pipe may be closed
+            continue
+    os._exit(0)
 
 
 def _hook_exit():
@@ -257,7 +273,49 @@ def _strip(writer, text, width, right=False):
     return strip
 
 
-def _paint(document, writer, header, footer, numbered):
+class _PageText(Exception):
+    """The header or footer (args[0] names the field) that the fonts here cannot draw in the margin."""
+
+
+def _glyphs(text):
+    """The glyph indexes the fonts here give text, 0 for a character none of them has."""
+    from PySide6 import QtGui
+
+    if not QtGui.QFontDatabase.families():
+        return []  # no font at all: nothing to tell, and Qt's stand-in engine crashes on the question
+    font = QtGui.QFont()
+    font.setPointSizeF(PAGE_POINTS)
+    layout = QtGui.QTextLayout(_one_block(text), font)
+    layout.setCacheEnabled(True)  # else the runs are empty
+    layout.beginLayout()
+    while layout.createLine().isValid():
+        pass
+    layout.endLayout()
+    return [index for run in layout.glyphRuns() for index in run.glyphIndexes()]
+
+
+def _page_strip(writer, field, text, width):
+    """The strip of a header or footer, or None without one; raises for a text that cannot be drawn."""
+    import math
+
+    from PySide6 import QtGui
+
+    if text is None:
+        return None
+    if 0 in _glyphs(text):
+        raise _PageText(field)
+    strip = _strip(writer, text, width)
+    room = MARGIN_CM / 2.54 * RESOLUTION * 0.9  # room for the lines the validator lets through
+    if strip.size().height() > room:
+        font = QtGui.QFont()
+        font.setPointSizeF(PAGE_POINTS)
+        if strip.lineCount() * math.ceil(QtGui.QFontMetricsF(font, writer).lineSpacing()) <= room:
+            raise _PageText(field)  # only the font that stands in for this script is too high
+        raise ValueError("page text does not fit the margin")
+    return strip
+
+
+def _paint(document, writer, top, bottom, numbered):
     """Every page of document, with the page parts drawn inside the margins."""
     from PySide6 import QtCore, QtGui
 
@@ -274,11 +332,6 @@ def _paint(document, writer, header, footer, numbered):
     palette = QtGui.QPalette()
     palette.setColor(QtGui.QPalette.ColorRole.Text, QtGui.QColor("black"))  # never the app's theme colour
     context.palette = palette
-    room, inner = margin * 0.9, width - 2 * margin  # room for the lines the validator lets through
-    top = None if header is None else _strip(writer, header, inner)
-    bottom = None if footer is None else _strip(writer, footer, inner - margin)  # the last margin is the number's
-    if any(strip is not None and strip.size().height() > room for strip in (top, bottom)):
-        raise ValueError("page text does not fit the margin")
     painter = QtGui.QPainter()
     if not painter.begin(writer):
         raise RuntimeError("no painter")
@@ -313,7 +366,6 @@ def _paint(document, writer, header, footer, numbered):
 def _write(title, blocks):
     from PySide6 import QtCore, QtGui
 
-    document = _document(title, blocks)
     buffer = QtCore.QBuffer()
     buffer.open(QtCore.QIODevice.OpenModeFlag.WriteOnly)  # the writer needs an open device
     writer = QtGui.QPdfWriter(buffer)
@@ -324,9 +376,15 @@ def _write(title, blocks):
     writer.setDocumentId(QtCore.QUuid())  # a null id, else /ID is random per render
     page = next((block for block in blocks if block[0] == "page"), None)
     if page is None:
-        document.print_(writer)  # ends the painter, which finishes the file
+        _document(title, blocks).print_(writer)  # ends the painter, which finishes the file
     else:
-        _paint(document, writer, *page[1:])
+        _, header, footer, numbered = page
+        margin = MARGIN_CM / 2.54 * RESOLUTION
+        inner = writer.width() - 2 * margin
+        # before the document is laid out; the last margin of the footer is the page number's
+        top = _page_strip(writer, "page_header", header, inner)
+        bottom = _page_strip(writer, "page_footer", footer, inner - margin)
+        _paint(_document(title, blocks), writer, top, bottom, numbered)
     data = bytes(buffer.data())
     buffer.close()
     return data
@@ -334,7 +392,7 @@ def _write(title, blocks):
 
 def render_pdf(doc):
     """PDF bytes, or Refused("bad_input:<field>" | "too_long:<paragraph|document>:<limit>" | PDF_WRITE_MISSING |
-    "pdf_needs_gui" | "too_large" | "render_failed"); too_long_note gives the operator text. render_failed also covers output that would carry a link, launch, script or embedded-file token."""
+    "pdf_needs_gui" | "too_large" | "render_failed"); too_long_note gives the operator text. bad_input:page_header and bad_input:page_footer also name a text the fonts here cannot draw in the margin. render_failed also covers output that would carry a link, launch, script or embedded-file token."""
     checked = studio_docx.validate(doc)
     if isinstance(checked, Refused):
         return checked
@@ -354,9 +412,14 @@ def render_pdf(doc):
             _hook_exit()
             if "closing" in _EXIT:
                 return Refused("pdf_needs_gui")  # the application is going away
+            _EXIT["running"] = True
             data = _write(title, blocks)
+        except _PageText as error:
+            return Refused("bad_input:" + error.args[0])
         except Exception:  # any Qt or memory error is a typed refusal
             return Refused("render_failed")
+        finally:
+            _EXIT.pop("running", None)
     if len(data) > MAX_BYTES:
         return Refused("too_large")
     if any(token in data for token in FORBIDDEN):
