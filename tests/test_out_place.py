@@ -191,6 +191,27 @@ class PlaceTests(unittest.TestCase):
         Path(run.out, "a.md").unlink()
         self.assertEqual((self.show(win, run.row), win.opened), ("Dosya artık yok", []))
 
+    def test_neg_file_that_cannot_be_looked_at_is_not_a_removed_one(self):
+        run = self.host()
+        win = self.window(run, "predator")
+        real = Path.lstat
+
+        def lstat(path):
+            if path.name == "a.md":
+                raise PermissionError
+            return real(path)
+        with unittest.mock.patch.object(Path, "lstat", lstat), \
+                unittest.mock.patch.object(Path, "is_file", return_value=False):    # Python 3.14 hides the error
+            self.assertEqual(win.outputs._show_folder("a.md", True), "failed")
+        self.assertEqual(win.opened, [])
+
+    def test_neg_folder_with_the_name_of_the_file_is_not_the_file(self):
+        run = self.host()
+        win = self.window(run, "predator")
+        Path(run.out, "a.md").unlink()
+        Path(run.out, "a.md").mkdir()
+        self.assertEqual((win.outputs._show_folder("a.md", True), win.opened), ("gone", []))
+
     def test_opener_that_fails_or_breaks_is_said(self):
         run = self.host()
         win = self.window(run, "predator", opener=lambda _path: False)
@@ -204,10 +225,12 @@ class PlaceTests(unittest.TestCase):
         """CDX F2: a link, a junction or another reparse point in place of the folder leads somewhere else."""
         run = self.host()
         win = self.window(run, "predator")
-        asked = []
+        asked, real = [], Path.lstat
 
         def stand_in(mode, marks):
             def lstat(path):
+                if str(path) != run.out:
+                    return real(path)
                 asked.append(str(path))
                 return types.SimpleNamespace(st_mode=mode, st_file_attributes=marks)
             return unittest.mock.patch.object(shell.Path, "lstat", lstat)

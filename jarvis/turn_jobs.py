@@ -7,7 +7,9 @@ bytes with its newline, the 4 MiB file cap, strict ASCII JSON. The reader maps
 turn -> root (the last line of a turn wins); turn_state() tells recovery
 whether a turn's job root was stopped. Before a line would pass the file cap the
 file is written new without the rows of turns that ended more than KEEP_S ago; an
-open or unknown turn keeps its rows (LONGCAPS1). A turn id is the record key K44
+open or unknown turn keeps its rows (LONGCAPS1). The full file stays as OLD_FILE until
+every row of it that the new one lacks is durable there; a reader takes both files as
+one, and the next writer finishes what a cut left (PK5JOBS1FIX). A turn id is the record key K44
 "in:pc:<id>": a window turn "<boot hex>-<n>", a phone turn "tg.<uid>".
 No network, nothing sent. No public function raises: a failure is Refused.
 """
@@ -18,6 +20,7 @@ import os
 import re
 import threading
 import time
+from collections import Counter
 
 from jarvis import job_registry as jr
 from jarvis import talk_boundary as tb
@@ -27,11 +30,12 @@ from jarvis.talk_remaining import _retry_busy
 LINKS_FILE = "turn_jobs.jsonl"
 LOCK_FILE = LINKS_FILE + ".lock"  # held by every writer: Windows replaces no open file, so its own lock cannot cover that
 NEW_FILE = LINKS_FILE + ".new"
-OLD_FILE = LINKS_FILE + ".old"  # a second name of the file while it is replaced, so that a late row is still found
+OLD_FILE = LINKS_FILE + ".old"  # a second name of the file while it is replaced; it goes only when no row is in it alone
 RECORD_FILE = "pc_keyed.jsonl"  # the talk record beside <talk_state>, only read here
 RECORD_CAP = 256 * 1024 * 1024  # a larger record is not read: then no turn counts as ended
 RECORD_LINE = 12 * tb.REPLY_CAP + 1024  # a reply at its cap, each character as two \uXXXX, and the other fields
 RENEW_TRIES = 3
+READ_TRIES = 8  # of a reader whose files were replaced while it read them
 KEEP_S = 30 * 24 * 3600
 STOPPED = "stopped"
 NOT_STOPPED = "not_stopped"
@@ -41,8 +45,9 @@ NOTE_KEY = "note:recover:"
 Refused = jr.Refused
 _TURN = re.compile(r"in:pc:[0-9a-z.-]{1,40}", re.ASCII)
 _NAMED = re.compile(rb'"turn"\s*:\s*"(in:pc:[0-9a-z.-]{1,40})"')  # the turn a corrupt line still names
-_REPLIED = re.compile(rb'"key"\s*:\s*"reply:([0-9a-z.-]{1,40})"')  # the turn a reply line past RECORD_LINE names
-_NAME_SPAN = 128  # bytes kept from one part of such a line to the next: a name may lie across the cut
+_MARK = re.compile(rb'["{}\[\],:]')
+_TEXT = re.compile(rb'(?:[^"\\]|\\.)*+', re.DOTALL)  # inside a JSON string, up to its end or a last lone backslash
+_NAME_CAP = 1024  # bytes kept of one string: a reply key is under 50 characters, each at most six bytes
 _CORRUPT = object()
 _APPEND_LOCK = threading.Lock()
 _log = logging.getLogger(__name__)
@@ -67,9 +72,9 @@ def _link(line):
     return value["turn"], value["root"]
 
 
-def _whole(fd):
+def _whole(fd, cap):
     """The bytes of a link file, at most one past the cap; OSError when it ends before its size."""
-    left, parts = min(os.fstat(fd).st_size, jr.FILE_CAP + 1), []
+    left, parts = min(os.fstat(fd).st_size, cap + 1), []
     while left:
         part = os.read(fd, left)
         if not part:
@@ -77,6 +82,90 @@ def _whole(fd):
         parts.append(part)
         left -= len(part)
     return b"".join(parts)
+
+
+def _lines(raw):
+    """The lines of a link file; a torn last one ends in the byte that _write closes it with."""
+    *lines, tail = raw.split(b"\n")
+    return lines + [tail + b"\xff"] if tail else lines
+
+
+def _less(lines, other):
+    """The lines that other does not hold, in order; a line that is there twice must be in other twice."""
+    left, out = Counter(other), []
+    for line in lines:
+        if left[line]:
+            left[line] -= 1
+        else:
+            out.append(line)
+    return out
+
+
+def _named(lines):
+    """The turns that the corrupt ones of these lines name."""
+    return {t.decode("ascii") for line in lines if _link(line) is None for t in _NAMED.findall(line)}
+
+
+class _KeyScan:
+    """The turns that the own "key" field of one long JSON line names, the line fed in parts."""
+
+    def __init__(self):
+        self.turns = set()
+        self._depth, self._name, self._last = 0, None, None
+        self._text, self._slash = None, False  # the string that is open, and whether a part ended in its backslash
+
+    def feed(self, part):
+        at = 0
+        while at < len(part):
+            if self._text is None:
+                mark = _MARK.search(part, at)
+                if mark is None:
+                    return
+                at = mark.end()
+                self._sign(mark.group())
+                continue
+            if self._slash:
+                got, self._slash = part[at:at + 1], False
+                at += 1
+            else:
+                body = _TEXT.match(part, at)
+                got, at = body.group(), body.end()
+                if part[at:at + 1] == b"\\":
+                    got, self._slash = got + b"\\", True
+                    at += 1
+                elif at < len(part):
+                    self._keep(got)
+                    self._string()
+                    at += 1
+                    continue
+            self._keep(got)
+
+    def _keep(self, got):
+        if len(self._text) <= _NAME_CAP:
+            self._text += got[:_NAME_CAP + 1]
+
+    def _sign(self, mark):
+        if mark == b'"':
+            self._text = b""
+        elif mark in (b"{", b"["):
+            self._depth += 1
+        elif mark in (b"}", b"]"):
+            self._depth -= 1
+        elif self._depth == 1:
+            self._name = self._last if mark == b":" else None
+
+    def _string(self):
+        raw, self._text = self._text, None
+        if self._depth != 1:
+            return
+        try:
+            value = json.loads(b'"%s"' % raw) if len(raw) <= _NAME_CAP else ""
+        except ValueError:
+            value = ""
+        if self._name is None:
+            self._last = value
+        elif self._name == "key" and value.startswith("reply:"):
+            self.turns.add("in:pc:" + value[len("reply:"):])
 
 
 class FileTurnLinks:
@@ -105,7 +194,9 @@ class FileTurnLinks:
                 try:
                     jr._lock(held)
                     try:
-                        self._drop(OLD_FILE)  # after a cut the file has two names, and no reader or writer takes it
+                        out = self._recover()  # what a cut left behind
+                        if out is not None:
+                            return out
                         out = self._write(line)
                         if out == Refused("too large") and self._renew():
                             out = self._write(line)
@@ -149,11 +240,11 @@ class FileTurnLinks:
         Every other row stays byte for byte and in order: a corrupt one, and each row of a turn a corrupt
         one names. The old file is whole until os.replace; a cut before that leaves only NEW_FILE, which the next call
         removes. A file that another writer changed since it was read is read again, RENEW_TRIES times in all.
-        A row that comes even later, before the replace, is put behind the kept ones."""
+        A row that comes even later, before the replace, is put behind the kept ones by _recover."""
         over = self._ended()  # the long read comes first, not between the read of the file and its replace
         for _ in range(RENEW_TRIES):
             raw = self._raw()
-            if raw is None or len(raw) > jr.FILE_CAP:
+            if raw is None:
                 return False
             *lines, tail = raw.split(b"\n")
             rows = [(line, _link(line)) for line in lines]
@@ -162,19 +253,54 @@ class FileTurnLinks:
             kept = [line for line, got in rows if got is None or got[0] not in ended]
             if len(kept) == len(lines):
                 return False
-            if self._swap(raw, b"\n".join(kept + [tail])):
+            if self._swap(raw, b"\n".join(kept + [tail]), over):
                 return True
         return False
 
     def _raw(self):
-        """The bytes of the link file, at most one past the cap; None when there is no plain file."""
-        fd = jr._open_plain(self._path(), os.O_RDONLY)
+        """The bytes of the link file; None when there is no plain file within the cap."""
+        raw = self._bytes(LINKS_FILE, jr.FILE_CAP)
+        return None if isinstance(raw, Refused) else raw
+
+    def _bytes(self, name, cap, twin=False):
+        """The bytes of a file of this folder, None when it is absent, or Refused; twin: it has its two names."""
+        fd = self._open_twin() if twin else jr._open_plain(self._path(name), os.O_RDONLY)
         if fd is None or isinstance(fd, Refused):
-            return None
+            return fd
         try:
-            return _whole(fd)
+            raw = _whole(fd, cap)
         finally:
             os.close(fd)
+        return Refused("too large") if len(raw) > cap else raw
+
+    def _open_twin(self):
+        """fd, only to read, of the link file while OLD_FILE is its one other name; Refused when it is not."""
+        flags = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(self._path(), os.O_RDONLY | flags)
+        try:
+            st = os.fstat(fd)
+            if not jr._not_plain(st) and st.st_nlink == 2 and self._names() == ((st.st_ino, st.st_dev),) * 2:
+                return fd
+        except BaseException:
+            os.close(fd)
+            raise
+        os.close(fd)
+        return Refused("not a plain file")
+
+    def _names(self):
+        """Which file the link file and OLD_FILE are now, None for one that is not there."""
+        out = []
+        for name in (LINKS_FILE, OLD_FILE):
+            try:
+                st = os.lstat(self._path(name))
+                out.append((st.st_ino, st.st_dev))
+            except FileNotFoundError:
+                out.append(None)
+        return tuple(out)
+
+    def _twin(self):
+        live, old = self._names()
+        return old is not None and live == old
 
     def _drop(self, name):
         try:
@@ -182,7 +308,32 @@ class FileTurnLinks:
         except FileNotFoundError:
             pass
 
-    def _swap(self, raw, data):
+    def _recover(self, over=None):
+        """None once no row is in OLD_FILE alone and it is gone, or Refused and it stays for the next call.
+
+        The caller holds the lock file. A row that only OLD_FILE holds came while the file was replaced, or it
+        is of a turn that ended long ago (over) and was left out: that one is not brought back. A row of a turn
+        that has a newer row in the link file is not either, the last row of a turn counts."""
+        if not self._twin():
+            old = self._bytes(OLD_FILE, 2 * jr.FILE_CAP)  # full, and what a writer that ignores the cap put behind it
+            if old is None or isinstance(old, Refused):
+                return old
+            live = self._bytes(LINKS_FILE, jr.FILE_CAP)
+            if isinstance(live, Refused):
+                return live
+            old, live = _lines(old), _lines(live or b"")
+            gone = _less(old, live)
+            if gone:
+                told = (self._ended() if over is None else over) - _named(old)
+                told |= {got[0] for got in map(_link, _less(live, old)) if got is not None}
+                rows = [line for line in gone if (got := _link(line)) is None or got[0] not in told]
+                out = self._write(b"\n".join(rows) + b"\n") if rows else None
+                if out is not None:
+                    return out
+        _retry_busy(lambda: self._drop(OLD_FILE))  # a reader may have it open
+        return None
+
+    def _swap(self, raw, data, over):
         """True once data is in the place of a file that still holds raw; False when it holds something else."""
         new = self._path(NEW_FILE)
         self._drop(NEW_FILE)  # what a cut left behind
@@ -190,13 +341,24 @@ class FileTurnLinks:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-            if os.fstat(handle.fileno()).st_size != len(data):
+            made = os.fstat(handle.fileno())
+            if made.st_size != len(data):
                 raise OSError("short write")
 
         def put():
-            self._drop(OLD_FILE)  # of the try before
+            if self._twin():
+                self._drop(OLD_FILE)  # of the try before
             if self._raw() != raw:
                 return False
+            fd = jr._open_plain(new, os.O_RDONLY)
+            if fd is None or isinstance(fd, Refused):
+                raise OSError("new file is gone or not plain")
+            try:
+                st = os.fstat(fd)
+            finally:
+                os.close(fd)
+            if (st.st_ino, st.st_dev, st.st_size) != (made.st_ino, made.st_dev, made.st_size):
+                raise OSError("not the file that was written")
             os.link(self._path(), self._path(OLD_FILE))  # from here a new writer is refused: not a plain file
             os.replace(new, self._path())
             return True
@@ -204,16 +366,12 @@ class FileTurnLinks:
             if not _retry_busy(put):
                 os.unlink(new)
                 return False
-            with open(self._path(OLD_FILE), "rb") as handle:  # nobody has it open now: replace refuses an open file
-                whole = handle.read(jr.FILE_CAP + 1)
-            if len(whole) > jr.FILE_CAP:  # no writer of ours goes past the cap: never half a row
-                raise OSError("late rows past the cap")
-            late = whole[len(raw):]
-            if late and self._write(late) is not None:
-                raise OSError("late rows not written")
-            return True
         finally:
-            self._drop(OLD_FILE)
+            if self._twin():  # not replaced: no row is in OLD_FILE alone
+                _retry_busy(lambda: self._drop(OLD_FILE))
+        if self._recover(over) is not None:
+            raise OSError("late rows not written")
+        return True
 
     def _ended(self):
         """The turns whose reply line in the talk record is older than KEEP_S; empty when it cannot be read.
@@ -230,13 +388,11 @@ class FileTurnLinks:
                 return set()
             while raw := handle.readline(RECORD_LINE + 1):  # splits on b"\n" only
                 if len(raw) > RECORD_LINE:
-                    part = raw
-                    while True:
-                        undated.update("in:pc:" + name.decode("ascii") for name in _REPLIED.findall(part))
-                        if not raw or raw.endswith(b"\n"):
-                            break
-                        raw = handle.readline(RECORD_LINE + 1)
-                        part = part[-_NAME_SPAN:] + raw
+                    scan = _KeyScan()
+                    while raw:
+                        scan.feed(raw)
+                        raw = b"" if raw.endswith(b"\n") else handle.readline(RECORD_LINE + 1)
+                    undated |= scan.turns
                     continue
                 try:
                     held = tb._line(json.loads(raw.decode("ascii"), object_pairs_hook=jr._no_dupes,
@@ -260,35 +416,41 @@ class FileTurnLinks:
     def _read(self):
         """({turn: root}, turns whose last line is corrupt, corrupt line count), or Refused."""
         try:
-            fd = jr._open_plain(self._path(), os.O_RDONLY)
-            if fd is None:
-                return {}, set(), 0
-            if isinstance(fd, Refused):
-                return fd
-            try:
-                if os.fstat(fd).st_size > jr.FILE_CAP:
-                    return Refused("too large")
-                raw = _whole(fd)
-            finally:
-                os.close(fd)
+            for _ in range(READ_TRIES):
+                try:
+                    names = self._names()
+                    got = self._both(names)
+                    if self._names() == names:
+                        break
+                except OSError:
+                    got = Refused("io")
         except Exception:
             return Refused("io")
-        if len(raw) > jr.FILE_CAP:
-            return Refused("too large")
-        *lines, tail = raw.split(b"\n")
+        if isinstance(got, Refused):
+            return got
         last, corrupt = {}, 0
-        rows = [(line, _link(line)) for line in lines]
-        if tail:
-            rows.append((tail, None))  # a torn final line is corrupt even when it parses
-        for line, got in rows:
-            if got is None:
+        for line in got:
+            row = _link(line)
+            if row is None:
                 corrupt += 1
                 for turn in _NAMED.findall(line):
                     last[turn.decode("ascii")] = _CORRUPT
             else:
-                last[got[0]] = got[1]
+                last[row[0]] = row[1]
         links = {t: r for t, r in last.items() if r is not _CORRUPT}
         return links, {t for t, r in last.items() if r is _CORRUPT}, corrupt
+
+    def _both(self, names):
+        """The lines of OLD_FILE, when it is there, and those that only the link file holds, or Refused."""
+        twin = names[1] is not None and names[0] == names[1]  # a cut between the two names, or a replace now
+        old = None if names[1] is None or twin else self._bytes(OLD_FILE, 2 * jr.FILE_CAP)
+        if isinstance(old, Refused):
+            return old
+        live = self._bytes(LINKS_FILE, jr.FILE_CAP, twin)
+        if isinstance(live, Refused):
+            return live
+        old, live = _lines(old or b""), _lines(live or b"")
+        return old + _less(live, old)
 
 
 def turn_state(talk_state, turn):

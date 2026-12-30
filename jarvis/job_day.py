@@ -115,7 +115,7 @@ def load(folder, wall):
     """[(title, state, started ms, ended ms | None)], one per job of yesterday and today, or Refused.
 
     The rows fit day_summary.summarize_at. One doubtful line in either file refuses the whole read.
-    A job is all its rows: the first start (never after its end), the first title that is not empty, the newest state
+    A job is all its rows: the first start (when it is after the end, the last row's own), the first title that is not empty, the newest state
     and end.
     Newest is the line order inside one file. Between the files it is the later time, as a clock set back over
     midnight puts the newer row in the file read first; when the times do not tell, the later file wins.
@@ -145,12 +145,14 @@ def load(folder, wall):
                             again.add(job_id)
                     elif job_id in rows and rows[job_id][0][1::2] == row[1::2]:  # yesterday's state and end
                         repeated.add(job_id)
-                    of_day[job_id] = _join(of_day.get(job_id, (row,))[0], row), _time(row)
+                    held = *row, row[2]
+                    of_day[job_id] = _join(of_day.get(job_id, (held,))[0], held), _time(row)
                 for job_id, (row, time) in of_day.items():
                     first, first_time = rows.get(job_id, (row, time))
                     older = row[1] != jr.UNKNOWN_OUTCOME and job_id not in again and time < first_time
                     rows[job_id] = _join(first, row, older), time
-        return [row for row, _ in rows.values()]
+        return [(title, state, begun if ended is None or begun <= ended else own, ended)
+                for (title, state, begun, ended, own), _ in rows.values()]
     except Exception:
         return Refused("io")
 
@@ -163,14 +165,13 @@ def _time(row):
 def _join(first, row, older=False):
     """first and the row read after it as one row; older = row tells of an earlier state than first.
 
-    A clock set back can put the end of last before the first start; then last keeps its own start.
-    An older row that began before first is the job's first start.
+    A row is (title, state, first start, end, own start of the line that gave the state). An older row that began
+    before first is the job's first start; so is an unknown_outcome one, which can come from either side.
+    A clock set back can put the end before the first start: only load decides that, once all rows are joined.
     """
     last = first if older or first[1] == jr.UNKNOWN_OUTCOME else row  # unknown is final
-    start = last[2] if last[3] is not None and last[3] < first[2] else first[2]
-    if older and row[2] < start:
-        start = row[2]
-    return first[0] or row[0], last[1], start, last[3]
+    begun = min(first[2], row[2]) if older or row[1] == jr.UNKNOWN_OUTCOME else first[2]
+    return first[0] or row[0], last[1], begun, last[3], last[4]
 
 
 def _whole(fd):

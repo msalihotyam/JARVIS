@@ -638,7 +638,10 @@ class Outputs:
                 return "gone"
             if _redirected(place):                      # a link or junction put in its place shows another folder
                 return "failed"
-            if not Path(folder, name).is_file():
+            try:
+                if Path(folder, name).lstat().st_mode & 0o170000 == 0o040000:   # S_IFMT == S_IFDIR
+                    return "gone"
+            except FileNotFoundError:                   # any other error: it may well be there
                 return "gone"
             return "failed" if self._opener(folder) is False else "opened"
         except Exception:

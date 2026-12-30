@@ -133,6 +133,34 @@ class ContractTests(Base):
         self.assertEqual([r[1:] for r in job_day.load(self.dir, NOON)],
                          [("running", first, None), ("done", first, ms + 5)])
 
+    def test_neg_older_row_with_a_later_start_does_not_move_the_first(self):
+        midnight = NOON - 43_200
+        done = dataclasses.replace(job(state="done", start=midnight + 5), ended=(midnight + 50) * 1000)
+        self.put(done, wall=midnight - 60)
+        self.put(job(start=midnight + 20), wall=midnight + 20)
+        self.assertEqual([r[1:] for r in job_day.load(self.dir, NOON)],
+                         [("done", (midnight + 5) * 1000, (midnight + 50) * 1000)])
+
+    def test_unknown_that_began_earlier_gives_the_first_start(self):
+        for ended, name in ((NOON - 5, "before the other start"), (NOON + 5, "after both")):
+            with self.subTest(name):
+                (self.dir / TODAY).unlink(missing_ok=True)
+                (self.dir / YESTERDAY).unlink(missing_ok=True)
+                self.put(job(state="done", start=NOON), wall=NOON - DAY)
+                lost = job(state="unknown_outcome", start=NOON - 9)
+                self.put(dataclasses.replace(lost, ended=ended * 1000))
+                self.assertEqual([r[1:] for r in job_day.load(self.dir, NOON)],
+                                 [("unknown_outcome", (NOON - 9) * 1000, ended * 1000)])
+
+    def test_clock_set_back_in_one_file_keeps_the_first_start_for_a_rerun(self):
+        back = job(state="done", start=NOON - 60)
+        self.put(job(start=NOON), back)
+        self.assertEqual([r[1:] for r in job_day.load(self.dir, NOON)], [("done", back.started, back.ended)])
+        self.put(job(start=NOON + 9))
+        self.assertEqual([r[1:] for r in job_day.load(self.dir, NOON)], [("running", NOON * 1000, None)])
+        self.put(job(state="done", start=NOON + 9))
+        self.assertEqual([r[1:] for r in job_day.load(self.dir, NOON)], [("done", NOON * 1000, (NOON + 9) * 1000 + 5)])
+
     def test_newer_row_with_an_earlier_start_does_not_move_the_first(self):
         self.put(job(start=NOON), wall=NOON - DAY)
         self.put(job(state="done", start=NOON - 1), job(start=NOON - 9))
