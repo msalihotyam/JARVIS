@@ -630,12 +630,44 @@ def run_usage(db, run_id):
     from jarvis.work_controls import Usage
     from jarvis.work_ledger import StepState
 
-    # shortcut: no record of model calls exists, so they count as 0; read them here once a worker writes them.
+    from jarvis.work_ports import model_calls
+
+    # VXBUDGET1: the model calls are the rows that the ports wrote to the run's own record before each call.
     try:
-        steps = SQLiteMemoryStore(Path(db)).work_steps(run_id)
-        return Usage(sessions=sum(s.attempt - (s.state is StepState.PENDING) for s in steps))
-    except Exception:  # noqa: BLE001 - an unreadable count is unknown
+        store = SQLiteMemoryStore(Path(db))
+        steps, calls = store.work_steps(run_id), model_calls(store, run_id)
+        return Usage(sessions=sum(s.attempt - (s.state is StepState.PENDING) for s in steps),
+                     model_calls=calls)  # type: ignore[arg-type]  # a count of None is refused by Usage itself
+    except Exception:  # noqa: BLE001 - a record that cannot be read counts as budget spent: core refuses None
         return None
+
+
+def budget_misfit(plan, budget):
+    """The plain sentence of a ``large_budget`` whose model calls are not the plan's (VXBUDGET1), else None."""
+    planned, given = plan.budgets.model_calls, getattr(budget, "model_calls", None)
+    if type(given) is not int or given != planned:
+        return f"budget: the job's budget allows {given} model calls, its plan {planned}"
+    return None
+
+
+def live_budget(plan, facts, size):
+    """The ``large_budget`` of a live run of that size (VXBUDGET1): the envelope of the size, cut to the plan's
+    caps; its model calls are the plan's. A small job is ``small_job_budget``, word for word. Nothing here opens
+    the start of a medium or large job: the trial mark (``_Live._prepare``) does that."""
+    from jarvis import work_live_boot
+    from jarvis.work_controls import Budget, budget_for
+    from jarvis.work_plan import Refusal
+
+    if size == "small":
+        return work_live_boot.small_job_budget(plan, facts)
+    caps = plan.budgets
+    if size == "medium":
+        medium = budget_for("medium", model_calls=caps.model_calls)
+        return Budget(min(medium.sessions, caps.worker_sessions),
+                      min(medium.wall_seconds, caps.wall_clock_seconds), medium.model_calls)
+    if size == "large":
+        return Budget(caps.worker_sessions, caps.wall_clock_seconds, caps.model_calls)
+    return Refusal("size_invalid", f"not a size: {size!r}")
 
 
 def _how_to_run(plan, brief):
@@ -806,11 +838,12 @@ class _Live:
         mark = self._mark(run_id) if self.on else None
         if mark is None:
             return self._say("closed")
-        if mark["size"] != "small":
-            return self._say("too_large")
-        from jarvis import work_live_boot, work_live_ports, work_planner, work_ports
+        size = mark["size"]
+        if size not in ("small", "medium", "large"):
+            return self._say("size_invalid")
+        from jarvis import work_live_ports, work_planner, work_ports
         from jarvis.clarify import render_readback
-        from jarvis.work_plan import Refusal
+        from jarvis.work_plan import Refusal, classify
 
         plan, brief, root = self._load(run_id)
         misfit = _finish_misfit(self._pairs, run_id, root)
@@ -819,7 +852,10 @@ class _Live:
         known = work_planner.brief_facts(brief, large_forced=False)[1]
         # The mark keeps the size that the intake read before the project folder was made. The folder is there from
         # the first start on, and would make a small job medium. live_ports refuses a folder that is not the run's.
-        budget = work_live_boot.small_job_budget(plan, {**known, "existing_repo": False})
+        facts = {**known, "existing_repo": False}
+        if size != "small" and classify(facts, plan)[0] != size:  # small_job_budget asks this of a small mark
+            return self._say("too_large")
+        budget = live_budget(plan, facts, size)
         if isinstance(budget, Refusal):
             return self._say(budget.code)
         world = _live_world()
@@ -852,7 +888,7 @@ class _Live:
             work_root=Path(self._pairs["--work-root"]), store=self._store(), usage=lambda run: run_usage(db, run),
             fixtures={}, max_budget_usd=LIVE_USD, time_limit_s=LIVE_SESSION_S, stop_requested=stop_requested,
             renew_lease=renew_lease, now=_utc_now,
-            started=mark["at"], **world)  # the time of the job counts from the click
+            started=mark["at"], budget=budget, **world)  # the time of the job counts from the click
         if isinstance(got, work_live_ports.Refused):
             return self._say(_live_word(got.reason))
         self._ports, self.budget = got, budget
@@ -872,7 +908,12 @@ class _Live:
             if self._mark(run_id) is None:
                 self._say("closed")
                 return {}
-            self._rows = _lease_targets(self._load(run_id)[0].slices[step.ordinal - 1].targets)  # as core leases them
+            plan = self._load(run_id)[0]
+            misfit = budget_misfit(plan, self.budget)
+            if misfit is not None:  # VXBUDGET1: the calls are counted against the plan's limit, not another one
+                self._say(misfit)
+                return {}
+            self._rows = _lease_targets(plan.slices[step.ordinal - 1].targets)  # as core leases them
             got = self._ports(run_id, step)
             if isinstance(got, work_live_ports.Refused):
                 self._say(_live_word(got.reason))
@@ -884,7 +925,8 @@ class _Live:
                 self._say(f"boot: {boot.code}")
                 return {}
             got["run_check"] = self._checked(got["run_check"])
-            return {**got, **boot, "wrap_checks": review.wrap_checks, "wrap_regress": review.wrap_regress}
+            return {**got, **boot, "wrap_checks": review.wrap_checks, "wrap_regress": review.wrap_regress,
+                    "model_call_cap": plan.budgets.model_calls}
         except Exception as exc:  # noqa: BLE001 - as in prepare
             self._crashed(exc)
             return {}
@@ -948,8 +990,23 @@ class _Live:
             notes["reason"] = self._reason
         elif end == "done" or type(old) is not str or not old.startswith("live: "):
             word = "needs_input" if end == "done" and state == "accepting" else _RUN_WORDS.get(state, "unfinished")
+            if state == "blocked:budget":
+                word = self._budget_word()
             notes["reason"] = f"live: {word}: {old}" if old else f"live: {word}"
         return "failed"
+
+    def _budget_word(self):
+        """Why a run stopped at its budget: the plain sentence when its model calls are used up, else paused."""
+        try:
+            from jarvis.work_ports import CALLS_USED_UP, model_calls
+
+            run_id = self._pairs["--run"]
+            used = model_calls(self._store(), run_id)
+            if used is None or used >= self._load(run_id)[0].budgets.model_calls:
+                return CALLS_USED_UP
+        except Exception:  # noqa: BLE001 - the reason is unknown, the run stays stopped either way
+            pass
+        return "paused"
 
     def _state(self):
         try:

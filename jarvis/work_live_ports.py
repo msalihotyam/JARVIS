@@ -53,7 +53,7 @@ from jarvis import app_home, new_project, stage_git, work_checks, work_plan
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.n6_lease import _os_lock  # pyright: ignore[reportPrivateUsage]
 from jarvis.trusted_exec import TrustedExecutableError
-from jarvis.work_controls import Usage
+from jarvis.work_controls import Budget, Usage
 from jarvis.work_ledger import MAX_REVISIONS, REVISION_FROM, RunState, StepState, WorkStep, step_key
 from jarvis.work_live_review import LiveReview
 from jarvis.work_live_writer import LiveClaudeWriter
@@ -68,7 +68,7 @@ from jarvis.write_stage import Stage, StageError, StageManager
 
 ROUTE = "claude"
 REVIEWER = "codex"
-MAX_SESSIONS = 10  # A small job: the plan may ask for less, never for more.
+MAX_SESSIONS = 10  # A small job, when no budget is handed: the plan may ask for less, never more.
 MAX_WALL_S = 2 * 3600.0
 MAX_TURNS = 60
 _MAX_FINDINGS = 40
@@ -467,9 +467,9 @@ class _Reviewer(Worker):
                 inner.collect(ids[0])
             return state == "running"
 
-        if self._session is not None:
-            self._session(live)
         try:
+            if self._session is not None:
+                self._session(live)
             ids.append(inner.start(task))
         except Exception:
             refused = True
@@ -560,13 +560,14 @@ class LivePorts:
         self._fixed = fixed
         self._lock = threading.Lock()
         self._reviews: dict[str, LiveReview] = {}
+        self._calls: dict[str, Callable[[], None]] = {}  # per slice: the act that counts its review as a call
 
     @property
     def target(self) -> Path:
         return self._fixed.target
 
     def __call__(self, run_id: object, step: object) -> dict[str, object] | Refused:
-        """The 15 values for ``step``, or why the slice may not run."""
+        """The 16 values for ``step``, or why the slice may not run."""
         try:
             part = self._slice(run_id, step)
             own = cast(WorkStep, step)
@@ -603,6 +604,9 @@ class LivePorts:
         def fixture_hash(folder: Path) -> str:
             return _fixture_hash(fixed.fixtures, folder)
 
+        def reserve_review(spend: Callable[[], None]) -> None:
+            self._calls[own.key] = spend  # done just before the reviewer starts, see _review_port
+
         return {
             "manager": fixed.manager,
             "target": fixed.target,
@@ -618,6 +622,7 @@ class LivePorts:
             "locked_fixture_hash": fixture_list_hash(fixed.fixtures),
             "fixture_hash": fixture_hash,
             "review": review,
+            "reserve_review": reserve_review,
             "budget_exhausted": budget_exhausted,
             "needs_input": _needs_input,
         }
@@ -729,14 +734,15 @@ class LivePorts:
 
     def _sessions(self, own: int) -> int:
         """Sessions of writer and reviewer so far, by what is persisted and without the ``own`` review that
-        is starting; the cap when the time or the model calls are used up or anything cannot be read."""
+        is starting (its call is counted, and refused past the limit, at the start); the cap when the time
+        or the model calls are used up or anything cannot be read."""
         fixed = self._fixed
         try:
             used, start = fixed.usage(fixed.run_id), fixed.started()
-            reviews = self._rows("regression", True) - own  # the driver writes this row before each review
+            reviews = self._rows("regression", True) - own  # the row of this check precedes a review
             if type(used) is Usage and type(used.sessions) is int and used.sessions >= 0 and reviews >= 0 \
                     and type(used.model_calls) is int and used.model_calls >= 0 \
-                    and max(used.model_calls, used.sessions + reviews) < fixed.calls \
+                    and max(used.model_calls - own, used.sessions + reviews) < fixed.calls \
                     and start is not None and 0 <= (fixed.now() - start).total_seconds() < fixed.wall_s:
                 return used.sessions + reviews
         except Exception:
@@ -784,6 +790,9 @@ class LivePorts:
                         raise WorkerRefused("stopped")
                     _mark(fixed.slot, step.run_id, live)
                     fixed.step("review")
+                    spend = self._calls.get(step.key)
+                    if spend is not None:  # last: whatever is refused above costs no model call
+                        spend()
 
                 worker = _Reviewer(fixed.reviewer, session)
 
@@ -835,8 +844,14 @@ def live_ports(
     sleep: Callable[[float], object],
     renew_s: float = 300.0,
     started: object = _INTAKE,
+    budget: object = None,
 ) -> LivePorts | Refused:
     """The ports of one run, with its project folder made or found again; see the module docstring.
+
+    ``budget`` is the ``work_controls.Budget`` of the run's size, the one handed to the provider:
+    its sessions and wall clock are the ceiling, and the plan may ask for less, never for more.
+    Without one the ceiling is the small one (``MAX_SESSIONS``, ``MAX_WALL_S``). Its model calls
+    are not read here.
 
     ``fixtures`` is the locked manifest: relative name to SHA-256. ``usage(run_id)`` gives the
     ``work_controls.Usage`` of the run. ``clock`` counts seconds and never goes back;
@@ -851,6 +866,12 @@ def live_ports(
             raise _Stop("plan_invalid")
         if type(brief) is not str or not brief.strip():
             raise _Stop("brief_invalid")
+        if budget is None:
+            budget = Budget(MAX_SESSIONS, MAX_WALL_S, 0)
+        if type(budget) is not Budget:
+            raise _Stop("budget_invalid")
+        if budget.sessions < 1 or not budget.wall_seconds > 0:  # nothing could ever run
+            raise _Stop("budget_empty")
         if not isinstance(reviewer_environ, Mapping):  # None would mean the real environment
             raise _Stop("reviewer_environ_invalid")
         review_environ = cast(Mapping[str, str], reviewer_environ)
@@ -889,8 +910,8 @@ def live_ports(
     except Exception:
         return Refused("ports_failed")
 
-    sessions = min(MAX_SESSIONS, plan.budgets.worker_sessions)
-    wall_s = float(min(MAX_WALL_S, plan.budgets.wall_clock_seconds))
+    sessions = min(budget.sessions, plan.budgets.worker_sessions)
+    wall_s = float(min(budget.wall_seconds, plan.budgets.wall_clock_seconds))
 
     clicked = None if started is _INTAKE else _moment(started)
 

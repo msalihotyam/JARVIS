@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import types
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
@@ -24,6 +25,7 @@ from jarvis.work_ports import _changes, build_ports
 from jarvis.work_regress import TestResult
 from jarvis.write_stage import Stage, StageError, StageManager
 from jarvis.workers.base import WorkerResult
+from tests.test_work_driver import KEY_A, RUN as DRIVEN, T0 as DRIVEN_AT, FakePorts
 
 RUN = "run1"
 T0 = datetime(2026, 10, 1, tzinfo=timezone.utc)
@@ -98,7 +100,7 @@ class Base(unittest.TestCase):
         data = input.encode() if input is not None else None
         return self.manager._git(cwd, *args, input=data).decode("utf-8", "replace")
 
-    def build(self, targets=None, run_id=RUN, lease_target="project/"):
+    def build(self, targets=None, run_id=RUN, lease_target="project/", **more):
         def fake_run_check(argv, *, stage, jarvis_repo):
             allowed = stage / "allowed.txt"
             self.exported.append((stage, (stage / ".git").exists(),
@@ -117,7 +119,7 @@ class Base(unittest.TestCase):
             self.diffs.append(diff)
             return ACCEPTED
 
-        return build_ports(
+        given = dict(
             store=SQLiteMemoryStore(self.db), manager=self.manager, target=self.repo,
             lease_target=lease_target, run_id=run_id, boot_id="boot-1", clock=self.clock,
             lease=timedelta(minutes=5), targets=targets or {"allowed.txt": "file"},
@@ -126,6 +128,7 @@ class Base(unittest.TestCase):
             fixture_hash=fixture_hash, review=review, plan_hash="p" * 64, worker=None,
             route=None, task=None, budget_exhausted=None, needs_input=None, verify_cwd=None,
             link_rescan=None, run_check=fake_run_check)
+        return build_ports(**{**given, **more})
 
     def commit_in(self, path, name, text):
         return _commit(self.manager, path, name, text)
@@ -412,6 +415,162 @@ class ExportTests(Base):
         self.check_outputs = ["FAIL: test_x (m.T.test_x)\n\nRan 3 tests in 0.1s\n\n"
                               "FAILED (failures=1)\n"]
         self.assertIs(self.ports.regress(self.ports.run_checks(stage)).passed, False)
+
+
+class SpendTests(Base):
+    """PROJLIVE1: one model call is counted and spent as one act, before its program starts."""
+
+    def counted(self, cap, **more):
+        """Ports with a cap whose worker only notes its start in ``self.started``."""
+        self.started = getattr(self, "started", [])
+        fake = types.SimpleNamespace(start=lambda task: self.started.append(task) or task)
+        given = {"model_call_cap": cap, "worker": lambda _name: fake, "budget_exhausted": lambda: False, **more}
+        return self.build(**given)
+
+    def count(self):
+        return work_ports.model_calls(SQLiteMemoryStore(self.db), RUN)
+
+    def two_at_once(self, cap, later):
+        """The first start is held between its count and its row, and the second runs right there."""
+        second = self.counted(cap, clock=lambda: T0 + later)
+        waiting = [lambda: second.worker("w").start("second")]
+
+        def clock():
+            while waiting:
+                waiting.pop()()
+            return T0
+        self.counted(cap, clock=clock).worker("w").start("first")
+
+    def test_neg_two_starts_at_once_spend_one_call_each_and_never_pass_the_limit(self):
+        for later in (timedelta(0), timedelta(seconds=1)):  # the two rows alike, and different
+            with self.subTest(later=later):
+                self.db = self.home / f"at-once-{later.seconds}.db"
+                self.started = []
+                with self.assertRaisesRegex(StageError, work_ports.CALLS_USED_UP):
+                    self.two_at_once(1, later)
+                self.assertEqual((self.started, self.count()), (["second"], 1))
+                self.db = self.home / f"at-once-two-{later.seconds}.db"
+                self.started = []
+                self.two_at_once(2, later)
+                self.assertEqual((self.started, self.count()), (["second", "first"], 2))
+                with self.assertRaisesRegex(StageError, work_ports.CALLS_USED_UP):
+                    self.counted(2).worker("w").start("third")
+                self.assertEqual((self.started, self.count()), (["second", "first"], 2))
+
+    def test_neg_a_call_that_never_gets_its_row_is_not_started(self):
+        ports = self.counted(5)
+        for lost in ({"return_value": False}, {"side_effect": WorkLedgerError("seq taken")}):
+            with self.subTest(lost=lost), mock.patch.object(SQLiteMemoryStore, "append_work_event", **lost) as add:
+                with self.assertRaisesRegex(StageError, "could not be counted"):
+                    ports.worker("w").start("t")
+                self.assertEqual(add.call_count, work_ports._SPEND_TRIES)
+        self.assertEqual((self.started, self.count()), ([], 0))
+
+    def test_neg_a_row_that_names_its_gate_twice_makes_the_count_unknown(self):
+        def read(text):
+            rows = [types.SimpleNamespace(payload_json=text)]
+            return work_ports.model_calls(types.SimpleNamespace(work_events=lambda _run: rows), RUN)
+        self.assertEqual(read('{"gate":"model_call","who":"writer"}'), 1)
+        for text in ('{"gate":"model_call","gate":"other"}', '{"gate":"other","gate":"model_call"}',
+                     '{"gate":"model_call","gate":"model_call"}', '{"gate":"scope","x":{"a":1,"a":2}}'):
+            with self.subTest(text=text):
+                self.assertIsNone(read(text))
+
+    def judged(self, cap, **more):
+        """Capped ports and a stage whose diff was judged; ``self.diffs`` holds what the review read."""
+        self.ports = self.counted(cap, **more)
+        stage = self.based_stage()
+        self.commit_in(stage.path, "allowed.txt", "ok\n")
+        self.assertEqual(self.ports.scope_check(stage), [])
+        return stage
+
+    def assert_no_call(self, found):
+        self.assertEqual([f["severity"] for f in found], ["BLOCKER"])
+        self.assertTrue(found[0]["detail"].startswith("blocked:budget:"), found)
+
+    def test_neg_a_review_at_the_limit_is_told_as_budget_before_the_review_runs(self):
+        reserved = []
+        stage = self.judged(0, reserve_review=reserved.append)
+        self.assert_no_call(self.ports.review(stage))
+        self.assertEqual((reserved, self.diffs, self.count()), ([], [], 0))
+
+    def test_a_review_with_no_place_to_reserve_is_counted_before_it_runs(self):
+        seen = []
+
+        def review(_stage, _diff):
+            seen.append(self.count())
+            return ACCEPTED
+        stage = self.judged(1, review=review)
+        self.assertEqual(self.ports.review(stage), [])
+        self.assertEqual(seen, [1])
+        self.assert_no_call(self.ports.review(stage))
+        self.assertEqual((seen, self.count()), ([1], 1))
+
+    def test_neg_a_review_that_loses_the_last_call_at_its_start_is_told_as_budget(self):
+        kept = []
+
+        def review(_stage, _diff):
+            other.worker("w").start("other")  # takes the last call after the review began
+            try:
+                kept[-1]()
+            except StageError:
+                pass  # a review port turns its own refusal into words; the budget must still be told
+            return ACCEPTED
+        stage = self.judged(1, review=review, reserve_review=kept.append)
+        other = self.counted(1)
+        self.assert_no_call(self.ports.review(stage))
+        self.assertEqual((self.started, self.count()), (["other"], 1))
+
+    def test_neg_a_review_refused_before_its_start_costs_no_call_and_keeps_its_own_error(self):
+        kept = []
+
+        def review(_stage, _diff):
+            raise StageError("the review's own refusal")
+        stage = self.judged(2, review=review, reserve_review=kept.append)
+        with self.assertRaisesRegex(StageError, "own refusal"):
+            self.ports.review(stage)
+        self.assertEqual((len(kept), self.count()), (1, 0))
+
+
+class BudgetEndTests(unittest.TestCase):
+    """PROJLIVE1: a last revision whose review got no call ends as budget, a rejected one as failed."""
+
+    def end(self, detail, *, resumed=False, others=()):
+        found = [{"severity": "BLOCKER", "detail": d} for d in (detail, *others)]
+        ports = FakePorts({"a": [WorkerResult("completed", "done", ("a.py",), ())]}, review=[found])
+        last = work_driver.MAX_REVISIONS + 1  # the attempt of the last revision
+        step = WorkStep(DRIVEN, KEY_A, 1, "a", StepState.PENDING, DRIVEN_AT, attempt=last)
+        if resumed:
+            step = replace(step, state=StepState.BLOCKED_BY_GATE)
+            ports.append_event(EventKind.STEP_STATE, KEY_A, {"state": "accepting", "attempt": last})
+            ports.append_event(EventKind.PROGRESS, KEY_A, {
+                "gate": "review", "passed": False, "findings": [f"BLOCKER:{f['detail']}" for f in found]})
+        run, (after,) = work_driver.drive(WorkRun(DRIVEN, RunState.BUILDING, DRIVEN_AT, DRIVEN_AT), (step,), ports)
+        self.assertEqual(len(ports.workers["a"].tasks), 0 if resumed else 1)
+        return run.state, after.state
+
+    def test_neg_a_budget_end_on_the_last_revision_is_told_as_budget(self):
+        for resumed in (False, True):
+            with self.subTest(resumed=resumed):
+                run, step = self.end("blocked:budget:used up", resumed=resumed)
+                self.assertIs(run, RunState.BLOCKED_BUDGET)
+                self.assertIsNot(step, StepState.FAILED_AFTER_CAP)
+
+    def test_neg_a_rejected_last_revision_still_ends_as_failed(self):
+        for resumed in (False, True):
+            for detail, others in (("the diff is wrong", ()), ("not blocked:budget:x", ()),
+                                   ("blocked:budget:used up", ("the diff is wrong",))):
+                with self.subTest(resumed=resumed, detail=detail, others=others):
+                    run, step = self.end(detail, resumed=resumed, others=others)
+                    self.assertIs(step, StepState.FAILED_AFTER_CAP)
+                    self.assertIsNot(run, RunState.BLOCKED_BUDGET)
+
+    def test_neg_another_gate_with_the_same_words_is_no_budget_end(self):
+        words = "BLOCKER:blocked:budget:used up"
+        self.assertTrue(work_driver._budget_end(({"gate": "review", "detail": words},)))
+        for found in (None, (), ({"gate": "worker", "detail": words},)):
+            with self.subTest(found=found):
+                self.assertFalse(work_driver._budget_end(found))
 
 
 class WiringTests(Base):

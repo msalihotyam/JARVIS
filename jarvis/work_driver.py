@@ -374,6 +374,8 @@ def _slice_body(track: list[WorkStep], ports: Ports) -> tuple[WorkStep, str]:
         step = track[0]
         if step.revisions < MAX_REVISIONS:
             return None
+        if _budget_end(findings):  # the last revision was not judged: the budget ended, not the work
+            return step, "budget"
         step = move(StepState.FAILED_AFTER_CAP)
         _notify(ports, "slice_failed_after_cap", f"{step.key}:failed_after_cap", step.key)
         return step, "failed"
@@ -700,6 +702,12 @@ def _gate_error(gate: str, exc: Exception) -> _Finding:
 
 def _fatal(findings: _Findings) -> bool:
     return any(f.get("retriable") == "no" for f in findings)
+
+
+def _budget_end(findings: _Findings | None) -> bool:
+    """The one finding of an attempt is that the budget gave its review no call."""
+    return (findings is not None and len(findings) == 1 and findings[0]["gate"] == "review"
+            and findings[0]["detail"].startswith("BLOCKER:blocked:budget:"))
 
 
 def _gate_event(step: WorkStep, name: str, findings: _Findings, ports: Ports,

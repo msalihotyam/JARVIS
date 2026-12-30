@@ -1,0 +1,9 @@
+{"version": 1, "classes": {
+  "tests.test_live_budget.Counted": 0.0,
+  "tests.test_live_budget.LiveBudgetNegativeTests": 32.0,
+  "tests.test_live_budget.LiveBudgetTests": 12.0,
+  "tests.test_live_budget.LiveReviewBudgetTests": 66.0,
+  "tests.test_work_live_ports.HandedBudgetTests": 3.0,
+  "tests.test_work_ports.BudgetEndTests": 1.0,
+  "tests.test_work_ports.SpendTests": 14.0
+}}

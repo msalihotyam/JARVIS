@@ -109,6 +109,45 @@ def _payload(event: WorkEvent) -> dict[str, Any]:
     return json.loads(event.payload_json)
 
 
+_CALL = "model_call"  # the gate name of the row that one model call leaves in the run's record
+CALLS_USED_UP = "the job's model-call budget is used up"
+_SPEND_TRIES = 20  # each lost try is a row another writer of this record put first
+
+
+def _once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """One JSON object of a row; a key that stands there twice hides its first value, so it is refused."""
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise ValueError("repeated key")
+    return found
+
+
+def model_calls(store: Any, run_id: str) -> int | None:
+    """How many model calls the run's own record holds (VXBUDGET1): one row per writer or reviewer start.
+
+    None when the record, or one row of it, cannot be read: the caller counts that as budget spent."""
+    try:
+        rows: list[Any] = [json.loads(event.payload_json, object_pairs_hook=_once)
+                           for event in store.work_events(run_id)]
+        return sum(1 for row in rows if row.get("gate") == _CALL)  # a row that is no object has no get
+    except Exception:  # noqa: BLE001 - an unreadable count is unknown
+        return None
+
+
+class _Counted:
+    """A worker whose every start is first counted as one model call."""
+
+    def __init__(self, inner: Any, spend: Callable[[str], None]) -> None:
+        self._inner, self._spend = inner, spend
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def start(self, *args: Any, **kwargs: Any) -> Any:
+        self._spend("writer")
+        return self._inner.start(*args, **kwargs)
+
+
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -288,7 +327,9 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
                 binary_targets: Iterable[str] = (),
                 lease_dir: object = None, held_lease: object = None,
                 wrap_checks: Callable[..., Callable[..., Any]] | None = None,
-                wrap_regress: Callable[..., Callable[..., Any]] | None = None) -> types.SimpleNamespace:
+                wrap_regress: Callable[..., Callable[..., Any]] | None = None,
+                model_call_cap: object = None,
+                reserve_review: Callable[[Callable[[], None]], None] | None = None) -> types.SimpleNamespace:
     """Return the ports object jarvis.work_driver.drive expects.
 
     lease_target is the literal relative name the lease is held under, or a
@@ -301,6 +342,11 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
     hashes the fixtures of a git-free export of the judged commit.
     wrap_checks and wrap_regress (AC2LIVEWIRE1) get the finished check port and give the one to use
     instead: work_live_review.LiveReview holds there what the reviewer has to see. Both or neither.
+    model_call_cap (VXBUDGET1) is the plan's model-call limit: every writer start and every review
+    writes one row to the run's record before it runs, and at the limit none starts. None counts nothing.
+    reserve_review (PROJLIVE1) is handed the act that writes the row of a review; whoever starts the
+    reviewer does it as the last thing before the start, so a review refused earlier costs no call.
+    None: the row is written before the review port is asked.
     """
     if (wrap_checks is None) is not (wrap_regress is None):
         raise StageError("wrap_checks and wrap_regress belong together")
@@ -695,19 +741,82 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
         _transact(target, f"update {ref} {old} {new}",
                   f"delete {records}/old {old}", f"delete {records}/new {new}")
 
+    use_worker: Any = worker
+    use_review: Callable[[Stage], Any] = review_port
+    use_budget: Callable[[], object] = budget_exhausted
+    if model_call_cap is not None:
+        def calls_left() -> bool:
+            used = model_calls(store, run_id)
+            return type(model_call_cap) is int and used is not None and used < model_call_cap
+
+        used_up = f"{CALLS_USED_UP} ({model_call_cap} calls)"
+        refused: list[str] = []  # why the ledger gave the running review no call
+
+        def spend(who: str) -> None:
+            # The place in the record is read before the count, and the ledger's own transaction gives a
+            # place to one row only: a row written after the count makes this one fail, so count again.
+            for _ in range(_SPEND_TRIES):
+                seq = next_seq()
+                if not calls_left():
+                    raise StageError(used_up)
+                row = WorkEvent(run_id, seq, EventKind.PROGRESS, clock(), None,
+                                event_payload_json({"gate": _CALL, "who": who}))
+                try:
+                    if store.append_work_event(row):
+                        return
+                except WorkLedgerError:
+                    pass  # another row has the place
+            raise StageError("the model call could not be counted")
+
+        def spend_review() -> None:
+            try:
+                spend("reviewer")
+            except StageError as exc:
+                refused.append(str(exc))
+                raise
+
+        def no_call(why: str) -> list[dict[str, str]]:
+            return [{"severity": "BLOCKER", "detail": f"blocked:budget:{why}"}]
+
+        def counted_worker(*a: object, **k: object) -> object:
+            return _Counted(worker(*a, **k), spend)
+
+        def counted_review(stage: Stage) -> Any:
+            refused.clear()
+            if not calls_left():
+                return no_call(used_up)
+            try:
+                if reserve_review is None:
+                    spend_review()
+                else:
+                    reserve_review(spend_review)
+                found = review_port(stage)
+            except StageError:
+                if not refused:
+                    raise
+                found = []
+            return no_call(refused[0]) if refused else found
+
+        def counted_budget() -> object:
+            return budget_exhausted() if calls_left() else True
+
+        use_review, use_budget = counted_review, counted_budget
+        if worker is not None:
+            use_worker = counted_worker
+
     unfenced: dict[str, Any] = dict(
-        worker=worker, task=task, budget_exhausted=budget_exhausted, verify_cwd=verify_cwd,
+        worker=use_worker, task=task, budget_exhausted=use_budget, verify_cwd=verify_cwd,
         needs_input=needs_input, link_rescan=link_rescan, scope_check=scope_check,
         run_checks=run_checks if wrap_checks is None else wrap_checks(run_checks),
         regress=regress if wrap_regress is None else wrap_regress(regress),
-        review=review_port, tree_hash=tree_hash)
+        review=use_review, tree_hash=tree_hash)
     if driver is not None:
         # F1: the non-write ports (and every call on the worker they hand out) renew the lease
         # before and after; the fenced writes and the lease ports are never wrapped (one lock).
         unfenced = {name: _renewing(port, keep) for name, port in unfenced.items()}
         if worker is not None:
             def kept_worker(*a: object, **k: object) -> object:
-                return _Kept(worker(*a, **k), keep)
+                return _Kept(use_worker(*a, **k), keep)
 
             unfenced["worker"] = _renewing(kept_worker, keep)
     return types.SimpleNamespace(

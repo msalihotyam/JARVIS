@@ -19,7 +19,7 @@ from unittest.mock import patch
 from jarvis import new_project, stage_git, work_live_ports, work_provider
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.n6_lease import _os_lock
-from jarvis.work_controls import Usage
+from jarvis.work_controls import Budget, Usage, budget_for
 from jarvis.work_ledger import MAX_REVISIONS, RunState, StepState, WorkRun, WorkStep, step_key
 from jarvis.work_live_ports import LivePorts, Refused, live_ports
 from jarvis.work_live_writer import LiveClaudeWriter
@@ -37,7 +37,8 @@ LOCK = "a" * 64
 DIFF = "diff --git a/a.py b/a.py\n+x = 1\n"
 # The 14 names that no caller fills yet, by the map, and run_check, here with the limits of the plan.
 NAMES = {"manager", "target", "worker", "route", "verify_cwd", "link_rescan", "task", "checks", "run_check",
-         "base_result", "locked_fixture_hash", "fixture_hash", "review", "budget_exhausted", "needs_input"}
+         "base_result", "locked_fixture_hash", "fixture_hash", "review", "reserve_review", "budget_exhausted",
+         "needs_input"}
 
 
 def step(ordinal=1, slug=None, run_id=RUN, state=StepState.PENDING):
@@ -159,9 +160,11 @@ class _Case(unittest.TestCase):
         self.assertFalse(self.folder.exists())
         self.assertFalse(self.record.exists())
 
-    def reviewed(self, live=None, rows=None, **changes):
+    def reviewed(self, live=None, rows=None, spend=None, **changes):
         held = live or self.live(**changes)
         ports = self.ports(held)
+        if spend is not None:
+            ports["reserve_review"](spend)
         stage = Stage(**{field.name: None for field in dataclasses.fields(Stage)} | {"path": self.root / "copy"})
         stage.path.mkdir(exist_ok=True)
         judge(held.review_of(step()), stage)
@@ -1005,6 +1008,23 @@ class SliceCapTests(_Case):
         self.assertEqual(self.reviewed(plan=plan(budgets={"model_calls": 2})).outcome, "accepted")
         self.assertEqual(len(self.reviews.starts), 1)
 
+    def test_neg_a_review_is_counted_just_before_it_starts_and_not_when_it_is_refused(self):
+        spent = []
+        few = {"spend": lambda: spent.append(len(self.reviews.starts))}
+        self.used = Usage(sessions=1)
+        self.assertEqual(self.reviewed(plan=plan(budgets={"model_calls": 1}), **few).outcome, "blocked:budget")
+        self.assertEqual((spent, self.reviews.starts), ([], []))  # the reviewer refused it: no call
+        self.store.events = []
+        self.assertEqual(self.reviewed(plan=plan(budgets={"model_calls": 2}), **few).outcome, "accepted")
+        self.assertEqual((spent, len(self.reviews.starts)), ([0], 1))  # one call, before the program ran
+
+    def test_neg_a_review_whose_call_is_refused_never_starts(self):
+        def spend():
+            raise StageError("used up")
+        self.used = Usage(sessions=1)
+        self.assertNotEqual(self.reviewed(spend=spend).outcome, "accepted")
+        self.assertEqual(self.reviews.starts, [])
+
     def test_neg_writer_and_reviewer_calls_have_one_cap(self):
         for calls, sessions, reviews, answer in ((3, 1, 1, False), (3, 2, 1, True), (3, 1, 2, True), (3, 0, 3, True)):
             with self.subTest(sessions=sessions, reviews=reviews):
@@ -1018,6 +1038,16 @@ class SliceCapTests(_Case):
         for calls, answer in ((8, False), (9, True)):
             self.used = Usage(sessions=1, model_calls=calls)
             self.assertIs(exhausted(), answer)
+
+    def test_neg_the_row_of_the_starting_review_is_not_a_call_before_it(self):
+        for calls, counted, outcome in ((2, 2, "accepted"), (2, 3, "blocked:budget"), (3, 3, "accepted"),
+                                        (3, 4, "blocked:budget"), (4, 2, "accepted"), (1, 2, "blocked:budget")):
+            with self.subTest(calls=calls, counted=counted):
+                self.store.events, self.used = [], Usage(sessions=1, model_calls=counted)
+                before, few = len(self.reviews.starts), plan(budgets={"model_calls": calls})
+                self.assertEqual(self.reviewed(plan=few).outcome, outcome)
+                self.assertEqual(len(self.reviews.starts) - before, int(outcome == "accepted"))
+                self.assertIs(self.ports(plan=few)["budget_exhausted"](), counted >= calls)  # no own row there
 
     def test_neg_an_unreadable_count_is_used_up(self):
         exhausted = self.ports()["budget_exhausted"]
@@ -1377,14 +1407,25 @@ class SlotTests(_Case):
         self.assertEqual((caught.exception.code, self.writes.started), ("other_slice_running", []))
         self.assertEqual(work_live_ports._SESSIONS.get(os.path.normcase(self.slot), []), [])
 
-    def reviewer(self, held):
+    def reviewer(self, held, session=None):
         """The reviewer of the first run, tied to the place as ``review`` ties it."""
         self.ports(held)
         (self.root / "copy").mkdir(exist_ok=True)
         got = work_live_ports._Reviewer(
-            held._fixed.reviewer, lambda live: work_live_ports._mark(self.slot, RUN, live))
+            held._fixed.reviewer, session or (lambda live: work_live_ports._mark(self.slot, RUN, live)))
         got.aim(SimpleNamespace(path=self.root / "copy"))
         return got
+
+    def test_neg_a_review_refused_at_its_start_does_not_keep_the_place(self):
+        kept = []
+
+        def session(live):
+            kept.append(live)
+            raise StageError("no call")
+        reviewer = self.reviewer(self.live(), session)
+        with self.assertRaises(StageError):
+            reviewer.start("review")
+        self.assertEqual((self.reviews.starts, kept[0]()), ([], False))
 
     def test_neg_a_live_review_session_keeps_the_place(self):
         second = self.second()
@@ -1454,6 +1495,58 @@ class SlotTests(_Case):
                 else:
                     self.assertEqual((got.outcome, len(self.reviews.starts)), ("accepted", before + 1))
                     self.assertEqual(self.holder(), RUN)
+
+
+class HandedBudgetTests(_Case):
+    """PROJCAP1: the ceiling of sessions and wall clock is the handed budget of the run's size."""
+
+    WIDE = {"worker_sessions": 50, "wall_clock_seconds": 99999, "model_calls": 99}
+
+    def exhausted(self, **changes):
+        self.used, self.now = Usage(sessions=0), 1000.0
+        return self.ports(plan=plan(budgets=dict(self.WIDE) | changes.pop("caps", {})), **changes)["budget_exhausted"]
+
+    def assertStopsAt(self, exhausted, sessions, wall_s):
+        for used, answer in ((sessions - 1, False), (sessions, True), (sessions + 1, True)):
+            self.used, self.now = Usage(sessions=used), 1000.0
+            self.assertIs(exhausted(), answer, used)
+        for passed, answer in ((wall_s - 1, False), (wall_s, True), (wall_s + 1, True)):
+            self.used, self.now = Usage(sessions=0), 1000.0 + passed
+            self.assertIs(exhausted(), answer, passed)
+
+    def test_neg_a_small_run_stops_at_ten_sessions(self):
+        small = budget_for("small", model_calls=99)
+        self.assertEqual((small.sessions, small.wall_seconds), (10, 7200))
+        for given in ({}, {"budget": None}, {"budget": small}):
+            with self.subTest(given=given):
+                self.assertStopsAt(self.exhausted(**given), 10, 7200)
+
+    def test_neg_a_medium_run_stops_at_its_own_limit(self):
+        medium = budget_for("medium", model_calls=99)
+        self.assertEqual((medium.sessions, medium.wall_seconds), (30, 8 * 3600))
+        self.assertStopsAt(self.exhausted(budget=medium), 30, 8 * 3600)
+
+    def test_neg_a_plan_that_asks_for_less_than_the_handed_budget_gets_less(self):
+        medium = budget_for("medium", model_calls=99)
+        caps = {"worker_sessions": 4, "wall_clock_seconds": 100}
+        self.assertStopsAt(self.exhausted(budget=medium, caps=caps), 4, 100)
+
+    def test_the_writer_gets_the_sessions_of_the_handed_budget(self):
+        with patch.object(work_live_ports, "LiveClaudeWriter") as made:
+            self.live(plan=plan(budgets=dict(self.WIDE)), budget=budget_for("medium", model_calls=99))
+        (profile,), _ = made.call_args
+        self.assertEqual(profile.budget_sessions, 30)
+
+    def test_neg_a_budget_that_is_no_budget_is_refused(self):
+        look_alike = SimpleNamespace(sessions=30, wall_seconds=8 * 3600, model_calls=99)
+        for bad in (7, "medium", (30, 28800, 99), {"sessions": 30, "wall_seconds": 28800}, look_alike, Budget, False):
+            with self.subTest(bad=bad):
+                self.assertNothingMade("budget_invalid", budget=bad)
+
+    def test_neg_a_budget_with_no_session_or_no_time_is_refused(self):
+        for bad in (Budget(0, 7200, 99), Budget(10, 0, 99), Budget(10, 0.0, 99), Budget(0, 0, 0)):
+            with self.subTest(bad=bad):
+                self.assertNothingMade("budget_empty", budget=bad)
 
 
 class PowerCut(BaseException):

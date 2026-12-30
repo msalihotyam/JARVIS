@@ -35,6 +35,7 @@ from jarvis.job_status import SECRET_LINE
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.registry import ToolRegistry
 from jarvis.talk_redact import redact as real_redact
+from jarvis.work_controls import Budget
 from jarvis.work_ledger import EventKind, RunSize, RunState, StepState, WorkEvent, WorkStep, event_payload_json, step_key
 from jarvis.work_plan import Plan, PlanBudget, PlanCheck, PlanSlice, Refusal
 from tests import (test_face_host_feed as tfhf, test_face_service_host as tfsh, test_live_chain as tlc,
@@ -2387,6 +2388,95 @@ class LiveChildTest(tlc.Chain):
         with mock.patch.object(work_live_boot, "small_job_budget", return_value=Refusal("too_large", "x")):
             self.assert_untouched(self.child(), "live: too_large")
         self.asked.assert_not_called()
+
+    def of_size(self, size, **budgets):
+        """The job's plan with its own caps, and one that ``classify`` calls ``size``."""
+        limits = dataclasses.replace(self.plan.budgets, **budgets)
+        self.plan = dataclasses.replace(self.plan, budgets=limits,
+                                        operation_classes=("stage_write",) if size == "large" else ())
+        if size == "medium":  # six slices make a medium job; the chain has one
+            sized = mock.patch("jarvis.work_plan.classify", return_value=("medium", ()))
+            sized.start()
+            self.addCleanup(sized.stop)
+
+    def handed(self):
+        """What the child gives to ``live_ports``, which then says no."""
+        from jarvis import work_live_ports
+        with mock.patch.object(work_live_ports, "live_ports", return_value=work_live_ports.Refused("seen")) as ports:
+            self.assert_untouched(self.child(), "live: seen")
+        ports.assert_called_once()
+        return ports.call_args.kwargs
+
+    def marked_as(self, **facts):
+        """A mark that reached the child with other facts than the window can write."""
+        real = job_sources.read_trial
+        return mock.patch.object(job_sources, "read_trial", side_effect=lambda *a: {**real(*a), **facts})
+
+    def test_neg_a_mark_with_an_unknown_size_is_refused(self):
+        self.ready()
+        self.assertIsInstance(self.mark(size="huge"), job_sources.Refused)
+        for word in ("huge", "SMALL", "small ", "", None, 1, ["small"]):
+            with self.subTest(word=word), self.marked_as(size=word):
+                self.assert_untouched(self.child(), "live: size_invalid")
+        file = self.state / job_sources.TRIAL_FILE
+        file.write_text(json.dumps({**json.loads(file.read_text("utf-8")), "size": "huge"}), "utf-8")
+        self.assert_untouched(self.child(), "live: closed")
+        self.asked.assert_not_called()
+
+    def test_neg_a_mark_without_a_time_is_refused(self):
+        self.ready()
+        self.assertIsInstance(self.mark(at=tlc.NOW.replace(tzinfo=None)), job_sources.Refused)
+        file = self.state / job_sources.TRIAL_FILE
+        whole = json.loads(file.read_text("utf-8"))
+        for odd in ({k: v for k, v in whole.items() if k != "at"}, {**whole, "at": None}, {**whole, "at": ""},
+                    {**whole, "at": "2026-02-30T10:00:00+00:00"}):
+            with self.subTest(at=odd.get("at", "no key")):
+                file.write_text(json.dumps(odd), "utf-8")
+                self.assert_untouched(self.child(), "live: closed")
+        self.asked.assert_not_called()
+
+    def test_neg_a_mark_whose_size_is_not_the_plan_s_size_is_refused(self):
+        for size in ("medium", "large"):
+            with self.subTest(mark=size, plan="small"):
+                self.ready(size=size) if size == "medium" else self.assertIsNone(self.mark(size=size))
+                self.assert_untouched(self.child(), "live: too_large")
+        self.asked.assert_not_called()
+
+    def test_neg_a_large_plan_is_refused_with_a_smaller_mark(self):
+        self.of_size("large")
+        self.ready(size="medium")
+        self.assert_untouched(self.child(), "live: too_large")
+        self.assertIsNone(self.mark(size="small"))
+        self.assert_untouched(self.child(), "live: too_large")
+        self.asked.assert_not_called()
+
+    def test_a_medium_mark_hands_the_medium_budget_to_live_ports(self):
+        self.of_size("medium", worker_sessions=40, wall_clock_seconds=40000, model_calls=50)
+        self.ready(size="medium")
+        self.assertEqual(Budget(30, 28800, 50), self.handed()["budget"])
+
+    def test_a_large_mark_hands_the_plan_caps_to_live_ports(self):
+        self.of_size("large", worker_sessions=40, wall_clock_seconds=40000, model_calls=50)
+        self.ready(size="large")
+        given = self.handed()
+        self.assertEqual(Budget(40, 40000, 50), given["budget"])
+        self.assertEqual(tlc.NOW, datetime.fromisoformat(given["started"]))
+
+    def test_a_small_job_keeps_its_budget(self):
+        self.ready()
+        self.assertEqual(work_live_boot.small_job_budget(self.plan, self.facts), self.handed()["budget"])
+        self.assertEqual(Budget(4, 7200, 9), self.handed()["budget"])
+        self.assertEqual("done", self.child()["end"])
+        self.assert_delivered()
+
+    def test_a_job_whose_clock_ran_out_since_the_click_starts_no_session(self):
+        self.ready()
+        clicked = json.loads((self.state / job_sources.TRIAL_FILE).read_text("utf-8"))["at"]
+        self.assertEqual(clicked, self.handed()["started"])  # the click is what the clock counts from
+        self.pass_time(self.plan.budgets.wall_clock_seconds + 1)
+        self.assertNotEqual("done", self.child()["end"])
+        self.assertEqual(([], []), (self.claude.started, self.codex.started))
+        self.assert_none_out()
 
     def test_a_brief_that_is_not_there_is_an_ending_with_a_word(self):
         self.ready()
