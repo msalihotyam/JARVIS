@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import dataclasses
+import gc
 import json
 import math
 import os
@@ -16,6 +17,7 @@ import re
 import sys
 import time
 import unittest
+import weakref
 from unittest import mock
 from pathlib import Path
 
@@ -28,7 +30,7 @@ from PySide6.QtCore import (Property, Q_ARG, QDeadlineTimer, QEvent, QMetaObject
                             Qt, QtMsgType, QUrl, Signal, Slot, qInstallMessageHandler)
 from PySide6.QtGui import (QColor, QGuiApplication, QImage, QInputMethodEvent, QKeyEvent,  # noqa: E402
                            QPainter)
-from PySide6.QtQml import QQmlComponent, QQmlEngine, QQmlProperty  # noqa: E402
+from PySide6.QtQml import QQmlComponent, QQmlEngine, QQmlProperty, qmlEngine  # noqa: E402
 from PySide6.QtQuick import QQuickItem  # noqa: E402,F401 - items come back as QQuickItem
 from PySide6.QtTest import QSignalSpy, QTest  # noqa: E402
 
@@ -289,31 +291,57 @@ def _wait_until(signal, ready, description: str) -> None:
             raise AssertionError(f"Timed out waiting for {description}")
 
 
+def close_hosts(opened: list) -> None:
+    """Take (face, engine, window) hosts down in one order: every window, then its engine, then its face.
+
+    FLAKE6: a face that goes first leaves a live engine whose bindings all read null."""
+    for _face, _engine, win in opened:
+        if win is not None:
+            win.close()
+            win.deleteLater()
+    _APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    for _face, engine, _win in opened:
+        engine.deleteLater()
+    _APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    for face, _engine, _win in opened:
+        face.deleteLater()
+    _APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
 def open_host(key: str = "window", reduced: bool = False, **values):
-    """Composer at one width in a host window, against a fresh FakeFace; returns (face, engine, window)."""
+    """Composer at one width in a host window, against a fresh FakeFace; returns (face, engine, window).
+
+    A host that fails to open is closed here in the same order, and the error goes on to the test."""
     face = FakeFace(reduced, **values)
     engine = QQmlEngine()
-    engine.warnings.connect(lambda errors: _MESSAGES.extend(e.toString() for e in errors))
-    engine.rootContext().setContextProperty("face", face)
-    comp = QQmlComponent(engine, engine)
-    comp.setData((HOST % {"w": WIDTHS[key], "h": 420, "v": key}).encode(),
-                 QUrl.fromLocalFile(str(QML / "FacebarHost.qml")))
-    win = comp.create()
-    if win is None:
-        raise AssertionError(comp.errorString())
-    if not QTest.qWaitForWindowExposed(win, 5000):
-        raise AssertionError("Composer window was not exposed")
-    win.requestActivate()
-    if not QTest.qWaitForWindowActive(win, 5000):
-        raise AssertionError("Composer window did not become active")
-    _next_frame(win)
+    win = None
+    try:
+        engine.warnings.connect(lambda errors: _MESSAGES.extend(e.toString() for e in errors))
+        engine.rootContext().setContextProperty("face", face)
+        comp = QQmlComponent(engine, engine)
+        comp.setData((HOST % {"w": WIDTHS[key], "h": 420, "v": key}).encode(),
+                     QUrl.fromLocalFile(str(QML / "FacebarHost.qml")))
+        win = comp.create()
+        if win is None:
+            raise AssertionError(comp.errorString())
+        if not QTest.qWaitForWindowExposed(win, 5000):
+            raise AssertionError("Composer window was not exposed")
+        win.requestActivate()
+        if not QTest.qWaitForWindowActive(win, 5000):
+            raise AssertionError("Composer window did not become active")
+        _next_frame(win)
+    except BaseException:
+        close_hosts([(face, engine, win)])
+        raise
     return face, engine, win
 
 
 def find(win, name: str):
+    held = []                               # FLAKE6: no wrapper of this walk is freed before the walk ends
     todo = [win.contentItem()]
     while todo:
         it = todo.pop()
+        held.append(it)
         if it.objectName() == name:
             return it
         todo.extend(it.childItems())
@@ -339,13 +367,7 @@ class Rig(unittest.TestCase):
         return self.win
 
     def close_all(self) -> None:
-        for _face, _engine, win in self.opened:
-            win.close()
-            win.deleteLater()
-        _APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-        for _face, engine, _win in self.opened:
-            engine.deleteLater()
-        _APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        close_hosts(self.opened)
         self.opened.clear()
 
     def set(self, **kw) -> None:
@@ -919,6 +941,62 @@ class Behaviour(Rig):
         self.assertEqual(self.face.calls, [("textEdited", "abc"), ("textEdited", "ab")])   # ending on the model text is an edit too
 
 
+class HostOwners(Rig):
+    """FLAKE6: the owners of a host outlive its window, also when opening it fails half way."""
+
+    def watch(self, win, gone: list) -> None:
+        engine = qmlEngine(win)
+        face = engine.rootContext().contextProperty("face")
+        for label, thing in (("window", win), ("engine", engine), ("face", face)):
+            thing.destroyed.connect(lambda *_, label=label: gone.append(label))
+
+    def test_a_host_that_fails_to_open_goes_down_in_order_without_null_warnings(self) -> None:
+        gone: list = []
+
+        def fail(win) -> None:
+            self.watch(win, gone)
+            raise RuntimeError("forced")
+
+        with mock.patch.object(sys.modules[__name__], "_next_frame", fail):
+            with self.assertRaisesRegex(RuntimeError, "forced"):
+                self.open_bar()
+        gc.collect()
+        self.assertEqual(_MESSAGES, [], "bindings of a live engine read a face that is gone")
+        self.assertEqual(gone, ["window", "engine", "face"])
+
+    def test_a_host_without_a_window_reports_the_qml_error(self) -> None:
+        with mock.patch.object(sys.modules[__name__], "HOST", "Broken {"):
+            with self.assertRaisesRegex(AssertionError, "FacebarHost.qml"):
+                self.open_bar()
+
+    def test_close_all_takes_window_engine_and_face_down_in_order(self) -> None:
+        gone: list = []
+        for key in ("window", "mini"):
+            self.watch(self.open_bar(key), gone)
+        self.close_all()
+        self.assertEqual(gone, ["window"] * 2 + ["engine"] * 2 + ["face"] * 2)
+
+    def test_find_frees_no_item_before_the_walk_ends(self) -> None:
+        items: list = []
+        live: list = []
+
+        class Item:
+            def __init__(self, depth: int) -> None:
+                self.depth = depth
+                items.append(weakref.ref(self))
+
+            def objectName(self) -> str:
+                gc.collect()
+                live.append(sum(ref() is not None for ref in items))
+                return "last" if self.depth == 4 else ""
+
+            def childItems(self) -> list:
+                return [Item(self.depth + 1)]
+
+        find(mock.Mock(contentItem=lambda: Item(0)), "last")
+        self.assertEqual(live, [1, 2, 3, 4, 5])
+
+
 def shots() -> None:
     """Offscreen screenshots of each state into build/face_shots/FACEBAR1/ (gitignored) plus a contact sheet."""
     SHOTS.mkdir(parents=True, exist_ok=True)
@@ -930,18 +1008,14 @@ def shots() -> None:
         ("window", "listening-reduced", True, {"composer": VIEW["listening"], "levels": LEVELS})]
     images = []
     for key, label, reduced, values in plan:
-        _face, engine, win = open_host(key, reduced, **values)
+        face, engine, win = open_host(key, reduced, **values)
         # open_host already waited for a rendered frame; grabWindow renders synchronously.
         top = max(0, int(find(win, "composer").mapToScene(QPointF(0, 0)).y()) - 8)
         image = win.grabWindow()
         image = image.copy(0, top, image.width(), image.height() - top)
         image.save(str(SHOTS / f"{key}-{label}.png"))
         images.append(image)
-        win.close()
-        win.deleteLater()
-        _APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-        engine.deleteLater()
-        _APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        close_hosts([(face, engine, win)])
     sheet = QImage(max(i.width() for i in images) + 16, sum(i.height() + 8 for i in images) + 8,
                    QImage.Format.Format_RGB32)
     sheet.fill(QColor(COLORS["line1"]))
