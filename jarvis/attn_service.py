@@ -24,7 +24,9 @@ running is waited for.
   alert is read again right before its ring: he may see it while a stop of the same pass is on the net.
   A ring whose alert is no longer open (seen, answered, over) is stopped by its receipt; a stop that is
   refused for now only (keys that cannot be read, 429) is tried again by the next pass. An answer on the phone is not
-  known here: such a ring counts as running until EXPIRE_S. Nothing of this can change the pass: a ring that is refused or
+  known here: such a ring counts as running until EXPIRE_S. A clock set back is no end of a ring: its receipt is kept
+  and it counts EXPIRE_S from the new time. A ring or a stop takes at most RING_CALL_S, from the connect to the last
+  byte, then it failed. Nothing of this can change the pass: a ring that is refused or
   fails is a problem "pushover:..." of that pass and nothing more. What rang and what waits is in memory only: after
   a restart an open, unseen alert younger than RING_LIMIT_S may ring once more (one ring too many, never too few).
 
@@ -33,7 +35,9 @@ Problems and refusals are fixed codes. No text of an alert, no path and no excep
 
 from __future__ import annotations
 
+import contextlib
 import threading
+import urllib.error
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
@@ -44,6 +48,7 @@ RETRY_S = attn_plan.RECHECK_S  # after a pass that failed
 GAP_S = 1  # after every other pass: a source that calls changed() or a clock that jumps cannot spin the loop
 SLICE_S = 300  # look at the clock at least this often: a PC that slept does not count the wait
 RING_LIMIT_S = push_ring.DAY_S  # an urgent alert this old no longer rings the phone
+RING_CALL_S = 2 * push_ring.TIMEOUT_S  # one whole push call; push_ring's own limit is for each step of the socket
 FAILED_KEPT = 12  # the times of failed tries kept at most: the newest ones
 
 
@@ -114,6 +119,58 @@ def ringer(reader: object = None, transport: object = None) -> Ringer:
     """The Ringer of a service: the keys are read at each ring and each stop only, by ``reader`` (see push_ring)."""
     return Ringer(lambda: push_ring.read_keys(cast(Any, reader)),
                   push_ring.https_transport if transport is None else transport, RingBook())
+
+
+@dataclass(frozen=True)
+class _Answer:
+    """An answer that was read to its end, or to one byte over the cap of push_ring."""
+
+    status: object
+    raw: bytes
+
+    def read(self, _size: int) -> bytes:
+        return self.raw
+
+    def close(self) -> None:
+        """The worker closed the real one."""
+
+
+def _in_time(transport: object) -> object:
+    """The transport with one limit for the whole call: a worker connects, reads and closes; after RING_CALL_S the
+    caller gets a TimeoutError and what the worker still brings is dropped."""
+    if not callable(transport):
+        return transport  # push_ring refuses it before it takes a ring of the day
+
+    def call(request: object, timeout: float) -> object:
+        done = threading.Event()
+        box: list[_Answer | BaseException] = []
+
+        def work() -> None:
+            try:
+                try:
+                    response = cast(Any, transport)(request, timeout)
+                except urllib.error.HTTPError as err:  # an answer too: push_ring reads its status
+                    response = cast(Any, err)
+                try:
+                    status = getattr(response, "status", None)
+                    raw = response.read(push_ring.MAX_ANSWER_BYTES + 1) if status == 200 else b""
+                    box.append(_Answer(status, raw))
+                finally:
+                    with contextlib.suppress(Exception):
+                        response.close()
+            except BaseException as err:  # raised again in the thread of the caller
+                box.append(err)
+            finally:
+                done.set()
+
+        threading.Thread(target=work, name="attn-push", daemon=True).start()
+        if not done.wait(RING_CALL_S):
+            raise TimeoutError
+        if isinstance(box[0], BaseException):
+            raise box[0]
+        return box[0]
+
+    return call
 
 
 class AttnService:
@@ -285,11 +342,14 @@ class AttnService:
         if self._ringing is not None:
             alert_id, receipt, began = self._ringing
             alert = alerts.get(alert_id)
-            if not 0 <= now - began < push_ring.EXPIRE_S:
+            if now < began:  # the clock was set back, the ring still runs: it counts from the new time
+                began = now
+                self._ringing = (alert_id, receipt, began)
+            if now - began >= push_ring.EXPIRE_S:
                 self._ringing = None  # it ended by itself
             elif alert is None or alert.state != "open":
                 self._stop_owed = True  # also when the stop raises
-                answer = push_ring.stop(cast(Any, ringer.keys()), receipt, cast(Any, ringer.transport))
+                answer = push_ring.stop(cast(Any, ringer.keys()), receipt, cast(Any, _in_time(ringer.transport)))
                 if isinstance(answer, push_ring.Failed):
                     problems.append("pushover:stop_failed")  # tried again by the next pass
                 elif isinstance(answer, push_ring.Refused):
@@ -334,7 +394,7 @@ class AttnService:
                 continue
             tried = True
             try:
-                answer = push_ring.ring(cast(Any, ringer.keys()), cast(Any, ringer.transport),
+                answer = push_ring.ring(cast(Any, ringer.keys()), cast(Any, _in_time(ringer.transport)),
                                         state=ringer.book.state, now=now, claim=ringer.book.claim)
             except Exception:  # only the keys can raise here: nothing was sent
                 ringer.book.release(alert.key)

@@ -1216,13 +1216,36 @@ class RingStopTest(RingWorld):
         self.assertEqual((self.sender.urls(), service._ringing), ([MESSAGES_URL, CANCEL_URL], None))
 
     def test_neg_a_ring_that_ended_by_itself_is_not_stopped(self):
-        for later in (push_ring.EXPIRE_S, -1):
+        # PK5ATTN1: a clock set back is no end of the ring, so there the stop goes out
+        for later, urls in ((push_ring.EXPIRE_S, [MESSAGES_URL]), (-1, [MESSAGES_URL, CANCEL_URL])):
             with self.subTest(later=later):
                 self.setUp()
                 service = self.rung()
                 self.assertIs(service.seen(A), True)
                 service._pass(NOW + later)
-                self.assertEqual((self.sender.urls(), service._ringing), ([MESSAGES_URL], None))
+                self.assertEqual((self.sender.urls(), service._ringing), (urls, None))
+
+    def test_clock_set_back_does_not_drop_the_receipt(self):
+        for back in (1, 3600, 10 * push_ring.DAY_S):
+            with self.subTest(back=back):
+                self.setUp()
+                service = self.rung()
+                service._pass(NOW - back)  # the ring still runs on the phone
+                self.assertEqual((self.sender.urls(), service._ringing), ([MESSAGES_URL], (A, RECEIPT, NOW - back)))
+                self.assertIs(service.seen(A), True)
+                service._pass(NOW - back + 5)
+                self.assertEqual((self.sender.urls(), service._ringing), ([MESSAGES_URL, CANCEL_URL], None))
+
+    def test_neg_a_clock_set_back_holds_the_next_alert_for_one_ring_only(self):
+        service = self.rung()
+        self.urgent("money:m1", at=NOW - 200)
+        service._pass(NOW - 100)
+        last = NOW - 100 + push_ring.EXPIRE_S - 1
+        service._pass(last)
+        self.assertEqual((self.sender.urls(), service._ringing), ([MESSAGES_URL], (A, RECEIPT, NOW - 100)))
+        service._pass(last + 1)  # not only EXPIRE_S after the old, later time
+        self.assertEqual((self.sender.urls(), service._ringing),
+                         ([MESSAGES_URL] * 2, ("money:m1", RECEIPT, last + 1)))
 
     def test_neg_a_failed_stop_is_tried_again(self):
         service = self.rung()
@@ -1331,6 +1354,115 @@ class RingStopTest(RingWorld):
                 service.close()
 
 
+class Drip(Answer):
+    """An answer that comes byte by byte, each one in time for the socket, and has no end until the test frees it."""
+
+    def __init__(self, free):
+        super().__init__()
+        self.free, self.over = free, threading.Event()
+
+    def read(self, size):
+        for _ in range(GUARD_S * 100):
+            if self.free.wait(0.01):
+                break
+        return super().read(size)
+
+    def close(self):
+        super().close()
+        self.over.set()
+
+
+class RingLimitTest(RingWorld):
+    """PK5ATTN1: a push call has one total limit, from the connect to the last byte. The limit is small here and what
+    is slow ends only when the test frees it, so no assert depends on how fast the machine is."""
+
+    def setUp(self):
+        super().setUp()
+        self.free = threading.Event()
+        self.addCleanup(self.free.set)
+
+    def limit(self):
+        return mock.patch.object(attn_service, "RING_CALL_S", 0.05)
+
+    def test_slow_drip_answer_ends_at_the_total_limit(self):
+        drip = Drip(self.free)
+        self.urgent()
+        service = self.ringing(ringer=attn_service.ringer(self.secrets.get, lambda request, timeout: drip))
+        with self.limit():
+            got, problems = service._pass(NOW)
+        self.assertEqual((problems, service._ringing, drip.closed), (["pushover:failed"], None, 0))
+        self.assertIn((A, "telegram", "sent"), self.sent(got))
+        self.assertEqual(service._waiting, {A})  # a failed try like any other: it waits on
+        self.free.set()
+        self.assertTrue(drip.over.wait(GUARD_S))  # the late answer is closed by the worker and changes nothing
+        self.assertEqual((drip.closed, service._ringing), (1, None))
+
+    def test_neg_a_slow_connect_or_stop_ends_at_the_total_limit(self):
+        def slow(request, timeout):
+            self.free.wait(GUARD_S)
+            return Answer()
+        self.urgent()
+        service = self.ringing(ringer=attn_service.ringer(self.secrets.get, slow))
+        with self.limit():
+            with self.assertRaises(TimeoutError):  # what push_ring calls "timeout"
+                attn_service._in_time(slow)(object(), 10)
+            self.assertEqual(service._pass(NOW)[1], ["pushover:failed"])
+        self.setUp()
+        service = self.rung()
+        self.assertIs(service.seen(A), True)
+        object.__setattr__(self.ringer, "transport", slow)
+        with self.limit():
+            self.assertEqual(service._pass(NOW + 5)[1], ["pushover:stop_failed"])
+        self.assertEqual(service._ringing, (A, RECEIPT, NOW))  # the stop is owed: the next pass tries it again
+        object.__setattr__(self.ringer, "transport", self.sender)
+        self.assertEqual((service._pass(NOW + 6)[1], service._ringing), ([], None))
+
+    def test_neg_the_worker_hands_every_answer_on_as_it_was(self):
+        request, seen = object(), []
+        call = attn_service._in_time(lambda *given: seen.append(given) or answer)
+        for answer, status, asked in (
+                (Answer(), 200, [push_ring.MAX_ANSWER_BYTES + 1]), (Answer(status=503), 503, []),
+                (Answer(status=None), None, []), (Answer(status="200"), "200", [])):
+            with self.subTest(status=status):
+                got = call(request, 10)
+                self.assertEqual((got.status, answer.asked, answer.closed), (status, asked, 1))
+                self.assertEqual(got.read(5), answer.body if asked else b"")
+                got.close()
+        self.assertEqual(seen, [(request, 10)] * 4)
+        refusal = http_error(429)
+        got = attn_service._in_time(mock.Mock(side_effect=refusal))(request, 10)
+        self.assertEqual((got.status, refusal.closed), (429, True))
+        for err in (OSError("down"), TimeoutError(), SystemExit(3)):
+            with self.subTest(err=err), self.assertRaises(type(err)) as caught:
+                attn_service._in_time(mock.Mock(side_effect=err))(request, 10)
+            self.assertIs(caught.exception, err)
+
+    def test_neg_a_close_that_raises_keeps_the_answer(self):
+        class Bad(Answer):
+            def close(self):
+                raise OSError("close")
+        self.assertEqual(attn_service._in_time(lambda *given: Bad())(object(), 10).status, 200)
+        bad = Bad()
+        bad.read = mock.Mock(side_effect=TimeoutError("read"))
+        with self.assertRaisesRegex(TimeoutError, "read"):  # nor does it hide what really went wrong
+            attn_service._in_time(lambda *given: bad)(object(), 10)
+
+    def test_neg_no_thread_is_a_failed_try(self):
+        self.urgent()
+        with mock.patch.object(attn_service.threading.Thread, "start", side_effect=RuntimeError("no thread")):
+            self.assertEqual(self.ringing()._pass(NOW)[1], ["pushover:failed"])
+        self.assertEqual(self.sender.requests, [])
+
+    def test_neg_a_transport_that_cannot_be_called_is_refused_before_the_claim(self):
+        for wire in (5, "", (), False):
+            with self.subTest(wire=wire):
+                self.setUp()
+                self.urgent()
+                ringer = attn_service.ringer(self.secrets.get, wire)
+                self.assertEqual(self.ringing(ringer=ringer)._pass(NOW)[1], ["pushover:invalid_transport"])
+                self.assertEqual(ringer.book.state, ())
+
+
 class RingRaceTest(RingWorld):
     """CK10: both windows and the phone reach one service; two callers never get one alert or one ring twice."""
 
@@ -1338,14 +1470,21 @@ class RingRaceTest(RingWorld):
         start, got = threading.Barrier(len(calls)), queue.Queue()
 
         def run(call):
-            start.wait(GUARD_S)
-            got.put(call())
+            try:
+                start.wait(GUARD_S)
+                got.put((call(), None))
+            except BaseException as err:  # a failed assert too: raised again in the thread of the test
+                got.put((None, err))
         threads = [threading.Thread(target=run, args=(call,), daemon=True) for call in calls]
         for thread in threads:
             thread.start()
         for thread in threads:
             thread.join(GUARD_S)
-        return [got.get(timeout=GUARD_S) for _ in calls]
+        answers = [got.get(timeout=GUARD_S) for _ in calls]
+        for _, err in answers:
+            if err is not None:
+                raise err
+        return [answer for answer, _ in answers]
 
     def test_neg_one_of_many_callers_gets_the_alert_and_the_next_ring(self):
         book = attn_service.RingBook()
@@ -1363,3 +1502,9 @@ class RingRaceTest(RingWorld):
         for _, problems in answers:  # the ledger lets one pass in at a time: the other may be told busy
             self.assertIn(problems, ([], ["tick:busy"]))
         self.assertEqual((self.sender.urls(), self.calls), ([MESSAGES_URL], ["telegram"]))
+
+    def test_thread_assert_is_not_swallowed(self):
+        for err in (AssertionError("in the thread"), RuntimeError("in the thread")):
+            with self.subTest(err=err), self.assertRaises(type(err)) as caught:
+                self.race([lambda: 1, mock.Mock(side_effect=err)])
+            self.assertIs(caught.exception, err)

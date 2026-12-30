@@ -29,7 +29,7 @@ TEXT = "JARVIS: acil uyarı var. Ayrıntı Telegram'da."
 PRIORITY = 2
 RETRY_S = 60
 EXPIRE_S = 3000  # 50 repeats, the most that Pushover makes
-TIMEOUT_S = 10
+TIMEOUT_S = 10  # for each step of the socket; attn_service limits the whole call
 MAX_ANSWER_BYTES = 16 * 1024
 
 APP_TARGET = "pushover-app"
