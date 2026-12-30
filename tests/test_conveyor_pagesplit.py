@@ -11,7 +11,7 @@ import tests.test_conveyor as tc
 conveyor = tc.conveyor
 SRC = Path(conveyor.__file__).read_text(encoding="utf-8")
 
-ORCH_SITES = (  # the nine call sites the slice names, by the start of their text
+ORCH_SITES = (  # the nine call sites the slice names and CIQUEUE1's, by the start of their text
     "rebase: {src} is stale again",         # rebase stale-again (rebase_member)
     "rebase: {src} is stale but no",        # rebase refused
     "series parked:",                       # series parked
@@ -21,6 +21,7 @@ ORCH_SITES = (  # the nine call sites the slice names, by the start of their tex
     "Konveyor: {n} geçiş üst üste",         # N passes failing in a row
     "uv cache prune durmadı",               # uv cache prune did not stop
     "claude rm blocked by",                 # claude rm blocked by an unreadable session record
+    "{name}: GitHub koşuyu başlatmıyor",    # CIQUEUE1: a CI run GitHub does not start, also after its restart
 )
 
 
@@ -206,11 +207,11 @@ class TestPageSplit(tc.Base):
 
     def test_other_call_sites_stay_salih(self):
         calls = page_calls()
-        self.assertEqual(len(calls), 22)  # CONVPACK1: +1, STACKAUTO1's "temporary worktree not removed"
+        self.assertEqual(len(calls), 23)  # CONVPACK1: +1, STACKAUTO1's "temporary worktree not removed"; CIQUEUE1: +1
         rest = [c for c in calls if not any(p in c[0] for p in ORCH_SITES)]
         self.assertEqual(len(rest), 13)
         self.assertEqual([c for c in rest if c[1] is not None], [])  # no `to=`: today's phone path
-        self.assertEqual(sum(c[1] == "orch" for c in calls), 9)
+        self.assertEqual(sum(c[1] == "orch" for c in calls), 10)
 
 
 if __name__ == "__main__":

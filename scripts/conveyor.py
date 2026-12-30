@@ -345,6 +345,10 @@ GRANT_DENY = ("policy", "approv", "authori", "auth", "credential", "secret", "re
 CI_PENDING = "CI_PENDING"
 CI_ERROR_GAP_S = 3600  # gh unreadable during a CI wait: one error line per hour
 CI_PAGE_S = 7200  # a CI wait unresolved this long pages once
+CI_QUEUE_S = 2400  # CIQUEUE1: a run no job of which started for this long is cancelled and run again, once per sha
+CI_QUEUE_GAP_S = 600  # a queued run's jobs are asked for at most this often
+CI_QUEUED = ("queued", "waiting", "pending", "requested")  # gh's status words of a run or a job not started
+CI_VIEW_MAX = 1_000_000  # a longer `gh run view --json` answer is not read
 CI_STACK_S = 86400  # ponytail: stacking checks look at pending/success handoff lanes this young only (failed: until acked)
 API_HOST = "api.anthropic.com"  # the network probe: a TCP connect to 443, nothing is sent
 PAGE_GAP_S = 600
@@ -2631,7 +2635,7 @@ class Conveyor:
         self.lease_last = None  # the hold last recorded: recorded once per change
         self.fetch = fetch  # PHONECMD: ntfy_poll on the real loop only; None -> phone commands off
         self.spawn = spawn  # PHONECMDFIX4: restart_task on the real loop only; None -> restart refused
-        self.ci_attempt = None  # set by the last look at a CI run
+        self.ci_attempt = self.ci_waiting = None  # set by the last look at a CI run
         self.restart_pending = False  # set by "yeniden"; restart_go spawns after the tick's writes
         self.restart_done = False  # PHONECMDFIX2: restart_confirm retried per heartbeat until True
         self.beats = 0  # heartbeats of this pid; the 2nd confirms a phone restart
@@ -8644,6 +8648,7 @@ class Conveyor:
                     and all(isinstance(r, str) for r in b["roots"]))) and isinstance(
                 ap.get("ci_rerun", {}), dict) and all(
                 isinstance(k, str) and isinstance(v, dict) for k, v in ap.get("ci_rerun", {}).items()) and all(
+                isinstance(v["ts"], num) for v in ap.get("ci_queue", {}).values()) and all(
                 isinstance(x[0], str) and isinstance(x[1], num) for x in ap.get("bad", [])) and all(
                 isinstance(c, dict) for c in ap.get("chains", {}).values()) and not any(
                 validate_slice(s) for s in ap.get("slices", [])) and isinstance(ap.get("chain_slices", []), list) and not any(
@@ -10276,7 +10281,8 @@ class Conveyor:
         before gh runs, so no other lane or re-dispatch of the sha gets one (BREAKERFIX F2).
         Unreadable state or a failed write: False, the result stands (fail closed).
         TRAINRERUN1: third = the one more run after a second red by listed tests only; also once per
-        sha, and only on top of a rerun gh accepted, so a sha never gets more than 3 runs.
+        sha, and only on top of a rerun gh accepted, so a sha never gets more than 3 runs (the restart of
+        a run GitHub never started is counted by itself: ci_queue_claim).
         TRAINSLOT1: "open" stands in the record until gh accepted that first rerun (ci_rerun_accepted)."""
         ap = self.auto_state()
         if ap is None:
@@ -10292,21 +10298,43 @@ class Conveyor:
             claim["open"] = True
         # ponytail: ci_rerun is never pruned (one small dict per CI'd sha); prune by ts if it grows
         ap.setdefault("ci_rerun", {})[sha] = claim
+        return self.ci_claim_save(ap)
+
+    def ci_claim_save(self, ap):
+        """True = the claim just put into `ap` is recorded in autopilot.json."""
         try:
             return self.write_atomic(self.auto_file, json.dumps(ap, indent=2))  # False: held open, not recorded
         except OSError as e:
             self.error(f"autopilot.json: {e}")
             return False
 
+    def ci_queue_claim(self, name, sha, url, attempt, step=None):
+        """CIQUEUE1: True once per sha and step, recorded in autopilot.json ci_queue before the step runs and
+        never released: None = the cancel of the run no job of which started, "again" = its one restart,
+        "paged" = the one page. A step needs the record of the cancel, "again" that of this very attempt."""
+        ap = self.auto_state()
+        if ap is None:
+            return False
+        done, claim = ap.get("ci_queue", {}).get(sha), {"lane": name, "ts": self.now()}
+        if step is None:
+            if done is not None:
+                return False
+            claim.update(url=url, attempt=attempt)
+        elif done is None or step in done:
+            return False
+        elif step == "again" and [done.get("url"), done.get("attempt")] != [url, attempt]:
+            return False
+        else:
+            claim = {**done, step: claim}
+        ap.setdefault("ci_queue", {})[sha] = claim
+        return self.ci_claim_save(ap)
+
     def ci_rerun_accepted(self, sha):
         """TRAINSLOT1: gh accepted the first rerun of `sha`. When this is not recorded, the sha gets no run 3."""
         ap = self.auto_state()
         if ap is None or (ap.get("ci_rerun", {}).get(sha) or {}).pop("open", None) is None:
             return
-        try:
-            self.write_atomic(self.auto_file, json.dumps(ap, indent=2))
-        except OSError as e:
-            self.error(f"autopilot.json: {e}")
+        self.ci_claim_save(ap)
 
     def flaky_main(self):
         """TRAINRERUN1 (CK09): {test id: fix slice} of the entries of flaky_main.json that are not past
@@ -10610,6 +10638,58 @@ class Conveyor:
         if ci.pop("paged", None) is not None:
             ci["page_from"] = self.now()
 
+    def ci_queue_check(self, name, ci):
+        """CIQUEUE1: the waited run is not completed. When GitHub has started no job of it for CI_QUEUE_S it is
+        cancelled, once per sha; when that was done before, one page says so. -> why it waits, or None.
+        Any doubt (a started job, an unreadable answer, an odd createdAt or attempt): nothing is cancelled."""
+        now, (url, status, attempt) = self.now(), self.ci_waiting or (None, None, None)
+        m = CI_RUN_RE.fullmatch(str(url))
+        if status not in CI_QUEUED or not m or type(attempt) is not int or not ci["branch"].startswith("ci/"):
+            return None
+        if ci.get("queued", [])[:2] != [url, attempt]:
+            ci["queued"] = [url, attempt, now]
+        if now - ci.get("queue_ask", 0) < CI_QUEUE_GAP_S:
+            return None
+        ci["queue_ask"] = now
+        rc, out = self.cmd(["gh", "run", "view", m.group(1), "--json", "jobs,status,createdAt"])
+        since, ap = ci_unstarted_since(out) if rc == 0 else None, self.auto_state()
+        if since is None or ap is None:
+            return None
+        if attempt > 1:  # a rerun keeps the run's createdAt: its age counts from when this lane first saw it
+            since = max(since, ci["queued"][2])
+        done = ap.get("ci_queue", {}).get(ci["sha"])
+        if now - max(since, done["ts"] if done else 0) < CI_QUEUE_S:
+            return None
+        if done:
+            if self.ci_queue_claim(name, ci["sha"], url, attempt, "paged"):
+                ci["paged"] = now  # this is the wait's page: ci_slow sends no second one
+                self.page(f"{name}: GitHub koşuyu başlatmıyor ({url}, {CI_QUEUE_S // 60} dakikadır hiçbir iş "
+                          "başlamadı; koşu bir kez iptal edildi, bekleme sürüyor)", to="orch")
+            return "no job of the run has started"
+        if not self.ci_queue_claim(name, ci["sha"], url, attempt):
+            return None
+        try:
+            rc, _ = self.cmd(["gh", "run", "cancel", m.group(1)])
+        except Exception as e:  # nobody knows whether gh did it: the claim stays
+            rc = type(e).__name__
+        self.event("ci_queue_cancel", lane=name, sha=ci["sha"], url=url, rc=rc)
+        return "no job of the run had started: its cancel was asked for once"
+
+    def ci_queue_restart(self, name, ci, url):
+        """CIQUEUE1: True = the cancelled attempt is the one ci_queue_check cancelled, and its one restart was
+        asked for now. It uses up no ci_rerun claim; when gh refuses it, the next pass sees the same cancelled
+        attempt and the ordinary rerun answers it."""
+        if not self.ci_queue_claim(name, ci["sha"], url, self.ci_attempt, "again"):
+            return False
+        try:  # the url is the recorded one, so it has the form ci_queue_check asked for
+            rc, _ = self.cmd(["gh", "run", "rerun", url.rsplit("/", 1)[1]])
+        except Exception as e:
+            rc = type(e).__name__
+        self.event("ci_queue_rerun", lane=name, sha=ci["sha"], url=url, rc=rc)
+        if rc == 0:
+            self.ci_asked(ci, url)
+        return True
+
     def ci_step(self, name, ln, lanes):
         if "sha" not in (ln.get("ci") or {}):
             text = Path(ln["report"]).read_text(encoding="utf-8-sig", errors="replace").replace("﻿", "")
@@ -10643,12 +10723,14 @@ class Conveyor:
         if state is None:
             return self.ci_slow(name, ln, why, error=True)
         if state == "pending":
-            return self.ci_slow(name, ln, why)
+            return self.ci_slow(name, ln, self.ci_queue_check(name, ci) or why)
         # TRAINRERUN1FIX F5: `gh run rerun` keeps the run's id and url and raises its attempt, so the attempt
         # that was re-run (or an older one) is no result of the rerun: wait, no claim, no log. ci_slow pages.
         asked, n = ci.get("asked"), self.ci_attempt
         if state != "success" and asked and asked[0] == url and type(n) is type(asked[1]) is int and n <= asked[1]:
             return self.ci_slow(name, ln, f"gh still shows attempt {n}, from before the accepted rerun")
+        if state == "cancelled" and self.ci_queue_restart(name, ci, url):
+            return self.ci_slow(name, ln, "the run GitHub did not start was cancelled and re-run once")
         # cancel-in-progress is not a failure; a first failure may be a flaky shard (CIRERUN): one automatic
         # rerun per sha for either, whichever came first, across lanes and re-dispatches (BREAKERFIX: the sha
         # is recorded in autopilot.json ci_rerun before gh runs); a second red, a rerun that did not start or
@@ -11455,8 +11537,9 @@ class Conveyor:
         (conclusion, that run's url, reason) when one completed otherwise; ("pending", None,
         reason) when one is missing, not completed or not started by CI_EVENT; (None, None,
         reason) when gh is unreadable.
-        self.ci_attempt = the attempt of a run that completed otherwise, else None."""
-        self.ci_attempt = None
+        self.ci_attempt = the attempt of a run that completed otherwise, else None.
+        self.ci_waiting = (url, status, attempt) of a newest CI_EVENT run not completed, else None."""
+        self.ci_attempt = self.ci_waiting = None
         rc, out = self.cmd(["gh", "run", "list", "--branch", branch, "--workflow", CI_WORKFLOW_FILE, "--limit", "50",
                             "--json", "headSha,conclusion,status,workflowName,url,attempt,event"])
         try:
@@ -11471,6 +11554,8 @@ class Conveyor:
                     and r.get("workflowName") == wf and r.get("headSha") == sha]
             why = f"CI {wf} on {branch} is not success for {sha[:7]}"
             if not mine or mine[0].get("status") != "completed":
+                if mine and mine[0].get("event") == CI_EVENT:
+                    self.ci_waiting = tuple(mine[0].get(k) for k in ("url", "status", "attempt"))
                 return "pending", None, why
             if mine[0].get("event") != CI_EVENT:  # never skipped in favour of an older run
                 return "pending", None, f"{why}: its newest run is not from a {CI_EVENT} event"
@@ -12749,6 +12834,22 @@ def n6_manager(path, owner):
         sys.path.append(str(ROOT))
     from jarvis import n6_lease
     return n6_lease.Manager(path, owner)
+
+
+def ci_unstarted_since(out):
+    """CIQUEUE1: when the run in a `gh run view --json jobs,status,createdAt` answer was made (epoch), when it
+    and every job of it still wait to start; None for a started job and for anything unreadable."""
+    if len(out) > CI_VIEW_MAX:
+        return None
+    try:
+        run = json.loads(out)
+        jobs, made = run["jobs"], run["createdAt"]
+        if run["status"] not in CI_QUEUED or type(jobs) is not list or any(j["status"] not in CI_QUEUED for j in jobs):
+            return None
+        since = calendar.timegm(time.strptime(made, "%Y-%m-%dT%H:%M:%SZ"))
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return None
+    return since if since > 0 else None  # gh prints a missing time as year 1
 
 
 def ci_log_whole(lines, kept, ids):
