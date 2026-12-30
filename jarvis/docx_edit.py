@@ -274,13 +274,24 @@ _REORDER = re.compile("[\u202d\u202e]")  # show the text after them in another o
 # Signs for what Word shows but the body does not say. No XML text can hold the two marks.
 _SYMBOL, _NOTE, _LABEL = "\ufffd", "\uffff", "\ufffe"
 _NUMBER = re.compile(r"(?<![0-9])([0-9]{1,5})(?![0-9])")  # may be the number of a note; Word counts to 32767
+# An amount, a range of years or a date at the start of a text is no list number, but only as a whole word: after it
+# come signs that close it, then a blank or the end. Any other form may be a list number, so the edit is refused.
+_WHOLE = r"[.,;:!?)\]}\"\u201c\u201d\u203a\u2026\xbb]*(?!\S)"
+_AMOUNT = re.compile(
+    r"\(?(?:[0-9]+\.[0-9]+\s*(?:[Kkm]?g|KG|[ckm]?m|m?l)"  # a weight or a measure, as in "2.1000 kg"
+    r"|(?:[0-9]{1,3}(?:\.[0-9]{3})+|[0-9]+),[0-9]+\s*(?:(?i:[km]?g|[ckm]?m|m?l|tl)|[%\u20ac$\u20ba])"  # "1.000,5 kg"
+    r"|[12][0-9]{3}\s*[-\u2013\u2014/]\s*(?:[0-9]{2}|[12][0-9]{3}))" + _WHOLE  # "2024-2025", "2024-25"
+)
+_DATES = tuple(
+    re.compile(r"\(?" + form + _WHOLE)
+    for form in (
+        r"(?P<day>[0-9]{1,2})\.(?P<month>[0-9]{1,2})\.(?P<year>(?:19|20)[0-9]{2})",  # "12.03.2024"
+        r"(?P<day>[0-9]{1,2})([-/])(?P<month>[0-9]{1,2})\2(?P<year>(?:19|20)?[0-9]{2})",  # "12/03/2024", "12-03-24"
+        r"(?P<year>[12][0-9]{3})([-/])(?P<month>[0-9]{2})\2(?P<day>[0-9]{2})",  # "2024-03-12"
+    )
+)
 _LIST_NUMBER = re.compile(  # the start of a text that may be the number, letter or bullet of a list
     r"\(?(?![0-9]{4,5}\s)"  # a year or an amount, as in "2024 budget": no list writes such a number without a sign
-    r"(?![0-9]+\.[0-9]+\s*(?:[Kkm]?g|KG|[ckm]?m|m?l)(?![\w-]))"  # a weight or a measure, as in "2.1000 kg"
-    r"(?![0-9]+(?:\.[0-9]+)*,[0-9]+\s*(?:(?i:[km]?g|[ckm]?m|m?l|tl)|[%\u20ac$\u20ba])(?![\w-]))"  # as in "2,5 kg"
-    r"(?![12][0-9]{3}\s*[-\u2013\u2014/]\s*(?:[0-9]{2}|[12][0-9]{3})(?![0-9]))"  # "2024-2025", "2024-03-12"
-    r"(?!(?:0?[1-9]|[12][0-9]|3[01])(?:\.(?:0?[1-9]|1[0-2])\.(?:19|20)[0-9]{2}(?!\.?[0-9])"  # a date: "12.03.2024"
-    r"|([-/])(?:0?[1-9]|1[0-2])\1(?:(?:19|20)[0-9]{2}|[0-9]{2})(?![0-9])))"  # and "12/03/2024", "12-03-24"
     r"[0-9]{1,5}(?![0-9])(?:\.[0-9]{1,5}(?![0-9]))*[.)]?\s*"
     r"|\(?(?:[A-Za-z]|[ivxlcdmIVXLCDM]+)[.)]\s*"
     r"|[^\w\s.,;:!?%)\]}'\"\u2019\u201d\u2026\xbb]\s+"  # no sign that ends a word or a sentence
@@ -339,6 +350,16 @@ def _within_character(text, at):
     return bool(before and after) and (unicodedata.combining(after[0]) > 0 or joined != "".join(parts))
 
 
+def _dated(look):
+    """True when this text starts with a date of the calendar."""
+    found = next(filter(None, (form.match(look) for form in _DATES)), None)
+    if found is None:
+        return False
+    year, month, day = (int(found[name]) for name in ("year", "month", "day"))
+    leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)  # "00" is the year 2000
+    return 1 <= month <= 12 and 1 <= day <= (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)[month - 1]
+
+
 def _pattern(look, whole):
     """Finds this text, as _look gives it, in the signed readings of a paragraph: a symbol may be any character, the
     mark of a note a number beside letters or in brackets, the mark of a list the number at the start. At each place
@@ -351,7 +372,7 @@ def _pattern(look, whole):
             chars = "".join(char if char.isspace() else f"[{re.escape(char)}{_SYMBOL}]" for char in part)
             yield f"(?:{chars}|{_NOTE})" if index % 2 else chars
 
-    label = _LIST_NUMBER.match(look)
+    label = None if _AMOUNT.match(look) or _dated(look) else _LIST_NUMBER.match(look)
     if label and look[label.end() :]:
         found = f"(?:{''.join(signed(label[0]))}|{_LABEL}){''.join(signed(look[label.end() :]))}"
     else:

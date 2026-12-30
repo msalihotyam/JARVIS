@@ -1337,11 +1337,11 @@ class LineTests(Case):
                 text = label + rest
                 for step in (delete(text), replace(text, "x"), add(text, "x")):
                     with self.subTest(text, op=step["op"]):
-                        body = para(rest, props=listed) + para(text)
-                        if seen:
-                            self.refused("target_not_unique", body, step)
-                        else:
-                            self.edited(body, step)
+                        for body in (para(rest, props=listed) + para(text), para(text) + para(rest, props=listed)):
+                            if seen:
+                                self.refused("target_not_unique", body, step)
+                            else:
+                                self.edited(body, step)
 
     def test_real_list_label_is_still_seen(self):
         self.label_cases(kept=(
@@ -1366,6 +1366,43 @@ class LineTests(Case):
         dates = [("12.03.2024 ", "plan"), ("1.5.2024 ", "plan"), ("31.12.1999", ": closed"), ("12.03.2024. ", "Closed")]
         dates += [("12", "/03/2024 plan"), ("12", "-03-2024 plan"), ("12", "/03/24 plan"), ("2024", "-03-12 plan")]
         self.label_cases(kept=(), free=ranges + dates)
+
+    def test_unit_that_goes_on_is_a_label(self):
+        self.label_cases(kept=(
+            ("2.5 ", "l\u2019introduction"), ("2.5 ", "m'lik kablo"), ("2.5 ", "m.\u00d6. d\u00f6nemi"),
+            ("2.5 ", "l'"), ("2.5 ", "m\u2019 Item"), ("2.5 ", "m/s"), ("2.5 ", "g\u2014Item"), ("2.5 ", "kg,Item"),
+            ("2.5 ", "m)Item"), ("2.5 ", "m\u0308 Item"), ("2", ",5 m'lik kablo"), ("2", ",5 kg.Item"), ("2", ",5 %'lik"),
+        ), free=(
+            ("2.5 ", "m. Item"), ("2.5 ", "kg, dry"), ("(2.5 ", "m) Item"), ("2.5 ", "l."), ("2", ",5 kg\u2026 Item"),
+            ("2", ",5 kg\u201c Item"), ("2024", "-2025\u203a plan"),
+        ))
+
+    def test_thousands_group_has_three_digits(self):
+        self.label_cases(kept=(
+            ("2.5.1", ",5 kg"), ("2.5", ",5 kg"), ("2.50", ",5 kg"), ("2.5000", ",5 kg"), ("2.500.1", ",5 kg"),
+            ("2000.500", ",5 kg"),
+        ), free=(("2.500", ",5 kg"), ("2.500.000", ",50 TL"), ("2500", ",5 kg")))
+
+    def test_year_range_is_a_whole_token(self):
+        self.label_cases(kept=(
+            ("2024", "-25th item"), ("2024", "-03-99"), ("2024", "-2025th item"), ("2024", "-25.1 Item"),
+            ("2024", "-2025'te"), ("2024", "/25-Item"), ("2024", "-13-01 Item"), ("2024", "-02-30 Item"),
+            ("2024", "-03/12 Item"), ("2024", "-03-12a Item"), ("2024", "-03-12-1 Item"),
+        ), free=(
+            ("2024", "- 2025 plan"), ("2024", "-25, season"), ("2024", "-2025"), ("2024", "-02-29 plan"),
+            ("2024", "/03/12: closed"),
+        ))
+
+    def test_date_is_whole_and_in_the_calendar(self):
+        self.label_cases(kept=(
+            ("31.02.2024 ", "Item"), ("31.04.2024 ", "Item"), ("29.02.2023 ", "Item"), ("29.02.1900 ", "Item"),
+            ("31", "/11/2024 Item"), ("29", "-02-23 Item"), ("12.00.2024 ", "Item"),
+            ("12.03.2024", "a Item"), ("12.03.2024", "'te Item"), ("12.03.2024", "-Item"), ("12.03.2024.", "Item"),
+            ("12", "/03/24.1 Item"), ("12", "/03/24a Item"), ("12", "/03/2024/1 Item"), ("12", "-03/2024 Item"),
+        ), free=(
+            ("29.02.2024 ", "plan"), ("29.02.2000 ", "plan"), ("30.04.2024 ", "plan"), ("31", "/12/24, closed"),
+            ("29", "-02-24 plan"), ("(12.03.2024", ") plan"),
+        ))
 
     def test_note_number_of_four_digits_counts(self):
         for name in ("footnote", "endnote"):
