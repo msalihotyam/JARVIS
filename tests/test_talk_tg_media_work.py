@@ -1,6 +1,7 @@
 """TGMEDIAWORK1B: the phone media worker; temp dirs, a fake Telegram client and a fake transcriber only."""
 import contextlib
 import dataclasses
+import hashlib
 import inspect
 import itertools
 import os
@@ -1196,6 +1197,251 @@ class NoticeMarkHeldTest(Base):
 
     def test_notice_mark_removed_when_folder_is_held(self):
         self.assertEqual(self.refuse(held=True), [])
+
+
+class AlbumWordsTest(Base):
+    """PK5TGIN1: every caption of an album reaches one turn and no file is added twice. Negatives first."""
+
+    def setUp(self):
+        super().setUp()
+        from tests import test_tg_media_index as tmx  # it imports this module: only at call time
+        self.x = tmx
+        store = self.root / "data" / "talk_attachments"
+        store.mkdir(parents=True)
+        self.ix = talk_attach_index.AttachIndex(
+            store, self.root / "talk" / "state" / "attachments.jsonl", tai.Clock(), token=tai.Tokens())
+        self.tick = tmx.Tick()
+
+    def album(self, *recs):
+        w = self.worker(self.x.Mixed(), attach=self.ix, clock=self.tick)
+        self.put(*recs)
+        return w, work.MediaSource(self.q, Cursor(), stopped=w.stopped, held=w.held)
+
+    def put(self, *recs):
+        for rec in recs:
+            self.q.put(rec.message_id, rec)
+
+    def steps(self, w, n):
+        for _ in range(n):
+            self.assertTrue(w.step())
+
+    def drain(self, src):
+        out = []
+        for _ in range(20):
+            got = src.take(10)
+            if not got:
+                break
+            out += got
+            for item in got:
+                self.assertTrue(src.ack(item["id"]))
+        return out
+
+    def full(self):
+        """An album of four files whose turn already went out."""
+        g = self.x.gphoto
+        w, src = self.album(g(1, caption="bak"), g(2), g(3), g(4))
+        self.steps(w, 4)
+        self.tick.at += work.GROUP_WAIT
+        self.assertEqual([i["id"] for i in self.drain(src)], ["tg.1"])
+        return w, src
+
+    def test_fifth_file_without_words_gives_no_turn(self):
+        for words in (None, "  "):
+            with self.subTest(words=words):
+                w, src = self.full()
+                self.put(self.x.gphoto(5, caption=words))
+                self.steps(w, 1)
+                self.assertEqual(self.drain(src), [])
+                self.assertEqual(self.lines, [work.CAP_LINE])
+                self.q.close()
+                self.root = self.root / "b"
+                (self.root / "talk" / "state").mkdir(parents=True)
+                self.q = talk_tg_media_queue.MediaQueue(self.root / "talk" / "state" / "telegram_media.jsonl")
+                self.lines.clear()
+
+    def test_fifth_album_caption_is_offered(self):
+        w, src = self.full()
+        self.put(self.x.gphoto(5, caption="soru"), self.x.gphoto(6, caption="ikinci"))
+        self.steps(w, 2)
+        items = self.drain(src)
+        self.assertEqual([i["id"] for i in items], ["tg.5", "tg.6"])
+        self.assertIn("soru", items[0]["text"])
+        self.assertIn("ikinci", items[1]["text"])
+        self.assertEqual(self.lines, [work.CAP_LINE])  # one line for the album, none for the sixth
+        self.assertEqual(len(self.ix.for_entry("in:pc:tg.5")), 0)
+
+    def test_the_turn_waits_for_the_words_of_a_fifth_file_in_work(self):
+        g = self.x.gphoto
+        w, src = self.album(g(1, caption="bak"), g(2), g(3), g(4))
+        self.steps(w, 4)
+        self.put(g(5, caption="soru"))
+        seen, move = [], self.q.move
+
+        def between(uid, state, **kw):
+            if uid == 5 and state == "failed":
+                self.tick.at += work.GROUP_WAIT
+                seen.append(src.take(10))  # the core asks while file 5 is on its way out
+            return move(uid, state, **kw)
+        with mock.patch.object(self.q, "move", between):
+            self.steps(w, 1)
+        self.assertEqual(seen, [[]])
+        self.tick.at += work.GROUP_WAIT
+        items = self.drain(src)
+        self.assertEqual([i["id"] for i in items], ["tg.1"])
+        self.assertIn("soru", items[0]["text"])
+
+    def crash(self, *recs, before=1):
+        """The album up to its last file, which dies between bind and done; the worker after the restart."""
+        w, _ = self.album(*recs)
+        self.steps(w, before)
+
+        def dies(*args, **kw):
+            raise KeyboardInterrupt
+        with mock.patch.object(w, "_done", dies), self.assertRaises(KeyboardInterrupt):
+            w.step()
+        w.stop()
+        w2 = self.worker(self.x.Mixed(), attach=self.ix, clock=self.tick)
+        return w2, work.MediaSource(self.q, Cursor(), stopped=w2.stopped, held=w2.held)
+
+    def bound(self, *uids):
+        return [len(self.ix.for_entry("in:pc:tg.%d" % n)) for n in uids]
+
+    def test_other_files_after_a_restart_are_still_added(self):
+        g = self.x.gphoto
+        w, _ = self.album(g(1, caption="bak"), self.x.gdoc(2))
+        self.steps(w, 2)
+        w.stop()
+        w2 = self.worker(self.x.Mixed(), attach=self.ix, clock=self.tick)
+        self.put(self.x.gdoc(3), self.x.gdoc(4, gid="88"), self.x.gdoc(5, gid="99"))
+        self.steps(w2, 3)
+        self.assertEqual(self.bound(1, 3, 4, 5), [2, 1, 1, 1])  # same name and bytes, but never a resumed file
+
+    def test_resumed_file_of_another_album_is_added(self):
+        d = self.x.gdoc
+        w, _ = self.album(d(1), d(2, gid="88"))
+        self.steps(w, 1)
+        with mock.patch.object(w, "_index", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            w.step()  # dies before the bind
+        w.stop()
+        w2 = self.worker(self.x.Mixed(), attach=self.ix, clock=self.tick)
+        self.steps(w2, 1)
+        self.assertEqual(self.bound(1, 2), [1, 1])
+
+    def test_resumed_file_of_no_album_is_added(self):
+        w, _ = self.album(self.x.gdoc(1, gid=None), self.x.gdoc(2, gid=None))
+        self.steps(w, 1)
+        with mock.patch.object(w, "_index", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            w.step()
+        w.stop()
+        w2 = self.worker(self.x.Mixed(), attach=self.ix, clock=self.tick)
+        self.steps(w2, 1)
+        self.assertEqual(self.bound(1, 2), [1, 1])  # the same file sent twice by itself has two turns
+
+    def test_resumed_file_with_other_bytes_or_name_is_added(self):
+        w, _ = self.album(self.x.gdoc(1), self.x.gphoto(2))
+        self.steps(w, 1)
+        with mock.patch.object(w, "_index", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            w.step()
+        w.stop()
+        w2 = self.worker(self.x.Mixed(), attach=self.ix, clock=self.tick)
+        rec = self.ix.for_entry("in:pc:tg.1")[0]
+        entry = self.q.get(2)
+        data = self.x.PDF
+        one = lambda _: (rec,)  # noqa: E731
+        self.assertTrue(w2._has_file(one, entry, data, (rec.name,)))
+        self.assertFalse(w2._has_file(one, entry, data, ("baska.pdf",)))
+        self.assertFalse(w2._has_file(one, entry, data + b"x", (rec.name,)))
+        self.steps(w2, 1)
+        self.assertEqual(self.bound(1, 2), [1, 1])
+
+    def test_only_a_resumed_file_of_the_same_album_is_already_held(self):
+        """The same bytes under the same name are held by turn 1; every other caller is told to add the file."""
+        d = self.x.gdoc
+        w, _ = self.album(d(1), d(2), d(3, gid="88"), d(4, gid=None))
+        self.steps(w, 1)
+        held, data = NS(sha256=hashlib.sha256(self.x.PDF).hexdigest(), name="a.pdf"), self.x.PDF
+
+        def ask(entry, first=self.q.get(1)):
+            with mock.patch.object(self.q, "finished", return_value=[first]):
+                return w._has_file(lambda _: (held,), entry, data, ("a.pdf",))
+
+        def at(uid, state="fetching"):
+            e = self.q.get(uid)
+            return NS(update_id=uid, kind=e.kind, descriptor=e.descriptor, state=state)
+        self.assertFalse(ask(None))  # no entry given
+        self.assertFalse(ask(at(2, "queued")))  # never resumed: the user sent the same file twice
+        self.assertFalse(ask(at(3)))  # another album
+        self.assertFalse(ask(at(4), first=at(4, "done")))  # no album on either side
+        self.assertTrue(ask(at(2)))
+
+    def test_a_broken_queue_answer_adds_the_file(self):
+        w, _ = self.album(self.x.gdoc(1), self.x.gdoc(2))
+        self.steps(w, 1)
+        with mock.patch.object(w, "_index", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            w.step()  # dies before the bind
+        w.stop()
+        w2 = self.worker(self.x.Mixed(), attach=self.ix, clock=self.tick)
+        with mock.patch.object(self.q, "finished", return_value=NS(reason="corrupt")):
+            self.steps(w2, 1)
+        self.assertEqual(self.bound(1, 2), [1, 1])  # not known: twice is better than lost
+
+    def test_words_of_a_lone_untyped_file_open_no_turn(self):
+        exe = wire.Document(7, 1, 1700000000, "doc-1", 9, "application/x-msdownload", "bak", None, None)
+        _, src = self.failed(exe)
+        self.assertEqual(self.drain(src), [])  # as before: its own line said it
+
+    def test_crash_after_bind_does_not_add_the_file_twice(self):
+        for name, kind in (("photo", self.x.gphoto), ("document", self.x.gdoc)):
+            with self.subTest(name=name):
+                n = 1 if name == "photo" else 11
+                gid = "77" if name == "photo" else "88"
+                w2, src = self.crash(kind(n, gid=gid, caption="bak"), kind(n + 1, gid=gid, caption="soru"))
+                self.assertEqual(self.bound(n), [2])
+                self.steps(w2, 1)
+                self.assertEqual(self.bound(n, n + 1), [2, 0])
+                self.tick.at += work.GROUP_WAIT
+                items = self.drain(src)
+                mine = [i["text"] for i in items if i["id"] in ("tg.%d" % n, "tg.%d" % (n + 1))]
+                self.assertEqual("".join(mine).count("soru"), 1)  # its words are not lost
+                w2.stop()
+
+    def failed(self, *recs):
+        w, src = self.album(*recs)
+        self.steps(w, len(recs))
+        self.tick.at += work.GROUP_WAIT
+        return w, src
+
+    def test_captions_stay_when_all_files_failed(self):
+        big = work.FILE_MAX + 1
+        d = self.x.gdoc
+        for name, leader in {
+            "too big": d(1, caption="bak", size=big),
+            "type": wire.Document(7, 1, 1700000000, "doc-1", 9, "application/x-msdownload", "bak", None, "77"),
+        }.items():
+            for words in ("soru", None):
+                with self.subTest(name=name, words=words):
+                    _, src = self.failed(leader, d(2, caption=words, size=big))
+                    items = self.drain(src)
+                    self.assertEqual([i["id"] for i in items], ["tg.1"])
+                    self.assertIn("bak", items[0]["text"])
+                    self.assertEqual("soru" in items[0]["text"], words == "soru")
+                    self.q.close()
+                    self.root = self.root / "b"
+                    (self.root / "talk" / "state").mkdir(parents=True)
+                    self.q = talk_tg_media_queue.MediaQueue(self.root / "talk" / "state" / "telegram_media.jsonl")
+
+    def test_rider_words_stay_when_the_untyped_leader_has_none(self):
+        exe = wire.Document(7, 1, 1700000000, "doc-1", 9, "application/x-msdownload", None, None, "77")
+        _, src = self.failed(exe, self.x.gdoc(2, caption="soru", size=work.FILE_MAX + 1))
+        items = self.drain(src)
+        self.assertEqual([i["id"] for i in items], ["tg.1"])
+        self.assertIn("soru", items[0]["text"])
+
+    def test_words_of_a_stopped_rider_open_no_turn(self):
+        exe = wire.Document(7, 1, 1700000000, "doc-1", 9, "application/x-msdownload", None, None, "77")
+        w, src = self.failed(exe, self.x.gdoc(2, caption="soru", size=work.FILE_MAX + 1))
+        with mock.patch.object(src, "_is_stopped", lambda uid: uid == 2):
+            self.assertEqual(self.drain(src), [])
 
 
 if __name__ == "__main__":

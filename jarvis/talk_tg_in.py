@@ -53,6 +53,11 @@ a caption is not put at once: the next text of the chat becomes its caption (one
 turn, the file first as sent) when it is at most CAPTION_MAX long; other media
 after it, or wait seconds without a text, put it without one. While it waits the
 offset stays at it ("media_wait"), so a restart loses nothing.
+
+PK5TGIN1: whatever the allowed user sends after a waiting file (a refused kind, a
+forwarded message, an unusable text) puts that file without a caption first, so
+the next text is never joined to it. A text that became its own turn stays one
+when a failed offset save brings it again.
 """
 
 from __future__ import annotations
@@ -131,6 +136,7 @@ class TgInbox:
         self._got = None  # the entry the last accepted put gave back
         self._lone = None  # (update_id, record) of the caption-less file of this take still waiting
         self._seen = {}  # update_id -> clock second such a file was first held
+        self._alone = set()  # update_ids of texts that came after a waiting file but became their own turn
         self.counts = {}
 
     def _count(self, kind):
@@ -156,6 +162,7 @@ class TgInbox:
         self._pressed = {uid for uid in self._pressed if uid >= offset}  # Telegram never resends below it
         self._said = {uid for uid in self._said if uid >= offset}
         self._seen = {uid: at for uid, at in self._seen.items() if uid >= offset}
+        self._alone = {uid for uid in self._alone if uid >= offset}
         now = self._clock.now()
         if type(now) is float and now - now == 0:  # finite float seconds, as the raw clock allows
             now = int(now)
@@ -177,7 +184,7 @@ class TgInbox:
             uid = handled.update_id
             kind, text = self._classify(handled.update)
             if text is not None and self._lone is not None:
-                kind, text = self._join(text)
+                kind, text = self._join(uid, text)
             self._count(kind)
             if kind == "media_held":
                 self._held.add(uid)
@@ -205,24 +212,27 @@ class TgInbox:
         if kind == "media_held":
             self._held.add(uid)
 
-    def _join(self, text):
+    def _join(self, uid, text):
         """(kind, text) of a text that follows the waiting file: its caption, or its own turn."""
-        if len(text) > CAPTION_MAX:
+        # A text handed out before stays a turn when a failed offset save brings it again: as a caption too
+        # it would reach the core twice.
+        if len(text) > CAPTION_MAX or uid in self._alone:
             self._flush()
             return "text", text
-        (uid, rec), self._lone = self._lone, None
+        (file, rec), self._lone = self._lone, None
         self._got = None
-        kind = self._queue(uid, type(rec)(**{n: text if n == "caption" else getattr(rec, n)
+        kind = self._queue(file, type(rec)(**{n: text if n == "caption" else getattr(rec, n)
                                            for n, f in rec.__dataclass_fields__.items() if f.init}))
         self._count(kind)
         if kind == "media_held":
-            self._held.add(uid)  # both come again: the text is still the file's caption then
+            self._held.add(file)  # both come again: the text is still the file's caption then
             return "caption", None
         # Used as the caption only when the entry the queue gave back holds it: a file that was queued
         # before (a refetch under a held offset, a restart) keeps its old caption and drops this one.
         kept = getattr(getattr(self._got, "descriptor", None), "caption", None)
         if kind == _KINDS[type(rec)] and type(kept) is str and kept == text:
             return "caption", None
+        self._alone.add(uid)
         return "text", text  # refused for good, or queued without these words: they still get their turn
 
     def _load(self):
@@ -263,6 +273,8 @@ class TgInbox:
             return "invalid_json", None
         if isinstance(rec, wire.Refusal):
             edited = rec is wire.Refusal.INVALID_UPDATE and "edited_message" in update
+            if self._own(update):
+                self._flush()  # the user sent something else after the file: the next text is no caption of it
             mine = self._dropped(update)
             if mine == "forwarded":
                 self._forward(update)
@@ -293,6 +305,7 @@ class TgInbox:
         if type(sender.get("id")) is not int or sender["id"] != rec.chat_id:
             return "sender", None
         if any(key in msg for key in _FORWARD):
+            self._flush()
             self._forward(update)
             return "forwarded", None
         if media:
@@ -303,29 +316,33 @@ class TgInbox:
                 self._lone = (update["update_id"], rec)
                 return "media_wait", None
             return self._queue(update["update_id"], rec), None
-        if len(text) > MAX_TEXT:
-            return "too_long", None
-        if "\x00" in text:
-            return "nul", None
-        if any(ch in _BIDI for ch in text):
-            return "bidi", None
-        if not text.strip():
-            return "empty", None
+        bad = ("too_long" if len(text) > MAX_TEXT else "nul" if "\x00" in text
+               else "bidi" if any(ch in _BIDI for ch in text) else "" if text.strip() else "empty")
+        if bad:
+            self._flush()
+            return bad, None
         return "text", text
+
+    def _own(self, update):
+        """True for a new message of the allowed user in the private chat, whatever it holds."""
+        msg = update.get("message")
+        if type(msg) is not dict:
+            return False
+        chat, sender = msg.get("chat"), msg.get("from")
+        if type(chat) is not dict or type(chat.get("id")) is not int or chat["id"] != self._chat:
+            return False
+        if chat.get("type") != "private":
+            return False
+        if type(sender) is not dict or sender.get("is_bot") is not False:
+            return False
+        return type(sender.get("id")) is int and sender["id"] == self._chat
 
     def _dropped(self, update):
         """ "forwarded" or "unsupported" for an audio, video or round video of the allowed user, else None."""
-        msg = update.get("message")
-        if type(msg) is not dict or not any(key in msg for key in _UNSUPPORTED):
+        if not self._own(update):
             return None
-        chat, sender = msg.get("chat"), msg.get("from")
-        if type(chat) is not dict or type(chat.get("id")) is not int or chat["id"] != self._chat:
-            return None
-        if chat.get("type") != "private":
-            return None
-        if type(sender) is not dict or sender.get("is_bot") is not False:
-            return None
-        if type(sender.get("id")) is not int or sender["id"] != self._chat:
+        msg = update["message"]
+        if not any(key in msg for key in _UNSUPPORTED):
             return None
         return "forwarded" if any(key in msg for key in _FORWARD) else "unsupported"
 

@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_talk_stt.ForgetQueuedTests": 0.307,
+    "tests.test_talk_tg_in.CaptionTurnTest": 0.043,
+    "tests.test_talk_tg_media_work.AlbumWordsTest": 1.452
+  }
+}

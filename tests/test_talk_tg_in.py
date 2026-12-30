@@ -437,3 +437,97 @@ class StaticTest(unittest.TestCase):
         for word in ("token","environ", "getenv", "urllib", "socket", "ssl", "requests",
                      "import logging", "project_folders", "def " + "heartbeat"):
             self.assertNotIn(word, low)
+
+
+class CaptionTurnTest(unittest.TestCase):
+    """PK5TGIN1: what the user sends right after a photo decides whose words the next text is. Negatives first."""
+
+    def box(self, *answers, put=None, store=None):
+        from tests import test_talk_tg_media_in as tmi  # it imports this module: only at call time
+        self.tmi, self.put = tmi, put or tmi.FakePut()
+        self.store = store or Store()
+        return tti.TgInbox(Client(*answers), self.store, CHAT, Clock(), enabled=True, results=RESULTS,
+                           put=self.put, notice=lambda text: None, wait=tti.CAPTION_WAIT)
+
+    def own(self, uid, key, value, **extra):
+        got = media(uid, key, value)
+        got["message"].update({"from": {"id": CHAT, "is_bot": False}}, **extra)
+        return got
+
+    def photo(self, uid=1):
+        return self.own(uid, "photo", [{"file_id": "p%d" % uid, "width": 2, "height": 2}])
+
+    def captions(self):
+        return [(uid, rec.caption) for uid, rec in self.put.calls]
+
+    def turns(self, middle):
+        """(caption of the photo, texts of the turns) for photo, middle, text."""
+        box = self.box(batch(self.photo(), middle, text(3, "soru")))
+        items = box.take(10)
+        return self.captions(), [i["text"] for i in items]
+
+    def test_update_of_someone_else_leaves_the_photo_open(self):
+        clip = {"file_id": "v", "duration": 1}
+        bot = self.own(2, "video", clip)
+        bot["message"]["from"]["is_bot"] = True
+        other = self.own(2, "video", clip)
+        other["message"]["from"]["id"] = 777
+        odd = self.own(2, "video", clip)
+        odd["message"]["from"]["id"] = float(CHAT)
+        chat = self.own(2, "video", clip)
+        chat["message"]["chat"]["id"] = 777
+        odd_chat = self.own(2, "video", clip)
+        odd_chat["message"]["chat"]["id"] = float(CHAT)
+        group = self.own(2, "video", clip)
+        group["message"]["chat"]["type"] = "group"
+        for name, update in {
+            "bot": bot, "sender": other, "float sender": odd, "chat": chat, "float chat": odd_chat, "group": group,
+            "no sender": media(2, "video", clip), "poll": {"update_id": 2, "poll": {}},
+            "message list": {"update_id": 2, "message": ["video"]},
+            "chat list": {"update_id": 2, "message": {"chat": [], "video": clip}},
+            "edited": {"update_id": 2, "edited_message": text(2, "eski")["message"]},
+        }.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.turns(update), ([(1, "soru")], []))
+
+    def test_refused_message_never_leaves_the_photo_open(self):
+        for key, value in (("video", {"file_id": "v"}), ("audio", {"file_id": "a"}), ("video_note", {"file_id": "n"}),
+                           ("sticker", {"file_id": "s"}), ("location", {"latitude": 1, "longitude": 2})):
+            with self.subTest(key=key):
+                self.assertEqual(self.turns(self.own(2, key, value)), ([(1, None)], ["soru"]))
+
+    def test_unusable_text_never_leaves_the_photo_open(self):
+        for name, body in {"too_long": "a" * (tti.MAX_TEXT + 1), "nul": "a\x00b", "bidi": "a\u202eb",
+                           "empty": "  "}.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.turns(text(2, body)), ([(1, None)], ["soru"]))
+
+    def test_forwarded_message_never_leaves_the_photo_open(self):
+        for name, update in {
+            "text": text(2, "haber", forward_date=1700000000),
+            "photo": self.own(2, "photo", [{"file_id": "x", "width": 2, "height": 2}], forward_date=1700000000),
+            "video": self.own(2, "video", {"file_id": "v"}, forward_date=1700000000),
+        }.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.turns(update), ([(1, None)], ["soru"]))
+
+    def test_disk_fault_does_not_hand_the_text_over_twice(self):
+        both = batch(self.photo(), text(2, "soru"))
+        store = Store(fail=True)  # the save fails while the batch is taken: the offset stays before the photo
+        box = self.box(both, both, both, store=store)
+        self.put.answers = [SimpleNamespace(reason="file_full")]  # refused for good: the words are their own turn
+        self.assertEqual([i["id"] for i in box.take(10)], ["tg.2"])
+        self.assertFalse(box.ack(2))
+        store.fail = False
+        items = box.take(10)  # both come again and the queue has room now
+        self.assertEqual([c for _, c in self.captions()][1:], [None])  # never the photo's caption as well
+        self.assertTrue(all(i["id"] == "tg.2" for i in items))  # at most the same id: the core's log keeps it once
+
+    def test_an_acked_text_is_no_longer_remembered(self):
+        box = self.box(batch(self.photo(), text(2, "soru")), batch())
+        self.put.answers = [SimpleNamespace(reason="file_full")]
+        box.take(10)
+        self.assertEqual(box._alone, {2})
+        self.assertTrue(box.ack(2))
+        box.take(10)
+        self.assertEqual((self.store.offset, box._alone), (3, set()))

@@ -401,3 +401,71 @@ class EngineTimeoutFloorTests(unittest.TestCase):  # DICTREASON1: a cold model l
             with self.subTest(seconds=seconds):
                 self.assertEqual(stt._engine_timeout(seconds), want)
         self.assertGreater(stt._engine_timeout(0), 120)
+
+
+class ForgetQueuedTests(unittest.TestCase):
+    """PK5TGIN1: a voice message given up while it waits frees its place at once."""
+
+    setUp, start = TranscriberTests.setUp, TranscriberTests.start
+    refused, terminal = TranscriberTests.refused, TranscriberTests.terminal
+    assert_no_audio = TranscriberTests.assert_no_audio
+
+    def held(self):
+        """A transcriber whose engine holds the first job; (transcriber, running id, files the engine saw)."""
+        begun, self.go, seen = threading.Event(), threading.Event(), []
+        self.addCleanup(self.go.set)
+
+        def engine(path):
+            seen.append(Path(path).stem)
+            begun.set()
+            self.go.wait(30)
+            return "draft"
+        one = self.start(engine)
+        running = one.submit(wav(), source="phone")
+        self.assertTrue(begun.wait(30))
+        return one, running, seen
+
+    def test_running_job_keeps_its_place_and_is_forgotten_as_before(self):
+        one, running, seen = self.held()
+        self.assertEqual(one.forget(running).status, "forgotten")
+        self.assertEqual(one.result(running).status, "unknown")
+        self.assertEqual(one.forget(running).status, "unknown")
+        self.assertEqual(seen, [running])
+        self.assertEqual([p.stem for p in self.spool.glob("*.wav")], [running])  # the engine still reads it
+
+    def test_timed_out_voice_frees_its_place(self):
+        one, running, seen = self.held()
+        first, second = one.submit(wav(mark=1), source="phone"), one.submit(wav(mark=2), source="phone")
+        self.refused(one.submit(wav(mark=3), source="phone"), "busy")
+        self.assertEqual(one.forget(second).status, "forgotten")
+        self.assertEqual(one.forget(second).status, "unknown")
+        self.assertEqual(one.result(second).status, "unknown")
+        self.assertEqual({p.stem for p in self.spool.glob("*.wav")}, {running, first})  # its audio is gone
+        third = one.submit(wav(mark=3), source="phone")
+        self.assertRegex(third, r"^[0-9a-f]{32}$")
+        self.go.set()
+        for job in (running, first, third):
+            self.assertEqual(self.terminal(one, job).status, "done")
+        self.assertEqual(seen, [running, first, third])  # the given up one never ran
+
+    def test_forget_against_the_engine_taking_the_job(self):
+        for _ in range(20):
+            ran = []
+            one = self.start(lambda path: ran.append(Path(path).stem) or "draft")
+            gate = threading.Barrier(2)
+            with ThreadPoolExecutor(2) as pool:
+                def give():
+                    gate.wait(30)
+                    return one.submit(wav(), source="phone")
+
+                def drop():
+                    gate.wait(30)
+                    return one.forget(job)
+                job = one.submit(wav(mark=1), source="phone")
+                other, gone = pool.submit(give), pool.submit(drop)
+                self.assertEqual(gone.result(30).status, "forgotten")  # whoever wins, it is forgotten once
+                self.assertEqual(self.terminal(one, other.result(30)).status, "done")
+            self.assertEqual(one.result(job).status, "unknown")
+            self.assertLessEqual(ran.count(job), 1)
+            one.close()
+        self.assert_no_audio()

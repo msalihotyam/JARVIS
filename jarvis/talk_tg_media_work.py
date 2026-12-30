@@ -167,6 +167,12 @@ def _group_of(entry):
     return chat, gid
 
 
+def _words(entry):
+    """True when the file came with a caption the user wrote."""
+    caption = getattr(getattr(entry, "descriptor", None), "caption", None)
+    return type(caption) is str and bool(caption.strip())
+
+
 def _rides(entry):
     """(leader uid, how) of a finished album file that rode on an earlier file's turn, else None. how is ""
     for a done one, else the failure class. Read from the queue's own text and reason, so it outlives a
@@ -206,6 +212,8 @@ def _line(kind, reason):
     m = _RIDER_FAIL.fullmatch(reason) if type(reason) is str and kind != "voice" else None
     if m:
         return _RIDER_LINES[m.group(2)]
+    if kind != "voice" and reason in ("cap", "more"):
+        return _RIDER_LINES[reason]  # over the cap of an album whose turn went out before it
     if reason in SIZE_REASONS:
         return SIZE_LINE
     if kind == "voice":
@@ -536,6 +544,10 @@ class Worker:
             self._lead, self._grp = g["leader"], g
             if g["n"] >= GROUP_CAP:
                 g["over"] += 1
+                if not g["closed"]:
+                    g["busy"] = True  # the leader's turn waits for this file's words
+                elif _words(entry):
+                    self._lead = None  # that turn went out: the words get a turn of their own
                 return "cap" if g["over"] == 1 else "more"
             g["n"] += 1
             g["busy"] = True
@@ -642,13 +654,14 @@ class Worker:
             return self._fail(entry, "store")
         own = name if entry.kind == "photo" else _own(plan.name_hint, name, plan.extension)
         doc = None if entry.kind == "photo" else (own, plan.kind)
-        if self._attach is not None and self._index(final, name, uid, doc, sha=None if doc is None else self._sha) == BOUND:
+        if self._attach is not None and self._index(
+                final, name, uid, doc, sha=None if doc is None else self._sha, entry=entry) == BOUND:
             result = BOUND  # the one place that has bound the bytes
         label = "[%s: %s, %s]" % ("fotoğraf" if entry.kind == "photo" else "dosya", name, _size(size))  # the line names the stored file
         # the one place of the one line: a document that is anything but BOUND; a photo never starts at NOT_BOUND
         return self._done(entry, _with_caption(label, entry), note=FILE_LINE if result == NOT_BOUND else None)
 
-    def _index(self, path, name, uid, doc=None, sha=None):
+    def _index(self, path, name, uid, doc=None, sha=None, entry=None):
         """Add the stored photo to the index and bind it to "in:pc:tg.<uid>"; the index counts its own refusals.
         doc is None for a photo, else (own name, allowed kind) of a document; sha is the digest taken at
         download (None: none was taken). Never raises: on any refusal the item still goes out, unindexed.
@@ -686,6 +699,8 @@ class Worker:
             turn, bound = TG_ENTRY % key, getattr(ix, "for_entry", None)
             if lead is None and bound is not None and bound(turn):
                 return BOUND  # a crash between bind and the done move: this turn already has its file
+            if lead is None and bound is not None and self._has_file(bound, entry, data, (shown, name)):
+                return BOUND  # the same crash of an album rider: the turn it rode on has the file
             rec = ix.add(data, shown, TG_DEVICE, TG_DEVICE)
             if doc is not None and shown != name and type(getattr(rec, "attachment_id", None)) is not str:
                 rec = ix.add(data, name, TG_DEVICE, TG_DEVICE)  # the stored name is the plan's safe one
@@ -697,6 +712,18 @@ class Worker:
             return BOUND
         except Exception:  # noqa: BLE001
             return miss
+
+    def _has_file(self, bound, entry, data, names):
+        """True when a turn of the same album already holds this resumed file: the restart forgot the album."""
+        key = None if entry is None or entry.state != "fetching" else _group_of(entry)
+        if key is None:
+            return False
+        sha = hashlib.sha256(data).hexdigest()
+        # shortcut: looks 200 update_ids back; an album's files arrive next to each other
+        got = self._q.finished(max(-1, entry.update_id - 200), 200)
+        return any(rec.sha256 == sha and rec.name in names
+                   for e in (got if isinstance(got, list) else ()) if _group_of(e) == key
+                   for rec in bound(TG_ENTRY % e.update_id))
 
     def _ok(self, result):
         return self._checked(self._is_ok, result)
@@ -1084,12 +1111,14 @@ class MediaSource:
                         if self._waits(entry.update_id):
                             continue  # the album is not complete: offered by a later take, nothing acked
                         riders = self._riders(entry)
-                        alone = not any(how == "" for _, how in riders)  # no rider's file is on this turn
+                        # no rider's file is on this turn, and no words of a rider the user did not stop
+                        alone = not any(how == "" or (_words(e) and not self._was_stopped(e.update_id))
+                                        for e, how in riders)
                         if alone and entry.state == "failed" and self._was_stopped(entry.update_id):
                             self._acked.add(entry.update_id)  # a stopped item says nothing anywhere
                             skipped = True
                             continue
-                        if alone and _untyped(entry):
+                        if alone and _untyped(entry) and not (riders and _words(entry)):
                             self._acked.add(entry.update_id)  # TYPE_LINE said it: no turn for a file never read
                             skipped = True
                             continue

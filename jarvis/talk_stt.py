@@ -306,6 +306,12 @@ class Transcriber:
             if job_id in self._pending:
                 if not self._pending[job_id]:
                     return _UNKNOWN
+                for job in self._queue:
+                    if job.path.stem == job_id:  # not started: its place is free for the next message at once
+                        self._queue.remove(job)
+                        del self._pending[job_id]
+                        self._remove_audio(job.path)
+                        return Result("forgotten")
                 self._pending[job_id] = False
             elif self._results.pop(job_id, None) is None:
                 return _UNKNOWN
