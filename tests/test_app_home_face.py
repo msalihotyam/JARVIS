@@ -6,11 +6,14 @@
 """
 from __future__ import annotations
 
+import _winapi
 import contextlib
+import importlib.util
 import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -25,10 +28,12 @@ from PySide6.QtGui import QGuiApplication  # noqa: E402
 
 _APP = QGuiApplication.instance() or QGuiApplication([])
 
-from jarvis import app_home, job_sources, run_registry  # noqa: E402
+from jarvis import app_home, app_release, job_sources, run_registry  # noqa: E402
 from jarvis.face import autostart, board, launch, local_service, service_config, service_host, shell, watch  # noqa: E402
-from tests import test_face_autostart, test_face_board, test_face_launch, test_face_service_host, test_face_watch  # noqa: E402
+from tests import test_app_store, test_face_autostart, test_face_board, test_face_launch, test_face_service_host, test_face_watch  # noqa: E402
 
+REPO = Path(__file__).resolve().parents[1]
+BYTECODE = "PYTHONDONTWRITEBYTECODE"
 BROKEN = ("", "{", '{"schema": 1}', '{"schema": 2, "home": "C:\\\\x"}')
 
 
@@ -166,7 +171,13 @@ class RootTests(Base):
     def test_neg_root_that_cannot_be_checked_is_refused(self):
         self.code(self.other)
         self.assertEqual(self.host("--root", "a\x00b"), (2, ["start_failure: root"]))
-        with mock.patch.object(Path, "lstat", side_effect=PermissionError(13, "x")):
+        real, marker = os.lstat, str(self.main.resolve() / app_home.MARKER)
+        def lstat(path, **more):
+            if str(path) == marker:
+                raise PermissionError(13, "x")
+            return real(path, **more)
+        self.assertEqual(service_host._data_root(str(self.main)), self.main)
+        with mock.patch.object(os, "lstat", lstat):
             self.assertIsNone(service_host._data_root(str(self.main)))
 
     def test_copy_starts_the_service_and_the_window_with_home_as_root(self):
@@ -181,6 +192,16 @@ class RootTests(Base):
                 code, lines = self.host(*argv)
                 self.assertEqual((code, lines[-1]), (0, "stopped"))
                 self.assertIn("running", lines)
+
+    def test_only_a_stored_copy_passes_no_bytecode_on_to_its_children(self):
+        for folder, expected in ((self.main, None), (self.copy, "1")):
+            with mock.patch.object(launch, "ROOT", folder), mock.patch.dict(os.environ), \
+                    mock.patch.object(launch.subprocess, "Popen") as popen:
+                os.environ.pop(BYTECODE, None)
+                popen.side_effect = lambda *_a, **_kw: seen.append(os.environ.get(BYTECODE))
+                seen = []
+                launch.run(["x"])
+                self.assertEqual(seen, [expected])
 
     def test_without_marker_start_is_as_today(self):
         self.code(self.main)
@@ -310,6 +331,16 @@ class StateTests(Base):
         self.mark("{")
         self.assertEqual(shell._pick(str(outside), self.copy, user), "protected")
 
+    def test_neg_save_and_read_dialogs_protect_a_data_folder_that_is_a_link(self):
+        real = self.base / "elsewhere"
+        real.mkdir()
+        link = self.main / "data"
+        if link.exists():
+            link.rmdir()
+        _winapi.CreateJunction(str(real), str(link))
+        self.addCleanup(link.rmdir)
+        self.assertEqual(shell._pick(str(real / "a.txt"), self.copy, self.base / "user"), "protected")
+
     def confirm(self):
         """Evet in the window, "restart": the argv ctl was started with (or None) and the window's properties."""
         started, props, slot = [], {}, []
@@ -346,6 +377,99 @@ class StateTests(Base):
         self.mark("{")
         self.assertEqual(board.read(path, now, pano_dir=board._pano_dir(self.copy)), board.Board())
 
+    def test_neg_the_import_time_board_folder_empties_when_the_marker_breaks_later(self):
+        path = self.main / "build" / "pano" / "conveyor_board.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(test_face_board.GOOD), encoding="utf-8")
+        file = self.copy / "jarvis" / "face" / "board.py"
+        file.parent.mkdir(parents=True)
+        shutil.copyfile(board.__file__, file)
+        good = (self.copy / app_home.MARKER).read_text(encoding="utf-8")
+
+        def load():
+            spec = importlib.util.spec_from_file_location("jarvis.face._e7home3_board", file)
+            module = importlib.util.module_from_spec(spec)
+            self.enterContext(mock.patch.dict(sys.modules, {spec.name: module}))
+            spec.loader.exec_module(module)
+            return module
+        copied = load()
+        self.assertEqual(copied.PANO_DIR, path.parent)
+        self.assertNotEqual(copied.read(path, test_face_board.NOW), copied.Board())
+        self.mark("{")
+        self.assertEqual(copied.read(path, test_face_board.NOW), copied.Board())
+        broken = load()                                                # broken before the import: no folder at all
+        self.assertIsNone(broken.PANO_DIR)
+        self.assertEqual(broken.read(path, test_face_board.NOW), broken.Board())
+        self.mark(good)
+        self.assertEqual(broken.read(path, test_face_board.NOW), broken.Board())
+
+    def test_neg_a_second_window_loses_the_lock_of_the_home(self):
+        lock = self.main / "talk" / "state" / "window.lock"
+        lock.parent.mkdir(parents=True)
+        held = shell.QLockFile(str(lock))
+        self.assertTrue(held.tryLock(0))
+        for folder in (self.copy, self.next, self.main):               # both versions and the checkout share one lock
+            self.code(folder)
+            code, store, said = self.shell_main()
+            self.assertEqual((code, store), (3, None), folder.name)
+            self.assertIn(shell.BUSY, said)
+        held.unlock()
+        self.assertIsNotNone(self.shell_main()[1])
+
+    def test_neg_state_that_a_link_leads_into_a_copy_starts_nothing(self):
+        for name in ("talk", "data"):
+            with self.subTest(name):
+                (self.next / name).mkdir()
+                link = self.main / name
+                _winapi.CreateJunction(str(self.next / name), str(link))
+                self.assertIs(app_home.state_in_copy(self.main), True)
+                self.assertEqual(self.host(), (2, ["start_failure: root"]))
+                self.assertEqual(self.launched()[:2], (2, []))
+                code, store, said = self.shell_main()
+                self.assertEqual((code, store), (2, None))
+                self.assertIn(shell.NO_HOME, said)
+                self.assertEqual(self.files(self.next / name), [])
+                link.rmdir()
+        self.assertIs(app_home.state_in_copy(self.main), False)
+
+    def test_neg_a_root_below_a_copy_is_refused_from_unmarked_code(self):
+        self.code(self.other)
+        below = self.copy / "a" / "b"
+        below.mkdir(parents=True)
+        link = self.base / "link"
+        _winapi.CreateJunction(str(below), str(link))
+        for given in (self.copy, below, link, self.copy / "missing" / "x"):
+            self.assertEqual(self.host("--root", str(given)), (2, ["start_failure: root"]), given)
+        self.assertEqual(self.files(below), [])
+        self.assertEqual(service_host._data_root(str(self.main)), self.main)
+
+    def test_neg_a_marker_that_names_another_home_later_is_not_followed(self):
+        config = {"stage_root": str(self.base / "stage")}
+        self.assertEqual(shell.data_root(), self.main)
+        self.assertEqual(service_host._data_root(None), self.main)
+        self.mark(json.dumps({"schema": 1, "home": str(self.other)}))
+        self.assertEqual(app_home.find(self.copy).path, self.other)    # valid, but not the first answer
+        self.assertIsNone(shell.data_root())
+        self.assertIsNone(service_host._data_root(None))
+        self.assertEqual(service_host._live_roots(config), "stage_root")
+        self.assertEqual(self.launched()[:2], (2, []))
+        (self.copy / app_home.MARKER).unlink()                         # nor is a marker that went away
+        self.assertIsNone(shell.data_root())
+
+    def test_neg_a_marked_copy_without_the_marker_reader_has_no_home(self):
+        with mock.patch.dict(sys.modules, {"jarvis.app_home": None}):  # the import fails as in the client-only pack
+            self.assertIsNone(shell.data_root())
+            self.code(self.other)
+            self.assertEqual(shell.data_root(), self.other)
+
+    def test_a_root_typed_in_another_case_gives_the_spelling_of_the_marker(self):
+        odd = str(self.main).swapcase()
+        for got in (service_host._data_root(odd), launch.parse_root(["--root", odd])):
+            self.assertEqual(str(got), str(self.main))
+        for name in ("python.exe", "pythonw.exe"):
+            (self.base / name).touch()
+        self.assertTrue(autostart.command(self.base / "python.exe", odd).endswith(f'--root "{self.main}"'))
+
 
 class LogonTests(Base):
     def test_logon_start_goes_through_the_active_version(self):
@@ -361,6 +485,109 @@ class LogonTests(Base):
                     self.assertEqual(autostart.main(["add"], reg=reg, python_exe=python), 0)
                 self.assertEqual(list(reg.values), ["JARVIS"])
                 self.assertIn(f'"{active / "jarvis" / "face" / "watch.py"}" --root "{self.main}"', reg.values["JARVIS"])
+
+
+class SwitchTests(unittest.TestCase):
+    """A real store, switch file and copies: the logon entry follows the active version without a second `add`."""
+
+    def setUp(self):
+        tmp = tempfile.mkdtemp(prefix="e7home3 ")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        self.tmp = Path(os.path.realpath(tmp))
+        self.repo, self.base = test_app_store.new_repo(self.tmp / "repo"), self.tmp / "store"
+        self.base.mkdir()
+        self.commits = [test_app_store.commit(self.repo, {"jarvis/face/watch.py": b"n = %d\n" % n}) for n in range(5)]
+        self.main, self.python = self.tmp / "Main Checkout", self.tmp / "python.exe"
+        self.main.mkdir()
+        for name in ("python.exe", "pythonw.exe"):
+            (self.tmp / name).touch()
+        self.reg = test_face_autostart.FakeReg()
+
+    def logon(self, folder):
+        marked = app_home.write(folder, home=self.main)
+        return autostart.renew(folder, self.reg) if type(marked) is app_home.Ok else marked
+
+    def newest(self, index, logon=None):
+        return app_release.newest(self.repo, self.base, self.tmp / "switch.json", self.commits[index], wait=0,
+                                  logon=logon or self.logon)
+
+    def back(self, logon=None):
+        return app_release.back(self.base, self.tmp / "switch.json", wait=0, logon=logon or self.logon)
+
+    def add(self):
+        """The operator's `add`, once, from the main checkout."""
+        with mock.patch.object(autostart, "ROOT", self.main), \
+                mock.patch.object(autostart, "WATCH", self.main / "jarvis" / "face" / "watch.py"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(autostart.main(["add"], reg=self.reg, python_exe=self.python), 0)
+
+    def watch(self):
+        """The watch.py a logon starts now; the rest of the entry is as `add` wrote it."""
+        parts = self.reg.values["JARVIS"].split('"')
+        self.assertEqual((parts[1], parts[5]), (str(self.tmp / "pythonw.exe"), str(self.main)))
+        return Path(parts[3])
+
+    def test_the_logon_entry_follows_every_change_of_the_active_version(self):
+        self.add()
+        self.assertEqual(self.watch(), self.main / "jarvis" / "face" / "watch.py")
+        for index in (0, 1):
+            ready = self.newest(index)
+            self.assertEqual((ready.commit, ready.logon), (self.commits[index], None))
+            self.assertEqual(self.watch(), ready.folder / "jarvis" / "face" / "watch.py")
+            self.assertEqual(self.watch().read_bytes(), b"n = %d\n" % index)
+        ready = self.back()
+        self.assertEqual((ready.commit, ready.logon), (self.commits[0], None))
+        self.assertEqual(self.watch().read_bytes(), b"n = 0\n")
+
+    def test_a_start_from_the_entry_leaves_the_copy_whole_for_the_next_switch(self):
+        names = ("__init__", "app_home", "conditions", "contracts", "run_registry", "schedules", "work_plan",
+                 "face/__init__", "face/launch", "face/service_config", "face/watch")
+        real = {f"jarvis/{name}.py": (REPO / "jarvis" / f"{name}.py").read_bytes() for name in names}
+        self.commits += [test_app_store.commit(self.repo, {**real, "n.txt": b"%d" % n}) for n in range(2)]
+        env = {k: v for k, v in os.environ.items() if k not in (BYTECODE, "PYTHONPYCACHEPREFIX")}
+        self.add()
+        copy = self.newest(5).folder
+        _, _, flags, watch_py, *_ = self.reg.values["JARVIS"].split('"')
+        self.assertEqual(Path(watch_py).parents[2], copy)
+
+        def start(*flags):                                       # another root: refused before anything is started
+            done = subprocess.run([sys.executable, *flags, watch_py, "--root", str(self.tmp)], cwd=self.tmp, env=env,
+                                  capture_output=True, timeout=60)
+            self.assertEqual(done.returncode, 2, done.stderr[-80:])
+            return len(list(copy.rglob("*.pyc")))
+        self.assertEqual(start(*flags.split()), 0)
+        ready = self.newest(6)
+        self.assertEqual((ready.commit, ready.logon), (self.commits[6], None))
+        self.assertEqual(self.back().commit, self.commits[5])
+        self.assertGreater(start(), 0)                           # control: without the flag the copy is spoiled
+
+    def test_the_entry_never_names_a_folder_that_tidy_deleted(self):
+        self.add()
+        for index in range(5):
+            self.assertIsNone(self.newest(index).logon)
+        tidied = app_release.tidy(self.base, self.tmp / "switch.json", wait=0)
+        self.assertIn(self.commits[0], tidied.removed)
+        self.assertEqual(self.watch().read_bytes(), b"n = 4\n")
+
+    def test_neg_a_failed_step_is_told_and_the_next_start_tries_again(self):
+        self.add()
+        self.newest(0)
+
+        def broken(_folder):
+            raise PermissionError("C:/secret")
+        for step, why in ((broken, "PermissionError"), (lambda _folder: autostart.Refused("other"), "other"),
+                          (lambda _folder: False, "failed")):
+            ready = self.newest(1, step)
+            self.assertEqual((ready.commit, ready.logon), (self.commits[1], why))   # active, and says so
+            self.assertEqual(self.watch().read_bytes(), b"n = 0\n")
+        self.assertIsNone(self.newest(1).logon)                                      # nothing new to switch to
+        self.assertEqual(self.watch().read_bytes(), b"n = 1\n")
+
+    def test_neg_without_an_entry_a_switch_adds_none(self):
+        for exists in (True, False):
+            self.reg.key_exists = exists
+            self.assertIsNone(self.newest(0 if exists else 1).logon)
+        self.assertEqual((self.reg.values, self.reg.written), ({}, []))
 
 
 if __name__ == "__main__":

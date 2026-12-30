@@ -179,7 +179,7 @@ def _work_runs(jobs, root, state, boot, live=None):
 def _live_roots(config):
     """The folders of a real run out of the service config (service_config.live_roots), apart from his home and this code;
     from a stored copy (E7HOME3) apart from the checkout its marker names as well. No trusted marker: no real run."""
-    home = app_home.find(CODE)
+    home = app_home.settled(CODE)
     if type(home) is not app_home.Home:
         return "stage_root"
     found = None
@@ -1128,7 +1128,7 @@ def _quiet(call):
 def _command_broker(root, folder, wall, clock):
     """CARDSHELL1: the brain's command asks over this service root. The service root and the user's own store are no
     working folder for a command; both are only compared, never opened. Neither is the copy this program runs from (E7HOME3)."""
-    copy = [] if getattr(app_home.find(CODE), "marked", None) is False else [str(CODE)]
+    copy = [] if getattr(app_home.settled(CODE), "marked", None) is False else [str(CODE)]
     return card_command.Broker(
         str(folder / "command_box"), str(folder / "command_grants.jsonl"), [str(root), str(Path.home() / ".jarvis"), *copy],
         card=shell_card.card, run=shell_card.run_card, spawn=cmd_run._spawn_owned, screen=dora_screen.screen,
@@ -1988,20 +1988,16 @@ def _record(root, commit):
 
 def _data_root(given):
     """The folder whose talk/ and data/ this process owns, None when refused. Unmarked code: given, or CODE.
-    A marked copy: only the home its marker names. A folder with a marker is a copy: state never lands there."""
-    home = app_home.find(CODE)
+    A marked copy: only the home its marker names, in the marker's spelling. State never lands in or below a folder
+    with a marker, links followed: that is a copy."""
+    home = app_home.settled(CODE)
     if type(home) is not app_home.Home:
         return None
     root = home.path if given is None else Path(given)
     if home.marked and root != home.path:
         return None
-    try:
-        (root / app_home.MARKER).lstat()
-    except FileNotFoundError:
-        return root
-    except (OSError, ValueError):
-        return None
-    return None
+    root = home.path if home.marked else root
+    return None if app_home.state_in_copy(root) else root
 
 
 def main(argv=None, parts=None, quit=None) -> int:

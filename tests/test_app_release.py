@@ -13,12 +13,20 @@ from pathlib import Path
 from unittest.mock import patch
 
 from jarvis import app_home, app_release, app_store, app_switch
-from jarvis.app_release import EXTRA, Ready, Refused, Tidied, back, newest, tidy
+from jarvis.app_release import EXTRA, Ready, Refused, Tidied, tidy
 from jarvis.app_store import check_copy, list_copies, make_copy
 from jarvis.n6_lease import _locked
 from tests.test_app_store import commit, git, new_repo
 
 ABSENT = "f" * 40
+
+
+def newest(*args, logon=lambda _folder: None, **kw):
+    return app_release.newest(*args, logon=logon, **kw)
+
+
+def back(*args, logon=lambda _folder: None, **kw):
+    return app_release.back(*args, logon=logon, **kw)
 
 
 class ReleaseCase(unittest.TestCase):
