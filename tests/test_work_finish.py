@@ -1059,6 +1059,20 @@ class DeliveryTests(FinishCase):
         self.assert_refused("delivery_unknown", got, RunState.INTEGRATING)
         self.assertEqual(["claimed"], [each["delivery"] for each in self.payloads() if "delivery" in each])
 
+    def test_unknown_lookup_answer_keeps_the_claim(self):
+        class Text(str):
+            pass
+        for answer in ("", "ABSENT ", Text(work_finish.ABSENT), False, 0, (), object(), Refusal("absent", "x"),
+                       Delivered(None, "x"), Delivered(Text("0" * 40), "x")):
+            with self.subTest(answer=repr(answer)[:40]):
+                self.setUp()
+                self.ready()
+                self.outcome = Refusal("full", "no space")
+                got = self.finish(delivered=mock.Mock(return_value=answer))
+                self.assert_refused("delivery_unknown", got, RunState.INTEGRATING)
+                self.assertIn("no space", got.detail)
+                self.assertEqual(["claimed"], [each["delivery"] for each in self.payloads() if "delivery" in each])
+
     def test_refusal_with_a_receipt_of_another_commit_gives_the_claim_back(self):
         self.ready()
         self.outcome = Refusal("full", "no space")

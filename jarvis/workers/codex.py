@@ -185,6 +185,14 @@ def stage_links(root: Any, scandir: Callable[[str], Any] = os.scandir,
         raise WorkerRefused("stage_scan_failed") from None
 
 
+def real_path(path: str, code: str) -> str:
+    """``path`` with every link resolved; one that cannot be resolved refuses with ``code``."""
+    try:
+        return os.path.realpath(path)
+    except (OSError, ValueError):
+        raise WorkerRefused(code) from None
+
+
 def stage_directory(stage: Any) -> Path:
     """``stage`` as the resolved directory the child runs in, or refuse: absolute, no
     ``..``, an existing directory that resolving does not change, holding no link."""
@@ -250,7 +258,7 @@ class CodexWriterWorker(Worker):
         self._runner = runner
         self._exe = exe
         self._environ = environ
-        self._home = os.path.realpath(os.path.expanduser("~") if home is None else os.fspath(home))
+        self._home = real_path(os.path.expanduser("~") if home is None else os.fspath(home), "home_unreadable")
         self._runs: dict[str, _Run] = {}
 
     def start(self, task: str) -> str:
@@ -268,7 +276,7 @@ class CodexWriterWorker(Worker):
             if os.path.normcase(str(stage_directory(self.stage))) != os.path.normcase(str(cwd)):
                 raise WorkerRefused("stage_changed")
 
-        if _inside(os.path.realpath(self._exe), cwd):
+        if _inside(real_path(self._exe, "exe_unreadable"), cwd):
             raise WorkerRefused("exe_in_stage")
         if _inside(self._home, cwd):
             raise WorkerRefused("stage_contains_home")
@@ -279,7 +287,7 @@ class CodexWriterWorker(Worker):
             raise WorkerRefused("codex_home_repeated")
         if homes:
             env["CODEX_HOME"] = env.pop(homes[0])
-        codex_home = os.path.realpath(env.get("CODEX_HOME") or os.path.join(self._home, ".codex"))
+        codex_home = real_path(env.get("CODEX_HOME") or os.path.join(self._home, ".codex"), "codex_home_unreadable")
         if _inside(codex_home, cwd) or _inside(cwd, codex_home):
             raise WorkerRefused("stage_codex_home_overlap")
         argv = check_argv(build_argv(self._exe, cwd), self._exe, cwd)

@@ -203,6 +203,7 @@ def _read_page(done: Delivered) -> bytes | None:
     None: what stands there is no delivery. A DeliverRefused (a link, a second name of the file)
     or an OSError: nobody can say, and a missing part is a FileNotFoundError.
     """
+    _exists_unlinked(done.folder)  # first: the path of the page would follow a link in the way
     before = os.lstat(done.page)  # a link is not even opened
     if _linked(before):
         raise DeliverRefused("linked_path", str(done.page))
@@ -210,7 +211,7 @@ def _read_page(done: Delivered) -> bytes | None:
         return None
     with open(done.page, "rb") as file:
         # Windows renames no folder with an open file in it, so what is checked now is what is read.
-        _exists_unlinked(done.folder)  # raises for a link in the way
+        _exists_unlinked(done.folder)  # again: a link can have come since the first check
         result = os.lstat(done.folder / RESULT)
         if _linked(result):
             raise DeliverRefused("linked_path", str(done.folder / RESULT))
@@ -264,9 +265,12 @@ def _outside(repo: Path, folder: Path) -> None:
 
 
 def _exists_unlinked(folder: Path) -> bool:
-    """Whether ``folder`` is there; a link in it or in any parent is refused."""
+    """Whether ``folder`` is there; a link in it or in any parent is refused.
+
+    From the drive down, so nothing behind a link is looked at.
+    """
     there = False
-    for part in (folder, *folder.parents):
+    for part in (*reversed(folder.parents), folder):
         try:
             info = os.lstat(part)
         except FileNotFoundError:

@@ -642,6 +642,35 @@ class WorkDeliverTests(unittest.TestCase):
         self.addCleanup(os.rmdir, self.dest)
         self.assertEqual("destination_exists", work_deliver.publish(ready).code)
 
+    def test_directory_link_is_refused_before_it_is_followed(self):
+        there = self.deliver(dest=self.out / "real" / "there")
+        link, real, seen = self.out / "link", os.lstat, []
+        _winapi.CreateJunction(str(self.out / "real"), str(link))
+        self.addCleanup(os.rmdir, link)
+        direct = self.out / "direct"
+        _winapi.CreateJunction(str(there.folder), str(direct))
+        self.addCleanup(os.rmdir, direct)
+
+        def lstat(path, *args, **given):
+            seen.append(Path(path))
+            return real(path, *args, **given)
+
+        def opened(path, *args, **given):
+            seen.append(Path(path))
+            return open(path, *args, **given)
+        for name, folder, turn in (("the folder", direct, direct), ("a parent", link / "there", link)):
+            done = Delivered(folder, folder / PAGE, there.commit)
+            for call in (lambda done=done: work_deliver._read_page(done),
+                         lambda folder=folder: work_deliver._exists_unlinked(folder)):
+                with self.subTest(name=name), mock.patch.object(work_deliver.os, "lstat", lstat), \
+                        mock.patch.object(work_deliver, "open", opened, create=True):
+                    seen.clear()
+                    with self.assertRaises(work_deliver.DeliverRefused) as caught:
+                        call()
+                    self.assertEqual("linked_path", caught.exception.code)
+                    self.assertIn(turn, seen)
+                    self.assertEqual([], [path for path in seen if turn in path.parents])  # nothing behind it
+
     def test_neg_unreadable_page_at_the_place_is_not_already_delivered(self):
         ready = self.prepare()
         self.assertIsInstance(self.deliver(), Delivered)

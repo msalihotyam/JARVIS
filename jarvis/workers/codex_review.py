@@ -39,6 +39,7 @@ from jarvis.workers.codex import (
     ProcessRunner,
     WorkerRefused,
     _inside,
+    real_path,
     scrubbed_env,
     stage_directory,
 )
@@ -52,6 +53,8 @@ FOLDER_PREFIX = "codex-review-"
 # the same file with other text, and the stage guards compare text.
 DRIVE_FORM = re.compile(r"[A-Za-z]:[\\/][^:]*")
 MOUNT_POINT = 0xA0000003  # reparse tag of a junction; the name in ``stat`` exists on Windows only
+# Events that carry neither an answer nor a failure: only these are skipped with a key twice.
+NOISE_EVENTS = frozenset({"thread.started", "turn.started", "turn.completed", "item.started", "item.updated"})
 STOP_POLLS, STOP_POLL_S = 50, 0.1  # how long stop() waits for a killed program to end
 
 
@@ -80,7 +83,7 @@ def _absolute(path: Any, code: str) -> str:
 
 def _real(path: Any, code: str) -> str:
     """``path`` with every link resolved; a link that leads out of the accepted form refuses."""
-    return _absolute(os.path.realpath(_absolute(path, code)), code)
+    return _absolute(real_path(_absolute(path, code), code), code)
 
 
 def _clear_of_stage(path: Any, stage: str, form: str, inside: str) -> str:
@@ -121,7 +124,7 @@ def _clear_of_stage(path: Any, stage: str, form: str, inside: str) -> str:
                     target = target[4:]
                     if not DRIVE_FORM.fullmatch(target):
                         raise WorkerRefused(form)
-                ways.append(_absolute(os.path.join(os.path.realpath(os.path.dirname(step)), target), form))
+                ways.append(_absolute(os.path.join(real_path(os.path.dirname(step), form), target), form))
     return real
 
 
@@ -148,7 +151,7 @@ def _verify_folder(folder: str) -> None:
 
 
 class _RepeatedKey(Exception):
-    """Not a ValueError: a line with a key twice fails the run, it is not skipped as noise."""
+    """Not a ValueError: a line with a key twice fails the run, unless ``_noise`` knows its event."""
 
 
 def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -158,14 +161,27 @@ def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return data
 
 
+def _noise(line: str) -> bool:
+    """Whether a line with a key twice is an event of ``NOISE_EVENTS``, named by exactly one type."""
+    try:
+        pairs = json.loads(line, object_pairs_hook=tuple)  # an object becomes a tuple, a list stays one
+    except (ValueError, RecursionError):
+        return False
+    kinds = [value for key, value in pairs if key == "type"] if type(pairs) is tuple else []
+    return len(kinds) == 1 and type(kinds[0]) is str and kinds[0] in NOISE_EVENTS
+
+
 def _answer(output: str) -> tuple[str, bool]:
-    """Last agent message, whole, and whether a failure event or a repeated key was seen."""
+    """Last agent message, whole, and whether a failure event or a repeated key was seen.
+
+    A repeated key in a known noise event does not count.
+    """
     answer, failed = "", False
     for line in output.split("\n"):  # not splitlines: U+2028 may stand raw inside a JSON string
         try:
             event = json.loads(line, object_pairs_hook=_unique_keys)
         except _RepeatedKey:  # two readers could take two different answers from it
-            failed = True
+            failed = failed or not _noise(line)
             continue
         except (ValueError, RecursionError):
             continue

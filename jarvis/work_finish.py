@@ -116,8 +116,9 @@ def finish_run(
     asked while an earlier delivery is open; that call only looks the delivery up.
     ``deliver`` returns a Refusal, or the DeliverRefused of work_deliver as it is, only
     when nothing was delivered; ``delivered`` looks up an earlier delivery and starts
-    none. It is also asked after a refusal: a delivery that it finds, UNREADABLE or an error
-    keeps the claim for the next call. Both get the run id, the commit and the resolved folder. ``notify`` gets the
+    none. It is also asked after a refusal: only None, ABSENT or
+    the receipt of another commit gives the claim back; every other answer or an error
+    keeps it for the next call. Both get the run id, the commit and the resolved folder. ``notify`` gets the
     point, the key, the step and the number the
     notice must take in the ledger (None: the next free one); it raises when that number
     is taken, drops a repeated key and returns True only when it stored the notice.
@@ -332,6 +333,9 @@ class _Call:
                     return Refusal("delivery_unknown", f"refused, but a delivery is there: {receipt.detail}")
                 if type(found) is str and found == UNREADABLE:
                     return Refusal("delivery_unknown", f"refused, and the place cannot be read: {receipt.detail}")
+                if not (found is None or (type(found) is str and found == ABSENT)
+                        or (type(found) is Delivered and type(found.commit) is str)):
+                    return Refusal("delivery_unknown", f"refused, and the lookup said nothing known: {receipt.detail}")
                 self._give_back(run, commit, attempt)
                 return Refusal("not_delivered", receipt.detail)
         if type(receipt) is not Delivered or receipt.commit != commit or type(receipt.place) is not str:

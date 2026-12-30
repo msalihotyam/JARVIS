@@ -209,6 +209,44 @@ class CodexReviewWorkerTests(unittest.TestCase):
                 with self.subTest(name=name, output=output[:40]):
                     self.assertEqual(self.finish(output).status, "failed")
 
+    def test_doubled_key_in_the_verdict_is_still_refused(self):
+        good = message(REVIEW)
+        item = '"item": {"type": "agent_message", "text": "a"}'
+        lines = {"item": '{"type": "item.completed", %s, %s}' % (item, item),
+                 "text": '{"type": "item.completed", "item": {"type": "agent_message", "text": "a", "text": "b"}}',
+                 "item type": '{"type": "item.completed", "item": {"type": "reasoning", "type": "agent_message", "text": "a"}}',
+                 "failure": '{"type": "turn.failed", "a": 1, "a": 1}',
+                 "error": '{"type": "error", "a": 1, "a": 1}',
+                 "noise and verdict": '{"type": "turn.started", "type": "item.completed", %s}' % item,
+                 "noise twice": '{"type": "turn.started", "type": "turn.started"}',
+                 "escaped type": '{"type": "turn.started", "t\\u0079pe": "item.completed", %s}' % item,
+                 "unknown event": '{"type": "x", "a": 1, "a": 1}',
+                 "no type": '{"a": 1, "a": 1}',
+                 "type is no text": '{"type": ["turn.started"], "a": 1, "a": 1}',
+                 "type only deeper": '{"b": {"type": "turn.started"}, "a": 1, "a": 1}',
+                 "a list": '[["type", "turn.started"], {"a": 1, "a": 1}]',
+                 "cut off": '{"type": "turn.started", "a": {"b": 1, "b": 1}',
+                 "too deep": '{"type": "turn.started", "a": {"b": 1, "b": 1}, "c": ' + "[" * 200_000}
+        for name, line in lines.items():
+            for output in (line, line + "\n" + good, good + "\n" + line):
+                with self.subTest(name=name, output=output[:40]):
+                    self.assertEqual(self.finish(output).status, "failed")
+
+    def test_doubled_key_in_a_noise_line_is_skipped(self):
+        good = message(REVIEW)
+        self.assertEqual({"thread.started", "turn.started", "turn.completed", "item.started", "item.updated"},
+                         cr.NOISE_EVENTS)  # a closed list: none of them is read as an answer or a failure
+        for kind in sorted(cr.NOISE_EVENTS):
+            for line in ('{"type": "%s", "a": 1, "a": 2}' % kind, '{"type": "%s", "a": [{"b": 1, "b": 1}]}' % kind):
+                for output in (line + "\n" + good, good + "\n" + line, line + "\n" + good + "\n" + line):
+                    with self.subTest(kind=kind, output=output[:40]):
+                        result = self.finish(output)
+                        self.assertEqual(("completed", REVIEW), (result.status, result.summary))
+                with self.subTest(kind=kind, alone=line[:40]):  # read like the event without the doubled key
+                    alone, plain = self.finish(line), self.finish('{"type": "%s"}' % kind)
+                    self.assertEqual((plain.status, plain.summary), (alone.status, alone.summary))
+                    self.assertEqual("", alone.summary)
+
     def test_missing_work_root_refused(self):
         self.start_refused("work_root_missing", work_root=self.base / "absent")
         self.start_refused("work_root_missing", work_root=self.file)
@@ -354,6 +392,28 @@ class CodexReviewWorkerTests(unittest.TestCase):
                         mock.patch.object(cr.os.path, "realpath", os.path.abspath), \
                         mock.patch.object(owner, call, denied):
                     self.way_refused(code, name, place)
+
+    def test_path_error_is_a_named_failure(self):
+        real, folder = os.path.realpath, self.base / "way"
+        place, turn = folder / "target", folder / "turn"
+        place.mkdir(parents=True)
+        link(place, turn)
+        # The folder is met first as a step of the way, then as the folder that the link stands in.
+        for at, given, owner, count in (("the path", place, place, 1), ("the link", turn, folder, 2)):
+            for error in (OSError("x"), ValueError("x")):
+                for name, (form, _code) in self.INPUTS.items():
+                    calls = []
+
+                    def broken(path, *args, owner=owner, count=count, error=error, calls=calls, **kw):
+                        if str(path) == str(owner):
+                            calls.append(path)
+                            if len(calls) == count:
+                                raise error
+                        return real(path, *args, **kw)
+                    with self.subTest(at=at, name=name, error=type(error).__name__), \
+                            mock.patch.object(cr.os.path, "realpath", broken):
+                        self.way_refused(form, name, given)
+                        self.assertEqual(count, len(calls))
 
     def test_stage_is_known_by_the_file_system_too(self):
         # As with a mapped drive: no text says that this folder is the stage.

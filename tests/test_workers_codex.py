@@ -291,6 +291,22 @@ class StageTests(Base):
         environ = {k: v for k, v in self.environ.items() if k != "CODEX_HOME"}
         return dict(environ, **{k: str(v) for k, v in homes.items()})
 
+    def test_path_error_is_a_named_failure(self):
+        real, home = os.path.realpath, self.outside / "codex-home"
+        for error in (OSError("x"), ValueError("x")):
+            for path, code in ((home, "codex_home_unreadable"), (self.exe, "exe_unreadable")):
+                def broken(given, *args, path=path, error=error, **kw):
+                    if str(given) == str(path):
+                        raise error
+                    return real(given, *args, **kw)
+                worker = self.worker(environ=self.other_case(CODEX_HOME=home))
+                with self.subTest(code=code, error=type(error).__name__), \
+                        mock.patch.object(wc.os.path, "realpath", broken):
+                    self.assert_start_refused(code, worker)
+            with self.subTest(code="home_unreadable", error=type(error).__name__), \
+                    mock.patch.object(wc.os.path, "realpath", side_effect=error):
+                self.refused("home_unreadable", self.worker)
+
     def test_codex_home_in_other_case_is_checked(self):
         for key in ("codex_home", "Codex_Home", "CODEX_HOMe"):
             for home in (self.stage / "ch", self.stage.parent):
