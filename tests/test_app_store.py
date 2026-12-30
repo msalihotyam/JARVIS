@@ -1029,7 +1029,7 @@ class MakeTests(StoreCase):
                     started = base.with_name(base.name + "-started")  # the same rest, met by a start of the app
                     shutil.copytree(base, started)
                     switch = self.tmp / f"{started.name}.json"
-                    ready = app_release.newest(self.repo, started, switch, one, wait=0)
+                    ready = app_release.newest(self.repo, started, switch, one, wait=0, logon=lambda _folder: None)
                     self.assertEqual(ready, app_release.Ready(one, started / one / "app", None, None))
                     self.assertEqual(json.loads(switch.read_bytes())["active"], one)
                     self.assertEqual(check_copy(started, one), AppCopy(one, started / one / "app", 1))

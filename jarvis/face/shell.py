@@ -41,14 +41,20 @@ NO_HOME = "JARVIS açılamadı: bu sürümün ana klasörü bulunamadı."
 
 
 def data_root():
-    """The folder that owns talk/ and data/: ROOT, or for a marked copy the checkout its marker names; None when
-    that marker cannot be trusted. ROOT itself stays the code folder."""
+    """The folder that owns talk/ and data/: ROOT, or for a marked copy the checkout its marker names; None when that
+    marker cannot be trusted or now names another one, or a link leads the state into a copy. ROOT stays the code folder."""
     try:
         import jarvis.app_home as app_home  # lazy: the client-only face pack ships without it and is never a copy
     except ImportError:
-        return ROOT
-    home = app_home.find(ROOT)
-    return home.path if type(home) is app_home.Home else None
+        try:
+            (ROOT / "app_home.json").lstat()
+        except FileNotFoundError:
+            return ROOT
+        except OSError:
+            pass
+        return None                                     # a marked copy without the reader of its marker
+    home = app_home.settled(ROOT)
+    return home.path if type(home) is app_home.Home and not app_home.state_in_copy(home.path) else None
 
 
 def say(text):
@@ -1114,7 +1120,7 @@ def main(argv=None) -> int:
         return 3
     lock = None
     if choice.mode != "local":                          # remote, unpaired and sample windows hold the window lock
-        window_lock = SAMPLE_LOCK if root == ROOT else root / "talk" / "state" / SAMPLE_LOCK.name
+        window_lock = SAMPLE_LOCK if str(root) == str(ROOT) else root / "talk" / "state" / SAMPLE_LOCK.name
         window_lock.parent.mkdir(parents=True, exist_ok=True)
         lock = QLockFile(str(window_lock))
         if not lock.tryLock(0):

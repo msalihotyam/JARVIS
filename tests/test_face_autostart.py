@@ -21,6 +21,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from jarvis import app_home  # noqa: E402
 from jarvis.face import autostart, launch  # noqa: E402
 from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, each, narrow_stdout  # noqa: E402
 
@@ -303,6 +304,104 @@ class LogonTests(Base):
                 self.assertNotIn("ModuleNotFoundError", done.stderr)
                 self.assertEqual((done.returncode, done.stdout), (2, "izleyici başlamadı: root\n"), done.stderr)
         self.assertEqual(list(self.root.iterdir()), [])  # a refused root: nothing started, nothing written
+
+
+class RenewTests(unittest.TestCase):
+    """`renew`: the active version moved; the entry of the operator follows it or is left alone."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="e7renew ")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(os.path.realpath(tmp.name))
+        self.main, self.old, self.new = (self.tmp / name for name in ("main", "old", "new"))
+        self.main.mkdir()
+        (self.tmp / "pythonw.exe").touch()
+        for folder in (self.old, self.new):
+            (folder / "jarvis" / "face").mkdir(parents=True)
+            (folder / "jarvis" / "face" / "watch.py").touch()
+            app_home.write(folder, home=self.main)
+
+    def line(self, folder, root=None, flag=None):
+        flag = flag or (" " if folder == self.main else " -B ")
+        return f'"{self.tmp / "pythonw.exe"}"{flag}"{folder}\\jarvis\\face\\watch.py" --root "{root or self.main}"'
+
+    def renew(self, value, folder=None, **kw):
+        reg = FakeReg({} if value is None else {"JARVIS": value}, **kw)
+        said = autostart.renew(folder or self.new, reg)
+        return None if said is None else said.reason, reg
+
+    def test_the_entry_names_the_new_version_and_a_second_call_writes_nothing(self):
+        for old in (self.line(self.old), self.line(self.main), self.line(self.old, flag=" "),
+                    self.line(self.new, flag=" ")):
+            said, reg = self.renew(old)
+            self.assertEqual((said, reg.values), (None, {"JARVIS": self.line(self.new)}))
+            self.assertIsNone(autostart.renew(self.new, reg))
+            self.assertEqual(len(reg.written), 1)
+
+    def test_neg_no_entry_stays_no_entry(self):
+        for kw in ({}, {"key_exists": False}):
+            said, reg = self.renew(None, **kw)
+            self.assertEqual((said, reg.values, reg.written), (None, {}, []))
+
+    def test_neg_an_entry_that_is_not_ours_is_left_alone(self):
+        for value in ("", "calc.exe", 5, b"x", '""""""', self.line(self.old) + " --more", self.line(self.old, self.tmp),
+                      self.line(self.old).replace("watch.py", "other.py"), self.line(self.old) + '"',
+                      self.line(self.old, flag=" -B -x "), self.line(self.old, flag=" -c ")):
+            said, reg = self.renew(value)
+            self.assertIn(said, ("other", "pythonw_missing"), value)
+            self.assertEqual((reg.values, reg.written), ({"JARVIS": value}, []))
+
+    def test_neg_a_folder_that_is_no_whole_marked_copy_is_refused(self):
+        bare = self.tmp / "bare"
+        bare.mkdir()
+        (self.old / app_home.MARKER).write_text("{", encoding="utf-8")
+        for folder in (bare, self.old, self.main, self.tmp / "missing", 5, "\0"):
+            said, reg = self.renew(self.line(self.old), folder)
+            self.assertEqual((said, reg.written), ("root", []), folder)
+        (self.new / "jarvis" / "face" / "watch.py").unlink()
+        self.assertEqual(self.renew(self.line(self.old))[0], "watch_missing")
+        (self.tmp / "pythonw.exe").unlink()
+        self.assertEqual(self.renew(self.line(self.old))[0], "pythonw_missing")
+
+    def test_neg_a_registry_error_or_a_second_writer_is_told(self):
+        for call in ("OpenKey", "QueryValueEx", "SetValueEx"):
+            said, reg = self.renew(self.line(self.old), fail=call)
+            self.assertEqual((said, reg.values), ("registry_PermissionError", {"JARVIS": self.line(self.old)}))
+        reg = FakeReg({"JARVIS": self.line(self.old)})
+        write = reg.SetValueEx
+
+        def raced(*args):
+            write(*args)
+            reg.values["JARVIS"] = "calc.exe"
+        reg.SetValueEx = raced
+        self.assertEqual(autostart.renew(self.new, reg), autostart.Refused("changed_meanwhile"))
+
+    def test_neg_without_winreg_it_is_told_and_with_it_the_real_module_is_used(self):
+        with mock.patch.dict(sys.modules, {"winreg": None}):
+            self.assertEqual(autostart.renew(self.new), autostart.Refused("windows_only"))
+        fake = FakeReg({"JARVIS": self.line(self.old)})
+        with mock.patch.dict(sys.modules, {"winreg": fake}):
+            self.assertIsNone(autostart.renew(self.new))
+        self.assertEqual(fake.values, {"JARVIS": self.line(self.new)})
+
+    def test_neg_a_falsy_root_is_refused_not_replaced(self):
+        for root in (False, 0, b"", [], {}):
+            self.assertEqual(autostart.command(self.tmp / "python.exe", root), autostart.Refused("path"), root)
+        with mock.patch.object(autostart, "ROOT", self.new):
+            self.assertEqual(autostart.command(self.tmp / "python.exe", ""), autostart.Refused("root"))
+
+    def test_only_a_stored_copy_is_started_without_bytecode(self):
+        python = self.tmp / "python.exe"
+        self.assertEqual(autostart.command(python, code=self.new), self.line(self.new))
+        (self.main / "jarvis" / "face").mkdir(parents=True)
+        (self.main / "jarvis" / "face" / "watch.py").touch()
+        self.assertEqual(autostart.command(python, code=self.main), self.line(self.main))
+
+    def test_the_file_run_directly_finds_its_package(self):
+        done = subprocess.run([sys.executable, str(PATH), "no-such-word"], cwd=self.tmp,  # nosec B603 - fixed argv
+                              env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+        self.assertEqual((done.returncode, "Traceback" in done.stderr), (2, False), done.stderr[-80:])
 
 
 class ErrorTests(Base):

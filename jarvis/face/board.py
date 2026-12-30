@@ -18,7 +18,8 @@ def _pano_dir(code: Path) -> Path | None:
     return home.path / "build" / "pano" if type(home) is app_home.Home else UNKNOWN
 
 
-PANO_DIR = _pano_dir(Path(__file__).absolute().parents[2])
+CODE = Path(__file__).absolute().parents[2]
+PANO_DIR = _pano_dir(CODE)
 MAX_BYTES = 1024 * 1024
 MAX_COUNT = 2**53
 MAX_TEXT = 400
@@ -226,6 +227,8 @@ def _stale(updated: datetime | None, now: datetime) -> bool:
 def read(path: str | Path, now: datetime, *, pano_dir: str | Path | None = PANO_DIR) -> Board:
     """Read a file inside the trusted pano directory using an injected aware clock."""
     try:
+        if pano_dir is PANO_DIR and _pano_dir(CODE) != PANO_DIR:  # the marker broke or changed after the import
+            return Board()
         target = _inside_pano(path, pano_dir)
         if target is UNKNOWN:
             return Board()

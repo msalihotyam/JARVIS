@@ -11,6 +11,11 @@ A version is only handed out after its files were read and compared with their l
 ``env`` set, because a copy that Python wrote bytecode into counts as damaged, and pass ``extra`` to
 every other check of it: the marker file may be there without being listed.
 
+The logon entry of Windows names one version's folder, so a switch has to move it: ``newest`` and
+``back`` need a ``logon`` step and call it with the code folder of every version they hand out, still
+under the lock. It marks that folder (``app_home.write``) and returns ``face.autostart.renew(folder)``.
+The version stays active when the step fails: ``Ready.logon`` says why, and the next start tries again.
+
 The store folder and the folder of the switch file must exist, and the switch file lies in no folder
 of the store: ``tidy`` would delete it with the copy. No path has a default. No function raises:
 it returns ``Refused`` with a fixed reason and no path. ``stage_git`` and ``n6_lease`` are used
@@ -19,6 +24,7 @@ directly, but both modules above need them anyway, so nothing more can break her
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import math
 import os
@@ -46,6 +52,8 @@ _LOCK = ".app_release"  # the lock helper adds ".lock"
 _STEP = 0.2
 
 _Check = Callable[[str], AppCopy | StoreRefused]
+#: Gets the code folder; None when the logon entry fits, else an object with a ``reason``.
+_Logon = Callable[[Path], object]
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +69,8 @@ class Ready:
     passed_over: str | None = None
     extra: tuple[str, ...] = EXTRA
     env: tuple[tuple[str, str], ...] = ENV
+    #: Why the logon entry may still name another version; None when it was seen to.
+    logon: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,7 +94,7 @@ class _No(Exception):
 
 
 def newest(repo: str | Path, base: str | Path, file: str | Path, commit: str, *, wait: float,
-           clock: Callable[[], float] = time.monotonic,
+           logon: _Logon, clock: Callable[[], float] = time.monotonic,
            sleep: Callable[[float], None] = time.sleep) -> Ready | Refused:
     """Make ``commit`` (the main commit) the active version, or say why the last good one stays.
 
@@ -100,21 +110,21 @@ def newest(repo: str | Path, base: str | Path, file: str | Path, commit: str, *,
             check = _checker(root)
             made = make_copy(repo, commit, root)
             if made == StoreRefused("exists") and not _is_repo(repo):  # not looked at when the copy exists
-                return _last_good(file, check, "bad_repo")
+                return _bound(_last_good(file, check, "bad_repo"), logon)
             if isinstance(made, StoreRefused) and made.reason != "exists":
-                return _last_good(file, check, made.reason)
+                return _bound(_last_good(file, check, made.reason), logon)
             done = activate(file, commit, check, newer)
             if isinstance(done, Activated):
-                return _ready(check, commit, passed_over=done.passed_over)
-            return _last_good(file, check, done.reason)
+                return _bound(_ready(check, commit, passed_over=done.passed_over), logon)
+            return _bound(_last_good(file, check, done.reason), logon)
     except _No as no:
         return Refused(str(no))
     except Exception:  # every failure here is an answer
         return Refused("failed")
 
 
-def back(base: str | Path, file: str | Path, *, wait: float, clock: Callable[[], float] = time.monotonic,
-         sleep: Callable[[float], None] = time.sleep) -> Ready | Refused:
+def back(base: str | Path, file: str | Path, *, wait: float, logon: _Logon,
+         clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> Ready | Refused:
     """Go to the previous version. With none, or a damaged one, nothing changes."""
     try:
         file = _path(file, "bad_path")
@@ -123,7 +133,7 @@ def back(base: str | Path, file: str | Path, *, wait: float, clock: Callable[[],
             state = go_back(file, check)
             if isinstance(state, SwitchRefused):
                 return Refused(state.reason)
-            return _ready(check, state.active)
+            return _bound(_ready(check, state.active), logon)
     except _No as no:
         return Refused(str(no))
     except Exception:
@@ -134,7 +144,8 @@ def tidy(base: str | Path, file: str | Path, *, wait: float, clock: Callable[[],
          sleep: Callable[[float], None] = time.sleep) -> Tidied | Refused:
     """Delete the copies older than the newest ``KEEP`` whole ones, and leftovers of cut off deletions.
 
-    Call it only after the new version has answered. ``app_store.prune`` counts damaged copies too,
+    Call it only after the new version has answered and ``Ready.logon`` was None: a logon entry that was
+    not moved may name a copy that goes. ``app_store.prune`` counts damaged copies too,
     so the choice is made here; it is never more than ``prune`` would delete, and each deletion is
     the one of ``prune``, which leaves a folder alone when anything in it is not ours.
     """
@@ -177,6 +188,17 @@ def _delete_all(root: Path, going: list[tuple[str, str]]) -> Tidied:
             # A copy whose deletion was cut off halfway is a leftover from now on.
             stuck[name != commit or not os.path.lexists(root / commit)].append(commit)
     return Tidied(tuple(gone[False]), tuple(stuck[False]), tuple(gone[True]), tuple(stuck[True]))
+
+
+def _bound(ready: Ready | Refused, logon: _Logon) -> Ready | Refused:
+    """``ready`` after the logon step for its folder; the switch stands whatever the step says."""
+    if isinstance(ready, Refused):
+        return ready
+    try:
+        said = logon(ready.folder)
+    except Exception as error:
+        return dataclasses.replace(ready, logon=type(error).__name__)
+    return ready if said is None else dataclasses.replace(ready, logon=str(getattr(said, "reason", "failed")))
 
 
 def _last_good(file: Path, check: _Check, why: str) -> Ready | Refused:
