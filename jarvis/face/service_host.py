@@ -239,7 +239,7 @@ _WHY = {word: text for text, words in {  # every reason word a start or its plan
     "onaylanan özet kaydedilemedi (hedef klasör bu bilgisayarda bulunan tam bir yol olmalı)": ("not_saved",),
     # the queue and the runner
     "onayın süresi doldu": ("expired",), "iş bulunamadı": ("unknown_run", "bad run id"), "işlem başlatılamadı": ("spawn_failed", "start_failed", "start_error", "failed"),
-    "sıra dolu": ("queue_full",), "iş zaten sırada": ("waiting",), "iş zaten başlamış": ("started",), "iş zaten sürüyor": ("busy",),
+    "sıra dolu": ("queue_full",), "iş artık sırada değil": ("not_waiting",), "iş zaten sırada": ("waiting",), "iş zaten başlamış": ("started",), "iş zaten sürüyor": ("busy",),
     "servis kapanıyor": ("closed",), "iş çalıştırma bu bilgisayarda hazır değil": ("not_available",),
     "iş listesine eklenemedi": ("no_jobs",), "istek geçersiz": ("bad argument", "bad_args"),
     # the plan card
@@ -252,6 +252,19 @@ _WHY = {word: text for text, words in {  # every reason word a start or its plan
     "yanıt geçersiz": ("not a record", "not a tap record", "malformed card id", "invalid choice", "invalid view", "invalid sequence",
                        "invalid time", "tap before creation", "card mismatch", "view does not match source", "extra arguments refused",
                        "invalid card class", "tap cannot carry a class or override"),
+}.items() for word in words}
+_PLAN_WHY = {word: text for text, words in {  # JOBFAULTS1: the closed refusal codes of a plan (the "refusals" of the intake report)
+    "plan modeli yanıt vermedi": ("model_error", "call_failed"), "modelin yanıtı bir plan değildi": ("schema", "bad_proposal"),
+    "plan iş boyunun sınırını aşıyor": ("oversized", "too_many_children", "unknown_size"), "planda hiç adım yok": ("no_slices",),
+    "bir adımın adı geçersiz": ("bad_slice_id",), "plan bir örneği karşılamıyor": ("uncovered_example",),
+    "hedef klasör çözülemedi": ("root_unresolvable", "repo_root", "root_mismatch"),
+    "hedef klasör JARVIS'in kendi klasörü": ("jarvis_ancestor", "self_target"),
+    "plan bilinmeyen bir bilgiye dayanıyor": ("unknown_fact",), "ders kaydı geçersiz": ("lessons_invalid",),
+    "plan hedef klasörün dışına çıkıyor": ("path_escape", "glob"), "plan korunan bir yola dokunuyor": ("protected_path",),
+    "planın süresi geçersiz": ("bad_expires_at",), "plan programı bulunamadı": ("no_program",),
+    "plan tanınmayan bir iş türü ya da denetim istiyor": ("unknown_class", "check_not_allowlisted", "unknown_check", "unknown_plan"),
+    "planın girdisi geçersiz": ("input",), "işin hiç kabul örneği yok": ("no_examples",), "işin kabul örnekleri çok fazla": ("too_many_examples",),
+    "bir kabul örneği bozuk": ("bad_example",), "planda aynı denetim iki kez var": ("duplicate_check",),
 }.items() for word in words}
 
 
@@ -296,16 +309,20 @@ def _why(word):
     return _WHY.get(word, "beklenmeyen bir hata oldu")
 
 
-def one_queue(runs, gate, memory, titles=None, may=None):
+def one_queue(runs, gate, memory, titles=None, began=None, may=None):
     """The one place that builds a WorkQueue, once per runner: each queue has its own lock, so a second one would count its own
     free places (Refused second_queue). The queue holds its lock over all its callbacks (runs.start, runs.live_count, gate,
     memory, may), so none of them may call back into the queue. titles: {run id: the title its running row carries}.
-    may(run): the last question right before a start; its Refused is the answer of that start."""
+    may(run): the last question right before a start; its Refused is the answer of that start.
+    began: {run id: job id}, written by the start itself, so under the queue's lock: who is told "not_waiting" finds the job."""
     def to_start(run):
         no = None if may is None else may(run)
         if no is not None:
             return no
-        return begin(run) if titles is None else begin(run, titles.get(run))
+        got = begin(run) if titles is None else begin(run, titles.get(run))
+        if began is not None and type(got) is str and got:
+            began[run] = got
+        return got
     try:
         with _QUEUED_LOCK:
             if runs in _QUEUED:
@@ -363,7 +380,8 @@ class WorkStarts:
         self._waits = {}  # approved run that waits for the click -> why its last click started nothing, or ""
         self._clicked = {}  # run -> its row's sentence; claimed by one click, given back only when nothing happened
         self._offers = {}  # run -> the question of its button; no entry = no button
-        self._queue = one_queue(runs, self._gate, self._memory, self._titles, self._may)  # no callback touches the queue
+        self._began = {}  # run -> its job id, written by the start under the queue's lock
+        self._queue = one_queue(runs, self._gate, self._memory, self._titles, self._began, self._may)  # no callback touches the queue
         self.can_start = type(self._queue) is work_queue.WorkQueue
 
     def bind(self, say, show_card, changed, row_text):
@@ -565,6 +583,17 @@ class WorkStarts:
             self._tell(2)
         return gone
 
+    def running(self, run_id):
+        """The job id of a run this queue started, else None: what a stop asks for when cancel said the run waits no more.
+        HOSTPACK1: None too for a run whose click raised: its own row stays (VXMARK1), and the job has a row of its own."""
+        if type(run_id) is not str:
+            return None
+        with self._lock:
+            if run_id in self._waits:
+                return None
+        got = self._began.get(run_id)
+        return got if type(got) is str else None
+
     def waiting(self):
         """((run id, title with the reason, waiting since), ...) of the last pump; takes no lock, so a redraw never waits for a start."""
         return self._shown
@@ -763,7 +792,10 @@ class WorkStarts:
                         if made.verdict == "created":
                             return
                         why = "text too long to show" if made.reason == "text too long to show" else "not_shown"
-            self._tell(0, f"“{self._titles[run]}” başlatılamadı: {_why(why)}.")
+            codes = got.get("refusals") if type(got) is dict and why == "plan_failed" else None
+            first = codes[0] if type(codes) is list and codes else None
+            more = _PLAN_WHY.get(first) if type(first) is str else None  # an unknown code: the plain line
+            self._tell(0, f"“{self._titles[run]}” başlatılamadı: {_why(why)}{'' if more is None else f' ({more})'}.")
         finally:
             with self._lock:
                 self._busy.discard(item_id)
@@ -1139,6 +1171,7 @@ class _Attention:
 
     def __init__(self, root, parts, jobs, tg, say=None):
         base, tg, mode = Path(root).resolve(), tg or {}, parts["attention_mode"]
+        ring = parts.get("pushover_live")  # PUSHRING2: the switch of service.json as the Host hands it, nothing else
         self._p, self._jobs, self._draw = parts, jobs, None
         self._pano, self._ledger = base / "build" / "pano", base / "talk" / "state" / "attention.jsonl"
         self.live = type(mode) is str and mode != "shadow" and mode in attn_run.MODES
@@ -1155,7 +1188,9 @@ class _Attention:
             attn_service.Sources(*map(_ordinary, (self._job_rows, self._run_rows, self._waiting, self._quota))), self._focus,
             attn_run.Outputs(self._ring, self._toast, lambda _notice: True, tg.get("chat_id"), tg.get("redact"),
                              getattr(tg.get("client"), "call", None)),
-            _ordinary(self._dora), mode=mode if self.live else "shadow")
+            _ordinary(self._dora), mode=mode if self.live else "shadow",
+            # PUSHRING2: only the switch of service.json gives a ringer; it rings in a live pass only (attn_service)
+            ringer=attn_service.ringer(parts.get("secret_reader"), parts.get("push_transport")) if ring is True else None)
 
     def bind(self, redraw):
         self._draw = redraw if callable(redraw) else None
@@ -1332,7 +1367,7 @@ class _Attention:
 def default_parts() -> dict:
     return {"lock": local_service.InstanceLock.take, "registry": devices.Registry, "store": keystore.default,
             "pair": local_pair.ensure, "service": local_service.LocalService, "serve": net_server.serve,
-            "brain": None, "telegram": None, "secret_reader": None, "phone_step": talk_tg_out.step, "clock": time.monotonic,
+            "brain": None, "telegram": None, "secret_reader": None, "push_transport": None, "phone_step": talk_tg_out.step, "clock": time.monotonic,
             "wall": time.time, "interfaces": None, "server_options": {}, "phone_interval": PHONE_INTERVAL,
             # E3SERVICE1: only "shadow" is reachable. attention_runs: (WorkRun rows, waiting run ids), or None as long as no
             # part of this process knows the runs: a finished work_run job is then not told, its row in the window shows it
@@ -1373,7 +1408,7 @@ class Host:
         self._counts = {"phone_steps": 0, "phone_errors": 0, "phone_refusals": 0, "telegram_no_client": 0,
                         "telegram_failed": 0, "day_tick_errors": 0,
                         **{name: int(getattr(config, name, False) is True) for name in (
-                            "brain_live_ignored", "telegram_live_ignored", "telegram_chat_ignored")}}
+                            "brain_live_ignored", "telegram_live_ignored", "telegram_chat_ignored", "pushover_live_ignored")}}
 
     def start(self, say=None, on_lock=None):
         """None once everything listed above runs, else StartFailure; nothing stays half-running.
@@ -1556,7 +1591,8 @@ class Host:
                 say("pano: unavailable")
             self._port_brain = local_service._PortBrain(brain)  # BRAINOUTCHIP1: the phone copy asks it for names
             try:
-                attention = self._attention = _Attention(root, p, jobs, self._tg, say)
+                attention = self._attention = _Attention(
+                    root, {**p, "pushover_live": getattr(self._config, "pushover_live", None)}, jobs, self._tg, say)
             except Exception:  # noqa: BLE001 - the service works without the ladder
                 attention = self._attention = None
                 say("uyarılar başlatılamadı")

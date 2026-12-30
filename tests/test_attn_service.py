@@ -3,15 +3,17 @@
 No test sleeps: Gate hands each wait of the loop to the test, which moves the clock and ends the wait itself."""
 import queue
 import threading
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
-from jarvis import attn_ledger, attn_plan, attn_run
+from jarvis import attn_ledger, attn_plan, attn_run, attn_service, attn_tg, push_ring
 from jarvis.attn_service import GAP_S, RETRY_S, SLICE_S, AttnService, Sources, Unseen
 from jarvis.work_ledger import RunState
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS
 from tests.test_attn_events import NOW, RESET, job, work_run
 from tests.test_attn_run import A, ROUTE, World, focus
+from tests.test_push_ring import APP, CANCEL_URL, MESSAGES_URL, RECEIPT, USER, Answer, http_error
 
 GUARD_S = 30  # only a broken loop ever waits this long
 PARTS = ("jobs", "runs", "waiting", "quota")
@@ -500,3 +502,864 @@ class ShapeTest(LoopWorld):
     def test_neg_a_waiting_object_of_a_wrong_type_is_replaced(self):
         for waiting in (None, 5, threading.Lock()):
             self.assertIsInstance(self.service(waiting=waiting)._cond, threading.Condition)
+
+
+class Sender:
+    """PUSHRING2: a fake Pushover. Every request is kept; a ring gets a receipt and a stop its yes, or what is set."""
+
+    def __init__(self):
+        self.requests, self.ring, self.stop = [], None, None
+
+    def __call__(self, request, timeout):
+        self.requests.append(request)
+        stops = request.full_url != MESSAGES_URL
+        answer = self.stop if stops else self.ring
+        if isinstance(answer, BaseException):
+            raise answer
+        return Answer({"status": 1} if stops else None)
+
+    def urls(self):
+        return [request.full_url for request in self.requests]
+
+
+class RingWorld(LoopWorld):
+    """The ladder is live here (the base has shadow only) and every pass is called by the test itself."""
+
+    def setUp(self):
+        super().setUp()
+        for module in (attn_run, attn_tg):
+            patch = mock.patch.object(module, "MODES", ("shadow", "live"))
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.sender, self.secrets = Sender(), {push_ring.APP_TARGET: APP, push_ring.USER_TARGET: USER}
+        self.ringer = attn_service.ringer(lambda target: self.secrets.get(target), self.sender)
+
+    def ringing(self, place="away", mode="live", **changes):
+        return self.service(place=place, mode=mode, **{"ringer": self.ringer, **changes})
+
+    def rung(self, **changes):
+        """A service whose first pass rang for A at NOW."""
+        service = self.ringing(**changes)
+        self.urgent()
+        self.assertEqual(service._pass(NOW)[1], [])
+        self.assertEqual((self.sender.urls(), service._ringing), ([MESSAGES_URL], (A, RECEIPT, NOW)))
+        return service
+
+    def sent(self, got):
+        return [(step.alert_id, step.channel, step.state) for step in got.steps]
+
+
+class RingTest(RingWorld):
+    def test_neg_shadow_mode_never_rings(self):
+        for at, mode in enumerate(("shadow", "silent", "LIVE", "live ", None)):
+            with self.subTest(mode=mode):
+                key = f"money:m{at}"
+                self.urgent(key, at=NOW + at)
+                got, problems = self.ringing(mode=mode)._pass(NOW + at)
+                self.assertEqual((got.mode, problems, self.sender.requests, self.calls), ("shadow", [], [], []))
+                self.assertIn((key, "telegram", "shadow"), self.sent(got))  # the ledger alone says "would ring"
+                self.assertIs(self.ringer.book.reserve(key), True)
+
+    def test_neg_a_lower_tier_never_rings(self):
+        self.urgent("job_blocked:j1", tier="B")
+        self.urgent("quota_warning:q1", tier="B")
+        self.urgent("job_done:j2", tier="C")
+        service = self.ringing(place="active")
+        got, problems = service._pass(NOW)
+        self.assertTrue(got.steps)
+        self.assertEqual((got.mode, problems, self.sender.requests, service._ringing), ("live", [], [], None))
+        for later in (60, 400, 4000, 90000):
+            self.assertEqual((service._pass(NOW + later)[1], self.sender.requests), ([], []))
+
+    def test_neg_a_failed_ring_keeps_telegram(self):
+        self.sender.ring = OSError("down")
+        self.urgent()
+        service = self.ringing()
+        got, problems = service._pass(NOW)
+        self.assertIn((A, "telegram", "sent"), self.sent(got))
+        self.assertEqual((self.calls, len(self.bodies)), (["telegram"], 1))
+        self.assertEqual((problems, self.sender.urls(), service._ringing), (["pushover:failed"], [MESSAGES_URL], None))
+        # it waits on, and the pause after a failed try holds the next one
+        self.assertEqual((service._pass(NOW + 1)[1], len(self.sender.requests), service._waiting),
+                         (["pushover:pause"], 1, {A}))
+
+    def test_neg_a_refused_ring_keeps_telegram_and_gives_the_alert_back(self):
+        self.secrets.clear()
+        self.urgent()
+        got, problems = self.ringing()._pass(NOW)
+        self.assertIn((A, "telegram", "sent"), self.sent(got))
+        self.assertEqual((self.calls, problems, self.sender.requests), (["telegram"], ["pushover:invalid_keys"], []))
+        self.assertIs(self.ringer.book.reserve(A), True)  # it surely did not ring
+
+    def test_neg_a_ring_that_raises_keeps_telegram_and_gives_the_alert_back(self):
+        second = []
+
+        def broken():
+            second.append(self.ringer.book.reserve(A))  # a second caller between the check and the act
+            raise RuntimeError("no keys")
+        self.urgent()
+        service = self.ringing(ringer=attn_service.Ringer(broken, self.sender, self.ringer.book))
+        got, problems = service._pass(NOW)
+        self.assertIn((A, "telegram", "sent"), self.sent(got))
+        self.assertEqual((self.calls, problems, self.sender.requests), (["telegram"], ["pushover:internal"], []))
+        self.assertEqual(second, [False])  # HOSTPACK1: outside, where the ring step cannot swallow a failed assert
+        self.assertEqual((service._waiting, self.ringer.book.reserve(A)), ({A}, True))  # nothing was sent
+
+    def test_neg_a_sender_that_raises_is_tried_again_after_the_gap_only(self):
+        self.sender.ring = RuntimeError("sent, then lost")
+        self.urgent()
+        service = self.ringing()
+        self.assertEqual(service._pass(NOW)[1], ["pushover:failed"])
+        self.sender.ring = None
+        for later in (1, 60, push_ring.RING_GAP_S - 1):
+            self.assertEqual(service._pass(NOW + later)[1], ["pushover:pause"])
+        self.assertEqual(self.sender.urls(), [MESSAGES_URL])
+        for later in (push_ring.RING_GAP_S, 400, 4000):
+            service._pass(NOW + later)
+        self.assertEqual((self.sender.urls(), self.ringer.book.reserve(A)), ([MESSAGES_URL] * 2, False))
+
+    def test_neg_a_second_alert_does_not_ring_twice(self):
+        service = self.rung()
+        self.urgent("money:m1", at=NOW + 1)
+        got, problems = service._pass(NOW + 1)
+        self.assertIn(("money:m1", "telegram", "sent"), self.sent(got))
+        self.assertEqual((problems, self.sender.urls(), service._ringing), ([], [MESSAGES_URL], (A, RECEIPT, NOW)))
+        self.assertEqual(service._waiting, {"money:m1"})  # it waits for the phone; it is not reserved for good
+        self.assertIs(service.seen(A), True)
+        for later in (2, 60, push_ring.RING_GAP_S - 1):  # the stop goes at once, Pushover's gap holds the next ring
+            self.assertEqual(service._pass(NOW + later)[1], ["pushover:too_soon"])
+        self.assertEqual((self.sender.urls(), service._ringing), ([MESSAGES_URL, CANCEL_URL], None))
+        self.assertEqual(service._pass(NOW + push_ring.RING_GAP_S)[1], [])
+        self.assertEqual((service._ringing, service._waiting), (("money:m1", RECEIPT, NOW + push_ring.RING_GAP_S), set()))
+        for later in (400, 4000, 9000):
+            self.assertEqual(service._pass(NOW + later)[1], [])
+        self.assertEqual(self.sender.urls(), [MESSAGES_URL, CANCEL_URL, MESSAGES_URL])  # one ring for each alert
+
+    def covered(self):
+        """A rang at NOW and still rings; money:m1 came one second later and waits."""
+        service = self.rung()
+        self.urgent("money:m1", at=NOW + 1)
+        self.assertEqual((service._pass(NOW + 1)[1], service._waiting), ([], {"money:m1"}))
+        return service
+
+    def test_a_covered_alert_rings_when_the_first_ring_ended_by_itself(self):
+        service = self.covered()  # A is answered on the phone at most: nothing here can learn that
+        for later in (1800, push_ring.EXPIRE_S - 1):
+            self.assertEqual((service._pass(NOW + later)[1], self.sender.urls()), ([], [MESSAGES_URL]))
+        self.assertEqual(service._pass(NOW + push_ring.EXPIRE_S)[1], [])
+        self.assertEqual((self.sender.urls(), service._ringing, service._waiting),
+                         ([MESSAGES_URL] * 2, ("money:m1", RECEIPT, NOW + push_ring.EXPIRE_S), set()))
+        for later in (1, 400, 4000):
+            self.assertEqual(service._pass(NOW + push_ring.EXPIRE_S + later)[1], [])
+        self.assertEqual(self.sender.urls(), [MESSAGES_URL] * 2)
+
+    def test_a_covered_alert_rings_after_a_stop_that_failed_once(self):
+        service = self.rung()
+        self.assertIs(service.seen(A), True)
+        self.sender.stop = OSError("down")
+        self.urgent("money:m1", at=NOW + 1)
+        self.assertEqual(service._pass(NOW + 1)[1], ["pushover:stop_failed"])  # A is seen, yet its ring still runs
+        self.assertEqual((service._ringing, service._waiting), ((A, RECEIPT, NOW), {"money:m1"}))
+        self.sender.stop = None
+        self.assertEqual(service._pass(NOW + 2)[1], ["pushover:too_soon"])
+        self.assertEqual((self.sender.urls(), service._ringing), ([MESSAGES_URL, CANCEL_URL, CANCEL_URL], None))
+        self.assertEqual(service._pass(NOW + push_ring.RING_GAP_S)[1], [])
+        self.assertEqual(self.sender.urls(), [MESSAGES_URL, CANCEL_URL, CANCEL_URL, MESSAGES_URL])
+        self.assertEqual(service._ringing, ("money:m1", RECEIPT, NOW + push_ring.RING_GAP_S))
+
+    def test_neg_a_covered_alert_that_is_no_longer_open_never_rings(self):
+        for close in (lambda service: service.seen("money:m1"),
+                      lambda _service: attn_ledger.mark_over(self.path, "money:m1", NOW + 2)):
+            with self.subTest(close=close):
+                self.setUp()
+                service = self.covered()
+                self.assertIs(close(service), True)
+                for later in (0, 1, 4000):
+                    self.assertEqual(service._pass(NOW + push_ring.EXPIRE_S + later)[1], [])
+                self.assertEqual((self.sender.urls(), service._waiting), ([MESSAGES_URL], set()))
+                self.assertIs(self.ringer.book.reserve("money:m1"), True)
+
+    def test_neg_a_covered_alert_does_not_ring_in_a_pass_that_is_refused(self):
+        service = self.covered()
+        with mock.patch.object(attn_run, "tick", lambda *_a, **_k: attn_run.Refusal("ledger")):
+            self.assertEqual(service._pass(NOW + push_ring.EXPIRE_S)[1], ["tick:ledger"])
+        self.assertEqual((self.sender.urls(), service._ringing, service._waiting), ([MESSAGES_URL], None, {"money:m1"}))
+        self.assertEqual((service._pass(NOW + push_ring.EXPIRE_S + 1)[1], self.sender.urls()), ([], [MESSAGES_URL] * 2))
+
+    def test_neg_a_covered_alert_whose_ring_is_refused_waits_on(self):
+        service = self.covered()
+        self.secrets.clear()
+        for later in (0, 1):
+            self.assertEqual(service._pass(NOW + push_ring.EXPIRE_S + later)[1], ["pushover:invalid_keys"])
+        self.assertEqual((self.sender.urls(), service._waiting), ([MESSAGES_URL], {"money:m1"}))
+        self.secrets.update({push_ring.APP_TARGET: APP, push_ring.USER_TARGET: USER})
+        self.assertEqual((service._pass(NOW + push_ring.EXPIRE_S + 2)[1], self.sender.urls()), ([], [MESSAGES_URL] * 2))
+
+    def test_neg_a_covered_alert_whose_ring_fails_rings_once_after_the_gap(self):
+        service = self.covered()
+        self.sender.ring = OSError("down")
+        self.assertEqual(service._pass(NOW + push_ring.EXPIRE_S)[1], ["pushover:failed"])
+        self.sender.ring = None
+        self.assertEqual(service._pass(NOW + push_ring.EXPIRE_S + 1)[1], ["pushover:pause"])
+        self.assertEqual((self.sender.urls(), service._waiting), ([MESSAGES_URL] * 2, {"money:m1"}))
+        for later in (400, 4000):
+            self.assertEqual(service._pass(NOW + push_ring.EXPIRE_S + later)[1], [])
+        self.assertEqual((self.sender.urls(), service._waiting), ([MESSAGES_URL] * 3, set()))
+        self.assertIs(self.ringer.book.reserve("money:m1"), False)  # it rang
+
+    def test_neg_an_alert_that_is_reserved_does_not_ring(self):
+        self.assertIs(self.ringer.book.reserve(A), True)
+        self.urgent()
+        got, problems = self.ringing()._pass(NOW)
+        self.assertIn((A, "telegram", "sent"), self.sent(got))
+        self.assertEqual((problems, self.sender.requests), ([], []))
+
+    def test_neg_one_pass_tries_one_ring(self):
+        self.sender.ring = OSError("down")
+        self.urgent()
+        self.urgent("money:m1")
+        service = self.ringing()
+        got, problems = service._pass(NOW)
+        self.assertEqual(len([step for step in self.sent(got) if step[1:] == ("telegram", "sent")]), 2)
+        self.assertEqual((problems, self.sender.urls()), (["pushover:failed"], [MESSAGES_URL]))
+        self.assertEqual(service._waiting, {A, "money:m1"})  # both wait on: neither rang
+        self.assertEqual((self.ringer.book.reserve(A), self.ringer.book.reserve("money:m1")), (True, True))
+
+    def test_an_alert_without_a_step_in_this_pass_rings(self):
+        self.urgent()
+        got, _ = self.service(place="away", mode="live")._pass(NOW)  # an earlier run sent it
+        self.assertIn((A, "telegram", "sent"), self.sent(got))
+        service = self.ringing()
+        got, problems = service._pass(NOW + 1)
+        self.assertEqual((got.steps, problems, self.sender.urls(), service._ringing),
+                         ((), [], [MESSAGES_URL], (A, RECEIPT, NOW + 1)))
+
+    def test_neg_an_alert_he_saw_during_the_pass_does_not_ring(self):
+        sent = self.answer["telegram"]
+        self.answer["telegram"] = lambda _body: (attn_ledger.mark_seen(self.path, A, NOW), sent)[1]
+        self.urgent()
+        got, problems = self.ringing()._pass(NOW)
+        self.assertIn((A, "telegram", "sent"), self.sent(got))
+        self.assertEqual((self.ledger()[A].state, problems, self.sender.requests), ("seen", [], []))
+
+    def test_neg_a_lost_claim_sends_nothing(self):
+        class Lost(attn_service.RingBook):
+            def claim(self, old, new):
+                return False
+        book = Lost()
+        self.urgent()
+        service = self.ringing(ringer=attn_service.Ringer(self.ringer.keys, self.sender, book))
+        self.assertEqual((service._pass(NOW)[1], self.sender.requests), (["pushover:not_claimed"], []))
+        self.assertIs(book.reserve(A), True)
+
+    def test_neg_a_ledger_that_cannot_be_read_is_named(self):
+        service = self.rung()
+        Path(self.path).write_bytes(b"not json\n")
+        got, problems = service._pass(NOW + 1)
+        self.assertIsNone(got)
+        self.assertEqual((problems[-1], self.sender.urls(), service._ringing), ("pushover:ledger", [MESSAGES_URL],
+                                                                               (A, RECEIPT, NOW)))
+
+    def test_neg_only_a_ringer_rings(self):
+        for at, ringer in enumerate((None, True, "live", object(), self.sender)):
+            with self.subTest(ringer=ringer):
+                key = f"money:m{at}"
+                self.urgent(key, at=NOW + at)
+                service = self.ringing(ringer=ringer)
+                got, problems = service._pass(NOW + at)
+                self.assertIn((key, "telegram", "sent"), self.sent(got))
+                self.assertEqual((service._ringer, problems, self.sender.requests), (None, [], []))
+
+    # PUSHRING2FIX2: a tier A alert waits from the moment it is raised and leaves by one of four ends only
+
+    def quiet(self):
+        """A ringing service without the Telegram output: the phone ring is the only remote channel."""
+        return self.ringing(outputs=self.outputs(send=None))
+
+    def rang_before(self, service, at):
+        """money:m0 rang at this time and was seen 30 s later; its stop went out."""
+        self.urgent("money:m0", at=at)
+        service._pass(at)
+        self.assertEqual(service._ringing, ("money:m0", RECEIPT, at))
+        attn_ledger.mark_seen(self.path, "money:m0", at + 30)
+        service._pass(at + 30)
+        self.assertIsNone(service._ringing)
+
+    def refusals(self):
+        """name -> (what breaks before A is raised at NOW, what mends it, the problem of the pass at NOW)."""
+        def keys_gone(_service):
+            self.secrets.clear()
+
+        def keys_back(_service):
+            self.secrets.update({push_ring.APP_TARGET: APP, push_ring.USER_TARGET: USER})
+
+        def keys_unreadable(_service):
+            self.secrets = mock.Mock(get=mock.Mock(side_effect=OSError("locked")))
+
+        def keys_readable(_service):
+            self.secrets = {push_ring.APP_TARGET: APP, push_ring.USER_TARGET: USER}
+
+        def net(answer):
+            return lambda _service: setattr(self.sender, "ring", answer)
+
+        def stop_open(service):
+            self.urgent("money:m0", at=NOW - 400)
+            service._pass(NOW - 400)
+            attn_ledger.mark_seen(self.path, "money:m0", NOW - 370)
+            self.sender.stop = OSError("down")
+
+        def other_first(_service):
+            self.urgent("money:m0", at=NOW - 1)  # older than A and not passed yet: it is tried first and fails
+            self.sender.ring = OSError("down")
+
+        return {"too_soon": (lambda service: self.rang_before(service, NOW - 90), lambda _service: None,
+                             "pushover:too_soon"),
+                "keys_missing": (keys_gone, keys_back, "pushover:invalid_keys"),
+                "keys_unreadable": (keys_unreadable, keys_readable, "pushover:invalid_keys"),
+                "no_net": (net(OSError("down")), net(None), "pushover:failed"),
+                "stop_open": (stop_open, lambda _service: setattr(self.sender, "stop", None), "pushover:stop_failed"),
+                "other_tried": (other_first, net(None), "pushover:failed")}
+
+    def refused(self, name, telegram):
+        """A was raised at NOW and its first pass did not ring for it; what broke is mended again."""
+        self.setUp()
+        breaks, mends, problem = self.refusals()[name]
+        service = self.ringing() if telegram else self.quiet()
+        breaks(service)
+        self.urgent()
+        self.assertIn(problem, service._pass(NOW)[1])
+        self.assertIn(A, service._waiting)
+        self.assertNotEqual((service._ringing or (None,))[0], A)
+        mends(service)
+        return service
+
+    def test_every_refusal_ends_in_exactly_one_ring(self):
+        for name in self.refusals():
+            for telegram in (True, False):
+                with self.subTest(refusal=name, telegram=telegram):
+                    service = self.refused(name, telegram)
+                    rang = set()
+                    for later in (60, 120, 180, 240, 300, 360, 4000, 9000, 20000):
+                        service._pass(NOW + later)
+                        rang.add(service._ringing)
+                    self.assertEqual([ring[0] for ring in rang if ring and ring[0] == A], [A])
+                    self.assertEqual(service._waiting, set())
+                    self.assertIs(self.ringer.book.reserve(A), False)  # it rang: no other caller rings for it
+
+    def test_neg_a_refused_alert_that_ends_otherwise_never_rings(self):
+        ends = {"seen": lambda service: service.seen(A),
+                "over": lambda _service: attn_ledger.mark_over(self.path, A, NOW + 1)}
+        for name in ("keys_missing", "no_net", "too_soon"):
+            for end, close in ends.items():
+                for telegram in (True, False):
+                    with self.subTest(refusal=name, end=end, telegram=telegram):
+                        service = self.refused(name, telegram)
+                        sent = len(self.sender.requests)
+                        self.assertIs(close(service), True)
+                        for later in (60, 300, 360, 4000):
+                            service._pass(NOW + later)
+                        self.assertEqual((len(self.sender.requests), service._ringing, service._waiting),
+                                         (sent, None, set()))
+
+    def test_neg_a_refused_alert_whose_time_limit_passed_never_rings(self):
+        for telegram in (True, False):
+            for late, rings in ((-1, 1), (0, 0), (5000, 0)):
+                with self.subTest(telegram=telegram, late=late):
+                    service = self.refused("keys_missing", telegram)
+                    for later in (late, late + 60, late + 400):
+                        service._pass(NOW + attn_service.RING_LIMIT_S + later)
+                    self.assertEqual((self.sender.urls(), service._waiting), ([MESSAGES_URL] * rings, set()))
+
+    def test_neg_a_clock_set_back_does_not_end_the_wait(self):
+        service = self.refused("keys_missing", False)
+        self.secrets.clear()
+        service._pass(NOW - 5 * attn_service.RING_LIMIT_S)
+        self.assertEqual((self.sender.requests, service._waiting), ([], {A}))
+
+    def test_two_alerts_at_once_and_the_first_ring_is_answered_on_the_phone(self):
+        for telegram in (True, False):
+            with self.subTest(telegram=telegram):
+                self.setUp()
+                service = self.ringing() if telegram else self.quiet()
+                self.urgent()
+                self.urgent("money:m1")
+                self.assertEqual([word for word in service._pass(NOW)[1] if word.startswith("pushover")], [])
+                self.assertEqual((service._ringing, service._waiting), ((A, RECEIPT, NOW), {"money:m1"}))
+                for later in (60, 300, push_ring.EXPIRE_S - 1):  # the answer is not known here: A counts as ringing
+                    service._pass(NOW + later)
+                self.assertEqual((self.sender.urls(), service._waiting), ([MESSAGES_URL], {"money:m1"}))
+                for later in (0, 1, 60, 4000, 9000):
+                    service._pass(NOW + push_ring.EXPIRE_S + later)
+                self.assertEqual((self.sender.urls(), service._ringing, service._waiting),
+                                 ([MESSAGES_URL] * 2, None, set()))
+
+    def test_an_alert_rings_at_once_while_he_is_away_and_telegram_is_off(self):
+        self.urgent()
+        service = self.quiet()
+        service._pass(NOW)
+        self.assertEqual((self.sender.urls(), service._ringing, service._waiting), ([MESSAGES_URL], (A, RECEIPT, NOW),
+                                                                                    set()))
+        for later in (60, 400, 4000, 9000):
+            service._pass(NOW + later)
+        self.assertEqual(self.sender.urls(), [MESSAGES_URL])
+
+    def test_neg_keys_that_raise_give_the_alert_back_and_it_waits(self):
+        calls = []
+
+        def keys():
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("no keys")
+            return self.ringer.keys()
+        self.urgent()
+        service = self.ringing(ringer=attn_service.Ringer(keys, self.sender, self.ringer.book),
+                               outputs=self.outputs(send=None))
+        self.assertEqual((service._pass(NOW)[1][-1], self.sender.requests, service._waiting),
+                         ("pushover:internal", [], {A}))
+        service._pass(NOW + 60)
+        self.assertEqual((self.sender.urls(), service._ringing), ([MESSAGES_URL], (A, RECEIPT, NOW + 60)))
+
+    def test_the_loop_passes_again_while_an_alert_waits(self):
+        self.secrets.clear()
+        self.urgent()
+        service = self.begun(place="active", mode="live", ringer=self.ringer, outputs=self.outputs(send=None))
+        self.assertEqual(self.asked(), GAP_S)
+        self.assertIn("pushover:invalid_keys", service.problems)
+        self.expire()
+        self.assertEqual(self.asked(), RETRY_S)  # nothing else asks for a pass: the alert that waits does
+        self.secrets.update({push_ring.APP_TARGET: APP, push_ring.USER_TARGET: USER})
+        self.expire(NOW + RETRY_S)
+        self.assertEqual(self.asked(), GAP_S)
+        self.assertEqual(self.sender.urls(), [MESSAGES_URL])
+
+    def test_neg_a_falsy_transport_is_not_replaced_by_the_real_one(self):  # HOSTPACK1, CDX-PUSHRING2FIX4 F1
+        class Empty(Sender):
+            def __len__(self):
+                return 0
+        sender, real = Empty(), mock.Mock(side_effect=AssertionError("the real transport"))
+        self.assertFalse(sender)
+        with mock.patch.object(push_ring, "https_transport", real):
+            for given in (sender, False, 0):
+                self.assertIs(attn_service.ringer(self.secrets.get, given).transport, given)
+            self.assertIs(attn_service.ringer(self.secrets.get).transport, real)  # only None means the real one
+            self.urgent()
+            service = self.ringing(ringer=attn_service.ringer(lambda target: self.secrets.get(target), sender))
+            self.assertEqual(service._pass(NOW)[1], [])
+        self.assertEqual((sender.urls(), real.mock_calls), ([MESSAGES_URL], []))
+
+    def seen_in_the_stop(self, *also):
+        """money:m1 waits and A was seen: while the stop of A is on the net `also` happens."""
+        service, plain = self.covered(), self.ringer.transport
+
+        def slow(request, timeout):
+            if request.full_url == CANCEL_URL:
+                for act in also:
+                    act(service)
+            return plain(request, timeout)
+        service._ringer = attn_service.Ringer(self.ringer.keys, slow, self.ringer.book)
+        self.assertIs(service.seen(A), True)
+        return service
+
+    def test_neg_an_alert_seen_while_a_stop_is_on_the_net_does_not_ring(self):  # HOSTPACK1, CDX-PUSHRING2FIX4 F5
+        service, saw = self.seen_in_the_stop(lambda service: saw.append(service.seen("money:m1"))), []
+        for later in (0, 1, push_ring.RING_GAP_S):
+            self.assertEqual(service._pass(NOW + push_ring.RING_GAP_S + later)[1], [])
+        self.assertEqual((saw, self.sender.urls()), ([True], [MESSAGES_URL, CANCEL_URL]))
+        self.assertEqual((service._ringing, service._waiting), (None, set()))
+        self.assertIs(self.ringer.book.reserve("money:m1"), True)  # it was never claimed
+
+    def test_neg_the_next_alert_rings_when_the_one_before_it_was_seen_in_the_stop(self):  # HOSTPACK1 F5
+        service = self.seen_in_the_stop(lambda service: service.seen("money:m1"))
+        self.urgent("money:m2", at=NOW + 2)
+        at = NOW + push_ring.RING_GAP_S
+        self.assertEqual((service._pass(at)[1], service._ringing), ([], ("money:m2", RECEIPT, at)))
+        self.assertEqual(self.sender.urls(), [MESSAGES_URL, CANCEL_URL, MESSAGES_URL])
+
+    def test_neg_a_ledger_that_cannot_be_read_again_holds_the_ring(self):  # HOSTPACK1 F5
+        service, at = self.seen_in_the_stop(lambda _service: patch.start()), NOW + push_ring.RING_GAP_S
+        patch = mock.patch.object(attn_ledger, "load", return_value=attn_ledger.Refused("unreadable"))
+        try:
+            self.assertEqual(service._pass(at)[1], ["pushover:ledger"])
+        finally:
+            patch.stop()
+        self.assertEqual((self.sender.urls(), service._waiting), ([MESSAGES_URL, CANCEL_URL], {"money:m1"}))
+        self.assertEqual((service._pass(at + 1)[1], service._ringing), ([], ("money:m1", RECEIPT, at + 1)))
+
+    def test_the_oldest_alert_that_waits_rings_first(self):
+        """money:z is older than A, yet it was raised into the ledger later and its name sorts after A."""
+        self.urgent(A, at=NOW)
+        self.urgent("money:z", at=NOW - 50)
+        self.urgent("money:b", at=NOW - 20)
+        service, rang = self.quiet(), []
+        for later in (0, 1, push_ring.EXPIRE_S, 2 * push_ring.EXPIRE_S):
+            service._pass(NOW + later)
+            rang.append(service._ringing[0])
+        self.assertEqual(rang, ["money:z", "money:z", "money:b", A])
+
+    # PUSHRING2FIX3: failed tries alone never use up the rings of the day
+
+    def phone(self, service, at):
+        """The problems of the phone in a pass at this second after NOW."""
+        return [word for word in service._pass(NOW + at)[1] if word.startswith("pushover:")]
+
+    def each_gap(self, service, start, end):
+        """A pass at every gap of [start, end): between two of them push_ring lets no try out."""
+        return [(at, self.phone(service, at)) for at in range(start, end, push_ring.RING_GAP_S)]
+
+    def failing(self, *times):
+        """A service without Telegram whose tries for A at these seconds after NOW failed; the net is still down."""
+        self.sender.ring = OSError("down")
+        self.urgent()
+        service = self.quiet()
+        for at in times:
+            self.assertEqual(self.phone(service, at), ["pushover:failed"])
+        self.assertEqual(len(self.sender.requests), len(times))
+        return service
+
+    def test_after_an_outage_every_alert_rings_the_same_day(self):
+        gap = push_ring.RING_GAP_S
+        for minutes, tries, rings_at in ((5, 1, 300), (30, 3, 2100), (60, 4, 4500), (120, 5, 9300)):
+            for telegram in (True, False):
+                with self.subTest(minutes=minutes, telegram=telegram):
+                    self.setUp()
+                    self.sender.ring = OSError("down")
+                    service, back = self.ringing() if telegram else self.quiet(), minutes * 60
+                    self.urgent()
+                    self.each_gap(service, 0, back)
+                    self.assertEqual((len(self.sender.requests), service._waiting), (tries, {A}))
+                    self.sender.ring, began = None, {}
+                    for at in range(back, push_ring.DAY_S, gap):
+                        if at == back + 600:
+                            self.urgent("money:m1", at=NOW + at)
+                        service._pass(NOW + at)
+                        if service._ringing:
+                            began.setdefault(service._ringing[0], service._ringing[2] - NOW)
+                        if len(began) == 2:
+                            break
+                    self.assertEqual(began[A], rings_at)
+                    self.assertLessEqual(began[A], back + back + gap)
+                    self.assertEqual(began["money:m1"], max(rings_at + push_ring.EXPIRE_S, back + 600))
+                    self.assertEqual((self.sender.urls(), service._waiting), ([MESSAGES_URL] * (tries + 2), set()))
+
+    def test_neg_a_day_of_failures_leaves_three_rings(self):
+        service = self.failing()
+        seen = self.each_gap(service, 0, push_ring.DAY_S)
+        self.assertEqual([at for at, words in seen if words == ["pushover:failed"]],
+                         [0, 300, 900, 2100, 4500, 9300, 18900, 38100, 76500])
+        self.assertEqual({word for _, words in seen for word in words}, {"pushover:failed", "pushover:pause"})
+        self.assertEqual({len(words) for _, words in seen}, {1})
+        self.assertLessEqual(len(self.sender.requests), push_ring.RINGS_PER_DAY - 3)
+
+    def test_an_alert_waits_for_the_day_limit_and_rings_then(self):
+        book, times = self.ringer.book, tuple(NOW - 3600 * n for n in range(push_ring.RINGS_PER_DAY, 0, -1))
+        self.assertIs(book.claim((), times), True)
+        self.urgent()
+        service = self.quiet()
+        opens = push_ring.DAY_S - 12 * 3600  # the oldest ring of the day is a day old
+        for at, words in self.each_gap(service, 0, opens):
+            self.assertEqual(words, ["pushover:day_limit"], at)
+        self.assertEqual((self.sender.requests, service._waiting), ([], {A}))
+        service._pass(NOW + opens)
+        self.assertEqual((self.sender.urls(), service._ringing), ([MESSAGES_URL], (A, RECEIPT, NOW + opens)))
+
+    def test_an_accepted_ring_sets_the_pause_back(self):
+        service = self.failing(0, 300, 900)
+        self.sender.ring = None
+        service._pass(NOW + 2100)
+        self.assertEqual(service._ringing, (A, RECEIPT, NOW + 2100))
+        self.assertIs(service.seen(A), True)
+        self.sender.ring = OSError("down")
+        self.urgent("money:m1", at=NOW + 2200)
+        words = dict(self.each_gap(service, 2400, 3400))
+        self.assertEqual([at for at, got in words.items() if got == ["pushover:failed"]], [2400, 2700, 3300])
+
+    def test_neg_the_pause_holds_every_alert(self):
+        service = self.failing(0, 300)
+        self.sender.ring = None
+        self.assertIs(service.seen(A), True)
+        self.urgent("money:m1", at=NOW + 310)
+        self.urgent("money:m2", at=NOW + 311)
+        for later in (320, 600, 899):  # named once in a pass, though two alerts wait
+            self.assertEqual(self.phone(service, later), ["pushover:pause"])
+            self.assertEqual(service._waiting, {"money:m1", "money:m2"})
+        self.assertEqual(len(self.sender.requests), 2)
+        service._pass(NOW + 900)
+        self.assertEqual(service._ringing, ("money:m1", RECEIPT, NOW + 900))
+
+    def test_neg_a_refused_try_leaves_the_pause_as_it_is(self):
+        service = self.failing(0, 300)
+        secrets, self.secrets = self.secrets, {}
+        for later in (900, 960):  # over, and a refusal begins no new one
+            self.assertEqual(self.phone(service, later), ["pushover:invalid_keys"])
+        self.secrets = secrets
+        self.assertEqual(self.phone(service, 1020), ["pushover:failed"])
+        self.sender.ring = None
+        self.assertEqual(self.phone(service, 1020 + 1199), ["pushover:pause"])  # the third in a row: 4 gaps
+        self.assertEqual(self.phone(service, 1020 + 1200), [])
+        self.assertEqual(service._ringing, (A, RECEIPT, NOW + 2220))
+
+    def test_neg_a_clock_set_back_ends_the_pause(self):
+        tries = (0, 300, 900, 2100)  # the next one would be at 4500
+        for back, rings_at in ((1500, 2400), (-push_ring.DAY_S - 1, -push_ring.DAY_S - 1)):
+            with self.subTest(back=back):
+                self.setUp()
+                service = self.failing(*tries)
+                self.sender.ring = None
+                self.assertEqual(self.phone(service, 2160), ["pushover:pause"])
+                for at in range(back, rings_at, RETRY_S):
+                    # PUSHRING2FIX4: only the try after now is dropped; 0, 300 and 900 pause until 2100, and from
+                    # there push_ring's own gap rule holds it
+                    word = "pushover:pause" if at < 2100 else "pushover:too_soon"
+                    self.assertEqual(self.phone(service, at), [word], at)
+                self.assertEqual(self.phone(service, rings_at), [])
+                self.assertEqual(service._ringing, (A, RECEIPT, NOW + rings_at))
+
+    # PUSHRING2FIX4: a failed try counts for one day only
+
+    def test_a_failure_a_day_does_not_delay_a_new_alert(self):
+        day, gap = push_ring.DAY_S, push_ring.RING_GAP_S
+        self.sender.ring = OSError("down")
+        service = self.quiet()
+        for n in range(9):
+            self.urgent(f"money:d{n}", at=NOW + n * day)
+            self.assertEqual(self.phone(service, n * day), ["pushover:failed"], n)
+            self.assertIs(service.seen(f"money:d{n}"), True)
+        self.urgent("money:new", at=NOW + 9 * day)
+        self.assertEqual(self.phone(service, 9 * day), ["pushover:failed"])
+        self.sender.ring = None
+        self.assertEqual(self.phone(service, 9 * day + gap - 1), ["pushover:pause"])
+        self.assertEqual(self.phone(service, 9 * day + gap), [])  # one gap later, not 512 of them
+        self.assertEqual(service._ringing, ("money:new", RECEIPT, NOW + 9 * day + gap))
+        self.assertEqual(len(self.sender.requests), 11)
+
+    def test_an_old_outage_does_not_delay_a_glitch(self):
+        gap, later = push_ring.RING_GAP_S, 30 * push_ring.DAY_S
+        service = self.failing(0, 300, 900, 2100, 4500, 9300, 18900, 38100, 76500)  # nine failures in one outage
+        self.urgent("money:new", at=NOW + later)
+        self.assertEqual(self.phone(service, later), ["pushover:failed"])  # the glitch; A is too old to ring by now
+        self.sender.ring = None
+        self.assertEqual(self.phone(service, later + gap - 1), ["pushover:pause"])
+        self.assertEqual(self.phone(service, later + gap), [])
+        self.assertEqual(service._ringing, ("money:new", RECEIPT, NOW + later + gap))
+        self.assertEqual((len(self.sender.requests), service._waiting), (11, set()))
+
+    def test_neg_a_failure_counts_until_it_is_a_day_old(self):
+        day = push_ring.DAY_S
+        service = self.failing(0)
+        self.assertIs(service.seen(A), True)
+        self.urgent("money:new", at=NOW + day - 400)
+        self.assertEqual(self.phone(service, day - 400), ["pushover:failed"])
+        self.sender.ring = None
+        for at in (day - 100, day - 1):  # two failures of this day: two gaps, though one gap is over
+            self.assertEqual(self.phone(service, at), ["pushover:pause"], at)
+        self.assertEqual(self.phone(service, day), [])  # the first one is a day old: one gap, and that is over
+        self.assertEqual(service._ringing, ("money:new", RECEIPT, NOW + day))
+
+    def test_neg_no_more_than_twelve_failures_are_kept(self):
+        service = self.failing(0)
+        service._failed = tuple(NOW + at for at in range(1, 21))
+        self.assertEqual(self.phone(service, 30), ["pushover:pause"])
+        self.assertEqual(service._failed, tuple(NOW + at for at in range(9, 21)))
+        self.sender.ring = None
+        self.assertEqual(self.phone(service, 20 + push_ring.RING_GAP_S * 2 ** 11 // 100), ["pushover:pause"])
+        self.assertEqual(len(self.sender.requests), 1)
+
+    def test_after_a_restart_an_open_alert_rings_once_more(self):
+        """The accepted limit: what rang is in memory only. One ring too many, never one too few."""
+        self.rung()
+        self.ringer = attn_service.ringer(lambda target: self.secrets.get(target), self.sender)
+        service = self.quiet()
+        for later in (60, 600, 4000, 9000):
+            service._pass(NOW + later)
+        self.assertEqual((self.sender.urls(), service._waiting), ([MESSAGES_URL] * 2, set()))
+
+    def test_tier_a_rings_and_goes_to_telegram(self):
+        for place in ("away", "active"):
+            with self.subTest(place=place):
+                self.setUp()
+                self.urgent()
+                service = self.ringing(place=place)
+                got, problems = service._pass(NOW)
+                self.assertIn((A, "telegram", "sent"), self.sent(got))
+                self.assertEqual((got.mode, problems, self.calls[-1], len(self.bodies)), ("live", [], "telegram", 1))
+                self.assertEqual((self.sender.urls(), service._ringing), ([MESSAGES_URL], (A, RECEIPT, NOW)))
+                body = self.sender.requests[0].data.decode("ascii")
+                self.assertEqual(urllib.parse.parse_qsl(body), [
+                    ("token", APP), ("user", USER), ("message", push_ring.TEXT), ("priority", "2"),
+                    ("retry", str(push_ring.RETRY_S)), ("expire", str(push_ring.EXPIRE_S))])
+                for part in ("data_loss_risk", "disk1"):  # no detail of the alert is handed to it
+                    self.assertNotIn(part, body)
+                for later in (1, 60, 400):  # one ring for one alert, whatever the ladder does next
+                    self.assertEqual(service._pass(NOW + later)[1], [])
+                self.assertEqual(self.sender.urls(), [MESSAGES_URL])
+
+
+class RingStopTest(RingWorld):
+    def test_neg_an_open_alert_keeps_ringing(self):
+        service = self.rung()
+        for later in (1, 60, push_ring.EXPIRE_S - 1):
+            self.assertEqual(service._pass(NOW + later)[1], [])
+        self.assertEqual((self.sender.urls(), service._ringing), ([MESSAGES_URL], (A, RECEIPT, NOW)))
+
+    def test_seen_stops_the_ring(self):
+        service = self.rung()
+        self.assertIs(service.seen(A), True)
+        self.assertEqual(service._pass(NOW + 5)[1], [])
+        self.assertEqual((self.sender.urls(), service._ringing), ([MESSAGES_URL, CANCEL_URL], None))
+        self.assertEqual(urllib.parse.parse_qsl(self.sender.requests[1].data.decode("ascii")), [("token", APP)])
+        self.assertEqual((service._pass(NOW + 6)[1], len(self.sender.requests)), ([], 2))
+
+    def test_the_end_of_the_alert_stops_the_ring(self):
+        service = self.rung()
+        self.assertIs(attn_ledger.mark_over(self.path, A, NOW + 1), True)
+        self.assertEqual(service._pass(NOW + push_ring.EXPIRE_S - 1)[1], [])
+        self.assertEqual((self.sender.urls(), service._ringing), ([MESSAGES_URL, CANCEL_URL], None))
+
+    def test_neg_a_ring_that_ended_by_itself_is_not_stopped(self):
+        for later in (push_ring.EXPIRE_S, -1):
+            with self.subTest(later=later):
+                self.setUp()
+                service = self.rung()
+                self.assertIs(service.seen(A), True)
+                service._pass(NOW + later)
+                self.assertEqual((self.sender.urls(), service._ringing), ([MESSAGES_URL], None))
+
+    def test_neg_a_failed_stop_is_tried_again(self):
+        service = self.rung()
+        self.sender.stop = OSError("down")
+        self.assertIs(service.seen(A), True)
+        self.assertEqual((service._pass(NOW + 1)[1], service._ringing), (["pushover:stop_failed"], (A, RECEIPT, NOW)))
+        self.sender.stop = None
+        self.assertEqual((service._pass(NOW + 2)[1], service._ringing), ([], None))
+        self.assertEqual(self.sender.urls(), [MESSAGES_URL, CANCEL_URL, CANCEL_URL])
+
+    def test_neg_a_stop_without_keys_is_tried_again(self):
+        service = self.rung()
+        self.secrets.clear()
+        self.assertIs(service.seen(A), True)
+        for later in (1, 2):
+            self.assertEqual((service._pass(NOW + later)[1], service._ringing),
+                             (["pushover:stop_invalid_keys"], (A, RECEIPT, NOW)))
+        self.assertEqual(self.sender.urls(), [MESSAGES_URL])
+        self.secrets.update({push_ring.APP_TARGET: APP, push_ring.USER_TARGET: USER})
+        self.assertEqual((service._pass(NOW + 3)[1], service._ringing), ([], None))
+        self.assertEqual((service._pass(NOW + 4)[1], self.sender.urls()), ([], [MESSAGES_URL, CANCEL_URL]))
+
+    def test_neg_a_stop_that_meets_429_is_tried_again(self):
+        service = self.rung()
+        self.assertIs(service.seen(A), True)
+        self.sender.stop = http_error(429)
+        self.assertEqual((service._pass(NOW + 1)[1], service._ringing),
+                         (["pushover:stop_client_error"], (A, RECEIPT, NOW)))
+        self.sender.stop = None
+        self.assertEqual((service._pass(NOW + 2)[1], service._ringing), ([], None))
+        self.assertEqual((service._pass(NOW + 3)[1], self.sender.urls()), ([], [MESSAGES_URL, CANCEL_URL, CANCEL_URL]))
+
+    def test_neg_a_stop_that_keeps_meeting_429_ends_with_the_ring(self):
+        service = self.rung()
+        self.assertIs(service.seen(A), True)
+        self.sender.stop = http_error(429)
+        self.assertEqual(service._pass(NOW + 1)[1], ["pushover:stop_client_error"])
+        self.assertEqual((service._pass(NOW + push_ring.EXPIRE_S)[1], service._ringing), ([], None))
+        self.assertEqual(self.sender.urls(), [MESSAGES_URL, CANCEL_URL])
+
+    def test_neg_a_stop_refused_for_good_is_named_once_and_dropped(self):
+        for status, reason in ((400, "client_error"), (404, "client_error"), (302, "redirect")):
+            with self.subTest(status=status):
+                self.setUp()
+                service = self.rung()
+                self.assertIs(service.seen(A), True)
+                self.sender.stop = http_error(status)
+                self.assertEqual((service._pass(NOW + 1)[1], service._ringing), ([f"pushover:stop_{reason}"], None))
+                self.assertEqual((service._pass(NOW + 2)[1], self.sender.urls()), ([], [MESSAGES_URL, CANCEL_URL]))
+
+    def test_neg_a_stop_with_a_receipt_that_cannot_be_one_is_dropped(self):
+        service = self.rung()
+        service._ringing = (A, "not a receipt", NOW)
+        self.assertIs(service.seen(A), True)
+        self.assertEqual((service._pass(NOW + 1)[1], service._ringing), (["pushover:stop_invalid_receipt"], None))
+        self.assertEqual((service._pass(NOW + 2)[1], self.sender.urls()), ([], [MESSAGES_URL]))
+
+    def test_a_pass_that_is_refused_still_stops_the_ring(self):
+        service = self.rung()
+        self.assertIs(service.seen(A), True)
+        with mock.patch.object(attn_run, "tick", lambda *_a, **_k: attn_run.Refusal("ledger")):
+            got, problems = service._pass(NOW + 1)
+        self.assertEqual((got, problems, self.sender.urls()), (None, ["tick:ledger"], [MESSAGES_URL, CANCEL_URL]))
+
+    def test_the_loop_names_a_failed_ring_once_and_seen_wakes_it(self):
+        self.urgent()
+        service = self.ringing()
+        self.assertIs(service.start(), True)
+        self.assertEqual(self.asked(), GAP_S)
+        self.assertEqual(self.sender.urls(), [MESSAGES_URL])
+        self.sender.stop = OSError("down")
+        self.expire()  # the hold after the pass is over
+        self.asked()
+        self.assertIs(service.seen(A), True)  # "Gördüm": the loop passes again and stops the repeats
+        self.assertEqual(self.asked(), GAP_S)
+        self.assertEqual((self.sender.urls(), service.problems), ([MESSAGES_URL, CANCEL_URL], ("pushover:stop_failed",)))
+        service.close()
+
+    def after(self, seconds):
+        """What the wait the loop has just begun asks for this many seconds later (whole slices = no wake time)."""
+        self.asked()
+        self.expire(self.now + seconds)
+        return self.asked()
+
+    def test_the_loop_passes_again_while_a_stop_is_owed(self):  # HOSTPACK1, CDX-PUSHRING2FIX4 F8
+        for down in (OSError("down"), http_error(429)):
+            with self.subTest(down=type(down).__name__):
+                self.setUp()
+                self.urgent()
+                service = self.ringing(outputs=self.outputs(send=None))
+                self.assertIs(service.start(), True)
+                self.assertEqual(self.asked(), GAP_S)
+                self.sender.stop = down
+                self.expire()
+                self.asked()
+                self.assertIs(service.seen(A), True)  # the only alert there is
+                self.assertEqual(self.asked(), GAP_S)
+                self.expire()
+                self.assertEqual(self.after(40), RETRY_S - 40)  # nothing waits for a ring: the owed stop asks
+                self.sender.stop = None
+                self.expire(self.now + RETRY_S - 40)
+                self.assertEqual(self.asked(), GAP_S)
+                self.assertEqual((self.sender.urls(), service._ringing), ([MESSAGES_URL, CANCEL_URL, CANCEL_URL], None))
+                self.expire()
+                self.assertEqual(self.after(40), attn_service.SLICE_S)  # stopped: no more passes for it
+                service.close()
+
+
+class RingRaceTest(RingWorld):
+    """CK10: both windows and the phone reach one service; two callers never get one alert or one ring twice."""
+
+    def race(self, calls):
+        start, got = threading.Barrier(len(calls)), queue.Queue()
+
+        def run(call):
+            start.wait(GUARD_S)
+            got.put(call())
+        threads = [threading.Thread(target=run, args=(call,), daemon=True) for call in calls]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(GUARD_S)
+        return [got.get(timeout=GUARD_S) for _ in calls]
+
+    def test_neg_one_of_many_callers_gets_the_alert_and_the_next_ring(self):
+        book = attn_service.RingBook()
+        self.assertEqual(sorted(self.race([lambda: book.reserve(A)] * 16)), [False] * 15 + [True])
+        claims = [lambda at=at: book.claim((), (NOW + at,)) for at in range(16)]
+        self.assertEqual(sorted(self.race(claims)), [False] * 15 + [True])
+        self.assertEqual(len(book.state), 1)
+        book.release(A)
+        self.assertIs(book.reserve(A), True)
+
+    def test_neg_two_services_on_one_ledger_ring_once(self):
+        self.urgent()
+        both = [self.ringing(), self.ringing()]
+        answers = self.race([lambda service=service: service._pass(NOW) for service in both])
+        for _, problems in answers:  # the ledger lets one pass in at a time: the other may be told busy
+            self.assertIn(problems, ([], ["tick:busy"]))
+        self.assertEqual((self.sender.urls(), self.calls), ([MESSAGES_URL], ["telegram"]))

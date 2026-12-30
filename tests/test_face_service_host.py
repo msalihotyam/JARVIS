@@ -1,5 +1,6 @@
 """FACEHOST1: the service host process - start order, unwind, phone-copy loop, stop, status, CLI."""
 import ast
+import dataclasses
 import functools
 import http.client
 import json
@@ -20,6 +21,7 @@ from unittest import mock
 from jarvis import (brain_choice, brain_menu, brain_port, brain_standby, card_command, card_flow, clarify, contract_dialog, day_summary, job_day, job_sources, phone_card_source, run_registry, start_dialog,
                     talk_card, talk_card_source, talk_card_store, talk_redact, talk_tg_wire, talk_tts, tts_engine,
                     work_intake, work_queue)
+from jarvis import attn_ledger, push_ring
 from jarvis.core import AgentCore
 from jarvis.face import dictation, keystore, local_pair, local_service, net_server, port, service_config, service_host, wire
 from jarvis.memory import SQLiteMemoryStore
@@ -292,7 +294,7 @@ class HostTest(unittest.TestCase):
         self.assertEqual(host._service.sink("audio", "a.wav", b"x"), "d" * 32)
         host._service.view()
         jobs = {j.kind: (j.title, j.state) for j in host._jobs.jobs()}
-        self.assertEqual(jobs["send_to_phone"], ("sendMessage", "done"))
+        self.assertEqual(jobs["send_to_phone"], ("Telefona mesaj", "done"))
         self.assertEqual(jobs["dictation"], ("dictation", "done"))
         self.assertEqual(host.stop(2.0), "stopped")
 
@@ -1091,6 +1093,18 @@ class BrainWireTest(unittest.TestCase):
                 self.assertEqual([x for x in lines if x.startswith("beyin")], [want])
                 self.assertIn("service", self.log)
         self.assertEqual(self.ran, [])
+
+    def test_an_ignored_pushover_live_is_counted_once(self):  # PUSHRING2
+        for text, want in (('{"pushover_live": "true"}', 1), ('{"pushover_live": 1}', 1), ('{"pushover_live": null}', 1),
+                           ('{"pushover_live": {}}', 1), ("{}", 0), ('{"pushover_live": false}', 0),
+                           ('{"pushover_live": true}', 0)):
+            with self.subTest(text=text):
+                host, _state = self.host(self.settings(text), brain=None)
+                self.addCleanup(host.stop)
+                self.assertEqual(host.status()["counters"]["pushover_live_ignored"], want)
+                self.assertIsNone(host.start(say=lambda _line: None))
+                self.assertEqual(host.status()["counters"]["pushover_live_ignored"], want)  # once, not per start
+        self.assertEqual(service_host.Host(self.root, NS(pushover_live_ignored=1), {})._counts["pushover_live_ignored"], 0)
 
     def test_an_ignored_brain_live_is_counted_once(self):  # BRAINWIRE1CFIX F1
         for text, want in (('{"brain_live": "true"}', 1), ('{"brain_live": 1}', 1), ('{"brain_live": null}', 1),
@@ -2308,6 +2322,23 @@ class WorkStartsTest(StartCase):
         self.assertFalse(second.can_start)
         self.refused(second.start(ITEM, "İş"), "not_available")
 
+    def test_neg_only_a_real_job_id_is_remembered_as_begun(self):  # JOBFAULTS1 C: a refused start is no running job
+        class Starts:
+            def __init__(self, got):
+                self.got = got
+
+            def start(self, run, title=None):
+                return self.got
+
+            def live_count(self):
+                return 0
+        for got, want in (("j1", {"run-1": "j1"}), (job_sources.Refused("start_error"), {}), (None, {}), (7, {}), ("", {})):
+            with self.subTest(got=got):
+                began = {}
+                queue = service_host.one_queue(Starts(got), lambda: None, lambda: None, {}, began)
+                self.assertIs(queue._start("run-1"), got)
+                self.assertEqual(began, want)
+
     def test_a_thing_that_is_no_runner_is_refused(self):
         def check(value):
             self.refused(service_host.one_queue(value, lambda: None, lambda: None), "bad_runner")
@@ -2518,6 +2549,23 @@ class WorkStartsEndsTest(StartCase):
                 self.assertEqual(self.rows, [])
                 self.assertTrue(until(lambda: getattr(starts.start(ITEM, "Tarif"), "reason", "") != "busy"))  # it is let go
                 starts.close()
+
+    def test_a_plan_that_could_not_be_made_names_its_first_refusal(self):  # JOBFAULTS1 6
+        cases = ((["model_error"], " (plan modeli yanıt vermedi)"), (["no_slices", "model_error"], " (planda hiç adım yok)"),
+                 (["protected_path"], " (plan korunan bir yola dokunuyor)"), (["brand_new"], ""), (["brand_new", "model_error"], ""),
+                 # JOBFAULTS1FIX F4: the refusals of the contract that a plan is measured against (work_contract)
+                 (["input"], " (planın girdisi geçersiz)"), (["no_examples"], " (işin hiç kabul örneği yok)"),
+                 (["too_many_examples"], " (işin kabul örnekleri çok fazla)"), (["bad_example"], " (bir kabul örneği bozuk)"),
+                 (["duplicate_check"], " (planda aynı denetim iki kez var)"))
+        for codes, more in cases:
+            with self.subTest(codes=codes):
+                self.said.clear()
+                starts = self.make(intake=IntakeLaunch(lambda *_a, codes=codes: {"end": "plan_failed", "refusals": codes}))
+                self.assertIsNone(starts.start(ITEM, "Tarif"))
+                self.told(starts, f"“Tarif” başlatılamadı: plan çıkarılamadı{more}.")
+                starts.close()
+        for code, text in service_host._PLAN_WHY.items():
+            self.assertTrue(type(text) is str and 5 < len(text) < 60 and code not in text, code)
 
     def test_an_intake_that_never_ends_is_killed_and_said(self):
         starts = self.make(intake=IntakeLaunch(live=True), clock=lambda: self.ticks.append(0) or 1000.0 * len(self.ticks))
@@ -3376,6 +3424,229 @@ class StartHostTest(unittest.TestCase):
                 self.assertTrue(until(lambda: row in self.texts()), self.texts())
             self.assertEqual((len(seen), len(set(seen))), (2 if row == local_service._FIX_STORED else 1, 1))
 
+    # -- JOBFAULTS1: the faults of the first-use trial (FUJOBS1 A to E) ------------------------------------------
+
+    def runs_made(self):
+        return [argv for argv in self.work.calls if "run" in argv]
+
+    def test_neg_a_second_start_makes_no_second_run(self):  # B
+        item_id = self.failed_start(own={})
+        (self.root / "talk" / "state" / "work_briefs" / f"{item_id}.json").unlink()  # the planner could not be asked again
+        registry = self.host._registry
+        nitro = registry.pair(registry.issue_code(START_NOW), "Nitro", START_NOW).key
+        self.assertNotIsInstance(self.press("remaining_start", item_id=item_id), port.Refusal)
+        self.assertTrue(until(self.runs_made), self.texts())
+        for _again in range(2):  # the run is alive: Start from his window and from the other one starts nothing more
+            self.press("remaining_start", item_id=item_id)
+            self.ask(nitro, TAIL, "remaining_start", item_id=item_id)
+            self.assertTrue(until(lambda: not self.host._starts._busy))
+            self.host._starts._pump()
+        self.assertEqual((len(self.runs_made()), self.host._work.live_count(), self.host._starts.waiting()), (1, 1, ()))
+        self.assertIn(f"item-{item_id}", self.runs_made()[0])
+        self.assertEqual(self.modes(), ["intake", "approve"])  # one plan, one yes
+
+    def test_neg_a_stop_in_the_moment_of_the_start_stops_exactly_one_thing(self):  # C, CK10
+        for local in (True, False):
+            with self.subTest(local=local):
+                unknown = mock.patch.object(service_host.work_usage, "read_usage", return_value=())
+                unknown.start()  # no usage reading: an approved job waits
+                self.addCleanup(mock.patch.stopall)
+                self.boot(own={})
+                run = self.approve()
+                self.assertTrue(until(lambda: [j["id"] for j in self.view().jobs.get("queued", ())] == [run]), repr(self.view().jobs))
+                starts, cancels = self.host._starts, []
+                real = starts.cancel
+
+                def cancel(run_id, starts=starts, real=real, cancels=cancels):
+                    known_usage(self)  # the window saw it waiting; before the cancel gets there the queue starts it
+                    starts._next = 0.0
+                    starts._pump()
+                    cancels.append(real(run_id))
+                    return cancels[-1]
+                with mock.patch.object(starts, "cancel", cancel):
+                    if local:
+                        self.assertNotIsInstance(self.press("stop_job", job_id=run), port.Refusal)
+                    else:
+                        registry = self.host._registry
+                        nitro = registry.pair(registry.issue_code(START_NOW), "Nitro", START_NOW).key
+                        self.assertEqual(self.ask(nitro, TAIL, "stop_job", job_id=run), (200, None))
+                self.assertEqual([getattr(c, "reason", c) for c in cancels], ["not_waiting"])  # it was no longer in the queue
+                self.assertEqual(len(self.runs_made()), 1)
+                row, = self.view().jobs["running"]  # the one thing: the run it became is being stopped, as a running one is
+                self.assertEqual((row["id"], row["title"], row["state"]), (starts.running(run), "Tarif defteri", "durduruluyor"))
+                self.assertEqual((starts.waiting(), self.view().jobs.get("queued", ())), ((), ()))
+                self.assertNotIn("“Tarif defteri” sıradan çıkarıldı; hiç başlamadı.", self.texts())  # it did start
+                starts._next = 0.0
+                starts._pump()
+                self.assertEqual(len(self.runs_made()), 1)  # and nothing starts it again
+                self.assertEqual(self.host.stop(5.0), "stopped")
+
+    def test_neg_a_stop_of_a_run_the_view_no_longer_shows_waiting_stops_its_job(self):  # JOBFAULTS1FIX F1, CK10
+        for local in (True, False):
+            with self.subTest(local=local):
+                mock.patch.object(service_host.work_usage, "read_usage", return_value=()).start()  # an approved job waits
+                self.addCleanup(mock.patch.stopall)
+                self.boot(own={})
+                run = self.approve()
+                self.assertTrue(until(lambda: [j["id"] for j in self.view().jobs.get("queued", ())] == [run]), repr(self.view().jobs))
+                known_usage(self)  # his press names the waiting run; before it gets there the pump starts it
+                starts = self.host._starts
+                starts._next = 0.0
+                starts._pump()
+                self.assertTrue(until(lambda: self.view().jobs.get("queued", ()) == () and self.view().jobs["running"]))  # built again
+                with mock.patch.object(starts, "cancel", side_effect=AssertionError("it waits no more")):
+                    if local:
+                        self.assertNotIsInstance(self.press("stop_job", job_id=run), port.Refusal)
+                    else:
+                        registry = self.host._registry
+                        nitro = registry.pair(registry.issue_code(START_NOW), "Nitro", START_NOW).key
+                        self.assertEqual(self.ask(nitro, TAIL, "stop_job", job_id=run), (200, None))
+                row, = self.view().jobs["running"]
+                self.assertEqual((row["id"], row["title"], row["state"]), (starts.running(run), "Tarif defteri", "durduruluyor"))
+                self.assertEqual((len(self.runs_made()), starts.waiting()), (1, ()))
+                self.assertIsInstance(self.press("stop_job", job_id="item-" + "0" * 16), port.Refusal)  # a run nobody started
+                self.assertEqual(self.host.stop(5.0), "stopped")
+
+    def test_a_waiting_job_can_be_stopped(self):  # C
+        self.boot(own={})  # no usage reading: an approved job waits
+        run = self.approve()
+        registry = self.host._registry
+        nitro = registry.pair(registry.issue_code(START_NOW), "Nitro", START_NOW).key
+        for count, local in ((1, True), (2, False)):
+            self.assertTrue(until(lambda: [j["id"] for j in self.view().jobs["queued"]] == [run]), repr(self.view().jobs))
+            with mock.patch.object(self.host._starts, "running", side_effect=AssertionError("a waiting job is no running one")):
+                if local:
+                    self.assertNotIsInstance(self.press("stop_job", job_id=run), port.Refusal)
+                else:
+                    self.assertEqual(self.ask(nitro, TAIL, "stop_job", job_id=run), (200, None))
+            self.assertEqual((self.host._starts.waiting(), self.view().jobs.get("queued", ())), ((), ()))
+            self.assertEqual(self.texts().count("“Tarif defteri” sıradan çıkarıldı; hiç başlamadı."), count)  # and it says so
+            self.assertIsInstance(self.press("stop_job", job_id=run), port.Refusal)  # out of the queue: nothing left to stop
+            self.press("remaining_start", item_id=run[5:])
+            self.assertTrue(until(self.host._starts.waiting), self.texts())
+        self.assertEqual((self.runs_made(), self.host._work.live_count()), ([], 0))  # it never ran
+
+    def test_a_running_job_keeps_its_title(self):  # E
+        self.boot()
+        run = self.approve()
+        self.assertTrue(until(lambda: self.view().jobs["queued"]), repr(self.view().jobs))
+        self.assertEqual(self.view().jobs["queued"][0]["title"].partition(" · ")[0], "Tarif defteri")
+        known_usage(self)
+        self.host._starts._next = 0.0
+        self.assertTrue(until(lambda: self.host._starts._pump() or self.view().jobs["running"]), repr(self.view().jobs))
+        row, = self.view().jobs["running"]
+        self.assertEqual(row["title"], "Tarif defteri")
+        self.assertNotIn(run, row["title"])
+        self.assertEqual(self.host._starts.running(run), row["id"])  # the queue knows which job the run became
+        self.assertIsNone(self.host._starts.running("item-" + "0" * 16))
+
+    def test_neg_every_queue_answer_has_a_turkish_text(self):  # A
+        """The words the queue can answer are read out of its source: a new one without a text is red, and so is an answer
+        in a form that this test cannot read (JOBFAULTS1FIX F5)."""
+        plain = {("_ask", "check()"), ("_text", "value if type(value) is str and value else fallback"),
+                 ("waiting", "tuple((Waiting(run_id, self._reason) for run_id in self._waiting))"), ("pump", "tuple(done)"),
+                 ("pump", "self._hold()"), ("_launch", "got"),  # no word of its own: a job id, or a word that is read where it is made
+                 ("_hold", "gate.reason"), ("_hold", "memory.rule_id"), ("_launch", "reason"), ("_launch", "getattr(got, 'reason', None)"),
+                 ("_known", "type(gate.state) is str and gate.state in _LINE_STATES.values() and "
+                            "all((type(pct) is float and 0 <= pct <= 100 for pct in (gate.usage_pct, gate.line_pct)))")}
+
+        def missing(source):
+            hold, said, unread = set(), set(), set()
+
+            def words(node, where):
+                """The words an expression can be; one that is neither readable nor in `plain` is unread."""
+                name = getattr(getattr(node, "func", None), "id", getattr(getattr(node, "func", None), "attr", ""))
+                if (where, ast.unparse(node)) in plain:
+                    return set()
+                if isinstance(node, ast.Constant) and type(node.value) in (str, bool, type(None)):
+                    return {node.value} if type(node.value) is str else set()  # HOSTPACK1: another constant is unread
+                if isinstance(node, ast.IfExp):
+                    return words(node.body, where) | words(node.orelse, where)
+                if isinstance(node, ast.BoolOp):
+                    return set().union(*(words(v, where) for v in node.values))
+                if name in ("Refused", "_text") and node.args and not node.keywords:  # a starred argument is unread by itself
+                    return set().union(*(words(arg, where) for arg in node.args))
+                unread.add((where, ast.unparse(node)))
+                return set()
+            for top in ast.walk(ast.parse(source)):
+                if not isinstance(top, ast.FunctionDef):
+                    continue
+                into = hold if top.name == "_hold" else said
+                given = {id(name) for node in ast.walk(top) if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.NamedExpr))
+                         for to in getattr(node, "targets", None) or [node.target] for name in ast.walk(to)}
+                for node in ast.walk(top):
+                    # HOSTPACK1: a name of `plain` that a loop, a "with", an "except" or a "case" gives its value is unread
+                    bound = {getattr(node, part, None) for part in ("name", "rest")} if not isinstance(node, ast.FunctionDef) else set()
+                    if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Store) and id(node) not in given:
+                        bound = {ast.unparse(node)}
+                    unread.update((top.name, "bound: " + to) for to in bound if type(to) is str and ("reason" in to or to == "got"))
+                    if isinstance(node, ast.Return) and node.value is not None:
+                        into |= words(node.value, top.name)
+                    elif isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", "")) in ("Refused", "_text", "setattr"):
+                        into |= words(node, top.name)
+                    elif isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.NamedExpr)):
+                        for to, value in reasons(node):
+                            found = words(value, top.name)
+                            (hold if "._reason" in to else into).update(found)
+            self.assertTrue(unread or len(hold) >= 4 and len(said) >= 6, (hold, said))
+            return unread | {w for w in hold if w not in service_host._HOLD and not w.startswith("mem.")} | (said - set(service_host._WHY))
+
+        def reasons(node):
+            """What is assigned to self._reason, which waiting() answers with through _HOLD, or to a local `reason`."""
+            for target in getattr(node, "targets", None) or [node.target]:
+                pairs = [(target, node.value)]
+                if isinstance(target, ast.Tuple) and isinstance(node.value, ast.Tuple) and "*" not in ast.unparse(node):
+                    pairs = zip(target.elts, node.value.elts)
+                for to, value in pairs:
+                    if value is not None and "reason" in ast.unparse(to):
+                        yield ast.unparse(to), value
+        source = Path(work_queue.__file__).read_text(encoding="utf-8")
+        self.assertEqual(missing(source), set())
+        for old, new in (('Refused("not_waiting")', 'Refused("brand_new")'), ('return "slots_full"', 'return "brand_new"'),
+                         ('"start_failed"', '"brand_new"'), ('Refused("queue_full")', 'Refused("brand_new")')):
+            self.assertIn(old, source)
+            self.assertEqual(missing(source.replace(old, new)), {"brand_new"}, old)
+        loaded = 'reason = getattr(got, "reason", None)'
+        for old, new, want in (  # JOBFAULTS1FIX F5
+                ('return "slots_full"', 'return "slots_full" if room else "brand_new"', "brand_new"),
+                ('return "slots_full"', 'return "brand_new" if room else "slots_full"', "brand_new"),
+                ('return "slots_full"', 'return room or "brand_new"', ("_hold", "room")),
+                ('return "slots_full"', 'return room', ("_hold", "room")),
+                ('return "slots_full"', 'return WORDS[0]', ("_hold", "WORDS[0]")),
+                ('return "slots_full"', 'return f"{room}"', ("_hold", "f'{room}'")),
+                ('Refused("not_waiting")', 'Refused(word)', ("cancel", "word")),
+                ('Refused("not_waiting")', 'Refused(*word)', ("cancel", "*word")),
+                ('Refused("not_waiting")', 'Refused(reason=word)', ("cancel", "Refused(reason=word)")),
+                ('Refused("queue_full")', 'Refused("queue_full" if run_id else "brand_new")', "brand_new"),
+                ('"start_failed"', 'word', ("_launch", "word")),
+                ('self._reason = None  #', 'self._reason = "brand_new"  #', "brand_new"),
+                ('self._reason = None  #', 'self._reason = word  #', ("cancel", "word")),
+                ('self._reason = None  #', 'self._reason = "queue_full"  #', "queue_full"),
+                ('self._reason = None  #', 'setattr(self, "_reason", word)  #', ("cancel", "setattr(self, '_reason', word)")),
+                ('self._reason = None  #', '(self._reason, *_) = ("brand_new", 1)  #', ("cancel", "('brand_new', 1)")),
+                ('if type(gate) is Refused else None', 'if type(gate) is Refused else "brand_new"', "brand_new"),
+                ('_text(memory.rule_id,', '_text(memory.rule_id if live else "brand_new",', "brand_new"),
+                ('_text(reason,', '_text(reason or "brand_new",', "brand_new"),
+                ('getattr(got, "reason", None)', 'getattr(got, "reason", "brand_new")', ("_launch", "getattr(got, 'reason', 'brand_new')")),
+                ('return "slots_full"', 'return "slots_full" if room else 42', ("_hold", "42")),  # HOSTPACK1, CDX F3
+                ('return "slots_full"', 'return 1.0 if room else "slots_full"', ("_hold", "1.0")),
+                *((loaded, new, ("_launch", "bound: " + name)) for name, new in (  # HOSTPACK1, CDX F4
+                    ("reason", 'for reason in ("brand_new",): pass'), ("reason", 'for _n, reason in enumerate(got): pass'),
+                    ("got", 'for got in (Refused("not_waiting"),): pass'), ("reason", '_all = [reason for reason in got]'),
+                    ("reason", 'with got as reason: pass'), ("self._reason", 'for self._reason in got: pass'),
+                    ("reason", "match got:\n                case reason: pass")))):
+            with self.subTest(new=new):
+                self.assertIn(old, source)
+                self.assertIn(want, missing(source.replace(old, new)))
+        for word in ("bad run id", "waiting", "started", "queue_full", "not_waiting", "start_error", "start_failed"):
+            self.assertIn(word, service_host._WHY)
+        for word, text in service_host._HOLD.items():
+            self.assertTrue(type(text) is str and 5 < len(text) < 60 and word not in text, word)
+        self.boot()
+        line = self.host._starts._line
+        for why in ("mem.unknown", "mem.low_disk", *service_host._HOLD):
+            self.assertNotIn(why, line(NS(run_id="item-" + "0" * 16, reason=why)))
+
     def test_every_start_answer_has_a_turkish_text(self):
         """Every refusal word that the code of a start can return is read out of the source: one without a text is red."""
         def said(node):
@@ -3946,3 +4217,85 @@ class OutputGetBuiltTests(unittest.TestCase):
                  if "output_get" in p.read_text(encoding="utf-8")}
         self.assertEqual(found, {"face/" + n + ".py" for n in
                                  ("local_service", "net_server", "port", "service_host", "shell")})
+
+
+class PushRingHostTest(unittest.TestCase):
+    """PUSHRING2 (CK13): on the host that service_host.build makes, with the ladder opened by the test alone, a tier A
+    alert rings through the fake sender and "Gördüm" of this PC (in process) or of the Nitro (the real server) stops it."""
+
+    def up(self, mode="live", parts=None, **switch):
+        from tests import test_e3_service as e3, test_face_host_parity as parity  # parity imports us
+        from tests.test_attn_service import Sender
+        from tests.test_push_ring import APP, USER
+        e3.ladder_live(self)
+        self.e3, self.sender, real = e3, Sender(), service_host.build
+        secrets = {push_ring.APP_TARGET: APP, push_ring.USER_TARGET: USER}
+
+        def build(root, cfg, parts):  # the file's switch, as service.json would give it
+            return real(root, dataclasses.replace(cfg, **switch), parts)
+        with mock.patch.object(parity, "ROWS", ()), mock.patch.object(service_host, "build", build):
+            run = parity.ParityCase.start(self, attention_mode=mode, attention_focus=e3.HERE,
+                                          secret_reader=secrets.get, push_transport=self.sender, **(parts or {}))
+        run.ledger = run.root / "talk" / "state" / "attention.jsonl"
+        return run
+
+    def urgent(self, run, step="toast"):
+        from tests.test_face_host_feed import NOW as host_now
+        from tests.test_face_local_service import until
+        self.assertIs(True, attn_ledger.raise_alert(run.ledger, self.e3.ID, "A", host_now))
+        run.host._attention.changed()
+        self.assertTrue(until(lambda: self.e3.HostCase.has(self, run, self.e3.ID, step)),
+                        run.host._attention._loop.problems)
+        return until
+
+    def test_neg_off_without_the_switch(self):
+        for switch in ({}, {"pushover_live": False}, {"pushover_live": "true"}, {"pushover_live": 1}):
+            with self.subTest(switch=switch):
+                run = self.up(**switch)
+                self.assertIsNone(run.host._attention._loop._ringer)
+                self.urgent(run)
+                self.assertEqual(run.host.stop(5.0), "stopped")  # the pass that stepped the alert is over
+                self.assertEqual(self.sender.requests, [])
+
+    def test_neg_a_part_cannot_turn_it_on(self):
+        run = self.up(parts={"pushover_live": True})  # the file says nothing: the Host's word wins over a part
+        self.assertIsNone(run.host._attention._loop._ringer)
+        self.urgent(run)
+        self.assertEqual(run.host.stop(5.0), "stopped")
+        self.assertEqual(self.sender.requests, [])
+
+    def test_neg_the_switch_alone_does_not_ring_in_shadow(self):
+        run = self.up("shadow", pushover_live=True)
+        self.assertIsNotNone(run.host._attention._loop._ringer)
+        self.urgent(run, step="ring")  # the ledger says that it would ring
+        self.assertEqual(run.host.stop(5.0), "stopped")
+        self.assertEqual(self.sender.requests, [])
+
+    def rung(self):
+        from tests.test_push_ring import MESSAGES_URL
+        run = self.up(pushover_live=True)
+        until = self.urgent(run)
+        self.assertTrue(until(lambda: self.sender.urls() == [MESSAGES_URL]), run.host._attention._loop.problems)
+        self.assertEqual(run.local_view().ring, "needs_you")
+        return run, until
+
+    def stopped(self, run, until):
+        from tests.test_push_ring import CANCEL_URL, MESSAGES_URL
+        self.assertTrue(until(lambda: len(self.sender.requests) > 1), run.host._attention._loop.problems)
+        self.assertEqual(run.host.stop(5.0), "stopped")
+        self.assertEqual(self.sender.urls(), [MESSAGES_URL, CANCEL_URL])  # one ring, one stop, by the receipt
+        self.assertEqual(attn_ledger.load(run.ledger)[self.e3.ID].state, "seen")
+
+    def test_tier_a_rings_and_seen_on_this_pc_stops_it(self):
+        run, until = self.rung()
+        got = run.service.send({"name": "alert_seen", "alert_id": self.e3.ID}, port.LOCAL_DEVICE)
+        self.assertIsInstance(got, port.Command)
+        self.stopped(run, until)
+
+    def test_tier_a_rings_and_seen_on_the_second_pc_stops_it(self):
+        run, until = self.rung()
+        self.assertTrue(until(lambda: run.remote_view().alert is not None))
+        body = wire.encode_command(port.Command("alert_seen", alert_id=self.e3.ID))
+        status, answer = run.ask(req("POST", "/command", body, run.key))
+        self.assertEqual((status, wire.decode_command_response(answer)[0]), (200, None))
+        self.stopped(run, until)

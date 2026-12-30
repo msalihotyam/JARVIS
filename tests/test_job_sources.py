@@ -369,7 +369,7 @@ class WrapperTest(Base):
         sends = src.PhoneSends(client, self.sources)
         self.assertIsInstance(sends.call("sendMessage", {"text": "secret"}), Ok)
         self.assertEqual(self.states("send_to_phone"), ["done"])
-        self.assertEqual(self.sources.jobs()[-1].title, "sendMessage")
+        self.assertEqual(self.sources.jobs()[-1].title, "Telefona mesaj")
         refused = type("Refused", (), {})()
         self.assertIs(src.PhoneSends(Client(refused), self.sources).call("sendMessage", {}), refused)
         with self.assertRaises(OSError):
@@ -1560,6 +1560,65 @@ class DayJournalTest(unittest.TestCase):
                     self.assertEqual({j.id: j.state for j in self.sources.jobs()}[job_id], "done" if ok else "failed")
                     self.assertEqual((self.stored(), self.rows()), ([("rapor", "done")],) * 2)
         self.assertEqual(self.rows(self.make()), [("rapor", "done")])
+
+    def test_neg_a_text_send_is_no_line_of_the_day(self):
+        """JOBFAULTS1: the delivery of a text is a job of the list, never a line of the day, with a journal and
+        without; a failed one stays in the list; the answer to a button press is no job at all."""
+        plain = self.make()
+        plain._journal = None  # a source not built by make()
+        for sources in (self.sources, plain):
+            with self.subTest(journal=sources._journal is not None):
+                self.job("rapor", sources=sources)
+                client = Client()
+                sends = src.PhoneSends(client, sources)
+                self.assertIsInstance(sends.call("sendMessage", {"text": "gizli"}), Ok)
+                refused = type("Refused", (), {})()
+                self.assertIs(src.PhoneSends(Client(refused), sources).call("sendMessage", {}), refused)
+                self.assertEqual([(j.title, j.state) for j in sources.jobs()],
+                                 [("rapor", "done"), ("Telefona mesaj", "done"), ("Telefona mesaj", "failed")])
+                self.assertEqual(self.rows(sources), [("rapor", "done")])
+                self.assertIsInstance(sends.call("answerCallbackQuery", {"callback_query_id": "1"}), Ok)
+                self.assertEqual(client.calls, ["sendMessage", "answerCallbackQuery"])
+                self.assertEqual(len(sources.jobs()), 3)  # the button answer began nothing
+                self.assertEqual(self.rows(sources), [("rapor", "done")])
+        self.assertEqual(self.stored(), [("rapor", "done")])  # nothing of the texts reached the file
+        self.assertEqual(self.rows(self.make()), [("rapor", "done")])
+        with mock.patch.object(job_day, "_write", side_effect=OSError("disk")) as write:
+            src.PhoneSends(Client(), self.sources).call("sendMessage", {})
+            self.assertEqual((write.call_count, self.sources._late), (0, {}))  # and none waits for it
+
+    def test_neg_a_running_text_send_is_no_line_either(self):
+        """A text on its way is in the list and not in the day; a pruned one leaves no mark behind."""
+        seen = []
+
+        class Slow(Client):
+            def call(inner, method, body):
+                seen.append(([j.title for j in self.sources.jobs() if j.state == "running"], self.rows()))
+                return Ok()
+
+        src.PhoneSends(Slow(), self.sources).call("sendMessage", {})
+        self.assertEqual(seen, [(["Telefona mesaj"], [])])
+        for n in range(jr.DONE_LIMIT + 1):
+            src.PhoneSends(Client(), self.sources).call("sendMessage", {})
+        with self.sources._lock:
+            self.sources._prune()
+            self.assertLessEqual(self.sources._talk, set(self.sources._jobs))
+
+    def test_a_sent_picture_is_a_turkish_line(self):
+        """A picture or a file sent is a line of the day under its short Turkish title; any other method keeps its
+        own name in the one fixed form; a failed send is a line that says so."""
+        sends = src.PhoneSends(Client(), self.sources)
+        for method in ("sendPhoto", "sendDocument", "sendVoice"):
+            self.assertIsInstance(sends.call(method, {"caption": "gizli"}), Ok)
+        with self.assertRaises(OSError):
+            src.PhoneSends(Client(boom=True), self.sources).call("sendPhoto", {})
+        want = [("Telefona resim", "done"), ("Telefona dosya", "done"), ("Telefona gönderim: sendVoice", "done"),
+                ("Telefona resim", "failed")]
+        self.assertEqual([(j.title, j.state) for j in self.sources.jobs()], want)
+        self.assertEqual((self.rows(), self.stored()), (want, want))
+        self.assertEqual(self.rows(self.make()), want)
+        self.assertEqual(src.SEND_TITLES, {"sendMessage": "Telefona mesaj", "sendPhoto": "Telefona resim",
+                                           "sendDocument": "Telefona dosya"})
 
     def test_neg_talk_kinds_do_not_wait_for_the_journal(self):
         with mock.patch.object(job_day, "_write", side_effect=OSError("disk")) as write:

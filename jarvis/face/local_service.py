@@ -1236,7 +1236,8 @@ class LocalService:
         confirm has just read); a finished one is a no-op."""
         if self._jobs is None:
             return self._refuse(Refusal("not_available"))
-        if pane is None:
+        asked = pane is None  # a look with a given pane is the last one: it neither cancels nor resolves again
+        if asked:
             with self._vlock:
                 pane = self._view.jobs or {}
         job_id = command.job_id
@@ -1244,10 +1245,12 @@ class LocalService:
         if item is None:
             if any(i["id"] == job_id for i in pane.get("done", ())):
                 return command  # finished: nothing to stop, no mark
+            if not asked:
+                return self._refuse(Refusal("unknown_job"))
             queued = next((i for i in pane.get("queued", ()) if i["id"] == job_id), None)
             if queued is not None:
                 return self._cancel_queued(command, queued)
-            return self._refuse(Refusal("unknown_job"))
+            return self._stop_begun(command)  # JOBFAULTS1FIX: a waiting row that the pump has started since he saw it
         if item["stoppable"] is not True:
             return self._refuse(Refusal("not_stoppable"))
         if item["state"] not in _STOPPABLE:
@@ -1604,10 +1607,24 @@ class LocalService:
         if item["stoppable"] is not True:
             return self._refuse(Refusal("not_stoppable"))
         try:
-            gone = self._starts.cancel(item["id"]) is None
+            if self._starts.cancel(item["id"]) is None:
+                return command
         except Exception:  # noqa: BLE001
-            gone = False
-        return command if gone else self._refuse(Refusal("unknown_job"))
+            return self._refuse(Refusal("unknown_job"))
+        return self._stop_begun(command)  # JOBFAULTS1: it left the queue by starting in this very moment
+
+    def _stop_begun(self, command):
+        """JOBFAULTS1: stop the job that the queued run of this command became, once, in a fresh list of jobs."""
+        try:
+            job_id = self._starts.running(command.job_id)
+        except Exception:  # noqa: BLE001
+            job_id = None  # no job: the look below finds no row and refuses "unknown_job"
+        pane = self._voice_jobs()  # JOBFAULTS1FIX: built under _vlock, which is free again when the stop runs
+        if pane is None:  # HOSTPACK1: the jobs of now cannot be read, and an older list is no ground for a stop
+            return self._refuse(Refusal("unknown_job"))
+        fields = {s: getattr(command, s) for s in Command.__slots__}
+        got = self._stop_job(Command(**{**fields, "job_id": job_id}), pane)
+        return command if type(got) is Command else got  # stopped the way a running one is: never both, never neither
 
     def _refuse_start(self, reason):
         """The refusal of a start or a card tap, with its sentence in the talk: the window has no text of its own for it."""

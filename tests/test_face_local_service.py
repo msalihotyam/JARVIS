@@ -2163,6 +2163,111 @@ class StartCommandTests(Case):
             self.assertIsInstance(got, Command) if reason is None else self.refused(got, reason)
             self.assertEqual(fake.calls, [("cancel", "run-2")])
 
+    def test_neg_a_job_that_started_in_the_moment_of_the_stop_is_stopped_once(self):  # JOBFAULTS1 C
+        for job_id, reason in (("j1", None), (None, "unknown_job"), (7, "unknown_job"), ("j9", "unknown_job"), (RuntimeError("x"), "unknown_job")):
+            with self.subTest(job_id=job_id):
+                fake = StartFake(answer=Refusal("not_waiting"))
+                svc, jobs = self.voice(("j1", "Tarif defteri", "running", True), feed=FakeFeed(START_PANE), starts=fake)
+                fake.cancel = lambda run_id, fake=fake: fake._got("cancel", run_id)
+
+                def running(run_id, fake=fake, job_id=job_id):
+                    fake.calls.append(("running", run_id))
+                    if isinstance(job_id, Exception):
+                        raise job_id
+                    return job_id
+                fake.running = running
+                fake.rows = (("run-2", "Tarif defteri · sırada", VOICE_NOW),)
+                fake.changed()
+                got = svc.send({"name": "stop_job", "job_id": "run-2"})
+                self.assertIsInstance(got, Command) if reason is None else self.refused(got, reason)
+                self.assertEqual(fake.calls, [("cancel", "run-2"), ("running", "run-2")])
+                self.assertEqual(jobs.stops, ["j1"] if reason is None else [])  # never both, never neither
+        svc, fake = self.started()  # and a cancel that took it out of the queue asks for no running job
+        fake.cancel = lambda run_id, fake=fake: fake._got("cancel", run_id)
+        fake.running = lambda run_id: self.fail("it never started")
+        fake.rows = (("run-2", "Tarif defteri · sırada", VOICE_NOW),)
+        fake.changed()
+        self.assertIsInstance(svc.send({"name": "stop_job", "job_id": "run-2"}), Command)
+
+    def test_neg_a_stop_after_the_waiting_row_became_a_run_is_not_lost(self):  # JOBFAULTS1FIX F1
+        """The window still names the waiting run: the pump started it and the view was built again before the stop looks."""
+        cases = (("j1", None), ("run-2", "unknown_job"), ("j9", "unknown_job"), ("", "unknown_job"), (None, "unknown_job"),
+                 (7, "unknown_job"), (["j1"], "unknown_job"), (RuntimeError("x"), "unknown_job"))
+        for job_id, reason in cases:
+            with self.subTest(job_id=job_id):
+                fake = StartFake(answer=RuntimeError("it waits no more: no cancel"))
+                svc, jobs = self.voice(("j1", "Tarif defteri", "running", True), feed=FakeFeed(START_PANE), starts=fake)
+                fake.cancel = lambda run_id, fake=fake: fake._got("cancel", run_id)
+                fake.running = mock.Mock(side_effect=job_id if isinstance(job_id, Exception) else None, return_value=job_id)
+                fake.rows = (("run-2", "Tarif defteri · sırada", VOICE_NOW),)
+                fake.changed()
+                self.assertEqual([j["id"] for j in svc.view().jobs["queued"]], ["run-2"])
+                fake.rows = ()  # the pump started it
+                fake.changed()  # and the view is built again
+                self.assertEqual(svc.view().jobs.get("queued", ()), ())
+                got = svc.send({"name": "stop_job", "job_id": "run-2"})
+                self.assertIsInstance(got, Command) if reason is None else self.refused(got, reason)
+                self.assertEqual(jobs.stops, ["j1"] if reason is None else [])
+                self.assertEqual((fake.calls, fake.running.mock_calls), ([], [mock.call("run-2")]))  # one look, one retry
+
+    def test_neg_a_stop_of_an_id_nobody_knows_is_still_refused(self):  # JOBFAULTS1FIX F1
+        svc, _fake = self.started(("j1", "Tarif defteri", "running", True))  # a start object without "running"
+        self.refused(svc.send({"name": "stop_job", "job_id": "run-2"}), "unknown_job")
+        svc, jobs = self.voice(("j1", "Tarif defteri", "running", True))  # no start object at all
+        self.refused(svc.send({"name": "stop_job", "job_id": "run-2"}), "unknown_job")
+        self.assertEqual(jobs.stops, [])
+
+    def test_neg_the_fresh_jobs_are_read_under_the_lock_and_the_stop_runs_without_it(self):  # JOBFAULTS1FIX F2
+        for queued in (True, False):
+            with self.subTest(queued=queued):
+                fake = StartFake(answer=Refusal("not_waiting"))
+                svc, jobs = self.voice(("j1", "Tarif defteri", "running", True), feed=FakeFeed(START_PANE), starts=fake)
+                fake.cancel = lambda run_id, fake=fake: fake._got("cancel", run_id)
+                fake.running = lambda run_id: "j1"
+                fake.rows = (("run-2", "Tarif defteri · sırada", VOICE_NOW),) if queued else ()
+                fake.changed()
+
+                def held(svc=svc):
+                    """Whether another thread finds the lock taken."""
+                    got = []
+
+                    def look():
+                        got.append(svc._vlock.acquire(blocking=False))
+                        if got[0]:
+                            svc._vlock.release()
+                    thread = threading.Thread(target=look)
+                    thread.start()
+                    thread.join()
+                    return not got[0]
+                seen, pane, stop = [], svc._job_pane, jobs.stop
+
+                def job_pane(seen=seen, held=held, pane=pane):
+                    seen.append(("pane", held()))
+                    return pane()
+
+                def stopping(job_id, seen=seen, held=held, stop=stop):
+                    seen.append(("stop", held()))
+                    return stop(job_id)
+                with mock.patch.object(svc, "_job_pane", job_pane), mock.patch.object(jobs, "stop", stopping):
+                    self.assertIsInstance(svc.send({"name": "stop_job", "job_id": "run-2"}), Command)
+                self.assertEqual(seen[:2], [("pane", True), ("stop", False)])
+                self.assertNotIn(("pane", False), seen)
+                self.assertEqual(jobs.stops, ["j1"])
+
+    def test_neg_a_stop_is_refused_when_the_jobs_of_now_cannot_be_read(self):  # HOSTPACK1, CDX-JOBFAULTS1FIX F2
+        fake = StartFake(answer=Refusal("not_waiting"))
+        svc, jobs = self.voice(("j1", "Tarif defteri", "running", True), feed=FakeFeed(START_PANE), starts=fake)
+        fake.cancel = lambda run_id: fake._got("cancel", run_id)
+        fake.running = lambda run_id: "j1"
+        fake.rows = (("run-2", "Tarif defteri · sırada", VOICE_NOW),)
+        fake.changed()
+        self.assertEqual([j["id"] for j in svc.view().jobs["running"]], ["j1"])  # the last view still shows it
+        with mock.patch.object(svc, "_job_pane", return_value=None):
+            self.refused(svc.send({"name": "stop_job", "job_id": "run-2"}), "unknown_job")
+        self.assertEqual(jobs.stops, [])
+        self.assertIsInstance(svc.send({"name": "stop_job", "job_id": "run-2"}), Command)  # readable again
+        self.assertEqual(jobs.stops, ["j1"])
+
     def test_a_waiting_job_without_a_cancel_is_not_stoppable(self):
         svc, fake = self.started()
         fake.rows = (("run-1", "Tarif defteri · sırada", VOICE_NOW),)

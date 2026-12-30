@@ -31,11 +31,11 @@ TITLE = "Tarif defterini üç adımda kur"
 PLAN = "Plan hazır: " + TITLE + "\n1. Tarifleri topla\n2. Sayfaları düzenle\n3. Defteri kaydet"
 EVENING = START_NOW + 37_800  # 21:30 local
 # Written out by hand, never taken from the service. The day holds the two seeded jobs first, then what the
-# journey itself did (all at START_NOW, so by title): the voice file, the two questions and the two "pong" sends.
+# journey itself did (all at START_NOW, so by title): the voice file and the two questions. The two "pong" sends are talk: jobs of STATUS, no lines of the day.
 STATUS = ("Şu an çalışan iş yok.\nSon işler (5):\n- yanıt: 2 bitti\n- telefondan gelen dosya: 1 bitti\n"
           "- telefona gönderim: 2 bitti")
-SUMMARY = ("Bugün 7 iş: 6 bitti, 1 olmadı\n• Tarif listesini gönder — bitti\n• Fatura özetini gönder — olmadı\n"
-           "• Telefon sesi — bitti\n• merhaba jarvis — bitti\n• sendMessage — bitti\n• sendMessage — bitti\n"
+SUMMARY = ("Bugün 5 iş: 4 bitti, 1 olmadı\n• Tarif listesini gönder — bitti\n• Fatura özetini gönder — olmadı\n"
+           "• Telefon sesi — bitti\n• merhaba jarvis — bitti\n"
            "• sesli not: yarın saat üçte ara — bitti")
 REAL_CLIENT = telegram_client.TelegramClient
 

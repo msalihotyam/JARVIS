@@ -438,6 +438,86 @@ class ClickTest(LiveCase):
         self.assertEqual(work_live_ports._moment(seen[0]["started"]).timestamp(), START_NOW + 3 * 3600)  # the time counts from it
 
 
+class LiveRowsTest(LiveCase):
+    """HOSTPACK1: the three points of JOBFAULTS1 for a job that waits for its click or runs live."""
+
+    texts, starve = tsh.StartHostTest.texts, ClickTest.starve
+
+    def stop_as_it_starts(self, moment, local):
+        """He presses Durdur on a row; before the queue hears of it the run starts, at the click or after the hold."""
+        self.boot(own={})
+        run, starts, cancels = self.offered(), self.starts, []
+        room, real = starts._sense, starts.cancel
+        if moment == "queue":
+            self.starve()
+            self.click(run)
+            self.noted(run, "bellek ya da disk")
+
+        def cancel(run_id):
+            if moment == "click":
+                self.click(run)
+            starts._sense, starts._held = room, False
+            starts._pump()
+            self.assertTrue(until(self.runs))
+            cancels.append(real(run_id))
+            return cancels[-1]
+        with mock.patch.object(starts, "cancel", cancel):
+            if local:
+                self.assertNotIsInstance(self.press("stop_job", job_id=run), port.Refusal)
+            else:
+                registry = self.host._registry
+                nitro = registry.pair(registry.issue_code(START_NOW), "Nitro", START_NOW).key
+                self.assertEqual(self.ask(nitro, TAIL, "stop_job", job_id=run), (200, None))
+        self.assertEqual([getattr(c, "reason", c) for c in cancels], ["not_waiting"])
+        row, = self.view().jobs["running"]
+        self.assertEqual((row["id"], row["title"], row["state"]), (starts.running(run), "Tarif defteri", "durduruluyor"))
+        self.assertIn(job_sources.LIVE_FLAGS[0], self.runs()[0])  # it is the real run that is being stopped
+        self.assertNotIn("“Tarif defteri” sıradan çıkarıldı; hiç başlamadı.", self.texts())
+        starts._pump()
+        self.assertEqual((len(self.runs()), starts.waiting(), self.row(run)), (1, (), {}))
+        self.refused(run, "not_offered")  # nothing is left to click
+        self.assertEqual(self.host.stop(5.0), "stopped")
+
+    def test_neg_a_stop_in_the_moment_a_live_run_starts_stops_it_once(self):
+        for moment, local in (("click", True), ("click", False), ("queue", True), ("queue", False)):
+            with self.subTest(moment=moment, local=local):
+                self.stop_as_it_starts(moment, local)
+
+    def test_a_failed_plan_names_its_reason_with_the_live_folders_set(self):
+        failed = {"end": "plan_failed", "refusals": ["model_error", "no_slices"]}
+        self.boot(intake=LiveIntake(lambda mode, facts: failed if mode == "intake" else facts))
+        self.item()
+        tsh.put_brief(self.root, self.view().remaining_ids[0])
+        self.press("remaining_start", item_id=self.view().remaining_ids[0])
+        said = "“Tarif defteri” başlatılamadı: plan çıkarılamadı (plan modeli yanıt vermedi)."
+        self.assertTrue(until(lambda: said in self.texts()), self.texts())
+        self.assertEqual((self.view().jobs.get("queued", ()), self.view().open_cards), ((), frozenset()))
+        self.nothing_runs()
+
+    def test_neg_a_phone_send_beside_a_live_job_is_no_job_of_the_day(self):
+        self.patch(tsh, "service_config", NS(ServiceConfig=lambda port: service_config.ServiceConfig(
+            port=port, telegram_enabled=True, **self.folders)))
+        self.enterContext(mock.patch.object(job_sources.make, "__defaults__",  # the job records on the day of the test
+                                            (lambda: self.now, *job_sources.make.__defaults__[1:])))
+        clients = []
+        tg = dict.fromkeys(service_host.TELEGRAM_KEYS, object())
+        tg.update(redact=None, client=NS(call=lambda _m, _b: NS()))
+        self.boot(telegram=lambda *_a: tg, phone_step=lambda _l, _g, client, *_a, **_k: clients.append(client),
+                  phone_interval=0.01)
+        self.assertTrue(until(lambda: clients))
+        run = self.offered()
+        for name in ("waits for its click", "runs live"):
+            with self.subTest(name):
+                before = self.host.day_text(self.now)
+                clients[-1].call("sendMessage", {"text": "gizli"})
+                self.assertIn("Telefona mesaj", [j.title for j in self.host._jobs.jobs()])  # the send went the wrapped way
+                self.assertEqual(self.host.day_text(self.now), before)
+            if name != "runs live":
+                self.click(run)
+                self.assertTrue(until(lambda: self.view().jobs["running"]))
+        self.assertIn("Tarif defteri — sürüyor", before)  # the live run itself is a job of the day
+
+
 class ChildTest(twi.IntakeBase):
     """The real child of the click, started as the service starts it, over a ledger in TEMP."""
 

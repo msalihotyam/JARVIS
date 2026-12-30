@@ -1,0 +1,6 @@
+{"version": 1, "classes": {
+  "tests.test_face_service_host.StartHostTest": 24.0,
+  "tests.test_face_service_host.WorkStartsEndsTest": 2.0,
+  "tests.test_face_local_service.StartCommandTests": 0.5,
+  "tests.test_job_sources.DayJournalTest": 10.0
+}}

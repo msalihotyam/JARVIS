@@ -34,7 +34,7 @@ from pathlib import Path
 from jarvis import app_home, brain_out, brain_port, clarify, contract_dialog, job_day, owned_process
 from jarvis import job_registry as jr
 from jarvis import job_stop as js
-from jarvis import turn_jobs, work_card, work_inbox
+from jarvis import telegram_out, turn_jobs, work_card, work_inbox
 
 ELLIPSIS = "…"
 CLOSE_TIMEOUT, CLOSE_TIMEOUT_CAP = 5.0, 3600.0  # seconds of WorkRuns.close_all; the cap also of write_unsaved
@@ -42,6 +42,11 @@ NO_CANCEL_KINDS = ("dictation",)
 TALK_KINDS = ("dictation", "speech")  # a part of talking to JARVIS, not a piece of work: no line of the day
 UNSAVED_CAP = 200  # ended jobs that wait for the day journal; past it the oldest falls out
 PHONE_MEDIA_TITLES = {"voice": "Telefon sesi", "photo": "Telefon fotoğrafı", "document": "Telefon dosyası"}
+_SEND_TEXT = telegram_out.KIND_METHOD["text"]  # the builder's own name for it: this module builds and sends no text
+SEND_TITLES = {_SEND_TEXT: "Telefona mesaj", "sendPhoto": "Telefona resim", "sendDocument": "Telefona dosya"}
+SEND_OTHER = "Telefona gönderim: {}"  # any other method of the phone client: its own name, in this one form
+SEND_TALK = (_SEND_TEXT,)  # the delivery of a text is a part of talking: a job in the list, no line of the day
+SEND_NO_JOB = ("answerCallbackQuery",)  # the answer to a button press: no job at all
 Refused = js.Refused  # the engine reads only its own Refused as a stopper refusal
 _log = logging.getLogger(__name__)
 
@@ -173,6 +178,7 @@ class Sources:
         self._handles = {}  # id -> what the kind's stopper needs (a speech device)
         self._sent, self._cancelled = set(), set()
         self._saved = set()  # held ids whose ended row is in the day journal
+        self._talk = set()  # held ids begun with talk=True: like TALK_KINDS, no line of the day
         self._late = {}  # id -> ended job the day journal has not taken yet, oldest first, at most UNSAVED_CAP
         self._order = {}  # id in _jobs or _late -> number of its last change of state, higher = later; -1 = superseded
         self._count = itertools.count(1)
@@ -192,8 +198,9 @@ class Sources:
         got = self._engine.register(kind, stopper)
         return Refused(got.reason) if got is not None else None
 
-    def begin(self, kind, text, *, stoppable, parent=None, handle=None, shown=None):
-        """Start a running job; its id, or Refused (e.g. "stopped_root"). Its title is shown, else text; the id comes from text."""
+    def begin(self, kind, text, *, stoppable, parent=None, handle=None, shown=None, talk=False):
+        """Start a running job; its id, or Refused (e.g. "stopped_root"). Its title is shown, else text; the id comes
+        from text. talk=True: a part of talking like TALK_KINDS, in the job list but never a line of the day."""
         now = self._now()
         if now is None:
             return Refused("clock_error")
@@ -206,6 +213,8 @@ class Sources:
             if got is not None:
                 return Refused(got.reason)
             self._hold(job)
+            if talk is True:
+                self._talk.add(job.id)
             if handle is not None:
                 self._handles[job.id] = handle
         return job.id
@@ -227,7 +236,7 @@ class Sources:
     def _record(self, job):
         """Under _lock: an ended job goes to the day journal. First the jobs that still wait for it, in their order,
         then this one; refused, it waits behind them, and memory keeps it for day_rows. TALK_KINDS never go there."""
-        if job.kind in TALK_KINDS:
+        if job.kind in TALK_KINDS or job.id in self._talk:
             return
         if self._journal is None or job.state not in jr.ENDED_STATES or job.id in self._saved:
             return
@@ -290,6 +299,7 @@ class Sources:
             self._sent.discard(job_id)
             self._cancelled.discard(job_id)
             self._saved.discard(job_id)
+            self._talk.discard(job_id)
         for job_id in [i for i in self._order if i not in self._jobs and i not in self._late]:
             del self._order[job_id]
 
@@ -388,6 +398,14 @@ class Sources:
         with self._lock:
             return list(self._jobs.values())
 
+    def _talk_ids(self):
+        """A copy of the ids begun with talk=True; empty for a subclass that keeps no store of its own."""
+        lock, talk = getattr(self, "_lock", None), getattr(self, "_talk", None)
+        if lock is None or type(talk) is not set:
+            return set()
+        with lock:
+            return set(talk)
+
     def _conv_jobs(self):
         """The hook for a subclass's own job records (conv_job_source); takes no lock of this class."""
         return []
@@ -397,9 +415,12 @@ class Sources:
         (their state wins; none of TALK_KINDS), then a subclass's own rows; or Refused when the journal cannot be
         read."""
         if self._journal is None:
-            return [(j.title, j.state, j.started, j.ended) for j in self.jobs() if j.kind not in TALK_KINDS]
+            talk = self._talk_ids()
+            return [(j.title, j.state, j.started, j.ended) for j in self.jobs()
+                    if j.kind not in TALK_KINDS and getattr(j, "id", None) not in talk]
         with self._lock:  # one moment for the file, the memory and the subclass rows
             rows, held, late = _stored(self._journal, wall), dict(self._jobs), dict(self._late)
+            talk = set(self._talk)
             order = dict(self._order)
             try:
                 more = list(self._conv_jobs())
@@ -408,7 +429,7 @@ class Sources:
         if isinstance(rows, Refused):
             return rows
         for job_id, job in {**late, **held}.items():
-            if job.kind in TALK_KINDS:
+            if job.kind in TALK_KINDS or job_id in talk:
                 continue
             title_, _state, started, _ended = rows.get(job_id, (job.title, None, job.started, None))
             ended = None if job.ended is None else max(job.ended, started)
@@ -651,7 +672,9 @@ class Dictations:
 
 
 class PhoneSends:
-    """The Telegram client, each call() a send_to_phone job titled by the method (no message text).
+    """The Telegram client, each call() a send_to_phone job with the short Turkish title of its method (SEND_TITLES,
+    never the message text). A text (SEND_TALK) is a job without a line of the day; a failed one stays in the job
+    list like any other. The answer to a button press (SEND_NO_JOB) is no job: it goes straight to the client.
 
     A stop before the call starts means it is never sent (Refused: the sender reads "failed");
     the client's own answer and exceptions pass through unchanged."""
@@ -660,7 +683,11 @@ class PhoneSends:
         self._client, self._sources = client, sources
 
     def call(self, method, body):
-        job_id = self._sources.begin("send_to_phone", method, stoppable=True)
+        if type(method) is str and method in SEND_NO_JOB:
+            return self._client.call(method, body)
+        shown = SEND_TITLES.get(method, SEND_OTHER.format(method)) if type(method) is str else None
+        talk = type(method) is str and method in SEND_TALK
+        job_id = self._sources.begin("send_to_phone", method, stoppable=True, shown=shown, talk=talk)
         if isinstance(job_id, Refused):
             return job_id
         gate = self._sources.sending(job_id)

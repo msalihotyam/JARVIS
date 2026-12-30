@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_attn_service.RingTest": 1.0, "tests.test_attn_service.RingStopTest": 1.0, "tests.test_attn_service.RingRaceTest": 1.0, "tests.test_face_service_host.PushRingHostTest": 10.0, "tests.test_service_config.PushoverSwitchTest": 0.1}}

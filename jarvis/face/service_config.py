@@ -37,10 +37,10 @@ _PROTECTED = {".claude", ".github", ".git", ".jarvis", "data"}  # the settings f
 _BAD_CHARS = set('<>"|?*/:~')
 # field -> expected type; nested dicts are sections
 _SCHEMA = {"net": {"port": int, "remote_bind": str, "blob_cap_bytes": int}, "telegram": {"enabled": bool},
-           "brain_live": bool, "telegram_live": bool, "telegram_chat": int,
+           "brain_live": bool, "telegram_live": bool, "telegram_chat": int, "pushover_live": bool,
            "live_stage_root": str, "live_work_root": str, "live_delivery_root": str}
 _LIVE_ROOTS = ("live_stage_root", "live_work_root", "live_delivery_root")
-_LENIENT = ("brain_live", "telegram_live", "telegram_chat", *_LIVE_ROOTS)
+_LENIENT = ("brain_live", "telegram_live", "telegram_chat", "pushover_live", *_LIVE_ROOTS)
 CHAT_MAX = 2**52
 
 
@@ -60,6 +60,8 @@ class ServiceConfig:
     brain_live_ignored: bool = False  # brain_live was present but not a JSON bool: read as off, counted by the host
     telegram_live: bool = False  # K24: the Telegram wiring; off unless the file says JSON true
     telegram_live_ignored: bool = False
+    pushover_live: bool = False  # PUSHRING2: the ring for a tier A alert; off unless the file says JSON true
+    pushover_live_ignored: bool = False
     telegram_chat: int = 0  # the one allowed private chat; 0 = none (Telegram off)
     telegram_chat_ignored: bool = False
     live_stage_root: str = ""  # VXMARK1: where a real run writes; all three "" = no real run at all
@@ -236,6 +238,8 @@ def parse(raw: bytes) -> ServiceConfig | Refusal:
                          brain_live_ignored=out.get("brain_live_ignored", base.brain_live_ignored),
                          telegram_live=out.get("telegram_live", base.telegram_live),
                          telegram_live_ignored=out.get("telegram_live_ignored", base.telegram_live_ignored),
+                         pushover_live=out.get("pushover_live", base.pushover_live),
+                         pushover_live_ignored=out.get("pushover_live_ignored", base.pushover_live_ignored),
                          telegram_chat=out.get("telegram_chat", base.telegram_chat),
                          telegram_chat_ignored=out.get("telegram_chat_ignored", base.telegram_chat_ignored),
                          **{name: out[name] for field in _LIVE_ROOTS for name in (field, field + "_ignored")
