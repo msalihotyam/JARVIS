@@ -24,7 +24,7 @@ from typing import Any, Callable, Mapping
 from jarvis.connectors.claude_code import PROHIBITED_BILLING_ENV_VARS, ClaudeCodeConnector
 from jarvis.intent import CLARIFY_KINDS, CLARIFY_SYSTEM_PROMPT, ProposalError, parse_clarify_proposal
 from jarvis.work_controls import budget_for
-from jarvis.work_plan import CHECK_ALLOWLIST, CONNECTOR_CLASSES, MAX_CHILDREN, OPERATION_CLASSES, Refusal
+from jarvis.work_plan import CHECK_ALLOWLIST, CONNECTOR_CLASSES, MAX_CHILDREN_BY_SIZE, OPERATION_CLASSES, SESSIONS_PER_SLICE, Refusal
 from jarvis.work_planner import MAX_PLAN_BYTES
 from jarvis.workers.claude import (
     EMPTY_MCP_CONFIG,
@@ -58,7 +58,7 @@ Reply with exactly one JSON object: no text before or after it, no code fence. E
 required and no other field is allowed. Every text is non-empty, every number a whole number >= 0.
 - goal: the project's goal, one sentence.
 - project_root: context.project_root, copied exactly.
-- slices: 1 to {MAX_CHILDREN} objects, in build order, each {{"slice_id": unique short id, "goal": text,
+- slices: 1 to {max(MAX_CHILDREN_BY_SIZE.values())} objects, in build order, each {{"slice_id": unique short id, "goal": text,
   "targets": files this slice writes, "check_ids": ids from checks}}.
 - targets: every file any slice writes. Each target, here and in slices, is one literal path
   relative to project_root with "/" separators: no wildcard, no "..", never the root itself.
@@ -70,8 +70,11 @@ required and no other field is allowed. Every text is non-empty, every number a 
 - budgets: {{"worker_sessions": number, "revisions_per_slice": number, "failed_slices": number,
   "wall_clock_seconds": number, "model_calls": number}}. A small project may use at most
   {_SMALL.sessions} worker_sessions and {_SMALL.wall_seconds} wall_clock_seconds, a medium one
-  {_MEDIUM.sessions} and {_MEDIUM.wall_seconds}.
-- child_count: number of slices, at most {MAX_CHILDREN}.
+  {_MEDIUM.sessions} and {_MEDIUM.wall_seconds}. Every slice needs one writer and one review session:
+  worker_sessions is at least {SESSIONS_PER_SLICE} times the number of slices. If that is more than the project
+  may use, make fewer slices.
+- child_count: number of slices: at most {MAX_CHILDREN_BY_SIZE["small"]} in a small project, at most
+  {MAX_CHILDREN_BY_SIZE["medium"]} in a medium one and {MAX_CHILDREN_BY_SIZE["large"]} in a large one.
 - expires_at: now_epoch + 86400.
 - new_dependencies: names of packages the project newly needs; [] if none.
 """

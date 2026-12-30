@@ -131,11 +131,12 @@ class PlanTests(unittest.TestCase):
                 self.assertEqual([f"{want} slices, at most 5"], told)
         self.assertNotIn("too_many_children", [r.code for r in self.refusals({**example(), "child_count": 5})])
 
-    def sized(self, pieces, count=None, **given):
-        """validate()'s answers for a plan of that many slices, as (code, detail)."""
+    def sized(self, pieces, count=None, sessions=None, **given):
+        """validate()'s answers for a plan of that many slices, as (code, detail); two sessions a slice."""
         data = example()
         data["slices"] = [{**data["slices"][0], "slice_id": f"s{n}"} for n in range(pieces)]
         data["child_count"] = pieces if count is None else count
+        data["budgets"]["worker_sessions"] = 2 * max(pieces, data["child_count"]) if sessions is None else sessions
         return [(r.code, r.detail) for r in validate(Plan.from_dict(data), "projects/demo", jarvis_repo=False, **given)]
 
     def test_neg_a_small_plan_of_six_slices_is_refused(self):
@@ -152,6 +153,7 @@ class PlanTests(unittest.TestCase):
                 refused = [("too_many_children", f"16 slices, at most {limit}")]
                 self.assertEqual(refused, self.sized(16, size=size))
                 self.assertEqual(refused, self.sized(1, count=16, size=size))
+                self.assertEqual(refused, self.sized(16, count=1, size=size))  # a low stated number hides nothing
                 self.assertEqual([], self.sized(limit, size=size))
                 self.assertEqual([("too_many_children", f"{limit + 1} slices, at most {limit}")],
                                  self.sized(limit + 1, size=size))
@@ -175,56 +177,169 @@ class PlanTests(unittest.TestCase):
     def test_scope_hands_the_size_on(self):
         data = example()
         data["slices"] = [{**data["slices"][0], "slice_id": f"s{n}"} for n in range(10)]
+        data["budgets"]["worker_sessions"] = 20
         plan = Plan.from_dict({**data, "child_count": 10})
         self.assertIsNone(work_plan.scope(plan, "projects/demo", jarvis_repo=False))
         self.assertIsNone(work_plan.scope(plan, "projects/demo", jarvis_repo=False, size="huge"))
         self.assertEqual({"a.py": "file"}, work_plan.scope(plan, "projects/demo", jarvis_repo=False, size="medium"))
+        five = Plan.from_dict({**data, "slices": data["slices"][:5], "child_count": 5})
+        for size in ("huge", "Medium", "", None):  # within the small limit too: scope does not turn it into small
+            with self.subTest(size=size):
+                self.assertIsNone(work_plan.scope(five, "projects/demo", jarvis_repo=False, size=size))
+        self.assertEqual({"a.py": "file"}, work_plan.scope(five, "projects/demo", jarvis_repo=False, size="small"))
+
+    def test_neg_a_plan_with_less_than_two_sessions_a_slice_is_refused(self):
+        for size, pieces in (("small", 1), ("small", 5), ("medium", 6), ("medium", 15), ("large", 15)):
+            with self.subTest(size=size, pieces=pieces):
+                need = 2 * pieces
+                self.assertEqual([("too_few_sessions", f"{pieces} slices need at least {need} worker_sessions, "
+                                   f"2 per slice; the plan has {need - 1}")],
+                                 self.sized(pieces, sessions=need - 1, size=size))
+                self.assertEqual([], self.sized(pieces, sessions=need, size=size))
+        self.assertEqual(["too_few_sessions"], [code for code, _ in self.sized(1, count=3, sessions=5)])
+        self.assertEqual(["too_few_sessions"], [code for code, _ in self.sized(3, count=1, sessions=5)])
+
+    def test_two_slices_with_four_sessions_pass(self):
+        self.assertEqual([], self.sized(2, sessions=4))
+        self.assertEqual([], self.sized(2, sessions=4, size="small"))
+
+    def test_neg_a_ceiling_too_low_for_two_sessions_a_slice_asks_for_fewer_slices(self):
+        # Today every ceiling holds two a slice, so the table is widened here to reach the branch.
+        self.assertNotIn("fewer", self.sized(5, sessions=9, size="small")[0][1])
+        self.assertNotIn("fewer", self.sized(15, sessions=29, size="medium")[0][1])
+        with mock.patch.dict(work_plan.MAX_CHILDREN_BY_SIZE, {"small": 8, "medium": 20, "large": 20}):
+            for size, pieces, ceiling in (("small", 6, 10), ("medium", 16, 30)):
+                with self.subTest(size=size):
+                    self.assertEqual([("too_few_sessions", f"{pieces} slices need at least {2 * pieces} "
+                                       f"worker_sessions, 2 per slice; the plan has {ceiling}; the ceiling is "
+                                       f"{ceiling}: make fewer slices")],
+                                     self.sized(pieces, sessions=ceiling, size=size))
+            self.assertNotIn("fewer", self.sized(20, sessions=30, size="large")[0][1])  # it states its own ceiling
+
+    def test_the_session_ceilings_are_the_live_budget_s_own(self):
+        from jarvis.work_controls import budget_for
+        self.assertEqual({size: budget_for(size, model_calls=0).sessions
+                          for size in work_plan.MAX_CHILDREN_BY_SIZE if size != "large"},
+                         work_plan.SESSION_CEILING_BY_SIZE)
+
+    def test_neg_an_unknown_size_is_small(self):
+        for size in ("small", "medium", "large"):
+            self.assertEqual(size, work_plan.known_size(size))
+        for size in ("", "Medium", "medium ", "LARGE", "huge", None, 15, True, b"medium", ["medium"], {"medium": 1}):
+            with self.subTest(size=size):
+                self.assertEqual("small", work_plan.known_size(size))
 
     def test_the_planner_prompt_states_the_limits_validate_holds(self):
-        # No caller names a size yet, so the one limit every caller holds is the prompt's number.
         from jarvis.work_plan_model import PLAN_PROMPT
-        self.assertEqual(5, work_plan.MAX_CHILDREN)
-        self.assertIn("- slices: 1 to 5 objects, in build order,", PLAN_PROMPT)
-        self.assertIn("- child_count: number of slices, at most 5.\n", PLAN_PROMPT)
-        self.assertNotIn("15", PLAN_PROMPT.split("- slices:")[1].split("- targets:")[0])
-        self.assertNotIn("medium one and", PLAN_PROMPT.split("- child_count:")[1])
-        self.assertEqual([("too_many_children", "6 slices, at most 5")], self.sized(6))  # as the callers call it
-        self.assertEqual([], self.sized(5))
         self.assertEqual({"small": 5, "medium": 15, "large": 15}, work_plan.MAX_CHILDREN_BY_SIZE)
+        self.assertIn("- slices: 1 to 15 objects, in build order,", PLAN_PROMPT)
+        # the whole block, up to the next field: a sentence added to it that says otherwise fails here
+        block = PLAN_PROMPT[PLAN_PROMPT.index("- budgets:"):PLAN_PROMPT.index("- expires_at:")]
+        self.assertEqual("""\
+- budgets: {"worker_sessions": number, "revisions_per_slice": number, "failed_slices": number,
+  "wall_clock_seconds": number, "model_calls": number}. A small project may use at most
+  10 worker_sessions and 7200 wall_clock_seconds, a medium one
+  30 and 28800. Every slice needs one writer and one review session:
+  worker_sessions is at least 2 times the number of slices. If that is more than the project
+  may use, make fewer slices.
+- child_count: number of slices: at most 5 in a small project, at most
+  15 in a medium one and 15 in a large one.
+""", block)
+        rest = PLAN_PROMPT.replace(block, "").replace("- slices: 1 to 15 objects", "", 1)
+        self.assertNotRegex(rest, r"(?i)(at most|up to|may have|1 to) \w+ (slices|objects)")
 
     def test_neg_the_planner_refuses_the_sixth_slice_the_prompt_forbids(self):
         from jarvis import work_planner
         data = example()
-        data["slices"] = [{**data["slices"][0], "slice_id": f"s{n}"} for n in range(6)]
         facts = {"target_folders": ["projects/demo"], "existing_repo": True, "outgoing_actions": False,
                  "money_actions": False, "manual_checks": False, "jarvis_repo": False}
-        for pieces in (6, 15):
-            with self.subTest(pieces=pieces), mock.patch.object(work_planner, "uncovered", return_value=[]):
-                data["slices"] = [{**data["slices"][0], "slice_id": f"s{n}"} for n in range(pieces)]
-                told = work_planner._check(json.dumps({**data, "child_count": pieces}), None, "projects/demo",
-                                           facts, [None])
-                self.assertEqual([work_plan.Refusal("too_many_children", f"{pieces} slices, at most 5")], told)
-        with mock.patch.object(work_planner, "uncovered", return_value=[]):
-            data["slices"] = data["slices"][:5]
-            kept = work_planner._check(json.dumps({**data, "child_count": 5}), None, "projects/demo", facts, [None])
-        self.assertEqual(5, len(kept.plan.slices))  # the prompt's own number goes through
 
-    def test_neg_no_caller_names_a_size_while_the_prompt_states_one_limit(self):
-        # The day a caller passes size, this fails: the prompt must then state that caller's limits too.
+        def check(pieces, sessions, stated=None, **changes):
+            slices = [{**example()["slices"][0], "slice_id": f"s{n}"} for n in range(pieces)]
+            budgets = {**data["budgets"], "worker_sessions": sessions}
+            with mock.patch.object(work_planner, "uncovered", return_value=[]):
+                return work_planner._check(json.dumps({**data, **changes, "slices": slices, "budgets": budgets,
+                                                       "child_count": stated or pieces}),
+                                           None, "projects/demo", facts, [None])
+        for pieces in (6, 15):  # the size is known now; the sessions are still those of five slices
+            with self.subTest(pieces=pieces):
+                self.assertEqual([work_plan.Refusal(
+                    "too_few_sessions", f"{pieces} slices need at least {2 * pieces} worker_sessions, 2 per slice; "
+                                        "the plan has 10")], check(pieces, 10))
+        self.assertEqual([work_plan.Refusal("too_many_children", "16 slices, at most 15")], check(16, 32))
+        facts["existing_repo"] = False
+        self.assertEqual([work_plan.Refusal("too_many_children", "6 slices, at most 5")],
+                         check(5, 10, stated=6, connector_classes=[], operation_classes=[]))
+        self.assertEqual(5, len(check(5, 10).plan.slices))  # the prompt's own number goes through
+
+    @staticmethod
+    def size_callers(folder):
+        """Every use of work_plan's validate() or scope() below folder, as (file, does it name the size).
+
+        Only a call that writes size= itself names it: a **kwargs, or the function handed on as a value, does not.
+        """
         import ast
-        calls = []
-        for path in sorted(Path(work_plan.__file__).parent.glob("*.py")):
-            text = path.read_text(encoding="utf-8")
-            if "work_plan" not in text or path.name == "work_plan.py":
-                continue
-            for node in ast.walk(ast.parse(text)):
-                name = getattr(getattr(node, "func", None), "id", getattr(getattr(node, "func", None), "attr", ""))
-                if type(node) is ast.Call and name in ("validate", "validate_work_plan", "scope") and any(
-                        word.arg == "jarvis_repo" for word in node.keywords):
-                    calls.append((path.name, any(word.arg in ("size", None) for word in node.keywords)))
-        self.assertEqual([], [name for name, sized in calls if sized])
-        self.assertLessEqual({"core.py", "work_live_ports.py", "work_planner.py", "work_proc.py"},
-                             {name for name, _ in calls})
+        uses = []
+        for path in sorted(folder.rglob("*.py")):
+            tree, own = ast.parse(path.read_text(encoding="utf-8")), path == folder / "work_plan.py"
+            modules, names = {"jarvis.work_plan"}, {"validate", "scope"} if own else set()
+            for node in ast.walk(tree):
+                if type(node) is ast.Import:
+                    modules |= {word.asname for word in node.names if word.name == "jarvis.work_plan" and word.asname}
+                elif type(node) is ast.ImportFrom:
+                    source = (node.module or "").removeprefix("jarvis").lstrip(".")
+                    for word in node.names:
+                        if source == "work_plan" and word.name in ("validate", "scope", "*"):
+                            names |= {"validate", "scope"} if word.name == "*" else {word.asname or word.name}
+                        elif not source and word.name == "work_plan":
+                            modules.add(word.asname or word.name)
+            named = {id(node.func) for node in ast.walk(tree)
+                     if type(node) is ast.Call and any(word.arg == "size" for word in node.keywords)}
+            for node in ast.walk(tree):
+                if (type(node) is ast.Name and type(node.ctx) is ast.Load and node.id in names) or (
+                        type(node) is ast.Attribute and node.attr in ("validate", "scope")
+                        and ast.unparse(node.value) in modules):
+                    uses.append((path.relative_to(folder).as_posix(), id(node) in named))
+        return sorted(uses)
+
+    def test_neg_every_caller_names_the_size_except_the_two_not_yet(self):
+        # Not yet: PROJLIVE1 changes these two. They hold the small limit until then, so nothing live starts
+        # for a medium plan. A third caller without a size, or one of these two changed, fails here.
+        not_yet = ["work_live_ports.py", "work_proc.py"]
+        uses = self.size_callers(Path(work_plan.__file__).parent)
+        self.assertEqual(not_yet, [name for name, named in uses if not named])
+        named = [name for name, named in uses if named]
+        self.assertEqual((2, 1), (named.count("core.py"), named.count("work_planner.py")))
+
+    def test_neg_the_caller_guard_sees_subpackages_aliases_and_keyword_expansion(self):
+        call = "(p, r, jarvis_repo=False)\n"
+        hidden = {"import": "from jarvis.work_plan import validate\nvalidate" + call,
+                  "alias": "from jarvis.work_plan import validate as v\nv" + call,
+                  "scope": "from jarvis.work_plan import scope as v\nv" + call,
+                  "star": "from jarvis.work_plan import *\nvalidate" + call,
+                  "module": "from jarvis import work_plan\nwork_plan.validate" + call,
+                  "module_alias": "from jarvis import work_plan as wp\nwp.validate" + call,
+                  "dotted": "import jarvis.work_plan\njarvis.work_plan.validate" + call,
+                  "dotted_alias": "import jarvis.work_plan as wp\nwp.scope" + call,
+                  "relative": "from .work_plan import validate as v\nv" + call,
+                  "relative_module": "from .. import work_plan as wp\nwp.validate" + call,
+                  "local": "def f():\n    from jarvis.work_plan import validate as v\n    return v" + call,
+                  "expansion": "from jarvis.work_plan import validate\nvalidate(p, r, **kw)\n",
+                  "value": "from jarvis.work_plan import validate\ncheck = validate\n"}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "sub" / "deep").mkdir(parents=True)
+            for name, text in hidden.items():
+                for place in ("", "sub/", "sub/deep/"):
+                    with self.subTest(name=name, place=place):
+                        path = root / f"{place}{name}.py"
+                        path.write_text(text, encoding="utf-8")
+                        self.assertEqual([(f"{place}{name}.py", False)], self.size_callers(root))
+                        path.write_text(text.replace("r, ", 'r, size="small", '), encoding="utf-8")
+                        self.assertEqual([(f"{place}{name}.py", name != "value")], self.size_callers(root))
+                        path.unlink()
+            (root / "other.py").write_text("from jarvis.memory import validate\nvalidate" + call, encoding="utf-8")
+            self.assertEqual([], self.size_callers(root))
 
     def test_duplicate_json_keys_refused(self):
         encoded = json.dumps(example())

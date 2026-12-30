@@ -10,12 +10,12 @@ from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
-from jarvis import app_home, clarify, work_planner
-from jarvis.core import AgentCore
+from jarvis import app_home, clarify, work_live_ports, work_planner, work_proc
+from jarvis.core import AgentCore, ResumeRefused
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.registry import ToolRegistry
 from jarvis.work_controls import Usage
-from jarvis.work_ledger import EventKind, RunState
+from jarvis.work_ledger import EventKind, RunSize, RunState, WorkLedgerError
 from jarvis.work_plan import Plan
 from tests.test_work_clarify_dialog import CONV, IDEA, REST, ROUND1, T0, FakeModel, round2
 from tests.test_work_plan import example
@@ -175,6 +175,122 @@ class PlannerTests(unittest.TestCase):
         run_id, _ = self.confirm(planner)
         self.assertIn("oversized", [r["code"] for r in planner.calls[1]["refusals"]])
         self.assertIs(self.memory.latest_work_run(run_id).state, RunState.BUILDING)
+
+    def sliced(self, pieces, sessions=None, **changes):
+        """self.plan() with that many slices and, unless told otherwise, two sessions for each."""
+        one = covering("unit", "contract-1")["slices"][0]
+        budgets = {**example()["budgets"], "worker_sessions": 2 * pieces if sessions is None else sessions}
+        return self.plan(**{"slices": [{**one, "slice_id": f"s{n}"} for n in range(pieces)],
+                            "child_count": pieces, "budgets": budgets, **changes})
+
+    def create(self, run_id, text, size):
+        return self.core.create_project_run(run_id, Plan.from_json(text), project_root=self.root,
+                                            jarvis_repo=False, size=size, boot_id="boot-1", at=T0)
+
+    def resume(self, run_id, **bound):
+        """Interrupt the run and resume it, with the bound payload changed as a tampered record would be."""
+        self.core.recover_project_runs("boot-2", now=T0 + timedelta(hours=1))
+        self.assertIs(self.memory.latest_work_run(run_id).state, RunState.INTERRUPTED)
+        first, last = self.core._project_run_payloads(run_id)
+        first = {name: value for name, value in {**first, **bound}.items() if value is not self}  # self: left out
+        with mock.patch.object(self.core, "_project_run_payloads", return_value=(first, last)):
+            return self.core.resume_project_run(
+                run_id, boot_id="boot-2", now=T0 + timedelta(hours=1), granted_targets={"a.py"},
+                lease=timedelta(minutes=10), usage=Usage())
+
+    def assertNotResumed(self, result, reason):
+        self.assertIsInstance(result, ResumeRefused)
+        self.assertEqual(("plan", reason), (result.code, result.detail))
+
+    def test_neg_a_small_plan_of_six_is_refused_at_every_call(self):
+        # the planner: five slices that state six are small by classification
+        stated = self.sliced(5, sessions=10, child_count=6)
+        root, facts = work_planner.brief_facts(self.brief(), large_forced=False)
+        planner = FakePlanner(*[stated] * 3)
+        self.assertRefused((work_planner.plan_project(self.brief(), root, facts, planner), planner),
+                           "too_many_children")
+        self.assertEqual("6 slices, at most 5", planner.calls[1]["refusals"][0]["detail"])
+        # creation
+        with self.assertRaisesRegex(WorkLedgerError, "^plan refused: too_many_children$"):
+            self.create("small", self.sliced(6), RunSize.SMALL)
+        self.assertIsNone(self.memory.latest_work_run("small"))
+        # resume
+        self.create("six", self.sliced(6), RunSize.MEDIUM)
+        self.assertNotResumed(self.resume("six", size="small"), "too_many_children")
+        # the live ports do not know a size yet, so not even a medium plan of six starts there
+        with self.assertRaises(work_live_ports._Stop) as stop:
+            work_live_ports._plan(Plan.from_json(self.sliced(6)), self.root)
+        self.assertEqual("plan_too_many_children", stop.exception.args[0])
+        work_live_ports._plan(Plan.from_json(self.sliced(5, slices=[
+            {**covering("unit", "contract-1")["slices"][0], "slice_id": f"s{n}"} for n in range(5)])), self.root)
+
+    def test_neg_no_grant_for_a_run_of_more_than_five_slices_yet(self):
+        Path(self.root).mkdir()
+        self.root = str(Path(self.root).resolve())
+        for pieces, granted in ((6, ()), (5, ("a.py",))):
+            with self.subTest(pieces=pieces):
+                run_id, text = f"run{pieces}", self.sliced(pieces)
+                self.create(run_id, text, RunSize.LARGE)
+                self.core.advance_project_run(run_id, RunState.AWAITING_APPROVAL, boot_id="boot-1", at=T0)
+                self.core.approve_project_plan(run_id, Plan.from_json(text).plan_hash, approver="operator",
+                                               boot_id="boot-1", at=T0, expires_at=T0 + timedelta(days=1))
+                self.assertIs(self.memory.latest_work_run(run_id).state, RunState.BUILDING)
+                self.assertEqual(granted, tuple(work_proc.run_grant(self.db, run_id, T0 + timedelta(minutes=1))))
+
+    def test_neg_a_plan_that_lies_about_its_size_is_refused(self):
+        run_id, _ = self.confirm(FakePlanner(self.sliced(6)))
+        self.assertEqual("medium", self.last_payload(run_id)["size"])
+        # the bound facts say medium: every other bound size is a lie, also one that would let the plan through
+        for size in ("large", "small", "huge", self):
+            with self.subTest(size=size if type(size) is str else "missing"):
+                if self.memory.latest_work_run(run_id).state is not RunState.INTERRUPTED:
+                    self.core.recover_project_runs("boot-2", now=T0 + timedelta(hours=1))
+                self.assertNotResumed(self.resume(run_id, size=size), "the bound size is not the plan's own")
+        # facts that no longer say medium
+        facts = self.core._project_run_payloads(run_id)[0]["facts"]
+        for lie in ({**facts, "money_actions": True}, {}, None):
+            with self.subTest(facts=lie):
+                self.assertNotResumed(self.resume(run_id, facts=lie), "the bound size is not the plan's own")
+        # a plan that names a size itself, or a slice count that is not its own
+        root, facts = work_planner.brief_facts(self.brief(), large_forced=False)
+        claimed = json.dumps({**json.loads(self.sliced(6)), "size": "large"})
+        planner = FakePlanner(*[claimed] * 3)
+        self.assertRefused((work_planner.plan_project(self.brief(), root, facts, planner), planner), "schema")
+        planner = FakePlanner(*[self.sliced(16, sessions=30, child_count=5)] * 3)
+        self.assertRefused((work_planner.plan_project(self.brief(), root, facts, planner), planner),
+                           "too_many_children")
+        # the untouched record resumes
+        self.assertIs(self.resume(run_id).state, RunState.BUILDING)
+
+    def test_neg_an_unknown_size_is_small(self):
+        for size in (None, "medium", "large", "huge", 15):  # creation takes a RunSize, never a word for one
+            with self.subTest(size=size), self.assertRaisesRegex(WorkLedgerError, "too_many_children"):
+                self.create("words", self.sliced(6), size)
+        self.create("six", self.sliced(6), RunSize.MEDIUM)
+        for size in ("huge", "Medium", "", None, 15, ["medium"], self):
+            with self.subTest(bound=size if size is not self else "missing"):
+                self.assertNotResumed(self.resume("six", size=size), "too_many_children")
+
+    def test_neg_two_slices_with_two_sessions_are_refused_and_the_planner_is_told_why(self):
+        planner = FakePlanner(self.sliced(2, sessions=2), self.sliced(2, sessions=4))
+        run_id, _ = self.confirm(planner)
+        self.assertEqual(2, len(planner.calls))
+        self.assertEqual([{"code": "too_few_sessions",
+                           "detail": "2 slices need at least 4 worker_sessions, 2 per slice; the plan has 2"}],
+                         planner.calls[1]["refusals"])
+        self.assertIs(self.memory.latest_work_run(run_id).state, RunState.BUILDING)
+        self.assertEqual(4, self.last_payload(run_id)["plan"]["budgets"]["worker_sessions"])
+        with self.assertRaisesRegex(WorkLedgerError, "^plan refused: too_few_sessions$"):
+            self.create("few", self.sliced(2, sessions=3), RunSize.SMALL)
+
+    def test_a_medium_plan_of_ten_slices_passes_planner_and_core(self):
+        planner = FakePlanner(self.sliced(10))
+        run_id, _ = self.confirm(planner)
+        self.assertEqual(1, len(planner.calls))
+        run = self.memory.latest_work_run(run_id)
+        self.assertEqual((RunState.BUILDING, "medium"), (run.state, run.size.value))
+        self.assertEqual("medium", self.last_payload(run_id)["size"])
+        self.assertIs(self.resume(run_id).state, RunState.BUILDING)
 
     def brief(self):
         return clarify.fill_brief(clarify.ProjectBrief(), {**self.part1, **REST})

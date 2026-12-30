@@ -1,0 +1,12 @@
+{"version": 1, "classes": {
+  "tests.test_core_project_drive.CoreProjectDriveTests": 7.531,
+  "tests.test_core_project_drive.RealDriverTests": 5.81,
+  "tests.test_core_project_drive.WorkStepProtocolTests": 0.0,
+  "tests.test_first_use_plan.FirstUseTests": 2.176,
+  "tests.test_first_use_plan.ScoutToPlannerTests": 0.048,
+  "tests.test_work_plan.LiveChainTests": 12.972,
+  "tests.test_work_plan.PlanTests": 4.066,
+  "tests.test_work_plan.SurfaceChainTests": 0.047,
+  "tests.test_work_planner.CoverageTests": 0.03,
+  "tests.test_work_planner.PlannerTests": 15.569
+}}

@@ -282,7 +282,8 @@ from jarvis.work_ledger import (
     advance_run,
     step_key,
 )
-from jarvis.work_plan import Plan as WorkPlan, validate as validate_work_plan
+from jarvis.work_plan import Plan as WorkPlan, classify as classify_work_plan, known_size
+from jarvis.work_plan import validate as validate_work_plan
 from jarvis import clarify
 from jarvis import work_planner, work_scout
 from jarvis.notify import NotificationCore
@@ -1584,7 +1585,9 @@ class AgentCore:
             type(brief_hash) is not str or re.fullmatch(r"[0-9a-f]{64}", brief_hash) is None
         ):
             raise WorkLedgerError("brief_hash must be 64 lowercase hex characters")
-        refusals = validate_work_plan(plan, project_root, jarvis_repo=jarvis_repo)
+        # the size bound to the plan below; anything but a RunSize counts as small
+        refusals = validate_work_plan(
+            plan, project_root, jarvis_repo=jarvis_repo, size=known_size(getattr(size, "value", None)))
         if refusals:
             raise WorkLedgerError(
                 "plan refused: " + ", ".join(refusal.code for refusal in refusals)
@@ -1826,8 +1829,12 @@ class AgentCore:
             return ResumeRefused("scope_narrowed", "no longer granted: " + ", ".join(missing))
         if plan.plan_hash != first.get("plan_hash"):
             return ResumeRefused("plan", "the plan no longer matches its bound hash")
+        # the size bound with the plan; where the planner's facts are bound too, they must give the same
+        size = known_size(first.get("size"))
+        if "facts" in first and classify_work_plan(first["facts"], plan)[0] != size:
+            return ResumeRefused("plan", "the bound size is not the plan's own")
         refusals = validate_work_plan(
-            plan, first.get("project_root"), jarvis_repo=first.get("jarvis_repo") is True
+            plan, first.get("project_root"), jarvis_repo=first.get("jarvis_repo") is True, size=size
         )
         if refusals:
             return ResumeRefused("plan", ", ".join(refusal.code for refusal in refusals))

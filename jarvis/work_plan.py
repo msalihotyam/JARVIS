@@ -22,6 +22,11 @@ from urllib.parse import unquote
 MAX_CHILDREN = 5  # slices of a small plan, and of a plan whose size nobody named
 #: PROJSIZE1: the slices one plan may hold, by its D4 size. A size outside this table is refused.
 MAX_CHILDREN_BY_SIZE = {"small": MAX_CHILDREN, "medium": 15, "large": 15}
+#: PROJSIZE2: the live budget counts a writer and a review session for every slice.
+SESSIONS_PER_SLICE = 2
+#: work_controls.budget_for's session ceilings, held equal by a test (this module imports the stdlib only).
+#: A large plan has none: it states its own.
+SESSION_CEILING_BY_SIZE = {"small": 10, "medium": 30}
 MAX_NAMED = 5  # missing fields named in one schema error
 
 
@@ -759,6 +764,8 @@ def validate(plan, project_root, *, jarvis_repo, repo_prefix=None, size="small")
     size is the plan's D4 size as classify() names it and sets how many slices
     the plan may hold (MAX_CHILDREN_BY_SIZE); left out, the small limit holds.
     Any other value is refused as "unknown_size" and judged by the small limit.
+    A plan within that limit also needs SESSIONS_PER_SLICE worker_sessions for
+    every slice ("too_few_sessions"): with fewer it would stop half way.
 
     project_root is the root the caller resolved for this plan and must name
     the same root as plan.project_root. jarvis_repo must be an explicit bool;
@@ -824,7 +831,26 @@ def validate(plan, project_root, *, jarvis_repo, repo_prefix=None, size="small")
         limit = MAX_CHILDREN
     if count > limit:
         refusals.append(Refusal("too_many_children", f"{count} slices, at most {limit}"))
+    elif plan.budgets.worker_sessions < SESSIONS_PER_SLICE * count:
+        refusals.append(Refusal("too_few_sessions", _sessions_repair(count, plan.budgets.worker_sessions, size)))
     return refusals
+
+
+def _sessions_repair(count, sessions, size):
+    """What the planner has to change: the number, or the slices when the size's ceiling is too low."""
+    needed = SESSIONS_PER_SLICE * count
+    text = (f"{count} slices need at least {needed} worker_sessions, {SESSIONS_PER_SLICE} per slice; "
+            f"the plan has {sessions}")
+    # a large plan states its own ceiling; an unknown size is judged as small
+    ceiling = SESSION_CEILING_BY_SIZE.get(known_size(size))
+    if ceiling is not None and needed > ceiling:
+        return f"{text}; the ceiling is {ceiling}: make fewer slices"
+    return text
+
+
+def known_size(value):
+    """value when it is a D4 size, else "small": an unknown or missing size never widens a limit."""
+    return value if type(value) is str and value in MAX_CHILDREN_BY_SIZE else "small"
 
 
 def scope(plan, project_root, *, jarvis_repo, repo_prefix=None, size="small"):

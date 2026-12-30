@@ -113,12 +113,13 @@ class FirstUseTests(Journey):
 
     def test_a_plan_with_twelve_steps_is_asked_again_and_comes_back_smaller(self):
         report = self.ask(self.pieces(12), self.pieces(5))
-        self.assertEqual([("too_many_children", "12 slices, at most 5")], self.told())
+        self.assertEqual([("too_few_sessions", "12 slices need at least 24 worker_sessions, 2 per slice; the plan has 10")],
+                         self.told())
         self.assertEqual("awaiting_approval", report["end"])
         self.assertEqual({"end": "already_taken"}, self.ask())
 
     def test_a_plan_that_stays_at_twelve_steps_ends_and_can_be_tried_again(self):
-        self.assertEqual({"end": "plan_failed", "refusals": ["too_many_children"]}, self.ask(*[self.pieces(12)] * 3))
+        self.assertEqual({"end": "plan_failed", "refusals": ["too_few_sessions"]}, self.ask(*[self.pieces(12)] * 3))
         self.assertIsNone(self.memory.latest_work_run(RUN))
         self.assertEqual("awaiting_approval", self.ask(self.plan())["end"])
 

@@ -148,11 +148,12 @@ def _check(text: str, brief, root: str, facts: dict[str, Any],
         plan = Plan.from_json(text)
     except (ValueError, TypeError, RecursionError) as exc:
         return [Refusal("schema", str(exc)[:200])]
+    size, reasons = classify(facts, plan)  # first: the size sets how many slices the plan may hold
     refusals: list[Refusal] = []
     for prefix in repo_prefixes:  # each checkout judges every target; one refusal is enough
-        refusals += [r for r in validate(plan, root, jarvis_repo=facts["jarvis_repo"], repo_prefix=prefix)
+        refusals += [r for r in validate(plan, root, jarvis_repo=facts["jarvis_repo"], repo_prefix=prefix,
+                                         size=size)
                      if r not in refusals]
-    size, reasons = classify(facts, plan)
     if size != "large":
         # D3 caps: a small/medium plan may not ask for more than its size grants.
         cap = budget_for(size, model_calls=plan.budgets.model_calls)

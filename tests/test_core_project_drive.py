@@ -18,7 +18,9 @@ from jarvis.core import AgentCore
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.registry import ToolRegistry
 from jarvis.work_controls import Budget, Usage
-from jarvis.work_ledger import EventKind, RunSize, RunState, StepState, WorkStep, advance_run, step_key
+from jarvis.work_ledger import (
+    EventKind, RunSize, RunState, StepState, WorkLedgerError, WorkStep, advance_run, step_key,
+)
 from jarvis.work_plan import Plan, PlanBudget, PlanCheck, PlanSlice
 from tests.test_work_driver import FAIL, FakePorts, result
 
@@ -122,6 +124,30 @@ class CoreProjectDriveTests(unittest.TestCase):
         self.assertEqual(len(self.applied), 1)
         self.assertEqual(len(self.drive_calls), 1)
         self.assertIs(self.memory.load_task(first.id).status, TaskStatus.COMPLETED)
+
+    def sliced(self, pieces, sessions):
+        return replace(
+            self.plan, child_count=pieces, budgets=replace(self.plan.budgets, worker_sessions=sessions),
+            slices=tuple(PlanSlice(f"s{n}", "repair", ("src/a.py",), ("c1",)) for n in range(1, pieces + 1)))
+
+    def test_neg_a_created_run_holds_the_limit_of_its_size(self):
+        for size, pieces, sessions, code in ((RunSize.SMALL, 6, 12, "too_many_children"),
+                                             (RunSize.MEDIUM, 16, 32, "too_many_children"),
+                                             (RunSize.LARGE, 16, 32, "too_many_children"),
+                                             (RunSize.MEDIUM, 10, 19, "too_few_sessions")):
+            with self.subTest(size=size, pieces=pieces), self.assertRaisesRegex(WorkLedgerError, code):
+                self.core.create_project_run("no", self.sliced(pieces, sessions), project_root=ROOT,
+                                             jarvis_repo=False, size=size, boot_id="old", at=NOW)
+        self.assertIsNone(self.memory.latest_work_run("no"))
+
+    def test_a_run_of_ten_slices_drives_its_first_step(self):
+        self.plan = self.sliced(10, 20)
+        self.core.project_drive = lambda run_id, step, given=self.core.project_drive: {
+            **given(run_id, step), "large_budget": Budget(20, 7200, 50)}
+        tasks = self.ready()
+        self.assertEqual(10, len(tasks))
+        self.assertIs(self.resume(tasks[0]).status, RunStatus.COMPLETED)
+        self.assertEqual({1}, {step.ordinal for step in self.memory.work_steps("r") if step.state is StepState.ACCEPTED})
 
     def test_a4_not_resumable_run_starts_no_worker(self):
         first, _ = self.ready(approve=False)
