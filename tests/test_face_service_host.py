@@ -3986,8 +3986,10 @@ class StaticTest(unittest.TestCase):
                 used[node.module] = used.get(node.module, set()) | {a.name for a in node.names}
         self.assertEqual(set(used), {"__future__", "argparse", "secrets", "signal", "sys", "threading", "time", "weakref",
                                      "dataclasses", "pathlib", "jarvis", "jarvis.face",
-                                     "datetime"})  # E3SERVICE1: the aware now of board.read
-        self.assertEqual(used["jarvis"], {"app_version", "brain_choice", "brain_menu", "brain_runtime", "brain_standby", "card_command", "card_flow", "clarify", "cmd_run", "contract_dialog", "conv_job_source", "conv_request", "day_summary", "dora_screen", "job_sources",
+                                     "datetime",  # E3SERVICE1: the aware now of board.read
+                                     "shutil"})  # E7HOME3
+        self.assertEqual(used["shutil"], {"disk_usage"})  # E7HOME3: the free disk of the data root, nothing that writes
+        self.assertEqual(used["jarvis"], {"app_home", "app_version", "brain_choice", "brain_menu", "brain_runtime", "brain_standby", "card_command", "card_flow", "clarify", "cmd_run", "contract_dialog", "conv_job_source", "conv_request", "day_summary", "dora_screen", "job_sources",
                                           "n6_sensors", "run_registry", "shell_card", "talk_card", "talk_card_source", "talk_card_store",
                                           "talk_attach_index", "talk_boundary", "talk_tg_in", "talk_tg_out", "talk_tg_wire", "talk_topics", "talk_tts", "tts_engine",
                                           "voice_decode", "work_queue", "work_supervisor", "work_usage",

@@ -6,8 +6,19 @@ from pathlib import Path
 import re
 from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISLNK, S_ISREG
 
+import jarvis.app_home as app_home
+
 UNKNOWN = None
-PANO_DIR = Path(__file__).absolute().parents[2] / "build" / "pano"
+
+
+def _pano_dir(code: Path) -> Path | None:
+    """The conveyor writes in the main checkout, so a marked copy reads there; None (an empty board) when its
+    marker cannot be trusted."""
+    home = app_home.find(code)
+    return home.path / "build" / "pano" if type(home) is app_home.Home else UNKNOWN
+
+
+PANO_DIR = _pano_dir(Path(__file__).absolute().parents[2])
 MAX_BYTES = 1024 * 1024
 MAX_COUNT = 2**53
 MAX_TEXT = 400
@@ -212,7 +223,7 @@ def _stale(updated: datetime | None, now: datetime) -> bool:
     return True
 
 
-def read(path: str | Path, now: datetime, *, pano_dir: str | Path = PANO_DIR) -> Board:
+def read(path: str | Path, now: datetime, *, pano_dir: str | Path | None = PANO_DIR) -> Board:
     """Read a file inside the trusted pano directory using an injected aware clock."""
     try:
         target = _inside_pano(path, pano_dir)

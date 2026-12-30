@@ -25,8 +25,9 @@ import weakref
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from shutil import disk_usage
 
-from jarvis import (app_version, attn_events, attn_focus, attn_ledger, attn_plan, attn_run, attn_service, attn_tiers, brain_choice, brain_menu, brain_runtime, brain_standby, card_command, card_flow, clarify, cmd_run, contract_dialog, conv_job_source, conv_request, day_summary, dora_screen, job_sources, n6_sensors, run_registry, shell_card, talk_attach_index, talk_boundary,
+from jarvis import (app_home, app_version, attn_events, attn_focus, attn_ledger, attn_plan, attn_run, attn_service, attn_tiers, brain_choice, brain_menu, brain_runtime, brain_standby, card_command, card_flow, clarify, cmd_run, contract_dialog, conv_job_source, conv_request, day_summary, dora_screen, job_sources, n6_sensors, run_registry, shell_card, talk_attach_index, talk_boundary,
                     talk_card, talk_card_source, talk_card_store, talk_tg_in, talk_tg_out, talk_tg_wire, talk_topics, talk_tts, tts_engine, ui_input, voice_decode, work_queue, work_supervisor, work_usage)
 from jarvis.face import board, devices, dictation, file_blobs, keystore, local_pair, local_service, net_server, service_config
 
@@ -176,8 +177,17 @@ def _work_runs(jobs, root, state, boot, live=None):
 
 
 def _live_roots(config):
-    """The folders of a real run out of the service config (service_config.live_roots), apart from his home and this code."""
-    return service_config.live_roots(config, apart=(Path.home(), CODE), code=CODE)
+    """The folders of a real run out of the service config (service_config.live_roots), apart from his home and this code;
+    from a stored copy (E7HOME3) apart from the checkout its marker names as well. No trusted marker: no real run."""
+    home = app_home.find(CODE)
+    if type(home) is not app_home.Home:
+        return "stage_root"
+    found = None
+    for code in (CODE, home.path):
+        found = service_config.live_roots(config, apart=(Path.home(), CODE, home.path), code=code)
+        if type(found) is not tuple:
+            break
+    return found
 
 
 def _live_programs():
@@ -1117,9 +1127,10 @@ def _quiet(call):
 
 def _command_broker(root, folder, wall, clock):
     """CARDSHELL1: the brain's command asks over this service root. The service root and the user's own store are no
-    working folder for a command; both are only compared, never opened."""
+    working folder for a command; both are only compared, never opened. Neither is the copy this program runs from (E7HOME3)."""
+    copy = [] if getattr(app_home.find(CODE), "marked", None) is False else [str(CODE)]
     return card_command.Broker(
-        str(folder / "command_box"), str(folder / "command_grants.jsonl"), [str(root), str(Path.home() / ".jarvis")],
+        str(folder / "command_box"), str(folder / "command_grants.jsonl"), [str(root), str(Path.home() / ".jarvis"), *copy],
         card=shell_card.card, run=shell_card.run_card, spawn=cmd_run._spawn_owned, screen=dora_screen.screen,
         alive=card_command.alive, wall=wall, clock=clock, random_bytes=_random_bytes)
 
@@ -1131,6 +1142,7 @@ def _work_starts(runs, root, folder, boot, wall, clock, cards, **more):
         redact = talk_tg_wire.speech_redactor()
         usage = _usage_paths(root)
         more.setdefault("commands", _command_broker(root, folder, wall, clock))
+        more.setdefault("sense", lambda: n6_sensors.sense(disk=lambda: disk_usage(root).free / 1e9))  # E7HOME3: not the copy's drive
         made = WorkStarts(runs, folder, root.joinpath(*job_sources.WORK_DB), boot, usage, wall=wall, clock=clock,
                           cards=cards(folder / "plan_cards.jsonl"), redact=redact, **more)
         return made if made.can_start else None
@@ -1974,11 +1986,32 @@ def _record(root, commit):
     return undo
 
 
+def _data_root(given):
+    """The folder whose talk/ and data/ this process owns, None when refused. Unmarked code: given, or CODE.
+    A marked copy: only the home its marker names. A folder with a marker is a copy: state never lands there."""
+    home = app_home.find(CODE)
+    if type(home) is not app_home.Home:
+        return None
+    root = home.path if given is None else Path(given)
+    if home.marked and root != home.path:
+        return None
+    try:
+        (root / app_home.MARKER).lstat()
+    except FileNotFoundError:
+        return root
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def main(argv=None, parts=None, quit=None) -> int:
     """Run until Ctrl+C or console close. 0 stopped, 2 start failure, 3 still running after the timeout."""
     parser = argparse.ArgumentParser(prog="python -m jarvis.face.service_host")
-    parser.add_argument("--root", default=str(CODE))
-    root = Path(parser.parse_args(argv).root)
+    parser.add_argument("--root")
+    root = _data_root(parser.parse_args(argv).root)
+    if root is None:
+        print("start_failure: root", flush=True)
+        return 2
     commit = app_version.read_commit(CODE)  # before the slow steps: the checkout may move on meanwhile
     config = service_config.load(str(root / "talk" / "state" / "service.json"))
     if _refused(config):

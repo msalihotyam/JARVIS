@@ -33,6 +33,7 @@ from pathlib import Path
 if not __package__:  # run as a file (double-click): jarvis is importable only from the repo root
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+import jarvis.app_home as app_home  # noqa: E402
 import jarvis.face.service_config as service_config  # noqa: E402
 import jarvis.run_registry as run_registry  # noqa: E402
 
@@ -77,18 +78,22 @@ def run(argv, *, has_console=run_registry.has_console_window):
 
 
 def parse_root(argv) -> Path | Refused:
-    """--root R (default ROOT); anything else is refused. R must be the shell's own root."""
+    """--root R; anything else is refused. R must be the shell's own data root, which is also the default: ROOT, or
+    for a marked copy the home its marker names. A marker that is not trusted refuses, never falls back to the copy."""
     if type(argv) not in (list, tuple) or any(type(a) is not str for a in argv):
         return Refused("argv")
-    if len(argv) == 0:
-        return ROOT
-    if len(argv) != 2 or argv[0] != "--root" or not argv[1] or "\x00" in argv[1]:
+    if len(argv) != 0 and (len(argv) != 2 or argv[0] != "--root" or not argv[1] or "\x00" in argv[1]):
         return Refused("argv")
+    home = app_home.find(ROOT)
+    if type(home) is not app_home.Home:
+        return Refused("root")
+    if len(argv) == 0:
+        return home.path
     try:
         root = Path(argv[1]).resolve()
     except Exception:
         return Refused("argv")
-    return root if root == ROOT.resolve() else Refused("root")
+    return root if root == home.path.resolve() else Refused("root")
 
 
 def _start(runner, argv):
