@@ -768,7 +768,7 @@ class FaceView(QObject):
                     ("_jobs", self.jobsChanged, dict(getattr(vm, "jobs", None) or {})),
                     ("_job_detail", self.jobDetailChanged, _detail_map(vm)),
                     ("_warm", self.warmChanged, _warm_map(vm, self._link)),
-                    ("_alert", self.alertChanged, _alert_map(vm, self._link == "ok" and self._own_window())),
+                    ("_alert", self.alertChanged, _alert_map(vm, self._link == "ok" and self._may_say_seen(vm))),
                     ("_holo", self.holoViewChanged, self._holo_once(vm)),
                     ("_brain", self.brainChanged,
                      _brain_map(self._brain_raw, self._link == "ok" and self._export_local())),
@@ -797,6 +797,13 @@ class FaceView(QObject):
         """This PC's own window: local mode, or a link to exactly this PC's own service (AC2WIRE2); that service decides."""
         return type(self._mode) is str and (self._mode == "local" or (
             self._mode == "remote" and type(self._address) is str and self._address == LOCAL_ADDRESS))
+
+    def _may_say_seen(self, vm):
+        """E3SEEN3: "Gördüm" only, no other command: this PC's own window, or a paired second PC's whose service knows it.
+
+        Sign of such a service: its view names the sent ids (a tuple), which came after the second PC's "Gördüm"."""
+        return self._own_window() or (type(self._mode) is str and self._mode == "remote"
+                                      and type(getattr(vm, "sent_ids", None)) is tuple)
 
     def _card_map(self, vm, now):
         """cardId -> card_view.to_face for the newest CARD_CAP approval cards, in the view model's order."""
@@ -844,10 +851,10 @@ class FaceView(QObject):
 
     @Slot(str)
     def alertSeen(self, alert_id):
-        """E3VIEW1 "Gördüm": this PC's own window only, and only the alert it shows (validate compares the id).
+        """E3VIEW1 "Gördüm": where _may_say_seen holds, and only the alert it shows (validate compares the id).
         The strip stays until the service's view has no alert. An alert never speaks (Salih, 23 Dec 12:40)."""
         try:
-            if not self._own_window():  # read at tap time; the service refuses another PC too
+            if not self._may_say_seen(self._vm):  # read at tap time
                 return self._refuse("not_local")
             if type(alert_id) is not str:
                 return self._refuse("unknown_alert")

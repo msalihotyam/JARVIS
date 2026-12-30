@@ -311,7 +311,8 @@ ROWS = (
         "a reply's written file comes back on the asking window's own door", None, act_output, probe_output),
     Row("phone_ready", "PHONESENDSVC1: not on main, nothing sets phone_ready",
         "phone_ready is True", "not wired", None, probe_phone_ready),
-    Row("alert", "parts['attention_mode'] -> _Attention -> AttnService (E3SERVICE1); shown live in test_e3_service",
+    Row("alert", "parts['attention_mode'] -> _Attention -> AttnService (E3SERVICE1); shown live in test_e3_service, "
+        "closed from both windows in test_e3_view.LadderTests",
         "view.alert is the open alert", "mode shadow shows nothing", None, probe_alert),
 )
 

@@ -21,7 +21,7 @@ from PySide6.QtTest import QTest
 
 from jarvis import attn_ledger, attn_plan
 from jarvis.dora_shot import Ask
-from jarvis.face import net_server, port, service_host, shell, shot_attach, tray, view, wire
+from jarvis.face import net_client, net_server, port, service_host, shell, shot_attach, tray, view, wire
 from tests import test_e3_service as S
 from tests import test_e3_toast as toast_mod
 from tests import test_face_host_parity as parity_mod
@@ -36,6 +36,13 @@ def model(alert=FIRST, link="ok", ring=None):
     return port.ViewModel((), ring or ("needs_you" if alert else "idle"), "", "yazili", "normal", link=link, alert=alert)
 
 
+def told(sent_ids=(), **more):
+    """E3SEEN3: the view of a service that knows the second PC's "Gördüm": it names the sent ids."""
+    got = model(**more)
+    object.__setattr__(got, "sent_ids", sent_ids)
+    return got
+
+
 def odd(alert):
     """A view that the port would never let through."""
     got = model(None)
@@ -43,6 +50,7 @@ def odd(alert):
     return got
 
 
+FAR = "192.168.1.20"  # the Predator, as the Nitro's window names it
 NEVER = 2 ** 31 - 1  # ms
 KEYS = (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space)
 
@@ -165,15 +173,53 @@ class ViewTests(unittest.TestCase):
                 self.assertEqual({}, window(self, Service(odd(bad))).alert)
 
     def test_neg_only_the_window_of_this_pc_may_close_it(self):
-        for mode, address, can in (("local", "", True), ("remote", view.LOCAL_ADDRESS, True),
-                                   ("remote", "192.168.1.20", False)):
-            with self.subTest(mode=mode, address=address):
-                service = Service()
+        for mode, address, can, now in (("local", "", True, model()), ("remote", view.LOCAL_ADDRESS, True, model()),
+                                        ("remote", "192.168.1.20", False, model()),
+                                        ("remote", "192.168.1.20", True, told())):  # E3SEEN3: its service knows it
+            with self.subTest(mode=mode, address=address, sent_ids=now.sent_ids):
+                service = Service(now)
                 face = window(self, service, mode, address)
                 self.assertEqual({"id": S.ID, "text": TEXT, "step": "toast", "canSee": can}, dict(face.alert))
                 face.alertSeen(S.ID)
                 self.assertEqual([{"name": "alert_seen", "alert_id": S.ID}] if can else [], service.sent)
                 self.assertEqual(None if can else "not_local", getattr(face.last_refusal, "reason", None))
+
+    def closed(self, face, service):
+        """No button, and the press is refused before the service hears of it."""
+        self.assertEqual((TEXT, False), (face.alert["text"], face.alert["canSee"]))
+        face.alertSeen(S.ID)
+        self.assertEqual(("not_local", []), (face.last_refusal.reason, service.sent))
+
+    def test_neg_an_older_service_shows_no_button(self):
+        for sent_ids in (None, [], "", 0, False, {}):
+            with self.subTest(repr(sent_ids)):
+                service = Service(told(sent_ids))
+                self.closed(window(self, service, "remote", FAR), service)
+
+    def test_neg_an_unpaired_window_shows_no_button(self):
+        class Text(str):
+            pass
+
+        for mode in ("unpaired", "sample", "", None, 7, "Remote", Text("remote")):
+            with self.subTest(repr(mode)):
+                service = Service(told())
+                self.closed(window(self, service, mode, FAR), service)
+        service = mock.Mock(spec=["view", "send"], **{"view.return_value": port.Refusal("unpaired")})
+        face = window(self, service, "remote", FAR)
+        self.assertEqual({}, face.alert)
+        face.alertSeen(S.ID)
+        self.assertEqual("not_local", face.last_refusal.reason)
+        service.send.assert_not_called()
+
+    def test_neg_nothing_else_opens_for_the_second_pc(self):
+        service = Service(told())
+        face = window(self, service, "remote", FAR)
+        self.assertIs(True, face.alert["canSee"])
+        self.assertIs(False, face._own_window())
+        face.cardTap("card-1", "approve")
+        self.assertEqual(("not_local", []), (face.last_refusal.reason, service.sent))
+        face.alertSeen("money:1")
+        self.assertEqual(("unknown_alert", []), (face.last_refusal.reason, service.sent), "only the shown alert")
 
     def test_neg_a_lost_link_keeps_the_words_and_takes_the_button(self):
         face = window(self, Service(model(link="unreachable")))
@@ -417,6 +463,16 @@ class WindowTests(unittest.TestCase):
         self.open(Service(), "remote", "192.168.1.20")
         self.assertTrue(self.item("alertText").isVisible())
         self.assertFalse(self.item("alertSeen").isVisible())
+
+    def test_the_button_of_the_other_pc_says_seen_and_the_strip_goes(self):
+        service = Service(told())
+        self.open(service, "remote", FAR)
+        self.stand()
+        self.assertTrue(self.item("alertSeen").isVisible())
+        self.press("alertSeen")
+        self.assertEqual([{"name": "alert_seen", "alert_id": S.ID}], service.sent)
+        self.settle()
+        self.assertFalse(self.item("alertStrip").isVisible())
 
     def test_the_button_says_seen_and_the_strip_goes(self):
         service = Service()
@@ -980,6 +1036,28 @@ class RepeatTests(unittest.TestCase):
         self.assertIsNone(part.shown())
 
 
+class Link:
+    """The opener of the Nitro's RemoteService: each request goes to the host's own server, no socket. down: no way there."""
+
+    def __init__(self, run):
+        self.run, self.down = run, False
+
+    def open(self, request, timeout=None):
+        if self.down:
+            raise OSError("down")
+        extra = "".join(f"{name}: {value}\r\n" for name, value in request.header_items()
+                        if name.lower() not in ("content-type", "content-length", "host"))
+        target = request.full_url.split("/", 3)[3]
+        conn = parity_mod.FakeConn(S.req(request.get_method(), "/" + target, request.data or b"", extra=extra))
+        self.run.servers[0].handle_connection(conn, parity_mod.TAIL)
+        head, _, body = conn.sent.partition(b"\r\n\r\n")
+        if self.down:
+            raise OSError("down")
+        answer = io.BytesIO(body)
+        answer.status, answer.getheader = int(head.split(b" ")[1]), lambda _name: str(len(body))
+        return answer
+
+
 @T.needs_widgets
 class LadderTests(S.HostCase):
     """The host that service_host.build makes, the ladder on it, and the windows of both PCs."""
@@ -1078,6 +1156,95 @@ class LadderTests(S.HostCase):
             port.Command("alert_seen", alert_id="data_loss_risk:disk2")), run.key))
         self.assertIn(b"unknown_alert", body)
         self.assertNotEqual("seen", self.state(run))
+
+    def nitro(self, run):
+        """The Nitro as it is: its own RemoteService over the host's server, and its window on it."""
+        link = Link(run)
+        service = net_client.RemoteService("100.64.0.1", 47123, run.key, opener=link, jitter=lambda _delay: 0.02)
+        self.addCleanup(service.close)
+        self.assertIsNone(service.view())  # starts its long poll
+        self.assertTrue(S.until(lambda: getattr(service.view(), "alert", None)))
+        return link, service, window(self, service, "remote", "100.64.0.1")
+
+    def gone(self, face):
+        """The next view of this window has no alert."""
+        def look():
+            face.refresh()
+            return face.alert == {}
+        return S.until(look)
+
+    def test_neg_a_lost_link_keeps_the_alert(self):
+        run = self.host()
+        link, service, face = self.nitro(run)
+        self.assertIs(True, face.alert["canSee"])
+        words = face.alert["text"]
+        link.down = True
+        face.alertSeen(S.ID)  # the window did not know yet that the link is lost
+        self.assertEqual("service", face.last_refusal.reason)
+        self.assertEqual("unreachable", face.link)
+        self.assertEqual((words, False), (face.alert["text"], face.alert["canSee"]))
+        face.alertSeen(S.ID)  # and now it knows
+        self.assertEqual("link_unreachable", face.last_refusal.reason)
+        self.assertNotEqual("seen", self.state(run))
+        link.down = False
+
+        def back():
+            with contextlib.suppress(net_client.ServiceUnavailable):
+                service.view()
+                face.refresh()
+            return face.alert.get("canSee") is True
+        self.assertTrue(S.until(back), "the button is back with the link")
+
+    def test_neg_a_revoked_nitro_leaves_the_alert(self):
+        run = self.host()
+        _link, _service, face = self.nitro(run)
+        run.host._registry.revoke(run.device)
+        face.alertSeen(S.ID)
+        self.assertEqual("unpaired", face.last_refusal.reason)
+        self.assertIs(False, face.alert["canSee"])
+        self.assertNotEqual("seen", self.state(run))
+
+    def test_the_nitro_window_says_seen_and_both_windows_drop_it(self):
+        run = self.host()
+        _link, _service, far = self.nitro(run)
+        here = window(self, run.service)
+        self.assertEqual([(S.ID, True)] * 2, [(f.alert["id"], f.alert["canSee"]) for f in (far, here)])
+        far.alertSeen(S.ID)
+        self.assertIsNone(far.last_refusal)
+        self.assertEqual("seen", self.state(run))
+        self.assertTrue(self.gone(here))
+        self.assertTrue(self.gone(far))
+
+    def test_the_window_of_this_pc_says_seen_and_the_nitro_drops_it(self):
+        run = self.host()
+        _link, _service, far = self.nitro(run)
+        here = window(self, run.service)
+        here.alertSeen(S.ID)
+        self.assertEqual("seen", self.state(run))
+        far.alertSeen(S.ID)  # its window still shows the alert: the answer is the one this PC's window gets
+        here.alertSeen(S.ID)
+        self.assertEqual(["unknown_alert"] * 2, [f.last_refusal.reason for f in (far, here)])
+        self.assertTrue(self.gone(far))
+
+    def test_race_the_nitro_and_this_pc_say_seen_once(self):
+        run = self.host()
+        _link, service, far = self.nitro(run)
+        gate, answers = threading.Barrier(2, timeout=20), []
+        command = {"name": "alert_seen", "alert_id": S.ID}
+
+        def press(send):
+            gate.wait()
+            answers.append(send(command))
+
+        both = [threading.Thread(target=press, args=(send,), daemon=True)
+                for send in (service.send, lambda d: run.service.send(d, port.LOCAL_DEVICE))]
+        for one in both:
+            one.start()
+        for one in both:
+            one.join(20)
+        self.assertEqual({port.Command, port.Refusal}, {type(a) for a in answers})
+        self.assertEqual("seen", self.state(run))
+        self.assertTrue(self.gone(far))
 
 
 @T.needs_widgets

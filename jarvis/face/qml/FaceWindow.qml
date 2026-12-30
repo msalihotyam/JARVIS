@@ -872,7 +872,7 @@ Window {
                 AskButton {
                     id: alertSeen
                     objectName: "alertSeen"
-                    visible: alertStrip.alert.canSee === true   // only this PC's own window may close it
+                    visible: alertStrip.alert.canSee === true   // this PC's own window, or a paired second PC's
                     anchors.right: parent.right
                     anchors.rightMargin: win.t.space_6
                     anchors.verticalCenter: parent.verticalCenter
