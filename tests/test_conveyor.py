@@ -4166,6 +4166,7 @@ class TestReader(Base):
             self.assertEqual(conveyor.anthropic_post(KEY, {}), (401, None))
 
     def test_no_key_disabled_once_per_day(self):
+        self.t = 1_800_000_000.0  # FLAKE5: a fixed day; + 86400 is the next local day only without a clock change
         self.key = ""
         self.finish_a()
         self.drop("b.md", HDR.format("B"))
@@ -16365,6 +16366,10 @@ class TestPaceRamp(Base):
 
 class TestPrescreenGate(TestReviewAutoFix):
     """PRESCREEN2: the Haiku pre-review between the precheck and CLREV (a fake prescreen.run)."""
+
+    def setUp(self):  # FLAKE5: the counters are kept per UTC day; the real clock may cross midnight
+        super().setUp()
+        self.t = 1_800_000_000.0  # 08:00 UTC, hours from a day change
 
     def screen(self, result):
         from unittest import mock
