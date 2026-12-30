@@ -22077,6 +22077,21 @@ class TestCIQueue(AutopilotBase):
                 self.later(60)
                 self.assertEqual((len(self.ev("ci_queue_rerun")), len(self.ev("ci_rerun"))), (1, 1))
 
+    def test_neg_an_accepted_restart_the_list_does_not_show_yet_is_waited_for(self):
+        """gh accepted the restart, its run list shows the cancelled attempt 1 for some more passes."""
+        self.later()
+        self.git.fail[("gh", "run", "rerun")] = (0, "")  # accepted; the listed run stays as it is
+        for _ in range(4):
+            self.later(60)
+            self.assertEqual((self.git.runs[0]["conclusion"], self.git.runs[0]["attempt"]), ("cancelled", 1))
+            self.assertEqual(self.git.asked("rerun"), [["gh", "run", "rerun", "10"]])
+            self.assertEqual([e["rc"] for e in self.ev("ci_queue_rerun")], [0])
+            self.assertEqual((self.ev("ci_rerun"), self.auto().get("ci_rerun")), ([], None))
+            self.assertEqual(self.lanes()["INT1"]["status"], "CI_PENDING")
+        self.git.runs[0].update(conclusion="success", attempt=2)  # the list caught up
+        self.later(60)
+        self.assertEqual((self.lanes()["INT1"]["status"], len(self.git.asked("rerun"))), ("GREEN", 1))
+
     def test_neg_a_cancel_this_never_asked_for_is_the_ordinary_one(self):
         self.git.runs[0].update(status="completed", conclusion="cancelled")
         self.later(60)
