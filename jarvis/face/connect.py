@@ -13,6 +13,7 @@ import jarvis.face.port as face_port  # alias: pair() keeps the spec's parameter
 MODES = ("remote", "local", "unpaired", "sample", "service_off")
 RESTORE_TRIES = 3  # NITROWORD1FIX2: the old address is or key is put back up to this often after a refused write
 TIE_FILE = "pair.old"  # NITROWORD1FIX2: the replaced key and the address it belongs to, protected like the key
+MARK_FILE = "pair.refused"  # PK5NET1: how often the server refused the stored key, without the key; protected too
 
 
 class Choice:
@@ -71,6 +72,34 @@ def _tie_down(store, key, server):
     if type(blob) is not bytes or not blob or len(blob) > keystore.KEY_BLOB_CAP or plain in blob:
         return keystore.Refusal("protect failed")
     return store._write(TIE_FILE, blob)
+
+
+def _mark_of(store):
+    """PK5NET1: the kept mark of a refused key, "" without a readable one."""
+    try:
+        with open(store._place(MARK_FILE, False), "rb") as file:
+            blob = file.read(keystore.KEY_BLOB_CAP + 1)
+        return store._unprotect(blob).decode("ascii")
+    except Exception:  # none there, or not ours: the service counts from the start
+        return ""
+
+
+def _keep_mark(store, mark):
+    """None once the mark is on the disk; "" empties the file."""
+    blob = store._protect(mark.encode("ascii")) if mark else b""
+    if type(blob) is not bytes or bool(blob) != bool(mark) or len(blob) > keystore.KEY_BLOB_CAP:
+        return keystore.Refusal("protect failed")
+    return store._write(MARK_FILE, blob)
+
+
+def _put_back(store, write, old, address):
+    """PK5NET1: the pair stored before, else none; write puts the key back, last and never without its address."""
+    for _ in range(RESTORE_TRIES):
+        _try(store.clear)
+        if type(address) is tuple and _try(store.save_address, *address) is None \
+                and _try(lambda: write(old.reveal())) is None:
+            return
+    _try(store.clear)
 
 
 def _address_of(store, key):
@@ -142,7 +171,7 @@ class UnpairedService:
                 any(_try(store.save_address, *here) is None for _ in range(RESTORE_TRIES))
                 return face_port.Refusal("save_failed")
         else:
-            old = _try(store.load)
+            old, kept = _try(store.load), _try(store.load_address)
             if _try(write, answer[1]) is not None:
                 return face_port.Refusal("save_failed")
             if _try(store.save_address, *server) is not None:
@@ -152,7 +181,8 @@ class UnpairedService:
                     _try(store.clear)  # never leave a key without its address
                 return face_port.Refusal("save_failed")
             if _refused(_tie(store)) and _try(lambda: store._write(TIE_FILE, b"")) is not None:
-                return face_port.Refusal("save_failed")  # the new pair stays: the old key must not meet this address
+                _put_back(store, write, old, kept)  # the tie stays unreadable, so the next start is unpaired as before
+                return face_port.Refusal("save_failed")
         if self._on_paired is not None:
             _try(self._on_paired)
         if over:
@@ -197,6 +227,8 @@ def choose(store, remote_factory, local_factory, sample=False, sample_source=Non
         if service is None or _refused(service):
             return unpaired(_reason(service, "unavailable"))
         _try(setattr, service, "pairing", _pairing_over(store, service, server, pair_factory, on_paired))
+        _try(setattr, service, "keep", lambda mark: _try(_keep_mark, store, mark))
+        _try(lambda: service.recall(_mark_of(store)))
         return Choice(service, "remote", server[0])
     if _reason(key, "key unreadable") != "no key":
         return unpaired(_reason(key, "key unreadable"))

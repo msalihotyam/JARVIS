@@ -4,9 +4,11 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import jarvis.face.connect as connect
 import jarvis.face.keystore as keystore
+import jarvis.face.net_client as net_client
 import jarvis.face.port as port
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT
 
@@ -544,9 +546,109 @@ class PairOverTests(unittest.TestCase):  # NITROWORD1FIX: the stored key stays u
         mode, built, service = self.start(store)
         self.assertEqual(("unpaired", []), (mode, built))
         self.assertEqual("save_failed", service.pair(*self.THERE, "123456", "Nitro").reason)
-        self.assertEqual((self.NEW, "unpaired", []), (store.load().reveal(), *self.start(store)[:2]))
+        self.assertEqual((KEY, "unpaired", []), (store.load().reveal(), *self.start(store)[:2]))
         os.rmdir(store._place("pair.old", False))  # it was held only for a while: the stored key meets its own address
-        self.assertEqual([self.NEW_PAIR], self.start(store)[1])
+        self.assertEqual([self.OLD_PAIR], self.start(store)[1])
+
+    def held_tie(self, store):
+        """The unpaired service of a store whose tie can be neither read nor emptied."""
+        os.mkdir(store._place("pair.old", False))
+        return self.start(store)[2]
+
+    def pair_state(self, store):
+        """What is stored: the key and the address, None for one that is not there."""
+        key, address = store.load(), store.load_address()
+        return (key.reveal() if type(key) is keystore.DeviceKey else None, address if type(address) is tuple else None)
+
+    def test_save_failed_leaves_no_new_pair_stored(self):
+        store = self.disk()
+        self.assertEqual("save_failed", self.held_tie(store).pair(*self.THERE, "123456", "Nitro").reason)
+        self.assertEqual((KEY, self.HERE), self.pair_state(store))
+        for name, lost in (("no key", "device.key"), ("no address", "server.json")):
+            with self.subTest(before=name):
+                store = self.disk()
+                service = self.held_tie(store)
+                os.unlink(store._place(lost, False))
+                self.assertEqual("save_failed", service.pair(*self.THERE, "123456", "Nitro").reason)
+                self.assertEqual((None, None), self.pair_state(store))
+
+    def test_neg_an_old_pair_that_cannot_be_written_back_leaves_none(self):
+        for bad, left in ((2, (KEY, self.HERE)), (9, (None, None))):  # refused writes after key, address and tie
+            with self.subTest(refused=bad):
+                store = self.disk()
+                service, turns, write = self.held_tie(store), [], store._write
+
+                def flaky(name, data):
+                    turns.append(name)
+                    return keystore.Refusal("disk") if 3 < len(turns) <= 3 + bad else write(name, data)
+                with mock.patch.object(self.Disk, "_write", lambda _, name, data: flaky(name, data)):
+                    self.assertEqual("save_failed", service.pair(*self.THERE, "123456", "Nitro").reason)
+                self.assertEqual(left, self.pair_state(store))
+
+    def test_neg_the_new_key_is_gone_before_the_old_address_is_back(self):
+        store = self.disk()
+        service, seen, write = self.held_tie(store), [], store._write
+
+        def watch(name, data):
+            seen.append((name, os.path.exists(store._place("device.key", False))))
+            return write(name, data)
+        with mock.patch.object(self.Disk, "_write", lambda _, name, data: watch(name, data)):
+            self.assertEqual("save_failed", service.pair(*self.THERE, "123456", "Nitro").reason)
+        self.assertEqual([("server.json", False), ("device.key", False)], seen[-2:])  # a cut leaves no mixed pair
+
+    def real(self, store):
+        """(service, asks) of a start with the real client; asks: the keys sent, each answered 401."""
+        asks = []
+
+        def refuse(req, timeout):
+            asks.append(req.get_header("Authorization"))
+            return mock.MagicMock(__enter__=lambda resp: mock.Mock(
+                status=401, getheader=lambda name: "0", read=lambda *a: b"", read1=lambda *a: b""))
+        choice = connect.choose(store, lambda *a: net_client.RemoteService(
+            *a, opener=mock.Mock(open=refuse), clock=lambda delay: None), boom)
+        self.assertEqual("remote", choice.mode)
+        return choice.service, asks
+
+    def test_the_refusals_of_the_stored_key_outlive_the_window_and_the_key_stays_secret(self):
+        store = self.disk()
+        service, asks = self.real(store)
+        service._poll()
+        self.assertEqual(["Bearer " + KEY] * 3, asks)
+        service, asks = self.real(store)
+        service._poll()
+        self.assertEqual(([], True), (asks, service.can_ask_again()))
+        with open(store._place(connect.MARK_FILE, False), "rb") as file:
+            blob = file.read()
+        for data in (blob, store._unprotect(blob)):
+            self.assertNotIn(KEY.encode(), data)
+        self.assertNotIn(net_client._mark(KEY, 3).encode(), blob)
+        self.assertIsNone(store.save(self.NEW))  # another key is asked with from the start
+        service, asks = self.real(store)
+        service._poll()
+        self.assertEqual(3, len(asks))
+
+    def test_neg_a_mark_that_cannot_be_read_or_protected_is_none(self):
+        store = self.disk()
+        self.assertEqual("", connect._mark_of(store))
+        for data in (b"", b"\xff", b"x" * (keystore.KEY_BLOB_CAP + 1)):
+            with self.subTest(size=len(data)):
+                self.assertIsNone(store._write(connect.MARK_FILE, data))
+                service, asks = self.real(store)
+                service._poll()
+                self.assertEqual(3, len(asks))
+        self.assertIsNone(connect._keep_mark(store, "a 1"))
+        for bad in (None, b"", "text", b"x" * (keystore.KEY_BLOB_CAP + 1)):
+            with self.subTest(protected=repr(bad)[:20]), mock.patch.object(self.Disk, "_protect", lambda *a: bad):
+                self.assertIs(keystore.Refusal, type(connect._keep_mark(store, "a 2")))
+                self.assertEqual("a 1", connect._mark_of(store))
+        self.assertIsNone(connect._keep_mark(store, ""))
+        self.assertEqual("", connect._mark_of(store))
+        os.unlink(store._place(connect.MARK_FILE, False))
+        os.mkdir(store._place(connect.MARK_FILE, False))
+        self.assertEqual("", connect._mark_of(store))
+        service, asks = self.real(store)
+        service._poll()  # the mark cannot be written either: this window still counts
+        self.assertEqual(3, len(asks))
 
     def test_neg_the_old_key_is_never_on_the_disk_as_plain_text(self):
         store = self.disk()

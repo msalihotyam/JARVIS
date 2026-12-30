@@ -41,6 +41,17 @@ class ServiceUnavailable(Exception):
     """Unreachable, timed out, 5xx, oversized, malformed or wrongly shaped answer (window shows "unreachable")."""
 
 
+class _Unanswered(ServiceUnavailable):
+    """PK5NET1: the request left, but no whole answer came back: the server may have refused its key and counted it."""
+
+
+def _mark(key, refusals):
+    """PK5NET1: which key was refused how often, as text that outlives the window.
+
+    Of the key only 32 bits are in it, a remainder: enough to tell a newly paired key, far too few to find the key."""
+    return "%d %d" % (int.from_bytes(key.encode("ascii"), "big") % 4294967291, min(refusals, REFUSED_MOST))
+
+
 class RemoteRefused(ValueError):
     """Construction refused; .refusal is the typed port.Refusal."""
 
@@ -166,6 +177,10 @@ class RemoteService:
         self._refusals = 0  # the 401s to that key since the server last took it; they outlive a poll thread
         self._again = False  # ask_again(): one more ask, not taken by the poll yet
         self.pairing = None  # connect.choose: (address, port, code, name) -> a pairing that replaces the stored key
+        self.keep = None  # PK5NET1, connect.choose: (mark) -> None once it is stored; recall() takes it at the next start
+        self._marked = ""  # the mark in the store
+        self._mark_lock = threading.Lock()  # around the write: the newest mark is written last
+        self._held = False  # recall(): the first ask of a window opened anew waits as after the refusal itself
 
     def __repr__(self):
         return f"RemoteService({self._base!r}, paired={self._key is not None})"
@@ -178,6 +193,29 @@ class RemoteService:
             self._key, self._refused_key = key, None
         if self._key == key and self._refusals == refusals:
             self._refusals = 0
+
+    def recall(self, mark):
+        """The refusals of this key before the window was opened anew; any other text counts nothing."""
+        with self._lock:
+            for refusals in range(1, REFUSED_MOST + 1) if self._key is not None else ():
+                if mark == _mark(self._key, refusals):
+                    self._key, self._refused_key, self._refusals = None, self._key, refusals
+                    self._marked, self._held = mark, True
+                    return
+
+    def _remember(self):
+        """Not under the lock: the count goes to the store when it changed; one that was not stored is tried again."""
+        with self._mark_lock:
+            with self._lock:
+                key = self._refused_key if self._refused_key is not None else self._key
+                mark = _mark(key, self._refusals) if key is not None and self._refusals else ""
+            if mark == self._marked:
+                return
+            try:
+                if self.keep(mark) is None:
+                    self._marked = mark
+            except Exception:  # no store, or a hostile one: this window still counts, only the next one asks anew
+                return
 
     def _asks_with(self):
         """Under the lock: the key the poll may send now, or None when the asks with a refused one are used up."""
@@ -204,10 +242,12 @@ class RemoteService:
                 if told is not None:  # the Content-Length, or None: the caller may ask for a declared one
                     told.append(length)
                 return resp.status, data
-        except ServiceUnavailable:
-            raise
-        except Exception:  # OSError, HTTPException, ValueError, OverflowError (negative chunk size), ...
+        except urllib.request.URLError:  # no connection: the server saw no key
             raise ServiceUnavailable("unreachable") from None
+        except ServiceUnavailable as exc:
+            raise _Unanswered(*exc.args) from None
+        except Exception:  # OSError, HTTPException, ValueError, OverflowError (negative chunk size), ...
+            raise _Unanswered("unreachable") from None
 
     def _unpair(self, refused):
         """A 401 never costs the key: a lockout answers 401 to the right key too, and so does another machine here."""
@@ -215,6 +255,7 @@ class RemoteService:
             if refused in (self._key, self._refused_key):  # an older key's 401 says nothing about a newly paired one
                 self._key, self._refused_key, self._failed = None, refused, False
                 self._refusals += 1
+        self._remember()
         return face_port.Refusal("unpaired")
 
     def _post(self, route, body, content_type, key, extra=()):
@@ -399,7 +440,8 @@ class RemoteService:
             return
         with self._lock:
             self._key, self._refused_key, self._failed = key, None, False
-            self._refusals, self._again = 0, False
+            self._refusals, self._again, self._held = 0, False, False
+            self._view, self._boot, self._version = None, None, 0  # PK5NET1: nothing of the old pairing is shown
             self._wake.set()
 
     def ask_again(self):
@@ -462,9 +504,13 @@ class RemoteService:
         while True:
             with self._lock:
                 self._wake.clear()
+                held, self._held = self._held and not self._again, False  # the button's ask does not wait
                 key, refusals, self._again = self._asks_with(), self._refusals, False
             if self._stop.is_set() or key is None:
                 return
+            if held:
+                self._sleep(REFUSED_WAIT * 2 ** (refusals - 1))
+                continue
             try:
                 if self._fetch(key) is None:
                     self._unpair(key)
@@ -485,6 +531,15 @@ class RemoteService:
                     else:
                         failures = 0
                         continue
+                    counted = type(exc) is _Unanswered and self._key is None
+                    if counted:  # PK5NET1: an ask with a refused key that the server may have counted
+                        self._refusals += 1
+                    asks, refusals = self._asks_with() is not None, self._refusals
+                self._remember()
+                if counted:
+                    if asks:
+                        self._sleep(REFUSED_WAIT * 2 ** (refusals - 1))
+                    continue
                 self._sleep(self._jitter(min(BACKOFF_MAX, 2 ** min(failures, 5))))
                 failures += 1
                 continue
@@ -493,3 +548,4 @@ class RemoteService:
                 self._accepted(key, refusals)
                 if self._key == key:  # an answer to an older key says nothing about the new one
                     self._failed = False
+            self._remember()
