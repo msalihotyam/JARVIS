@@ -12,7 +12,7 @@ from PySide6.QtTest import QTest  # noqa: E402
 
 from jarvis.face import port, view  # noqa: E402
 from tests.test_face_ui_gc import own_views  # noqa: E402
-from tests.test_face_view import APP, BrainScript, FallbackFace, brain_face  # noqa: E402
+from tests.test_face_view import APP, BrainScript, FallbackFace, brain_face, settle  # noqa: E402
 
 FULL_MENU = {name: ("low", "medium", "high", "xhigh", "max") for name in ("fable", "opus", "sonnet")} | {"haiku": ()}
 
@@ -24,6 +24,7 @@ class BrainChipQmlTest(unittest.TestCase):
         v, warnings = QQuickView(), []
         v.engine().warnings.connect(lambda found: warnings.extend(w.toString() for w in found))
         v.rootContext().setContextProperty("face", face)
+        self.face = face
         v.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
         v.resize(width, height)
         v.setSource(QUrl.fromLocalFile(str(Path(view.__file__).parent / "qml" / "Header.qml")))
@@ -43,6 +44,12 @@ class BrainChipQmlTest(unittest.TestCase):
     def click(self, v, item):
         QTest.mouseClick(v, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
                          item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint())
+        self.answered()
+
+    def answered(self):
+        """The click's read runs off the window thread (BRAINPICK4FIX F6): its answer, then what QML does with it."""
+        if type(self.face) is view.FaceView:
+            settle(self.face)
         APP.processEvents()
 
     def entries(self, v):
@@ -81,10 +88,47 @@ class BrainChipQmlTest(unittest.TestCase):
         self.assertEqual([e.property("current") for e in self.entries(v)], [True, False])
 
     def test_neg_no_source_draws_no_chip(self):
-        for face in (FallbackFace(), brain_face(BrainScript(), "remote", "192.168.1.20")):
+        old = BrainScript()
+        old.brain_pick = None  # an older service on the other PC
+        for face in (FallbackFace(), brain_face(old, "remote", "192.168.1.20")):
             self.load(face)
             self.assertEqual((self.item("brainChip").property("visible"), self.item("brainChip").property("text")),
                              (False, ""))
+
+    def test_the_second_pcs_chip_opens_the_same_menu(self):
+        """BRAINPICK4FIX F1: the same chip as on this PC. HOSTPACK2 (Salih 30 Ara 13:36): the same menu, by click and by
+        key, and an entry sends the choice."""
+        local = self.names(self.opened(BrainScript()))
+        self.assertNotEqual([], local)
+        service = BrainScript()
+        v = self.load(brain_face(service, "remote", "192.168.1.20"))
+        chip = self.item("brainChip")
+        self.assertEqual((chip.property("visible"), chip.property("text")), (True, "Opus · Yüksek"))
+        for key in (Qt.Key.Key_Return, Qt.Key.Key_Space):
+            chip.forceActiveFocus()
+            QTest.keyClick(v, key)
+            self.answered()
+            self.assertTrue(self.item("brainMenu").property("visible"))  # CHANGED ASSERT (HOSTPACK2, Salih 30 Ara 13:36)
+            QTest.keyClick(v, Qt.Key.Key_Escape)
+            self.answered()
+            self.assertFalse(self.item("brainMenu").property("visible"))
+        self.click(v, chip)
+        self.assertTrue(self.item("brainMenu").property("visible"))
+        self.assertEqual((self.names(v), service.sent), (local, []))
+        self.click(v, self.entries(v)[0])
+        self.assertEqual(service.sent, [{"name": "brain_choice", "family": "fable", "effort": "low"}])
+
+    def test_neg_an_open_menu_closes_when_its_rows_go(self):
+        """The menu is open before the answer of its click's read is there; a read with no menu left closes it."""
+        service = BrainScript()
+        v = self.opened(service)
+        service.menu = {}
+        self.face.openBrain()
+        self.assertTrue(self.item("brainMenu").property("visible"))
+        self.answered()
+        self.assertFalse(self.item("brainMenu").property("visible"))
+        self.assertTrue(self.item("brainChip").property("visible"))
+        self.assertEqual(self.entries(v), [])
 
     def test_neg_empty_menu_has_no_live_button(self):
         self.load(brain_face(BrainScript(menu={})))
@@ -102,6 +146,43 @@ class BrainChipQmlTest(unittest.TestCase):
         APP.processEvents()
         self.assertFalse(self.item("brainMenu").property("visible"))
         self.assertFalse(self.item("brainChip").property("visible"))
+
+    def test_neg_a_failed_read_keeps_the_chip_and_its_menu(self):
+        """BRAINPICK4 F1: the click reads again; when that fails, the last good record stays, chip and rows."""
+        service = BrainScript()
+        v = self.load(brain_face(service))
+        service.brain_pick = lambda: 1 / 0
+        self.click(v, self.item("brainChip"))
+        self.assertEqual(self.item("brainChip").property("text"), "Opus · Yüksek")
+        self.assertTrue(self.item("brainChip").property("visible"))
+        self.assertTrue(self.item("brainMenu").property("visible"))
+        self.assertEqual(self.names(v), ["Düşük", "Yüksek", "Yüksek", "En yüksek", "Varsayılan"])
+
+    def test_neg_a_menu_that_lost_its_rows_does_not_open(self):
+        service = BrainScript()
+        v = self.load(brain_face(service))
+        self.assertTrue(self.item("brainChip").property("enabled"))
+        service.menu = {}
+        self.click(v, self.item("brainChip"))
+        self.assertFalse(self.item("brainMenu").property("visible"))
+        self.assertTrue(self.item("brainChip").property("visible"))
+        self.assertFalse(self.item("brainChip").property("enabled"))
+
+    def test_opening_the_menu_shows_a_choice_saved_elsewhere(self):
+        """F2: another window saved meanwhile; the click reads the file again, chip and mark follow it."""
+        service = BrainScript()
+        v = self.load(brain_face(service))
+        service.saved = ("fable", "low")
+        self.assertEqual(self.item("brainChip").property("text"), "Opus · Yüksek")
+        self.click(v, self.item("brainChip"))
+        self.assertEqual(self.item("brainChip").property("text"), "Fable · Düşük")
+        self.assertEqual([e.property("current") for e in self.entries(v)], [True, False, False, False, False])
+
+    def test_neg_only_the_saved_effort_of_the_family_is_marked(self):
+        """F2: the family has two efforts and another family has the same effort; one entry is the current one."""
+        v = self.opened(BrainScript(("opus", "high")))
+        self.assertEqual(self.names(v), ["Düşük", "Yüksek", "Yüksek", "En yüksek", "Varsayılan"])
+        self.assertEqual([e.property("current") for e in self.entries(v)], [False, False, True, False, False])
 
     def test_chip_shows_saved_choice(self):
         for saved, text in ((("fable", "max"), "Fable · En yüksek"), (("sonnet", "low"), "Sonnet · Düşük"),
@@ -128,16 +209,16 @@ class BrainChipQmlTest(unittest.TestCase):
         v = self.load(brain_face(service))
         self.item("brainChip").forceActiveFocus()
         QTest.keyClick(v, Qt.Key.Key_Return)
-        APP.processEvents()
+        self.answered()
         self.assertTrue(self.item("brainMenu").property("visible"))
         QTest.keyClick(v, Qt.Key.Key_Tab)
         QTest.keyClick(v, Qt.Key.Key_Return)
-        APP.processEvents()
+        self.answered()
         self.assertEqual(service.sent, [{"name": "brain_choice", "family": "fable", "effort": "low"}])
         self.assertFalse(self.item("brainMenu").property("visible"))
         QTest.keyClick(v, Qt.Key.Key_Return)
         QTest.keyClick(v, Qt.Key.Key_Escape)
-        APP.processEvents()
+        self.answered()
         self.assertFalse(self.item("brainMenu").property("visible"))
 
     def test_menu_stays_inside_a_small_window(self):

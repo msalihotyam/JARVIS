@@ -66,7 +66,7 @@ class FirstUseTest(unittest.TestCase):
 
     def send(self, text):
         """Send text as one reply; the bodies Telegram got."""
-        pictures = talk_tg_wire.Pictures(self.telegram, redact, self.folder, threading.Event(),
+        pictures = talk_tg_wire.Pictures(self.telegram, redact, lambda: self.folder, threading.Event(),
                                          parse=md_blocks.parse, render=self.draw)
         got = talk_tg_out.step([reply(1, text)], self.log(), self.telegram, Clock(), S, redact=redact,
                                pictures=pictures)

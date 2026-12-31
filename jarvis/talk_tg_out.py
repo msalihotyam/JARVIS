@@ -324,6 +324,25 @@ def _links(text):
     return "\n".join(out)
 
 
+def card_text(text, redact):
+    """PHONETOGGLE1: the text of a card in the form that may leave, or None (pure). Every line is kept and a file
+    name is written "a (.py)"; the card is made with this text, so the PC and the phone show and bind the same one.
+
+    None: held, guarded, split, a line marked as a link or drawn as a chart - he would decide what he cannot read."""
+    def made(given):
+        got = _call(lambda: _requests(given, "card", 1, redact))
+        out = got[0].body.get("text") if type(got) is tuple and len(got) == 1 else None
+        return out if type(out) is str else None
+
+    if type(text) is not str:
+        return None
+    out = made(text)
+    if out is None or out in (HELD_LINE, GUARD_LINE) or LINK_MARK in out.split("\n") \
+            or out.count("\n") != text.count("\n") or made(out) != out:
+        return None
+    return out
+
+
 def _torn(text):
     """True when text has a refused line and a line end that only _charts splits at: the rest of that line, or of its
     table, would pass as lines of their own."""
@@ -696,18 +715,19 @@ def _documents(line, run, base, pictures):
     return files
 
 
-def _attempt(run, suffix, requests, line=None, pictures=None, documents=()):
+def _attempt(run, suffix, requests, line=None, pictures=None, documents=(), still=None):
     """Attempt record first, then the send, then the outcome. None when the record already existed.
 
     TGPHOTO1: the pictures of line go first; the first one that fails ends them, and the text says which came.
-    TGDOC1: the documents go last, after the outcome is recorded, and only behind a text that arrived."""
+    TGDOC1: the documents go last, after the outcome is recorded, and only behind a text that arrived.
+    PHONETOGGLE1: still() is asked after the record, which is a wait too; anything but True sends nothing."""
     pictures = pictures or {}
     got = run.mark("attempt:" + suffix, "attempt", 2 + len(requests or ()))
     if got == "exists":
         return None
     if got != "ok":
         raise _Stop  # no attempt record we can count on: nothing is sent
-    if requests is None:
+    if requests is None or still is not None and still() is not True:
         run.mark("failed:" + suffix, FAILED)
         return FAILED
     sent = []
@@ -772,18 +792,52 @@ def _open(reply_lines, delivery_log, client, clock, settings, redact, names=None
 
 
 def step(reply_lines, delivery_log, client, clock, settings, *, redact=None, names=None, words=None,
-         pictures=None, documents=None, states=None):
+         pictures=None, documents=None, states=None, cards=None):
     """Send the phone copy of each reply without a delivery record, oldest first, within budget.
     words: optional reply key -> short word for a failed reply (FAILSHOW1); None keeps FAILED_TEXT.
     pictures: optional port for charts and large tables (TGPHOTO1); None keeps them text.
     documents: optional port for the files a reply names (TGDOC1); None sends the names only.
-    states: optional reply key, names -> a state word per name (XLSXPHONE1); None shows the names alone."""
+    states: optional reply key, names -> a state word per name (XLSXPHONE1); None shows the names alone.
+    cards: optional port () -> [(card id, checked text, reply_markup)] of the cards to show on the phone
+    (PHONETOGGLE1); each goes out once as a message of its own, after the replies. None sends none."""
     return _guarded(_step, reply_lines, delivery_log, client, clock, settings, redact, names, words,
-                    pictures, documents, states)
+                    pictures, documents, states, cards)
+
+
+def _cards(port, run, keys):
+    """PHONETOGGLE1: yield the outcome of each open card sent now, one message with its buttons, once per card
+    id (record "card:<id>"). A text the filter or the guard refuses or changes, or an odd or failing port, sends nothing.
+
+    The port is asked again right before each send, and it reads the phone switch last: a card it no longer gives
+    is not sent. Off after the attempt record: the card counts as failed and does not go out later."""
+    def still():
+        now = _call(port)
+        return type(now) is list and card in now
+
+    got = _call(port)  # no port: None, like a port that raises
+    for card in got if type(got) is list else ():
+        if type(card) is not tuple or len(card) != 3:
+            continue
+        card_id, text, markup = card
+        if type(card_id) is not str or type(text) is not str or type(markup) is not dict:
+            continue
+        suffix = "card:" + card_id
+        if "attempt:" + suffix in keys:
+            continue
+        requests = _requests(text, "card", run.chat_id, run.redact)
+        # held, split or a link line marked: he would approve what he cannot read
+        if not requests or requests[0].body.get("text") != text:
+            continue
+        if not still():  # off or decided since the port was read: no record, so the card can go out when it is on again
+            continue
+        request = replace(requests[0], body={**requests[0].body, "reply_markup": markup})
+        result = _attempt(run, suffix, (request,), still=still)
+        if result is not None:
+            yield suffix, result
 
 
 def _step(reply_lines, delivery_log, client, clock, settings, redact, names=None, words=None, pictures=None,
-          documents=None, states=None):
+          documents=None, states=None, cards=None):
     got = _open(reply_lines, delivery_log, client, clock, settings, redact, names)
     if type(got) is Refusal:
         return got
@@ -818,6 +872,7 @@ def _step(reply_lines, delivery_log, client, clock, settings, redact, names=None
             done += 1
             if result is not None:
                 outcomes.append((k, result))
+        outcomes += _cards(cards, run, keys)
     except _Stop:
         pass
     return StepResult(tuple(outcomes), skipped, notice, len(order) - done)

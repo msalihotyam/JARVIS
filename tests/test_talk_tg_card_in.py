@@ -2,13 +2,17 @@
 
 import threading
 import unittest
+from unittest import mock
 
 from jarvis import talk_card, talk_card_source, talk_redact, telegram_out
 from jarvis import talk_tg_in as tti
+from jarvis import talk_tg_wire
 from jarvis import telegram_client as tg
+from jarvis.face import local_service
 from tests.adversarial import HOSTILE_TEXT
 from tests.test_talk_core import FakeLog
 from tests.test_talk_tg_in import CHAT, RESULTS, Clock, Store, text
+from tests.test_talk_tg_wire import Base, FakeClient, NOW, Reader, cfg, settle
 
 T0 = 1700000000.0
 OK_WORDS = {"Onaylandı", "Reddedildi", tti.STALE}
@@ -409,6 +413,107 @@ class RaceTest(unittest.TestCase):
                 self.assertEqual(pc[0], ("refused", "already resolved"))
                 self.assertEqual(answer, ["Onaylandı"])
                 self.assertEqual(len(client.sent("sendMessage")), 1)
+
+
+class WiredPressTest(Base):
+    """PHONETOGGLE1: a press on the inbox that talk_tg_wire.build makes; the switch is read at each press."""
+
+    def built(self, on, decide, updates):
+        """build() with this switch and decider; the clients it made after one full intake round."""
+        made = []
+
+        def client(getter, chat):
+            made.append(FakeClient(getter, chat, updates=updates))
+            return made[-1]
+        got = talk_tg_wire.build(self.root, cfg(), Reader(), keyed=local_service.KeyedFile, clock=NOW, client=client,
+                                 phone_approve_on=on, decide=decide)
+        self.assertIs(type(got), dict, got)
+        self.addCleanup(got["tg_inbox"].close)
+        got["tg_inbox"].take(4)
+        settle(got["tg_inbox"])
+        return made
+
+    def texts(self, made):
+        return [body["text"] for one in made for method, body in one.calls if method == "sendMessage"]
+
+    def test_neg_a_press_with_the_switch_off_never_reaches_the_decider(self):
+        def boom():
+            raise RuntimeError("x")
+        for n, on in enumerate((False, None, 1, "True", lambda: False, lambda: 1, boom)):
+            with self.subTest(on=on):
+                calls = []
+                made = self.built(on, lambda req: calls.append(req) or ("approved", "Plan", False),
+                                  [press(7 + n, "card-1:a")])
+                self.assertEqual((calls, self.texts(made)), ([], []))
+
+    def test_neg_no_decider_means_no_press(self):
+        made = self.built(True, None, [press(7, "card-1:a")])
+        self.assertEqual({method for one in made for method, _body in one.calls} - {"getUpdates"}, set())
+
+    def test_neg_a_decider_that_refuses_or_raises_sends_no_decision(self):
+        def boom(_req):
+            raise RuntimeError("private")
+        for n, decide in enumerate((lambda _req: None, boom)):
+            with self.subTest(decide=n):
+                self.assertEqual(self.texts(self.built(True, decide, [press(7 + n, "card-1:a")])), [])
+
+    def test_press_with_the_switch_on_is_decided_once_and_told(self):
+        calls = []
+        update = press(7, "card-1:a")
+        made = self.built(lambda: True, lambda req: calls.append(req) or ("approved", "Plan", False), [update, update])
+        self.assertEqual(calls, [{"id": "tg.7", "card_id": "card-1", "choice": "approve", "origin": "phone"}])
+        self.assertEqual(self.texts(made), ["Onaylandı (telefondan): Plan"])
+
+    def later(self, updates):
+        """The inbox after a press its decider took for later: (inbox, clients, the answer functions, the requests)."""
+        begun, calls, made = [], [], []
+
+        def client(getter, chat):
+            made.append(FakeClient(getter, chat, updates=updates))
+            return made[-1]
+        got = talk_tg_wire.build(self.root, cfg(), Reader(), keyed=local_service.KeyedFile, clock=NOW, client=client,
+                                 phone_approve_on=True, decide=lambda req: calls.append(req) or begun.append)
+        self.addCleanup(got["tg_inbox"].close)
+        self.taken = got["tg_inbox"].take(4)
+        settle(got["tg_inbox"])
+        self.taken += got["tg_inbox"].take(4)
+        return got["tg_inbox"], made, begun, calls
+
+    def told(self, made):
+        return [(method, body.get("text")) for one in made for method, body in one.calls if method != "getUpdates"]
+
+    def test_a_decision_made_later_is_told_when_it_is_known_and_the_next_update_is_read_first(self):
+        update = press(7, "card-1:a")
+        inbox, made, begun, calls = self.later([update, text(8, "selam"), update])
+        self.assertEqual(calls, [{"id": "tg.7", "card_id": "card-1", "choice": "approve", "origin": "phone"}])
+        self.assertIn("selam", str(self.taken))  # read while the decision is still open
+        self.assertEqual((self.told(made), len(begun)), ([], 1))
+        begun[0](("approved", "Plan", False))
+        self.assertEqual(self.told(made), [("answerCallbackQuery", "Onaylandı"),
+                                           ("sendMessage", "Onaylandı (telefondan): Plan")])
+        self.assertEqual({k: v for k, v in inbox.counts.items() if k in ("button_taken", "button_approved")},
+                         {"button_taken": 1, "button_approved": 1})
+
+    def test_neg_a_later_answer_that_is_no_decision_is_stale_and_sends_no_message(self):
+        for n, odd in enumerate((None, True, ("approved",), ("done", "Plan", False), ("approved", 7, False),
+                                 ("approved", "Plan", 0), ["approved", "Plan", False], lambda: None)):
+            with self.subTest(odd=str(odd)[:40]):
+                _inbox, made, begun, _calls = self.later([press(20 + n, "card-1:a")])
+                begun[0](odd)
+                self.assertEqual(self.told(made), [("answerCallbackQuery", tti.STALE)])
+
+    def test_neg_a_later_answer_that_breaks_is_counted_and_never_raises(self):
+        inbox, made, begun, _calls = self.later([press(7, "card-1:a")])
+        with mock.patch.object(tti.TgInbox, "_press", side_effect=RuntimeError("private")):
+            begun[0](("approved", "Plan", False))
+        self.assertEqual((self.told(made), inbox.counts.get("button_internal")), ([], 1))
+
+    def test_neg_a_later_title_that_is_secret_or_odd_is_held(self):
+        for n, got in enumerate((("approved", "Plan", True), ("approved", "Plan"))):
+            with self.subTest(n=n):
+                _inbox, made, begun, _calls = self.later([press(40 + n, "card-1:a")])
+                begun[0](got)
+                self.assertEqual(self.told(made)[1], ("sendMessage", "Onaylandı (telefondan): " + tti.HELD))
 
 
 if __name__ == "__main__":

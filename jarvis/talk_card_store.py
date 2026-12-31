@@ -31,13 +31,16 @@ import logging
 import os
 import re
 import stat
+import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from jarvis import talk_card
 
 _log = logging.getLogger(__name__)
 MAX_BYTES = 1024 * 1024
+TAKEN_BACK = "TAKEN_BACK"  # the status of a decided card whose decision was taken back; also the verdict of take_back()
+TAKEN_BACK_EVENT = "taken_back"  # this store's own record; the card rules know created and tap only
 _LINES = re.compile(rb"(?:[\x20-\x7e]+\n)*")
 _REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 # a name Windows reads in one way at the end of a path and in another in the middle of it
@@ -90,6 +93,14 @@ class CardStore:
 
     def resolve(self, tap):
         return self._apply(lambda cards: talk_card.resolve(cards, tap))
+
+    def take_back(self, card_id, now):
+        """Close a decided card whose decision never reached the ledger: TAKEN_BACK, or REFUSED.
+
+        The answer stays in the log and gets its own closing record after it, so the card is
+        no longer approved (verify() says no) and cannot be pressed again.
+        """
+        return self._apply(lambda cards: _take_back(cards, card_id, now))
 
     def _apply(self, op):
         """The one write path: reread, rebuild, op, same size, append, fsync, then swap."""
@@ -305,17 +316,41 @@ def _records(raw):
         return None
 
 
+def _is_back(record):
+    return type(record) is dict and record.get("event") == TAKEN_BACK_EVENT
+
+
+def _take_back(cards, card_id, now):
+    """The Outcome of closing a decided card: TAKEN_BACK with its record and the new cards, or REFUSED."""
+    card = cards.get(card_id) if type(card_id) is str else None
+    if card is None or card.status not in (talk_card.APPROVED, talk_card.REJECTED):
+        return _refused("not_decided")
+    if type(now) not in (int, float) or not abs(now) <= sys.float_info.max or now < card.created_at:  # an int has no end
+        return _refused("bad_time")
+    record = {"event": TAKEN_BACK_EVENT, "card_id": card_id, "time": now}
+    return talk_card.Outcome(TAKEN_BACK, "", None, record, {**cards, card_id: replace(card, status=TAKEN_BACK)})
+
+
 def _rebuilt(card_file):
     """(cards, size, end of the last line, records that close the cards a tail leaves open), or a Refused."""
     got = card_file.load()
     if isinstance(got, Refused):
         return got
-    out = talk_card.rebuild(got[0])
+    backs = [(at, record) for at, record in enumerate(got[0]) if _is_back(record)]
+    out = talk_card.rebuild([record for record in got[0] if not _is_back(record)])
     if out.verdict != talk_card.REBUILT:
         return Refused("corrupt_log")
-    cards, (_, size, end), closings = out.cards, got, []
+    cards = dict(out.cards)
+    for at, record in backs:  # each closes one decided card, once, and stands after that card's answer
+        taken = _take_back(cards, record.get("card_id"), record.get("time"))
+        answered = any(type(old) is dict and old.get("event") == "tap" and old.get("card_id") == record.get("card_id")
+                       for old in got[0][:at])
+        if taken.record != record or not answered:
+            return Refused("corrupt_log")
+        cards = taken.cards
+    (_, size, end), closings = got, []
     if end < size:
-        for card in out.cards.values():
+        for card in list(cards.values()):
             if card.status == talk_card.PENDING:
                 closed = talk_card.resolve(cards, talk_card.Tap(card.card_id, "reject", "pc", 0, card.created_at))
                 cards = closed.cards

@@ -516,6 +516,7 @@ class FaceView(QObject):
         self._alert = {}  # E3VIEW1: {} draws no strip
         self._brain = {}  # BRAINPICK3B: {} draws no chip
         self._brain_raw = None  # the service's last answer, never read on a watch tick
+        self._brain_job, self._brain_again, self._brain_row = None, False, None  # the read in flight; ask once more; last row
         self._brain_notice = ""
         self._proposals, self._remaining_notice = [], ""  # REMAININGADD1Q: [] draws no strip, "" no notice
         self.unavailable = {"topicOpen": 0, "recap": 0}  # flag-off slot calls: counted, no Refusal
@@ -710,6 +711,7 @@ class FaceView(QObject):
             self._set_link(vm.link if type(vm.link) is str and vm.link in port.LINK_STATES else "unknown")
             self._arrived(vm)
             self._speech(vm)
+            self._brain_follow(records)
         except Exception:
             self._set_link("unreachable")
         if flipped:  # after link and panes, and past a raise: self._flags is already committed
@@ -722,6 +724,8 @@ class FaceView(QObject):
             self._commit(composer.step(self._c, composer.event("link_changed", want))[0])
         if changed:
             self.linkChanged.emit()
+        if changed and link == "ok" and (self._brain_raw is None or not self._export_available()):
+            self._read_brain(True)  # BRAINPICK4: the service came up after the window; one read per link, no timer
         self._update_status()
         self._update_panes()
         self._update_attach()
@@ -771,8 +775,7 @@ class FaceView(QObject):
                     ("_warm", self.warmChanged, _warm_map(vm, self._link)),
                     ("_alert", self.alertChanged, _alert_map(vm, self._link == "ok" and self._may_say_seen(vm))),
                     ("_holo", self.holoViewChanged, self._holo_once(vm)),
-                    ("_brain", self.brainChanged,
-                     _brain_map(self._brain_raw, self._link == "ok" and self._export_local())),
+                    ("_brain", self.brainChanged, self._brain_shown()),
                     ("_proposals", self.proposalsChanged, remaining.proposals_view(getattr(vm, "proposals", None))),
                     ("_conveyor", self.conveyorChanged,
                      board_view.controls(getattr(vm, "board", None), now if wall is None else wall,
@@ -1018,15 +1021,55 @@ class FaceView(QObject):
         "bad_effort": "Bu model bu düzeyi desteklemiyor",
         "save_failed": "Seçim kaydedilemedi",
         "brain_busy": "Önceki seçim sürüyor",
-        "local_only": "Yalnız bu bilgisayardan seçilebilir",
     }
 
-    def _read_brain(self):
-        """The saved choice and its menu from the service's optional brain_pick(); a failed read draws no chip."""
+    def _read_brain(self, ahead=False):
+        """The saved choice and its menu from the service's optional brain_pick().
+
+        ahead: no person asked, so a service that read it with its own poll (brain_ahead) opens no connection for it.
+
+        BRAINPICK4: a read that fails or gives no usable record keeps the last good one. It runs off the window
+        thread, one at a time; a read asked meanwhile runs once after it, so a save is never answered by an older one."""
         try:
-            self._brain_raw = self._service.brain_pick()
-        except Exception:  # no such source included
-            self._brain_raw = None
+            read = getattr(self._service, "brain_ahead", None) if ahead else None
+            read = self._service.brain_pick if read is None else read
+        except Exception:  # no such source
+            return
+        if not self._brain_asks():
+            return
+        if self._brain_job is not None:
+            self._brain_again = "ahead" if ahead and self._brain_again != "asked" else "asked"
+            return
+        job = self._brain_job = object()
+
+        def done(got):
+            if job is not self._brain_job:  # another connection since
+                return
+            self._brain_job = None
+            if not self._brain_again and _brain_map(got, True):  # a choice sent since makes this answer the older one
+                self._brain_raw = got
+            again, self._brain_again = self._brain_again, False
+            if again:
+                self._read_brain(again == "ahead")
+            self._update_panes()
+        self.runAside(read, done)
+
+    def _brain_asks(self):
+        """This PC's window and the second PC's; never a sample or an unpaired window."""
+        return type(self._mode) is str and (self._mode == "local"
+                                            or self._mode == "remote" and type(self._address) is str)
+
+    def _brain_shown(self):
+        """The chip's map with its menu, the same in this PC's window and the second PC's (HOSTPACK2)."""
+        return _brain_map(self._brain_raw, self._link == "ok" and self._brain_asks())
+
+    def _brain_follow(self, records):
+        """The second PC's chip reads again on a new row too: the choice may have changed at the other window."""
+        row = getattr(records[-1], "entry_id", None) if records else ""
+        row = row if type(row) is str else ""
+        last, self._brain_row = self._brain_row, row
+        if last is not None and row != last and not self._export_available():
+            self._read_brain(True)
 
     @Slot()
     def openBrain(self):
@@ -1476,7 +1519,12 @@ class FaceView(QObject):
         """The shell's connect Choice (mode, address); status_word reads any non-str as ""."""
         self._mode, self._address = mode, address
         self._can_start = getattr(self._service, "can_start", None) is True  # AC2VIEW1
-        self._read_brain()
+        self._brain_raw = None  # BRAINPICK4: the last good record belongs to the service that gave it
+        self._brain_job, self._brain_again, self._brain_row = None, False, None  # a late answer of the old one is dropped
+        follow = getattr(self._service, "follow_brain", None)
+        if callable(follow) and self._brain_asks():  # before the first view(): the poll starts with that
+            follow(not self._export_available())  # as _brain_follow: this PC's window reads per link, not per row
+        self._read_brain(True)
         self._seen = _UNSEEN  # the next watch tick pulls under the new mode
         self._speak_job, self._await_turn, self._await_anchor = None, None, None  # new link: no turn of the old link is awaited
         self._sent = self._lost = None  # an id belongs to the service it was sent to

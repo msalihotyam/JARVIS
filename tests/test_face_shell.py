@@ -162,9 +162,10 @@ SERVICE_HOST_IMPORTS = {"__future__": {"annotations"}, "argparse": {"argparse"},
                                    "card_flow", "n6_sensors", "work_queue", "work_supervisor", "work_usage",  # AC2WIRE1
                                    "clarify", "contract_dialog",  # AC7WIRE1: the dialog of a row without a brief
                                    "talk_card", "talk_card_source", "talk_card_store",  # AC2WIRE1RL
+                                   "model_catalog",  # BRAINPICK4: the path of the catalog
                                    "card_command", "cmd_run", "shell_card"},  # CARDSHELL1
                         "jarvis.face": {"devices", "dictation", "file_blobs", "keystore", "local_pair", "local_service",
-                                        "net_server", "service_config", "board"}}  # E3SERVICE1: board, the quota
+                                        "md_blocks", "net_server", "service_config", "tg_render", "board"}}  # E3SERVICE1: board, the quota
 
 
 QML_BANNED = r"Clipboard|clipboard|grabWindow|grabToImage|FileDialog|FolderDialog|XMLHttpRequest|" \

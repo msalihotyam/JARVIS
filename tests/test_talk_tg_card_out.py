@@ -7,10 +7,12 @@ import re
 import unittest
 from unittest import mock
 
+from jarvis import job_sources
 from jarvis import talk_boundary as tb
+from jarvis import talk_tg_out
 from jarvis import talk_tg_wire as wire
 from jarvis.talk_redact import FIXED_LINE, redact
-from jarvis.telegram_client import Ok
+from jarvis.telegram_client import Failed, Ok
 from tests.adversarial import HOSTILE_TEXT, each
 from tests.test_talk_tg_out import S, Clock, ports, reply
 from tests.test_talk_tg_wire import SECRET, no_socket
@@ -46,6 +48,314 @@ def one(case, cards, text="Cevap"):
     bodies = sends(client)
     case.assertEqual(len(bodies), 1, bodies)
     return bodies[0]
+
+
+def row(kind="plan", text="Haftalık plan", cid=CID, **over):
+    """One card row as the card starts keep it: WorkStarts.card_rows()."""
+    return {"kind": "approval_card", "card_id": cid, "state": "PENDING", "reply_to": "reply:r1", "secret": False,
+            "text": f"{kind} S1\n{'a' * 64}\n\n{text}", **over}
+
+
+class LiveStepTest(unittest.TestCase):
+    """PHONETOGGLE1: the live send (talk_tg_out.step) with the cards port that service_host hands it."""
+
+    def setUp(self):
+        no_socket(self)
+
+    def sent(self, rows, on=True, line=None, **port):
+        """Every request of one step, with the port of these rows (or the given one)."""
+        log, client, _ = ports()
+        port = port or {"cards": wire.phone_cards(rows if callable(rows) else lambda: rows, on)}
+        got = talk_tg_out.step([line or reply(1, "Cevap")], log, client, Clock(), S, redact=redact, **port)
+        self.assertTrue(got.ok, got)
+        return client.calls
+
+    def plain(self, line=None):
+        return self.sent([], line=line, cards=None)
+
+    def after_the_reply(self, *args, **kwargs):
+        """What a step sends after the reply itself; the reply must be the plain one."""
+        calls, plain = self.sent(*args, **kwargs), self.plain(kwargs.get("line"))
+        self.assertEqual(calls[:len(plain)], plain)
+        return [body for _method, body in calls[len(plain):]]
+
+    def test_toggle_off_sends_no_buttons(self):
+        def boom():
+            raise RuntimeError("x")
+        for on in (False, None, 1, "True", lambda: False, lambda: 1, lambda: None, boom):
+            with self.subTest(on=on):
+                self.assertEqual(self.sent([row()], on), self.plain())
+
+    def test_neg_off_path_requests_identical(self):
+        asked = []
+
+        def rows():
+            asked.append(1)
+            return [row()]
+        for line in (reply(1, "Cevap"), reply(1, "uzun " * 3000), reply(1, "a", "note"), reply(1, "x " + SECRET)):
+            with self.subTest(line=line["text"][:20]):
+                self.assertEqual(self.sent(rows, False, line), self.plain(line))
+        self.assertEqual(asked, [])  # off: the cards are not even read
+
+    def test_command_card_has_no_phone_button(self):
+        for kind in ("command", "action_approval", "job_gate", "promotion", "allowlist", "task"):
+            with self.subTest(kind=kind):
+                self.assertEqual(self.sent([row(kind)]), self.plain())
+
+    def test_neg_card_source_error_sends_plain_text(self):
+        def boom(*_a):
+            raise RuntimeError("x")
+        for rows in (boom, lambda: None, lambda: 5, lambda: [None, 3]):
+            with self.subTest(rows=rows):
+                self.assertEqual(self.sent(rows), self.plain())
+        self.assertEqual(self.sent([], cards=boom), self.plain())  # the port itself raises
+
+    def test_neg_a_port_answer_that_is_no_dict_sends_plain_text(self):
+        for odd in ("x", 1, True, buttons(CID), (), ((CID, "Plan", buttons(CID)),), ["x"], [None], [()],
+                    [(CID, "Plan")], [[CID, "Plan", buttons(CID)]], [(5, "Plan", buttons(CID))],
+                    [(CID, None, buttons(CID))], [(CID, "Plan", [buttons(CID)])], [(CID, "Plan", None)]):
+            with self.subTest(odd=odd):
+                self.assertEqual(self.sent([], cards=lambda o=odd: o), self.plain())
+        # an odd one does not take the good one with it
+        got = self.after_the_reply([], cards=lambda: [None, (CID, "Plan", buttons(CID))])
+        self.assertEqual([b["text"] for b in got], ["Plan"])
+
+    def test_neg_secret_closed_doubled_or_foreign_card_has_no_button(self):
+        for name, rows in (("secret", [row(secret=True)]), ("secret text", [row(text="anahtar " + SECRET)]),
+                           ("secret below the title", [row(text="Plan\nİş boyu: " + SECRET)]),
+                           ("link below the title", [row(text="Plan\nhttps://example.com/x")]),
+                           ("approved", [row(state="APPROVED")]), ("closed later", [row(), row(state="REJECTED")]),
+                           ("two texts of one id", [row(), row(text="Başka plan")]), ("bad id", [row(cid="card-1")])):
+            with self.subTest(name=name):
+                self.assertEqual(self.sent(rows), self.plain())
+
+    def test_each_open_card_is_a_message_of_its_own_whatever_reply_it_opened_under(self):
+        rows = [row(), row(cid=CID2, text="Başka plan", reply_to="reply:r7")]
+        got = self.after_the_reply(rows)
+        self.assertEqual([(b["text"], b["reply_markup"]) for b in got],
+                         [("Haftalık plan", buttons(CID)), ("Başka plan", buttons(CID2))])
+
+    def test_neg_the_requests_of_a_reply_never_carry_buttons(self):
+        for line in (reply(1, "Cevap"), reply(1, "uzun " * 1500), reply(1, "anahtar " + SECRET),
+                     reply(1, "Not", "note"), reply(1, "", "failed")):
+            with self.subTest(kind=line["kind"], text=line["text"][:8]):
+                got = self.after_the_reply([row()], line=line)  # compares the reply with the plain one
+                self.assertEqual([b["reply_markup"] for b in got], [buttons(CID)])
+                self.assertFalse([b for _m, b in self.plain(line) if "reply_markup" in b])
+
+    def test_neg_a_card_text_the_copy_would_hold_or_split_sends_nothing(self):
+        for name, text in (("secret", "anahtar " + SECRET), ("empty", ""), ("blank", "  \n"),
+                           ("too long", "uzun " * 3000)):
+            with self.subTest(name=name):
+                port = [(CID, text, buttons(CID))]
+                self.assertEqual(self.sent([], cards=lambda p=port: p), self.plain())
+
+    def test_neg_a_title_that_shows_a_key_only_once_cleaned_has_no_button_and_no_title(self):
+        text = "Plan Bearer\u200babcdefghijkl"  # the filter passes it; cleaned, it is a key
+        self.assertIs(redact(text).flagged, False)
+        for shown in (text, "Plan\n" + text):
+            with self.subTest(shown=shown):
+                rows = [row(text=shown)]
+                self.assertEqual(self.sent(rows), self.plain())
+                self.assertIsNone(wire.phone_title(lambda r=rows: r, CID))
+
+    def test_plan_card_message_holds_its_title_its_size_and_the_buttons(self):
+        body, = self.after_the_reply([row(text="Haftalık plan\nİş boyu: Orta")], lambda: True)
+        self.assertEqual(body["text"], "Haftalık plan\nİş boyu: Orta")
+        self.assertEqual(body["reply_markup"], buttons(CID))
+        self.assertNotIn("a" * 64, body["text"])  # the technical head of the PC card stays on the PC
+
+    def test_a_card_opened_after_its_reply_went_out_is_sent_once(self):
+        log, client, _ = ports()
+        lines, rows = [reply(1, "Cevap")], []
+
+        def step(book):
+            got = talk_tg_out.step(lines, book, client, Clock(), S, redact=redact,
+                                   cards=wire.phone_cards(lambda: rows, True))
+            self.assertTrue(got.ok, got)
+            return got.outcomes
+        self.assertEqual(step(log), (("reply:r1", "sent"),))
+        rows.append(row())
+        self.assertEqual(step(log), (("card:" + CID, "sent"),))
+        again = type(log)()  # a restart: a new book over the same stored lines
+        again.lines = json.loads(json.dumps(log.lines))
+        for book in (log, log, again, again):
+            self.assertEqual(step(book), ())
+        self.assertEqual([b["text"] for b in sends(client)], ["Cevap", "Haftalık plan"])
+        self.assertEqual(log.keys()[2:], ["attempt:card:" + CID, "sent:card:" + CID])
+        self.assertNotIn("Haftalık", json.dumps(log.lines, ensure_ascii=False))  # no private text in the book
+
+    def test_neg_no_attempt_record_no_card_message(self):
+        for fault in ("raises", "failed", "unknown", "exists"):
+            with self.subTest(fault=fault):
+                log, client, _ = ports(fault=lambda key, f=fault: f if key == "attempt:card:" + CID else None)
+                talk_tg_out.step([reply(1, "Cevap")], log, client, Clock(), S, redact=redact,
+                                 cards=wire.phone_cards(lambda: [row()], True))
+                self.assertEqual([b["text"] for b in sends(client)], ["Cevap"])
+
+    def test_neg_a_failed_card_message_is_not_sent_again_and_a_resent_reply_has_no_buttons(self):
+        results = iter([Failed("http_status"), Failed("timeout"), Ok({})])
+        log, client, _ = ports(lambda: next(results))
+        lines, port = [reply(1, "Cevap")], {"cards": wire.phone_cards(lambda: [row()], True)}
+        talk_tg_out.step(lines, log, client, Clock(), S, redact=redact, **port)
+        talk_tg_out.step(lines, log, client, Clock(), S, redact=redact, **port)
+        talk_tg_out.resend("reply:r1", lines, log, client, Clock(), S, redact=redact)
+        self.assertEqual([(b["text"], b.get("reply_markup")) for b in sends(client)],
+                         [("Cevap", None), ("Haftalık plan", buttons(CID)), ("Cevap", None)])
+
+    def test_neg_a_switch_off_before_the_first_send_sends_nothing(self):
+        record = "attempt:card:" + CID
+        for wait, later in (("rows 1", True), ("rows 2", True), ("rows 3", False), ("record", False)):
+            with self.subTest(wait=wait):
+                on, reads = [True], []
+
+                def rows(on=on, reads=reads, wait=wait):
+                    reads.append(1)
+                    if wait == f"rows {len(reads)}":
+                        on[0] = False
+                    return [row()]
+
+                def fault(key, on=on, wait=wait):
+                    if wait == "record" and key == record:
+                        on[0] = False
+                log, client, _ = ports(fault=fault)
+
+                def step(log=log, client=client, rows=rows, on=on):
+                    talk_tg_out.step([reply(1, "Cevap")], log, client, Clock(), S, redact=redact,
+                                     cards=wire.phone_cards(rows, lambda: on[0]))
+                step()
+                self.assertIs(on[0], False)  # the wait was reached
+                self.assertEqual([b["text"] for b in sends(client)], ["Cevap"])
+                self.assertEqual(record in log.keys(), not later)  # no record: it can still go out
+                on[0] = True
+                step()
+                self.assertEqual([b["text"] for b in sends(client)], ["Cevap", *["Haftalık plan"] * later])
+
+    def test_neg_a_card_text_the_copy_would_change_sends_nothing(self):
+        """A line the copy replaces (TGLINKMARK1, a chart): he would approve what he cannot read."""
+        for name, text in (("link line", "Plan\nhttps://example.com/x"), ("file name", "Plan\na.py düzelt"),
+                           ("chart", "Plan\n```chart\n{}\n```")):
+            with self.subTest(name=name):
+                port = [(CID, text, buttons(CID))]
+                self.assertEqual(self.sent([], cards=lambda p=port: p), self.plain())
+
+    def test_the_card_lines_go_out_as_the_card_holds_them(self):
+        """F7: blank lines, double spaces and tabs of the card are the phone's text too."""
+        text = "Haftalık plan\nİş boyu: Orta\n\n1.  ilk  adım\n\n\tikinci adım"
+        body, = self.after_the_reply([row(text=text)], lambda: True)
+        self.assertEqual(body["text"], text)
+        self.assertEqual(wire.card_text(text), text)
+
+    def test_a_card_text_is_made_once_in_the_form_that_may_leave(self):
+        """F7: a plan that names a.py gets its phone card, with the very text the card holds."""
+        made = wire.card_text("Plan\n\na.py  düzelt")
+        self.assertEqual(made, "Plan\n\na (.py)  düzelt")
+        self.assertEqual(wire.card_text(made), made)
+        body, = self.after_the_reply([row(text=made)], lambda: True)
+        self.assertEqual((body["text"], body["reply_markup"]), (made, buttons(CID)))
+
+    def test_neg_a_text_that_cannot_leave_whole_stays_as_it_is_and_has_no_phone_card(self):
+        for name, text in (("link line", "Plan\nhttps://example.com/x"), ("secret", "anahtar " + SECRET),
+                           ("too long", "uzun " * 3000), ("empty", "")):
+            with self.subTest(name=name):
+                self.assertEqual(wire.card_text(text), text)
+                self.assertIsNone(talk_tg_out.card_text(text, redact))
+                self.assertEqual(self.sent([row(text=text)]), self.plain())
+        for odd in (None, 7, b"Plan", ["Plan"]):
+            self.assertIs(wire.card_text(odd), odd)
+            self.assertIsNone(talk_tg_out.card_text(odd, redact))
+
+    def test_neg_a_switch_off_during_the_job_setup_stops_the_card_text(self):
+        """F2: the real send job wrapper waits (sources lock) before the client; the switch is read after that wait."""
+        class Sources:
+            def __init__(self, on):
+                self.on, self.ended = on, []
+
+            def begin(self, kind, title, stoppable=False, **_shown):  # the wrapper may pass what the window shows
+                return "job1"
+
+            def sending(self, job_id):
+                self.on[0] = False  # he turns the phone off while the job is set up
+                return None
+
+            def end(self, job_id, ok):
+                self.ended.append(ok)
+
+        for name, body, leaves in (("card", {"chat_id": 1, "text": "Plan", "reply_markup": buttons(CID)}, False),
+                                   ("plain reply", {"chat_id": 1, "text": "Cevap"}, True)):
+            with self.subTest(name=name):
+                on = [True]
+                _log, client, _ = ports()
+                sources = Sources(on)
+                got = job_sources.PhoneSends(wire.Switched(client, lambda: on[0]), sources).call("sendMessage", body)
+                self.assertEqual(client.calls, [("sendMessage", body)] if leaves else [])
+                self.assertEqual(sources.ended, [leaves])
+                if not leaves:
+                    self.assertEqual((type(got).__name__, got.reason), ("Refused", "phone_off"))
+        for flag in (None, lambda: "yes", lambda: 1, lambda: 1 / 0):  # anything but a true True is off
+            _log, client, _ = ports()
+            got = wire.Switched(client, flag).call("sendMessage", {"reply_markup": {}})
+            self.assertEqual((client.calls, got.reason), ([], "phone_off"))
+
+    def test_neg_a_card_message_that_cannot_be_built_sends_nothing(self):
+        with mock.patch.object(talk_tg_out, "plan_mirror", return_value=[]):
+            self.assertEqual(self.sent([], cards=lambda: [(CID, "Haftalık plan", buttons(CID))]), [])
+
+    def test_neg_a_card_already_tried_is_not_checked_again(self):
+        log, client, _ = ports()
+        reads = []
+
+        def rows():
+            reads.append(1)
+            return [row()]
+        for more in (3, 1):  # first look, before the send, after the record; then only the look
+            reads.clear()
+            talk_tg_out.step([], log, client, Clock(), S, redact=redact, cards=wire.phone_cards(rows, True))
+            self.assertEqual(len(reads), more)
+        self.assertEqual([b["text"] for b in sends(client)], ["Haftalık plan"])
+
+    def test_neg_a_second_card_is_not_sent_once_the_switch_went_off_or_it_was_decided(self):
+        for name in ("switch", "decided", "nothing changes"):
+            with self.subTest(name=name):
+                rows, on, done = [row(), row(cid=CID2, text="Başka plan")], [True], []
+
+                def answer(on=on, rows=rows, done=done, name=name):
+                    done.append(1)
+                    if len(done) == 2:  # while the first card goes out
+                        if name == "switch":
+                            on[0] = False
+                        if name == "decided":
+                            rows.append(row(cid=CID2, text="Başka plan", state="REJECTED"))
+                    return Ok({})
+                log, client, _ = ports(answer)
+                talk_tg_out.step([reply(1, "Cevap")], log, client, Clock(), S, redact=redact,
+                                 cards=wire.phone_cards(lambda rows=rows: rows, lambda on=on: on[0]))
+                more = ["Başka plan"] if name == "nothing changes" else []
+                self.assertEqual([b["text"] for b in sends(client)], ["Cevap", "Haftalık plan", *more])
+                self.assertEqual("attempt:card:" + CID2 in log.keys(), bool(more))
+
+    def test_neg_a_row_whose_kind_or_id_is_no_plain_text_never_lends_its_text(self):
+        word = type("Word", (str,), {})
+        for odd in ({"kind": word("approval_card")}, {"card_id": word(CID)}):
+            with self.subTest(odd=list(odd)):
+                body, = self.after_the_reply([{**row(text="Başka plan"), **odd}, row()])
+                self.assertEqual((body["text"], body["reply_markup"]), ("Haftalık plan", buttons(CID)))
+
+    def test_title_only_of_the_very_card_that_has_buttons(self):
+        self.assertEqual(wire.phone_title(lambda: [row()], CID), "Haftalık plan")
+
+        def boom():
+            raise RuntimeError("x")
+        for name, rows in (("other card", lambda: [row(cid=CID2)]), ("command", lambda: [row("command")]),
+                           ("secret", lambda: [row(secret=True)]), ("closed", lambda: [row(state="REJECTED")]),
+                           ("none", lambda: []), ("no list", lambda: 5), ("odd row", lambda: [None]),
+                           ("raises", boom)):
+            with self.subTest(name=name):
+                self.assertIsNone(wire.phone_title(rows, CID))
+        # a closing row of this card leaves the other card open
+        both = [row(), row(state="APPROVED"), row(cid=CID2)]
+        self.assertIsNone(wire.phone_title(lambda: both, CID))
+        self.assertEqual(wire.phone_title(lambda: both, CID2), "Haftalık plan")
 
 
 class AcceptanceTest(unittest.TestCase):

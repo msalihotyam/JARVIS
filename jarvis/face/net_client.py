@@ -101,6 +101,11 @@ def _read(resp, cap, deadline):
         parts.append(chunk)
 
 
+def _last_row(view):
+    records = getattr(view, "records", None)
+    return getattr(records[-1], "entry_id", None) if records else None
+
+
 def _why(exc):
     """The str reason a ServiceUnavailable carries, or None for no args or a non-str first arg."""
     why = exc.args[0] if exc.args else None
@@ -182,6 +187,13 @@ class RemoteService:
         self._unread = False  # recall(None): the store may hold a mark that could not be read
         self._mark_lock = threading.Lock()  # around the write: the newest mark is written last
         self._held = False  # recall(): the first ask of a window opened anew waits as after the refusal itself
+        self._follows = None  # follow_brain(): None: no window follows the brain pick; True: on new rows too
+        self._pick, self._pick_at, self._pick_asks = None, 0, 0  # the newest pick, the number of its ask, the asks begun
+        self._pick_due = False  # the poll reads the pick before its next wait
+        self._pick_read = False  # the poll has asked since the window began to follow
+        self._pick_from = 0  # the asks up to this number belong to an earlier window or key
+        self._pick_ready = threading.Event()  # clear while such a read is due or runs
+        self._pick_ready.set()
 
     def __repr__(self):
         return f"RemoteService({self._base!r}, paired={self._key is not None})"
@@ -391,6 +403,93 @@ class RemoteService:
         except Exception:  # noqa: BLE001 - a hostile answer or transport is a refusal, never an exception
             return face_port.Refusal("unreachable")
 
+    def brain_pick(self):
+        """BRAINPICK4: the brain pick of the service, or ServiceUnavailable; the caller keeps its last good one.
+
+        One GET, no retry, no cache, a short wait (a pool thread asks). It keeps the view's query form.
+        As in _post_once only the view tells: a service with no view yet, or an older one, is not asked."""
+        with self._lock:
+            key, older = self._key, self._view is None or self._view.sent_ids is None
+        if key is None:
+            raise ServiceUnavailable("unpaired")
+        if older:
+            raise ServiceUnavailable("no brain pick")
+        return self._read_pick(key)
+
+    def follow_brain(self, rows):
+        """HOSTPACK2RL: a window follows the pick: the poll reads it at each link-up and, with rows, on each new row.
+
+        The service takes few connections and closes the next one unanswered, a command too. Read between two waits
+        of the poll, the pick never costs a second connection beside the poll's."""
+        with self._lock:
+            self._follows = rows is True
+            self._forget_pick()  # a window that begins again reads anew
+
+    def brain_ahead(self):
+        """The pick the poll read for the view now shown; for a read no person asked for (a pool thread asks).
+
+        What the poll was refused is not asked again beside it; before its first ask this is brain_pick()."""
+        with self._lock:
+            idle = self._key is None or self._view is None or self._view.sent_ids is None  # brain_pick() says why
+        if not idle and not self._pick_ready.wait(CONNECT_TIMEOUT):
+            raise ServiceUnavailable("no brain pick")
+        with self._lock:
+            pick, read = self._pick, self._pick_read
+        if idle or not read:
+            return self.brain_pick()
+        if pick is None:
+            raise ServiceUnavailable("no brain pick")
+        return pick
+
+    def _forget_pick(self):
+        """Under the lock: no pick is known, and the answer of an ask now on its way is not kept."""
+        self._pick, self._pick_read = None, False
+        self._pick_at = self._pick_from = self._pick_asks
+
+    def _plan_pick(self, view):
+        """Under the lock, before the view is shown: whether the poll reads the pick for it. view None: no change."""
+        old, now = self._view, view if view is not None else self._view
+        if self._follows is None or now is None or now.sent_ids is None:  # an older service has no pick
+            return
+        up = old is None or self._failed or self._key is None  # the first view, or the link is back
+        if up or self._follows and _last_row(now) != _last_row(old):
+            self._pick_due = True
+            self._pick_ready.clear()
+
+    def _read_ahead(self, key):
+        with self._lock:
+            due, self._pick_due = self._pick_due, False
+            begun = self._pick_asks
+        if not due:
+            return
+        try:
+            self._read_pick(key)
+        except Exception:  # noqa: BLE001 - the last good pick stays, and the poll goes on
+            pass
+        finally:
+            with self._lock:  # an ask that began for an earlier window or key is not this one's
+                self._pick_read = self._pick_read or begun >= self._pick_from
+            self._pick_ready.set()
+
+    def _read_pick(self, key):
+        with self._lock:
+            self._pick_asks += 1
+            ask = self._pick_asks
+        status, data = self._call("GET", "/view", None, {wire.VIEW_BRAIN_HEADER: "1"}, wire.MAX_BRAIN_BYTES,
+                                  CONNECT_TIMEOUT, key, "since=0")
+        if status == wire.STATUS_UNAUTHORIZED:
+            self._unpair(key)
+        if status != wire.STATUS_OK:
+            raise ServiceUnavailable("no brain pick")
+        try:
+            pick = wire.decode_brain(data)
+        except wire.WireError:
+            raise ServiceUnavailable("no brain pick") from None
+        with self._lock:
+            if key == self._key and ask > self._pick_at:  # an ask begun before a save never replaces the newer answer
+                self._pick, self._pick_at = pick, ask
+        return pick
+
     def fetch_output(self, job):
         """CHATFILEGATE1: the file of this device's own output job as bytes, or a Refusal; never raises.
         One GET, no retry, no cache: the bytes are only returned, never kept, written or logged.
@@ -448,6 +547,7 @@ class RemoteService:
             self._key, self._refused_key, self._failed = key, None, False
             self._refusals, self._again, self._held = 0, False, False
             self._view, self._boot, self._version = None, None, 0  # PK5NET1: nothing of the old pairing is shown
+            self._forget_pick()
             self._wake.set()
 
     def ask_again(self):
@@ -484,6 +584,8 @@ class RemoteService:
                                                          wire.VIEW_STARTS_HEADER: "1"},
                                   wire.MAX_VIEW_BYTES, VIEW_TIMEOUT, key, query)
         if status == wire.STATUS_NO_CHANGE:
+            with self._lock:
+                self._plan_pick(None)
             return False
         if status == wire.STATUS_UNAUTHORIZED:
             return None
@@ -495,6 +597,7 @@ class RemoteService:
             raise ServiceUnavailable(*_other_version(data)) from None
         with self._lock:
             if key in (self._key, self._refused_key):  # an answer to an older key changes nothing after a new pairing
+                self._plan_pick(view)
                 self._boot, self._version, self._view = boot, version, view
         return True
 
@@ -556,3 +659,4 @@ class RemoteService:
                 if self._key == key:  # an answer to an older key says nothing about the new one
                     self._failed = False
             self._remember()
+            self._read_ahead(key)

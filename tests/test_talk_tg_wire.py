@@ -2,6 +2,7 @@
 import base64
 import dataclasses
 import io
+import json
 import os
 import stat
 import struct
@@ -17,8 +18,9 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from jarvis import contracts, job_sources, job_stop, talk_redact, talk_tg_in, talk_tg_out, talk_tg_wire
-from jarvis import studio_deps, studio_xlsx, telegram_client, telegram_offset, telegram_token, tg_status
+from jarvis import contracts, conv_job_source, job_sources, job_stop, talk_attach_index, talk_redact, talk_tg_in
+from jarvis import talk_tg_out, talk_tg_wire
+from jarvis import studio_deps, studio_xlsx, telegram_client, telegram_offset, telegram_out, telegram_token, tg_status
 from jarvis.face import local_service, md_blocks, tg_render
 from tests.adversarial import each, narrow_stdout
 from tests.test_talk_tg_in import CHAT, text
@@ -542,6 +544,11 @@ class Uploads:
         return telegram_client.Ok({})
 
 
+def gate(shown):
+    """The answer of the outbound text gate to one string."""
+    return telegram_out.build_request({"chat_id": CHAT, "kind": "text", "text": shown}, CHAT)
+
+
 class PicturesTest(unittest.TestCase):
     """TGPHOTO1: the pictures port over tg_render and sendPhoto; every doubt is None or False."""
 
@@ -556,7 +563,7 @@ class PicturesTest(unittest.TestCase):
         def fake(block):
             self.blocks.append(block)
             return PNG
-        return talk_tg_wire.Pictures(client or self.client, talk_redact.redact, self.folder, self.halt,
+        return talk_tg_wire.Pictures(client or self.client, talk_redact.redact, lambda: self.folder, self.halt,
                                      parse=md_blocks.parse, render=render or fake, **kw)
 
     def test_neg_photo_over_10_mib_not_sent(self):
@@ -605,6 +612,77 @@ class PicturesTest(unittest.TestCase):
         self.assertEqual(self.blocks, [])
         self.assertEqual([self.pics().draw(source) for source in (CHART, BIG)], [PNG, PNG])
 
+    def answer_with(self, title):
+        """The text and picture traffic of one reply whose chart has this title (JSON source form)."""
+        client = Uploads()
+        log = Log()
+        talk_tg_out.step([reply(1, CHART.replace("Ciro", title))], log, client, NOW, {"enabled": True, "chat_id": CHAT},
+                         redact=talk_redact.redact, pictures=self.pics(client=client))
+        return len(client.got), client.calls
+
+    def test_neg_link_text_the_text_gate_refuses_is_not_drawn(self):
+        forms = ["a.md", "evil.com/x", "https://evil.com/x", "www.evil.com", "10.0.0.1", "api.telegram.org",  # CDX F1
+                 "12345678:" + "A" * 35,
+                 "mailto:x", "host:8080", "evil\u3002com", "evil.\\u200bcom", "ev\u0131l.\\u0063om", "bak evil.com iyi"]
+
+        def check(title):
+            shown = md_blocks.parse(CHART.replace("Ciro", title)).blocks[0].title
+            self.assertIs(type(gate(shown)), telegram_out.Refusal)
+            self.assertIsNone(self.pics().draw(CHART.replace("Ciro", title)))
+            got, calls = self.answer_with(title)
+            self.assertEqual((got, calls), (0, [talk_tg_out.LINK_MARK]))
+        each(self, forms, check)
+        self.assertEqual(self.blocks, [])
+
+    def test_neg_a_link_in_any_drawn_string_stops_the_picture(self):
+        for source in (CHART.replace('"a"', '"evil.com"'), CHART.replace('"s"', '"evil.com"'),
+                       CHART.replace('"title"', '"range_label":"evil.com","title"'),
+                       BIG.replace("Kalem 7", "evil.com"), BIG.replace("| Ad |", "| evil.com |"),
+                       BIG.replace("Kalem 7", "evil**.com**")):
+            self.assertNotIn(source, (CHART, BIG))
+            self.assertIsNone(self.pics().draw(source), source[:80])
+        self.assertEqual(self.blocks, [])
+
+    def test_text_the_gate_lets_through_is_still_drawn(self):
+        for title in ("Dora Holding", "Toplam: 5", "Saat 15:00", "Ciro 1.250,50 TL", "3.5 puan"):  # gate has no name rule
+            self.assertIs(type(gate(title)), telegram_out.Request, title)
+            self.assertEqual(self.pics().draw(CHART.replace("Ciro", title)), PNG, title)
+            self.assertEqual(self.answer_with(title)[0], 1, title)
+        self.assertEqual(self.pics().draw(CHART.replace('"title"', '"headline":1234567890,"title"')), PNG)
+
+    def test_neg_text_the_gate_would_clean_is_not_drawn(self):
+        # the gate judges a text without its invisible characters; the picture would show it with them, turned round
+        key = ("sk-ant-api03-" + "A" * 40)[::-1]
+        for word in ("\u202e9cba/em.t", "\u202emoc.1a", "\u2067\u202emoc.1a\u2069", "Ciro \u202e" + key, "Ci\u200bro",
+                     "Ci\u00adro", "\u200fCiro"):
+            self.assertIs(type(gate(word)), telegram_out.Request, ascii(word))
+            for old in ('"Ciro"', '"a"', '"s"'):
+                source = CHART.replace(old, json.dumps(word))
+                self.assertNotEqual(source, CHART)
+                self.assertIsNone(self.pics().draw(source), ascii((old, word)))
+            ranged = CHART.replace('"title"', '"range_label":' + json.dumps(word) + ',"title"')
+            self.assertIsNone(self.pics().draw(ranged), ascii(word))
+        self.assertEqual(self.blocks, [])
+
+    def test_neg_key_shaped_text_is_not_drawn(self):
+        self.assertIsNone(self.pics().draw(CHART.replace("Ciro", "\\u0073k-ant-api03-" + "A" * 40)))
+        self.assertEqual(self.blocks, [])
+
+    def test_neg_the_folder_is_asked_before_every_write(self):
+        with tempfile.TemporaryDirectory() as other, tempfile.TemporaryDirectory() as temp:
+            now = [self.folder]
+            pics = talk_tg_wire.Pictures(self.client, talk_redact.redact, lambda: now[0], self.halt,
+                                         parse=md_blocks.parse, render=lambda _block: PNG)
+            self.assertIs(pics.send(PNG, CHAT), True)
+            now[0] = None  # no checked folder: mkstemp(dir=None) would write into TEMP
+            with mock.patch.object(tempfile, "tempdir", temp), \
+                    mock.patch("jarvis.talk_tg_wire.tempfile.mkstemp", side_effect=AssertionError("written")) as made:
+                self.assertIs(pics.send(PNG, CHAT), False)
+            self.assertFalse(made.called)
+            now[0] = Path(other)
+            self.assertIs(pics.send(PNG, CHAT), True)
+            self.assertEqual([got[-1] for got in self.client.got], [self.folder, Path(other)])
+
     def test_neg_after_halt_nothing_is_drawn_or_sent(self):
         self.halt.set()
         self.assertIsNone(self.pics().draw(CHART))
@@ -626,7 +704,7 @@ class PicturesTest(unittest.TestCase):
     def test_neg_a_missing_folder_is_false_and_a_held_file_keeps_the_answer(self):
         with mock.patch.object(os, "unlink", side_effect=PermissionError("x")):
             self.assertIs(self.pics().send(PNG, CHAT), True)
-        lost = talk_tg_wire.Pictures(self.client, talk_redact.redact, self.folder / "yok", self.halt,
+        lost = talk_tg_wire.Pictures(self.client, talk_redact.redact, lambda: self.folder / "yok", self.halt,
                                      parse=md_blocks.parse, render=tg_render.render)
         self.assertIs(lost.send(PNG, CHAT), False)
         self.assertEqual(len(self.client.got), 1)
@@ -722,9 +800,9 @@ class PicturesTest(unittest.TestCase):
     def test_neg_a_table_with_a_cell_the_markup_changes_is_not_drawn(self):
         for cell in ("2*3*4=24", "5*x + 3*y", "(a)*(b)*(c)", "*.py,*.md", "__init__.py", "__init__", "\\\\srv\\dosya", "C:\\*.txt",
                      "`f **b** c` 2**3**4", "2*3*4 [ *y* ](bad)", "ls *log*", "echo `date`", "**Toplam**:", "*not*", "(**x**)",
-                     "a\\|b", "`2*3*4`", "**1.250** TL", "~~eski~~ *yeni*", "`a` ve \\`b\\`", "\\*x\\*"):
+                     "a\\|b", "C:\\dir", "`2*3*4`", "**1.250** TL", "~~eski~~ *yeni*", "`a` ve \\`b\\`", "\\*x\\*"):
             self.assertIsNone(self.pics().draw(BIG.replace("Kalem 7 ", cell + " ")), cell)
-        for cell in ("a_b_c", "5 * 3 * 2", "C:\\dir", "~~eski~~", "***", "\"a\", b"):
+        for cell in ("a_b_c", "5 * 3 * 2", "~~eski~~", "***", "\"a\", b"):
             self.assertEqual(self.pics().draw(BIG.replace("Kalem 7 ", cell + " ")), PNG, cell)
 
     def test_a_header_is_drawn_as_written(self):
@@ -774,13 +852,24 @@ class PicturesTest(unittest.TestCase):
             (self.folder / name).write_bytes(b"x")
         self.assertEqual(len(list(self.folder.iterdir())), 4)
         with mock.patch.object(Path, "unlink", side_effect=PermissionError("x")):
-            self.pics()  # still held: no error
-        self.pics()
+            talk_tg_wire.sweep_pictures(self.folder)  # still held: no error
+        talk_tg_wire.sweep_pictures(self.folder)
         self.assertEqual({one.name for one in self.folder.iterdir()}, others)
+
+    def test_neg_a_repeated_sweep_removes_nothing_more(self):
+        pics = self.pics()
+        with mock.patch.object(os, "unlink", side_effect=PermissionError("x")):
+            pics.send(PNG, CHAT)
+        [left] = self.folder.iterdir()
+        pics.sweep()
+        self.assertFalse(left.exists())
+        left.write_bytes(b"x")  # the same name again, from another host
+        pics.sweep()
+        self.assertTrue(left.exists())
 
     def test_neg_a_second_start_during_a_send_ends_as_not_sent(self):
         def gate(text, send):
-            self.pics()  # sweeps the waiting file: the reply keeps its text
+            talk_tg_wire.sweep_pictures(self.folder)  # takes the waiting file: the reply keeps its text
             return send(text)
         self.assertIs(self.pics(jobs=NS(send_to_phone=gate)).send(PNG, CHAT), False)
         self.assertEqual((self.client.got, list(self.folder.iterdir())), ([], []))
@@ -1567,6 +1656,50 @@ class DocumentsWiringTest(unittest.TestCase):
         self.assertEqual(self.client.got[0][4], self.shared / "telegram_documents")
         self.assertEqual(other.read_bytes(), b"not ours")
         self.assertEqual(list((self.shared / "telegram_documents").iterdir()), [])
+
+
+class PhoneWiringGateTest(unittest.TestCase):
+    """TGPHOTOWIRE1RL: a file sent from the PC to the phone is a job of the host's one Sources (TGDOCWIRE1 issue 1)."""
+
+    def setUp(self):
+        no_socket(self)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root, self.client = Path(tmp.name), Uploads()
+        store = self.root / "data" / "talk_attachments"
+        store.mkdir(parents=True)
+        self.index = talk_attach_index.AttachIndex(store, store / "index.jsonl", NOW.now)
+
+    def sent(self, jobs):
+        """One stored code file through the wiring's claim and its send; the send's answer."""
+        aid = self.index.add(b"print(1)", "kod.txt", "local", "local").attachment_id
+        self.assertEqual([one.attachment_id for one in self.index.bind("local", "in:pc:e1")], [aid])
+        tg = {"client": self.client, "delivery_log": Log(), "chat_id": CHAT, "redact": talk_redact.redact}
+        wired = talk_tg_wire.phone_wiring(self.index, tg, NOW.now, self.root, jobs=jobs)
+        return wired["phone"](aid)()
+
+    def test_code_files_to_the_phone_ask_the_job_gate(self):
+        """The host's object is the subclass ConvSources; a gate that refuses keeps the file on the PC."""
+        for refuse in (False, True):
+            with self.subTest(refuse=refuse):
+                jobs = conv_job_source.attach(job_sources.make(self.root / str(refuse), clock=NOW.now), self.root / "b")
+                self.assertIs(type(jobs), conv_job_source.ConvSources)
+                asked, real = [], job_sources.Sources.send_to_phone
+
+                def gate(me, title, send):
+                    asked.append((me, title))
+                    return job_sources.Refused("stopped") if refuse else real(me, title, send)
+                before = len(self.client.got)
+                with mock.patch.object(job_sources.Sources, "send_to_phone", gate):
+                    answer = self.sent(jobs)
+                self.assertEqual(asked, [(jobs, "dosya")])
+                self.assertEqual((answer == "ok", len(self.client.got) - before), (not refuse, 0 if refuse else 1))
+
+    def test_neg_a_foreign_jobs_object_is_no_gate(self):
+        foreign = mock.Mock()
+        self.assertEqual(self.sent(foreign), "ok")
+        foreign.send_to_phone.assert_not_called()
+        self.assertEqual(len(self.client.got), 1)
 
 
 if __name__ == "__main__":

@@ -233,6 +233,14 @@ def _resumes(argv_for):
         return False
 
 
+def _again(argv_for):
+    """BRAINPICK4: tells the builder that its next argv is for the ask it already read the pick for."""
+    try:
+        argv_for.again = True
+    except Exception:  # noqa: BLE001, S110 - a builder that takes no mark reads no pick either
+        pass
+
+
 class Topic:
     """BRAINTOPIC1: the number of the current topic. One port has its own; BrainStandby shares one with its ports."""
 
@@ -249,7 +257,7 @@ class BrainPort:
     def __init__(self, runner, argv_for, tool_server, env, clock, limit_seconds, context_limit, *, stop=None):
         self._runner = runner
         # (session_id | None, tool_server[, entry]) -> argv; the entry id is passed only when set, never in argv.
-        # Its attribute resumes = True says that it uses the session id (see _resumes).
+        # Its attribute resumes = True says that it uses the session id (see _resumes); again is set here (_again).
         self._argv_for = argv_for
         self._tool_server = tool_server
         self._env = env
@@ -355,6 +363,7 @@ class BrainPort:
                 # A failed resume starts a fresh session once, inside the same deadline. A run that did not
                 # resume was fresh already: a second one would only pay for the same turn again.
                 used = 0
+                _again(self._argv_for)
                 result = self._once(stdin, None, deadline, limit, entry)
             if result is None:
                 raise _Bad("exit")

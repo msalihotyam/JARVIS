@@ -3,10 +3,11 @@ import inspect
 import unittest
 
 from jarvis import phone_approve as pa
+from jarvis import talk_card_source
 from jarvis.phone_approve import PhoneView, Refused, decide
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each
 
-KINDS = sorted(pa.PC_ONLY) + sorted(pa.PHONE_OK) + ["", "unknown", "PLAN", " plan", "plan\u200b"]
+KINDS = sorted(pa.PC_ONLY) + sorted(pa.PHONE_OK) + ["action_approval", "job_gate", "promotion", "", "unknown", "PLAN", " plan", "plan\u200b"]
 FLAGS = (True, False, 1, None)
 TITLE = "Haftal\u0131k plan"
 SENTINEL = "SECRET-7f3a-do-not-echo"
@@ -49,7 +50,9 @@ class TableTests(unittest.TestCase):
 
     def test_literal_rows(self):
         self.assertEqual(decide("plan", False, True, TITLE), PhoneView(True, TITLE, "phone_ok"))
-        self.assertEqual(decide("job_gate", False, False, TITLE), PhoneView(False, PC + TITLE, "toggle_off"))
+        self.assertEqual(decide("plan", False, False, TITLE), PhoneView(False, PC + TITLE, "toggle_off"))
+        for kind in ("action_approval", "job_gate", "promotion"):  # CROSSREV1 F6: the card source takes them at the PC only
+            self.assertEqual(decide(kind, False, True, TITLE), PhoneView(False, PC + TITLE, "unknown_kind"), kind)
         self.assertEqual(decide("cap_over", False, True, TITLE), PhoneView(False, PC + TITLE, "pc_only"))
         self.assertEqual(decide("nope", False, True, TITLE), PhoneView(False, PC + TITLE, "unknown_kind"))
         self.assertEqual(decide("plan", True, True, TITLE), PhoneView(False, MASKED, "masked"))
@@ -77,8 +80,15 @@ class PcOnlyTests(unittest.TestCase):
 
     def test_kind_tables_are_disjoint_and_fixed(self):
         self.assertEqual(pa.PC_ONLY, {"cap_over", "admin_task", "wide_envelope_start"})
-        self.assertEqual(pa.PHONE_OK, {"plan", "action_approval", "promotion", "job_gate"})
+        self.assertEqual(pa.PHONE_OK, {"plan"})
         self.assertFalse(pa.PC_ONLY & pa.PHONE_OK)
+
+    def test_every_phone_kind_is_taken_from_telegram_by_the_card_source(self):
+        for kind in sorted(pa.PHONE_OK):
+            with self.subTest(kind=kind):
+                tap = {"card_id": "c1", "choice": "approve", "source": "telegram", "sequence": 1}
+                self.assertEqual(talk_card_source.check_tap({"card_id": "c1", "card_class": kind}, tap),
+                                 talk_card_source.Decision(talk_card_source.ALLOW))
 
 
 class BoolIsNotIntTests(unittest.TestCase):

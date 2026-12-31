@@ -48,6 +48,7 @@ from __future__ import annotations
 import base64
 import html
 import os
+import copy
 import re
 import secrets
 import stat
@@ -57,13 +58,13 @@ import threading
 import urllib.parse
 import weakref
 import zlib
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from xml.parsers import expat
 
-from jarvis import contracts, egress_one, job_sources, phone_approve
+from jarvis import contracts, egress_one, job_sources, phone_approve, phone_card_source
 from jarvis import talk_boundary as tb
 from jarvis import talk_attach_index, talk_phone_send, talk_redact, talk_tg_in, talk_tg_media_queue, talk_tg_media_work, talk_tg_out
 from jarvis import telegram_client, telegram_offset, telegram_token, tg_status
@@ -483,8 +484,23 @@ class Gate:
         return None if self._halt.is_set() else self.inner.append(key, record)
 
 
+class Switched:
+    """PHONETOGGLE1: the client next to the network: a message with buttons leaves only while the phone switch is on.
+
+    It wraps the bare client, inside every wrapper that may wait (job setup, locks), so the switch is read as the
+    last thing before the call; off answers Refused "phone_off" and nothing is sent."""
+
+    def __init__(self, inner, phone_approve_on):
+        self.inner, self._flag = inner, phone_approve_on
+
+    def call(self, method, body):
+        if type(body) is dict and "reply_markup" in body and not _on(self._flag):
+            return telegram_client.Refused("phone_off")
+        return self.inner.call(method, body)
+
+
 PLAN = "plan"
-PC_LINE = "Onay PC'de: "
+PC_LINE ="Onay PC'de: "
 NO_TITLE = "(başlıksız)"
 _TITLE_MAX = 200
 _CARD_ID_RE = re.compile(r"[A-Za-z0-9_-]+")  # no colon, dot or slash: callback data cannot form a token or URL
@@ -645,6 +661,106 @@ def _call(fn):
         return None
 
 
+def _on(flag):
+    """True only for exactly True, given or read now from a getter; a getter that raises is off."""
+    return flag is True or (callable(flag) and _call(flag) is True)
+
+
+def allowed(check, phone_approve_on):
+    """PHONETOGGLE1: what check() gives while the phone switch is on, else None. The one place that joins the two:
+    check may wait, so it runs first and the switch is read last; the caller acts on the answer at once."""
+    got = check()
+    return got if _on(phone_approve_on) else None
+
+
+def _open_card(rows, card_id):
+    """(PhoneCard, shown text, reply_markup) of one open card the phone may decide, or None when it gets no buttons.
+
+    No card, a secret one or a closed one raises: call it inside _call only. The text is what the PC card shows under
+    its technical head, line by line; a line the filter or the link scan does not pass as it stands gives None."""
+    mine = [{**row, "reply_to": "card"} for row in rows  # its own message: the reply above it plays no part
+            if type(row) is dict and type(row.get("kind")) is str and row["kind"] == "approval_card"
+            and type(row.get("card_id")) is str and row["card_id"] == card_id]
+    card = phone_card_source.card_for_reply(mine, "card", talk_redact.redact)
+    _lines, markup = _card_lines([asdict(card)], talk_redact.redact, True)
+    body = mine[0]["text"].split("\n\n", 1)[1]  # card_for_reply took one text only: all of these rows carry it
+    # the card's own lines as they stand (card_text made them before the card was): no second form to compare
+    if markup is None or any(not c.isprintable() and c not in "\n\t" for c in body) \
+            or _flagged(body, talk_redact.redact) or _egress(body) is None:
+        return None
+    return card, body, markup
+
+
+def card_text(text):
+    """PHONETOGGLE1: the text a card is made with: the form that may go to the phone (lines kept, file names marked),
+    or the given text when no such form exists - then the card stays at the PC, as before."""
+    made = _call(lambda: talk_tg_out.card_text(text, talk_redact.redact))
+    return made if type(made) is str else text
+
+
+def phone_cards(rows, phone_approve_on):
+    """PHONETOGGLE1: () -> [(card id, checked text, reply_markup)] of the open cards the phone may decide, for
+    talk_tg_out.step, which asks again before each send. Both arguments are getters; the rows are not read while the
+    switch is off, and it is read once more after them."""
+    def found():
+        got = rows()
+        ids = dict.fromkeys(row.get("card_id") for row in got if type(row) is dict and type(row.get("card_id")) is str)
+        cards = [_call(lambda cid=cid: _open_card(got, cid)) for cid in ids]
+        return [(card.card_id, text, markup) for card, text, markup in filter(None, cards)]
+    return lambda: (allowed(found, phone_approve_on) if _on(phone_approve_on) else None) or []
+
+
+def phone_title(rows, card_id):
+    """PHONETOGGLE1: the title of an open card the phone may decide now, else None: the press asks what the send asked."""
+    found = _call(lambda: _open_card(rows(), card_id))
+    return None if found is None else found[0].title
+
+
+class _Inbox(talk_tg_in.TgInbox):
+    """PHONETOGGLE1: an inbox whose decider may answer later, so a slow decision never holds the next update.
+
+    A decider that returns a function has taken the press: that function starts the work on another thread and calls
+    its one argument with the decision, and only then the answer and the message go out. Any other value is told now."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._counting = threading.Lock()  # counts are written by the inbox thread and by the deciding one
+
+    def _count(self, kind):
+        with self._counting:
+            super()._count(kind)
+
+    def _press(self, update, rec):
+        begin, unsent = [], []
+
+        def ask(request):
+            got = self._ports[0](request)
+            if callable(got):
+                begin.append(got)
+            return got
+
+        kind = self._pressed_as(update, rec, ask, lambda *sending: unsent.append(sending))
+        if not begin:
+            for sending in unsent:
+                self._call(*sending)
+            return kind
+
+        def answer(got):
+            try:
+                self._count(self._pressed_as(update, rec, lambda _request: got, self._call))
+            except Exception:  # noqa: BLE001 - this is the deciding thread: nobody above it counts
+                self._count("button_internal")
+
+        begin[0](answer)
+        return "button_taken"
+
+    def _pressed_as(self, update, rec, decide, call):
+        """The base press, with this decider and this sender in place of the inbox's own."""
+        one = copy.copy(self)
+        one._ports, one._call = (decide, *self._ports[1:]), call
+        return super(_Inbox, one)._press(update, rec)
+
+
 class _Buttons:
     """Delivery log and client in one: the first sendMessage after "attempt:<key>" carries that key's buttons.
 
@@ -672,7 +788,7 @@ class _Buttons:
 
 
 def build(root, config, reader=None, *, keyed=None, clock=None, client=None, transcriber=None, halt=None,
-          attach=None, jobs=None, phone_approve_on: bool = False):
+          attach=None, jobs=None, phone_approve_on: bool = False, decide=None):
     """The phone pieces as a dict with KEYS, or Off(reason); never raises.
 
     keyed(path) makes the raw keyed delivery log, clock.now() gives wall seconds; client(getter, chat) makes
@@ -681,15 +797,14 @@ def build(root, config, reader=None, *, keyed=None, clock=None, client=None, tra
     threading.Event) gates the worker's failure lines like every other send; attach (the host's one attachment
     index, K33) goes to the worker unchanged."""
     try:
-        return _build(root, config, reader, keyed, clock, client, transcriber, halt, attach, jobs,
+        return _build(root, config, reader, keyed, clock, client, decide, transcriber, halt, attach, jobs,
                       phone_approve_on=phone_approve_on)
     except Exception:  # noqa: BLE001 - no exception text: it could carry anything
         return Off("failed")
 
 
-def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=None, attach=None, jobs=None, *,
+def _build(root, config, reader, keyed, clock, client, decide=None, transcriber=None, halt=None, attach=None, jobs=None, *,
            phone_approve_on: bool = False):
-    # shortcut: phone_approve_on is accepted and stored nowhere (buttons stay off), PHONETOGGLE1 wires it to the sends
     if getattr(config, "telegram_live", None) is not True:
         return Off("off")  # the store is not read
     chat = getattr(config, "telegram_chat", None)
@@ -744,7 +859,10 @@ def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=No
         return worker.blocked()  # FIX6: full and nothing left to drain (read-only file): queue_full is final
 
     # A queue that did not open would hold every media update: run text-only instead (told once).
-    inbox = talk_tg_in.TgInbox(tg, store, chat, clock, enabled=True, put=None if stuck() else queue.put if phone is None else phone.put(queue.put),
+    # PHONETOGGLE1: the switch is read at each press; off, or no decide at all, and the press decides nothing
+    press = {} if decide is None else {"decide": lambda request: decide(request) if _on(phone_approve_on) else None,
+                                       "out": build_request, "redact": talk_redact.redact}
+    inbox = (_Inbox if press else talk_tg_in.TgInbox)(tg, store, chat, clock, enabled=True, **press, put=None if stuck() else queue.put if phone is None else phone.put(queue.put),
                                results=(telegram_client.Ok, telegram_client.Refused, telegram_client.Failed),
                                stuck=stuck, notice=send, wait=talk_tg_in.CAPTION_WAIT)
 
@@ -849,10 +967,25 @@ class PhoneSender:
 
 def _shown(block):
     """Every word the picture of a chart or table block shows, as one text for the filter."""
-    rows = [" | ".join("".join(inline.text for inline in cell) for cell in row) for row in (block.header, *block.rows)]
+    rows, chart = _drawn(block)
+    return "\n".join(" | ".join(row) for row in rows) + "\n" + " ".join(chart)
+
+
+def _drawn(block):
+    """The strings the picture of a block shows: the cells row by row, then the texts and figures of a chart."""
+    rows = [["".join(inline.text for inline in cell) for cell in row] for row in (block.header, *block.rows)]
     chart = [block.title, block.headline, block.delta, block.unit, block.range_label, *block.labels,
              *(name for name, _values in block.series)]
-    return "\n".join(rows) + "\n" + " ".join(str(part) for part in chart if part not in (None, ""))
+    return rows, [str(part) for part in chart if part not in (None, "")]
+
+
+def _sendable(block):
+    """True when the outbound text gate takes each string of the picture as it is; one by one, a joined text hits its
+    cap. A string the gate would clean is refused: the picture shows it uncleaned (U+202E turns "em.t" into "t.me")."""
+    rows, chart = _drawn(block)
+    got = [build_request({"chat_id": 1, "kind": "text", "text": part}, 1)
+           for part in (*(cell for row in rows for cell in row), *chart) if part.strip()]
+    return all(type(one) is Request and not one.stripped for one in got)
 
 
 def _advance(char):
@@ -915,20 +1048,29 @@ def _whole(block):
     return height <= PIC_HEIGHT  # a taller table loses the last lines of its cells
 
 
+_PICTURE_NAME = re.compile(r"tgphoto-[a-z0-9_]{8}\.png")  # mkstemp's names
+
+
+def sweep_pictures(folder, only=None):
+    """Remove the picture files _send could not remove from folder (None: nothing); only: just these names."""
+    for left in () if folder is None else list(folder.iterdir()):
+        if _PICTURE_NAME.fullmatch(left.name) and (only is None or left.name in only):
+            try:
+                left.unlink()
+            except OSError:
+                pass  # still held: the next stop or start tries again
+
+
 class Pictures:
-    """talk_tg_out's pictures port (TGPHOTO1). folder must lie inside the client's store root: the picture is a
-    file there only while it is uploaded. parse and render are md_blocks.parse and tg_render.render, redact is the
-    phone filter, halt the host's stop event, jobs the Sources whose gate the upload goes through (as in
-    PhoneSender). Never raises; no reason is told or logged."""
+    """talk_tg_out's pictures port (TGPHOTO1). folder gives, at each write, the checked folder inside the client's
+    store root or None (nothing is sent): the picture is a file there only while it is uploaded. parse and render are
+    md_blocks.parse and tg_render.render, redact is the phone filter, halt the host's stop event, jobs the Sources whose
+    gate the upload goes through (as in PhoneSender). draw and send never raise; no reason is told or logged."""
 
     def __init__(self, client, redact, folder, halt, *, parse, render, jobs=None):
         self._client, self._redact, self._folder, self._halt = client, redact, folder, halt
         self._parse, self._render, self._jobs = parse, render, jobs
-        for left in Path(folder).glob("tgphoto-????????.png"):  # mkstemp's names: a file _send could not remove
-            try:
-                left.unlink()
-            except OSError:
-                pass  # still held: the next start tries again
+        self._left = set()  # names of own files _send could not remove
 
     def draw(self, source):
         """PNG bytes of the one chart or table in source, or None; a table only when its picture shows it as written."""
@@ -946,6 +1088,8 @@ class Pictures:
         # dropped markup and JSON escapes can join a secret the filter did not see in the source
         if self._redact(_shown(doc.blocks[0])).flagged is not False:
             return None
+        if not _sendable(doc.blocks[0]):  # a link the text gate refuses does not leave as a picture
+            return None
         if doc.blocks[0].kind == "table" and not (_written(source, doc.blocks[0]) and _whole(doc.blocks[0])):
             return None
         got = self._render(doc.blocks[0])
@@ -959,7 +1103,10 @@ class Pictures:
             return False
 
     def _send(self, picture, chat_id):
-        handle, path = tempfile.mkstemp(prefix="tgphoto-", suffix=".png", dir=self._folder)
+        folder = self._folder()
+        if folder is None:
+            return False  # mkstemp(dir=None) would write into TEMP
+        handle, path = tempfile.mkstemp(prefix="tgphoto-", suffix=".png", dir=folder)
         try:
             with os.fdopen(handle, "wb") as file:
                 file.write(picture)
@@ -971,11 +1118,26 @@ class Pictures:
 
             sent = upload() if self._jobs is None else self._jobs.send_to_phone("resim", upload)
         finally:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass  # still held by a scanner: the answer below stays true
+            self._drop(folder, path)  # never raises: the answer below stays true
         return type(sent) is telegram_client.Ok
+
+    def _drop(self, folder, path):
+        """Remove the file of one upload; one held by a scanner, or whose folder was swapped meanwhile, stays noted."""
+        try:
+            if self._folder() == folder:
+                os.unlink(path)
+                return
+        except Exception:  # noqa: BLE001 - no exception text: it could carry a path
+            pass
+        self._left.add(Path(path).name)
+
+    def sweep(self):
+        """At the stop, after the sender: remove the own files left behind; one still there waits for the next stop, or
+        for the next start. A removed name is forgotten: a later file under it is not this host's."""
+        folder = self._folder()
+        if folder is not None:
+            sweep_pictures(folder, self._left)
+            self._left = {name for name in self._left if os.path.lexists(folder / name)}
 
 
 def _members(raw, named):
@@ -1291,7 +1453,7 @@ def phone_wiring(index, tg, wall, root, *, jobs=None):
             return {}
         phone_recover(index, tg["delivery_log"])
         sender = PhoneSender(index, tg, wall, Path(root) / "data" / "talk_attachments",
-                             jobs=jobs if type(jobs) is job_sources.Sources else None)
+                             jobs=jobs if isinstance(jobs, job_sources.Sources) else None)
         return {"phone": sender.claim, "phone_ready": lambda: True, "attachments": index}
     except Exception:  # noqa: BLE001 - phone off, Telegram unchanged
         return {}

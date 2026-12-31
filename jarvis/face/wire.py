@@ -348,6 +348,29 @@ def decode_view(body):
 VIEW_WAITS_HEADER = "X-Face-Waits"  # TURNLANE1FIX F7: a window that reads "waiting" sends it as "1"
 VIEW_SENDS_HEADER = "X-Face-Sends"  # NITROONCE1FIX: a window that reads "sent_ids" sends it as "1"
 VIEW_STARTS_HEADER = "X-Face-Starts"  # OWNWIN1: a window that reads "can_start" sends it as "1"
+VIEW_BRAIN_HEADER = "X-Face-Brain"  # BRAINPICK4: GET /view with it as "1" answers the brain pick, not the view
+MAX_BRAIN_BYTES = 4096
+_BRAIN_WORD = re.compile(r"[a-z]{1,16}")
+
+
+@_public
+def decode_brain(body):
+    """BRAINPICK4: {family, effort, menu} as brain_pick() gives it, or WireError. Every string is one short
+    lower-case word, so no path and no file text fits in; an effort may be "" (the model's own default)."""
+    data = _message(body, MAX_BRAIN_BYTES, {"family", "effort", "menu"})
+    family, effort, menu = data["family"], data["effort"], data["menu"]
+    _check(type(menu) is dict and all(type(v) is list for v in menu.values()), "menu")
+    words = [family, *menu, *(e for v in menu.values() for e in v), *([] if effort == "" else [effort])]
+    _check(all(type(w) is str and _BRAIN_WORD.fullmatch(w) for w in words), "word")
+    return {"family": family, "effort": effort, "menu": menu}
+
+
+@_public
+def encode_brain(pick):
+    """The bytes decode_brain reads (server side); it refuses what the window would refuse."""
+    out = _dumps({"wire": WIRE, "family": pick["family"], "effort": pick["effort"], "menu": pick["menu"]})
+    decode_brain(out)
+    return out
 
 
 @_public

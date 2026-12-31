@@ -43,7 +43,9 @@ GOOD_ENDS = ("awaiting_approval", "building", "rejected", "approved", "still_wai
 ENDS = GOOD_ENDS + (
     "bad_args", "no_model", "no_db", "already_taken", "bad_brief", "no_target", "plan_failed",
     "ledger_refused", "unknown_run", "approval_refused", "tasks_incomplete", "not_known",
-    "failed")
+    "failed", "phone_off")
+PHONE_ON = b"on"  # all a phone switch file holds while the switch is on; anything else, or no file, is off
+PHONE_SWITCH = "--phone-switch"  # only with a decision that came from the phone: the file the switch state is in
 BRIEF_CAP = 64 * 1024  # bytes of brief JSON
 APPROVAL_TTL_S = 86_400  # as long as the core's read-back approval; the plan's own expiry can shorten it
 PLAN_MAX_S = 30 * 86_400  # a plan that lives longer is a wrong answer, not a plan
@@ -225,17 +227,19 @@ def _pairs(argv):
         return None
     pairs = dict(zip(argv[0::2], argv[1::2]))
     flags = _FLAGS.get(pairs.get("--mode"))
-    if len(pairs) * 2 != len(argv) or set(pairs) != flags:
+    named = set(pairs) - {PHONE_SWITCH} if pairs.get("--mode") in ("approve", "reject") else set(pairs)
+    if len(pairs) * 2 != len(argv) or named != flags:
         return None
     if any(not v or "\x00" in v for v in pairs.values()) or not pairs["--report"].endswith(".json"):
         return None
     try:
-        for flag in {"--brief", "--db", "--report"} & set(pairs):
+        for flag in {"--brief", "--db", "--report", PHONE_SWITCH} & set(pairs):
             pairs[flag] = os.path.join(os.getcwd(), pairs[flag])
             if os.name == "nt" and not app_home.plain_local(pairs[flag]):
                 return None
         # the report replaces its file, so it may name none that this call reads
-        same = any(_same_file(pairs["--report"], pairs[flag]) for flag in ("--brief", "--db") if flag in pairs)
+        same = any(_same_file(pairs["--report"], pairs[flag]) for flag in ("--brief", "--db", PHONE_SWITCH)
+                   if flag in pairs)
     except (OSError, ValueError):
         return None
     return None if same else pairs
@@ -471,6 +475,19 @@ def _intake(core, pairs, plan_model, clock, facts):
         return "ledger_refused"  # e.g. another intake of this item got there first
 
 
+def _phone_on(pairs):
+    """True for a decision made at the PC (no switch file was named). For one from the phone: is the switch on now?
+    The file is another process's: read as bytes, one more than the word, never parsed; any error is off."""
+    path = pairs.get(PHONE_SWITCH)
+    if path is None:
+        return True
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(len(PHONE_ON) + 1) == PHONE_ON
+    except OSError:
+        return False
+
+
 def _approve(core, pairs, clock, facts):
     run_id, boot = pairs["--run"], pairs["--boot"]
     run = core.memory.latest_work_run(run_id)
@@ -486,8 +503,12 @@ def _approve(core, pairs, clock, facts):
             or _real_target(stored["project_root"]) != stored["project_root"]:
         return "approval_refused"  # the core would find a changed plan too, but only after the session
     expires_at = at + timedelta(seconds=min(left, APPROVAL_TTL_S))
+    if not _phone_on(pairs):
+        return "phone_off"  # before the session: nothing at all is written for a press the switch stopped
     session = core.start_session(plan.goal)  # first: if this fails the run can still be approved
     try:
+        if not _phone_on(pairs):  # read last: every wait of this child lies before it, only the ledger write follows
+            return "phone_off"
         _back_to_card(core, run, boot, at)
         core.approve_project_plan(run_id, pairs["--plan-hash"], approver="operator", boot_id=boot,
                                   at=at, expires_at=expires_at)
@@ -512,6 +533,8 @@ def _reject(core, pairs, clock, facts):
     if not _waits(run) or pairs["--plan-hash"] != _planning(core, run_id)["plan_hash"]:
         return "approval_refused"
     at = max(clock(), run.updated_at)
+    if not _phone_on(pairs):  # read last, as in _approve
+        return "phone_off"
     try:
         _back_to_card(core, run, boot, at)
         core.reject_project_plan(run_id, approver="operator", boot_id=boot, at=at)

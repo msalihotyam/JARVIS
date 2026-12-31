@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 
 from jarvis import conv_request
-from jarvis.face import board, port, wire
+from jarvis.face import board, net_server, port, wire
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT, deep_json, each
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -314,12 +314,28 @@ class CommandTests(unittest.TestCase):
                                          port.validate({"name": name}, shown, "remote", device))
             self.assertEqual(name, port.validate({"name": name}, vm).name)
 
-    def test_neg_brain_choice_is_refused_from_a_remote_origin(self):  # BRAINPICK3A
+    def test_brain_choice_is_the_same_command_from_a_remote_origin(self):  # BRAINPICK3A; HOSTPACK2
         vm = view([entry()])
         pick = {"name": "brain_choice", "family": "opus", "effort": "max"}
         for device in (None, "0123456789abcdef", port.LOCAL_DEVICE):
-            self.assertEqual(port.Refusal("local_only"), port.validate(pick, vm, "remote", device))
+            self.assertEqual(port.Command("brain_choice", family="opus", effort="max"),
+                             port.validate(pick, vm, "remote", device))  # CHANGED ASSERT (HOSTPACK2, Salih 30 Ara 13:36)
         self.assertEqual(port.Command("brain_choice", family="opus", effort="max"), port.validate(pick, vm))
+        for bad in ({"name": "brain_choice"}, {**pick, "family": 7}, {**pick, "extra": 1}):  # the same refusal too
+            self.assertIs(port.Refusal, type(port.validate(bad, vm, "remote", "0123456789abcdef")))
+            self.assertEqual(port.validate(bad, vm), port.validate(bad, vm, "remote", "0123456789abcdef"))
+
+    def test_neg_the_other_local_only_commands_stay_local_only(self):
+        """HOSTPACK2: only brain_choice left the list. port judges these; net_server.REMOTE_COMMANDS keeps the rest out."""
+        vm = view([entry()])
+        for device in (None, "0123456789abcdef", port.LOCAL_DEVICE):
+            self.assertEqual({"pair_code", "remaining_start", "work_go", "phone_approve_on", "phone_approve_off",
+                              "view_open", "view_close"},
+                             {name for name in port.COMMANDS
+                              if port.validate({"name": name}, vm, "remote", device) == port.Refusal("local_only")})
+        self.assertEqual({"pair_code", "remaining_start", "work_go", "phone_approve_on", "phone_approve_off",
+                          "view_open", "view_close", "card_tap", "attach_screenshot", "attach_file", "send_to_phone",
+                          "resize", "recap"}, set(port.COMMANDS) - net_server.REMOTE_COMMANDS)
 
     def test_neg_remote_device_cannot_open_view(self):  # E2WIRE1
         shown = reply_view(reply_row(output_chip()))

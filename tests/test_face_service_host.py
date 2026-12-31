@@ -3,6 +3,7 @@ import ast
 import dataclasses
 import functools
 import http.client
+import contextlib
 import json
 import os
 import socket
@@ -904,6 +905,129 @@ class PickRaceTest(unittest.TestCase):
         self.assertFalse(any(thread.is_alive() for thread in threads))
         self.assertTrue(seen)
         self.assertLessEqual(set(seen), {None, *picks})  # None: a read lost to the replace keeps the default
+
+
+class PickReadTest(unittest.TestCase):
+    """BRAINPICK4: what the window reads, and the catalog that production names."""
+
+    LADDER = ("low", "medium", "high", "xhigh", "max")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.catalog = self.root / "provider-catalog.json"
+
+    def test_neg_a_broken_catalog_still_offers_the_families(self):
+        every = dict.fromkeys(("fable", "opus", "sonnet", "haiku"), self.LADDER)
+
+        def old():
+            catalog_file(self.catalog, ROWS)
+            data = json.loads(self.catalog.read_text(encoding="utf-8"))
+            data["version"] = 0
+            self.catalog.write_text(json.dumps(data), encoding="utf-8")
+
+        def huge():
+            catalog_file(self.catalog, ROWS)
+            with self.catalog.open("ab") as file:
+                file.write(b" " * brain_menu.MAX_BYTES)
+        cases = {"missing": lambda: None, "folder": self.catalog.mkdir, "garbage": lambda: self.catalog.write_bytes(b"{\xff"),
+                 "empty": lambda: self.catalog.write_bytes(b""), "old": old, "huge": huge,
+                 "no family": lambda: catalog_file(self.catalog, [{"id": "gpt", "efforts": ["high"]}])}
+        for name, make in cases.items():
+            with self.subTest(catalog=name):
+                make()
+                pick = service_host._Pick(self.root, self.catalog, ladder=True)
+                self.assertEqual({"family": "fable", "effort": "high", "menu": every}, pick.read())
+                self.assertEqual(("opus", "high"), pick.save("opus", "high"))
+                self.assertEqual(("opus", "high"), pick.begin())
+                self.assertEqual(("opus", "high"), (pick.read()["family"], pick.read()["effort"]))
+                self.assertEqual(brain_menu.Refused("unknown_model"), pick.save("gpt", "high"))
+                self.assertEqual(brain_menu.Refused("bad_effort"), pick.save("opus", "huge"))
+                brain_choice.path(self.root).unlink()
+                if self.catalog.is_dir():
+                    self.catalog.rmdir()
+                else:
+                    self.catalog.unlink(missing_ok=True)
+
+    def test_a_good_catalog_decides_alone(self):
+        pick = service_host._Pick(self.root, catalog_file(self.catalog, ROWS), ladder=True)
+        self.assertEqual({"fable": self.LADDER[:3], "opus": self.LADDER, "sonnet": self.LADDER[:3], "haiku": ()},
+                         pick.read()["menu"])
+        self.assertEqual(brain_menu.Refused("bad_effort"), pick.save("sonnet", "max"))
+        self.assertEqual(("haiku", None), pick.save("haiku", ""))
+        self.assertEqual(("haiku", ""), (pick.read()["family"], pick.read()["effort"]))
+
+    def test_neg_a_read_is_not_a_turn(self):
+        """The turn that runs keeps its pick while the window reads a newer one."""
+        pick = service_host._Pick(self.root, catalog_file(self.catalog, ROWS), ladder=True)
+        pick.save("opus", "max")
+        self.assertEqual(("opus", "max"), pick.begin())
+        pick.save("sonnet", "low")
+        self.assertEqual("sonnet", pick.read()["family"])
+        self.assertEqual(("opus", "max"), pick.current())
+
+    def test_a_read_during_saves_sees_a_whole_pick(self):
+        """CK10: two windows read while a third saves and turns start; no save fails, no read is lost or half.
+        BRAINPICK4FIX F7: what a thread raises is told, and a reader that read nothing is not a pass."""
+        pick = service_host._Pick(self.root, catalog_file(self.catalog, ROWS), ladder=True)
+        picks = (("opus", "max"), ("sonnet", "low"))
+        pick.save(*picks[0])
+        saves, seen, more, turns, errors = [], [], [], [], []
+        stop, start = threading.Event(), threading.Barrier(4)
+        self.addCleanup(sys.setswitchinterval, sys.getswitchinterval())
+        sys.setswitchinterval(1e-4)
+
+        def told(work, *args):
+            try:
+                start.wait(60)
+                work(*args)
+            except Exception as exc:  # noqa: BLE001 - a thread's error would be lost
+                errors.append(exc)
+
+        def save():
+            try:
+                saves.extend(pick.save(*picks[i % 2]) for i in range(60))
+            finally:
+                stop.set()
+
+        def loop(read, out):
+            out.append(read())  # at least one, however late the thread runs
+            while not stop.is_set():
+                out.append(read())
+
+        def pair():
+            got = pick.read()
+            return got["family"], got["effort"]
+        threads = [threading.Thread(target=told, args=args) for args in
+                   ((save,), (loop, pair, seen), (loop, pair, more), (loop, pick.begin, turns))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+        self.assertEqual([picks[i % 2] for i in range(60)], saves)
+        for read in (seen, more, turns):
+            self.assertTrue(read)
+            self.assertLessEqual(set(read), set(picks))
+
+    def test_production_parts_name_the_catalog(self):
+        """The service names the file that the main app keeps; the paths are compared, no file is opened."""
+        from jarvis import model_catalog
+        from jarvis.ui import preferences
+        app = model_catalog.default_catalog_path(preferences.default_preferences_path())
+        self.assertIs(service_host._catalog, service_host.default_parts()["catalog"])
+        self.assertEqual(app, service_host._catalog(service_host.CODE))
+        self.assertEqual(app, service_host._catalog(str(service_host.CODE)))
+
+    def test_neg_another_root_names_no_catalog(self):
+        """A test's root never reaches the operator's own catalog; a machine without a home folder has none."""
+        for root in (self.root, str(self.root), service_host.CODE / "tests", None, 5, "a\0b"):
+            with self.subTest(root=root):
+                self.assertIsNone(service_host._catalog(root))
+        with mock.patch.object(service_host.Path, "home", side_effect=RuntimeError("no home")):
+            self.assertIsNone(service_host._catalog(service_host.CODE))
 
 
 class PickSaveTest(unittest.TestCase):
@@ -2704,7 +2828,8 @@ class WorkStartsEndsTest(StartCase):
 class StartHostTest(unittest.TestCase):
     """The whole way on service_host.build, tapped at the Predator's own window (port.LOCAL_DEVICE)."""
 
-    def boot(self, root=None, intake=None, default_cards=False, broken_store=False, own=None, work=None, names=("Tarif defteri",), **more):
+    def boot(self, root=None, intake=None, default_cards=False, broken_store=False, own=None, work=None, names=("Tarif defteri",), cfg=None,
+             **more):
         """own: a dict that keeps the key and the server of this PC's own window (AC2WIRE2); nothing binds then."""
         if root is None:
             tmp = tempfile.TemporaryDirectory()
@@ -2746,7 +2871,8 @@ class StartHostTest(unittest.TestCase):
                 ready.set()
                 return NS(listening=ready, stop=lambda *_a: "stopped")
             parts["serve"] = serve
-        self.host = service_host.build(root, service_config.ServiceConfig(port=free), parts)
+        parts.update(more)
+        self.host = service_host.build(root, service_config.ServiceConfig(port=free, **(cfg or {})), parts)
         self.said = []
         self.assertIsNone(self.host.start(self.said.append))
         self.addCleanup(self.host.stop, 5.0)
@@ -3982,6 +4108,1093 @@ class CommandRowTest(StartCase):
 
     def test_without_the_command_part_such_a_row_is_secret_too(self):
         self.assertEqual({secret for _state, secret in self.rows_of(None)}, {True})
+@contextlib.contextmanager
+def held_file(path):
+    """A third program holds this one file: it can be read, and neither written nor removed."""
+    write, unlink = Path.write_bytes, Path.unlink
+
+    def held(real):
+        def call(target, *args, **kw):
+            if target == path:
+                raise PermissionError(13, "held")
+            return real(target, *args, **kw)
+        return call
+    with mock.patch.object(Path, "write_bytes", held(write)), mock.patch.object(Path, "unlink", held(unlink)):
+        yield path
+
+
+class PhoneTapTest(StartCase):
+    """WorkStarts.phone_tap: the press of a Telegram button, on the same reserve and the same card flow as the window."""
+
+    @staticmethod
+    def ask(card_id, choice="approve", **over):
+        return {"id": "tg.7", "card_id": card_id, "choice": choice, "origin": "phone", **over}
+
+    def phone(self, starts, card, choice="approve"):
+        """What the phone hears of one press: "not taken" when phone_tap refuses it, else the one answer."""
+        go, heard = starts.phone_tap(self.ask(card, choice), lambda _cid: "Haftalık plan", lambda: True), []
+        if go is None:
+            return "not taken"
+        go(heard.append)
+        self.assertTrue(until(lambda: heard), "no answer came")
+        self.assertEqual(len(heard), 1)
+        return heard[0]
+
+    def test_neg_a_request_that_is_not_a_phone_press_is_refused(self):
+        starts = self.make()
+        card = self.card(starts)
+        asked = []
+
+        def title(card_id):
+            asked.append(card_id)
+            return "Haftalık plan"
+        good = self.ask(card)
+
+        class Same:  # equal to every text, and no text itself
+            __hash__ = None
+
+            def __eq__(self, _other):
+                return True
+
+            def __ne__(self, _other):
+                return False
+        word = type("Word", (str,), {})
+        for odd in (None, [], "x", tuple(good.items()), NS(**good), self.ask(card, origin="pc"), self.ask(card, origin=None),
+                    self.ask(card, origin=Same()), self.ask(card, origin=word("phone")), type("D", (dict,), {})(good),
+                    self.ask(word(card)), self.ask(None), self.ask([card]), self.ask(b"card"),
+                    self.ask(card, origin=["phone"]), {k: v for k, v in good.items() if k != "origin"}):
+            with self.subTest(odd=str(odd)[:60]):
+                self.assertIsNone(starts.phone_tap(odd, title, lambda: True))
+        self.assertEqual((asked, self.runs.started), ([], []))
+        self.assertIsNone(starts.tap(card, "approve"))  # nothing above used the card up
+
+    def test_neg_a_card_without_a_phone_title_is_refused_and_stays_open(self):
+        starts = self.make()
+        card = self.card(starts)
+        for title in (None, 0, True, b"x", ["x"]):
+            with self.subTest(title=str(title)):
+                self.assertIsNone(starts.phone_tap(self.ask(card), lambda _cid, title=title: title, lambda: True))
+
+        def broken(_cid):
+            raise RuntimeError("private")
+        for port_of in (None, "x", broken, lambda: "Haftalık plan"):
+            with self.subTest(title_of=str(port_of)[:40]):
+                self.assertIsNone(starts.phone_tap(self.ask(card), port_of, lambda: True))
+        self.assertEqual(self.runs.started, [])
+        self.assertIsNone(starts.tap(card, "approve"))
+
+    def test_neg_an_unknown_card_a_bad_choice_and_a_closed_host_are_refused(self):
+        starts = self.make()
+        card = self.card(starts)
+        for odd in (self.ask("card-" + "0" * 32), self.ask(card, "yes"), self.ask(card, None), self.ask(card, ["approve"]),
+                    self.ask([card]), self.ask(None)):
+            with self.subTest(odd=str(odd)[:60]):
+                self.assertIsNone(starts.phone_tap(odd, lambda _cid: "Haftalık plan", lambda: True))
+        starts.close()
+        self.assertIsNone(starts.phone_tap(self.ask(card), lambda _cid: "Haftalık plan", lambda: True))
+        self.assertEqual(self.runs.started, [])
+
+    def test_neg_a_verdict_that_is_no_decision_is_never_told_as_one(self):
+        starts = self.make()
+        card = self.card(starts)
+        for verdict in ("refused", "failed", "", None):
+            with self.subTest(verdict=str(verdict)), \
+                    mock.patch.object(starts._flow, "tap",
+                                      return_value=NS(verdict=verdict, reason="already resolved")) as flow:
+                self.assertIsNone(self.phone(starts, card))
+                self.assertEqual(flow.call_count, 1)
+                self.assertIsNone(self.phone(starts, card))  # the card was given back: a second press reaches the flow
+                self.assertEqual(flow.call_count, 2)
+
+    def test_the_phone_is_the_source_the_card_flow_is_told(self):
+        starts = self.make()
+        card, entries = self.card(starts), []
+
+        def tap(entry):
+            entries.append(entry)
+            return NS(verdict="rejected", reason="")
+        with mock.patch.object(starts._flow, "tap", side_effect=tap):
+            self.assertEqual(self.phone(starts, card, "reject"), ("rejected", "Haftalık plan", False))
+        self.assertEqual([entry["source"] for entry in entries], ["telegram"])
+
+    def test_neg_every_act_reads_the_switch_last(self):
+        """Walks every place: two card sends and two presses, with the switch turned off in each wait before them."""
+        from jarvis import talk_tg_out, talk_tg_wire
+        from jarvis.telegram_client import Ok
+        from tests.test_talk_tg_out import S, Clock, ports
+
+        def walk(off_at=None):
+            seen, on = [], [True]
+
+            def child(mode, facts):  # the child that writes the answer to the ledger: its own, real switch read (F1, F8)
+                if mode not in ("approve", "reject"):
+                    return facts
+                args = launch.calls[-1]
+                note("start")  # process start, imports and database waits
+                if not on[0]:  # the host's poll round (the live child test below proves the real one)
+                    service_host._switch_off(Path(args[service_host.PHONE_SWITCH_FLAG]))
+                seen.append("switch")
+                if work_intake._phone_on({work_intake.PHONE_SWITCH: args[service_host.PHONE_SWITCH_FLAG]}):
+                    note("decide")
+                    return facts
+                Path(args["--report"]).write_bytes(service_host.PHONE_OFF_REPORT)
+                return None
+
+            class Jobs:  # the sources of the real send job wrapper; its setup is a wait before the client (F2, F8)
+                def begin(self, kind, title, stoppable=False, **_shown):  # the wrapper may pass what the window shows
+                    return "job1"
+
+                def sending(self, job_id):
+                    note("job")
+
+                def end(self, job_id, ok):
+                    pass
+            launch = IntakeLaunch(child)
+            starts = self.make(intake=launch)
+            cards = [self.card(starts), self.card(starts, f"{0:016x}")]
+            resolve = starts._flow._store.resolve
+
+            def note(name):
+                on[0] = on[0] and len(seen) != off_at
+                seen.append(name)
+
+            def rows():
+                got = starts.card_rows()
+                note("rows")
+                return got
+
+            def switch():
+                seen.append("switch")
+                return on[0]
+
+            def sent():
+                note("send")
+                return Ok({})
+
+            def used(tap):  # the card file: its lock, its read and its write are the last wait before the ledger
+                out = resolve(tap)
+                note("used")
+                return out
+            log, client, _ = ports(sent, fault=lambda key: note("record") if key.startswith("attempt:card:") else None)
+            phone = job_sources.PhoneSends(talk_tg_wire.Switched(client, switch), Jobs())
+            talk_tg_out.step([], log, phone, Clock(), S, redact=talk_redact.redact, cards=talk_tg_wire.phone_cards(rows, switch))
+            with mock.patch.object(starts._flow._store, "resolve", side_effect=used):
+                for card, choice in zip(cards, ("reject", "approve")):
+                    heard, go = [], starts.phone_tap(self.ask(card, choice), lambda cid: talk_tg_wire.allowed(
+                        lambda: talk_tg_wire.phone_title(rows, cid), switch), lambda: talk_tg_wire.allowed(lambda: True, switch))
+                    if go is not None:
+                        go(heard.append)
+                        self.assertTrue(until(lambda heard=heard: heard), "no answer came")
+            return seen
+        acts, whole = ("send", "decide"), walk()
+        self.assertEqual([name for name in whole if name in acts], ["send", "send", "decide", "decide"])
+        self.assertEqual({whole[n - 1] for n, name in enumerate(whole) if name in acts}, {"switch"}, whole)
+        waits = [n for n, name in enumerate(whole) if name != "switch"]
+        self.assertGreater(len(waits), 8)
+        self.assertEqual((whole.count("job"), whole.count("start")), (2, 2))  # F8: both real steps are walked
+        for n in waits:
+            with self.subTest(off_at=n, wait=whole[n]):
+                seen = walk(n)
+                self.assertEqual(seen[:n + 1], whole[:n + 1])
+                self.assertEqual([name for name in seen[n + 1:] if name in acts], [])
+
+    def test_neg_a_switch_off_while_the_card_file_is_written_answers_no_plan(self):
+        for choice, told in (("approve", "approved"), ("reject", "rejected")):
+            with self.subTest(choice):
+                starts, on, heard = self.make(), [True], []
+                card, self.said[:] = self.card(starts), []
+                resolve = starts._flow._store.resolve
+
+                def used(tap, resolve=resolve, on=on):
+                    out = resolve(tap)
+                    on[0] = False
+                    return out
+                with mock.patch.object(starts._flow._store, "resolve", side_effect=used):
+                    starts.phone_tap(self.ask(card, choice), lambda _cid: "Haftalık plan", lambda on=on: on[0])(heard.append)
+                    self.assertTrue(until(lambda heard=heard: heard), "no answer came")
+                self.assertEqual(heard, [None])
+                self.assertEqual([c["--mode"] for c in self.intake.calls if c["--mode"] in ("approve", "reject")], [])
+                self.assertEqual((self.runs.started, starts.waiting()), ([], ()))
+                self.assertEqual(self.said, [StartHostTest.AGAIN])
+                fresh = [row["card_id"] for row in starts.card_rows()]
+                self.assertEqual((len(fresh), card in fresh), (1, False))
+                self.assertEqual(self.phone(starts, fresh[0], choice), (told, "Haftalık plan", False))  # the switch is on again
+
+    def test_a_phone_press_hands_the_child_its_switch_and_a_window_press_hands_none(self):
+        """F1: the host and the child agree on the flag, the "on" bytes and the phone_off line; only a phone press gets a switch."""
+        flag = service_host.PHONE_SWITCH_FLAG
+        self.assertEqual((service_host.PHONE_ON, flag), (work_intake.PHONE_ON, work_intake.PHONE_SWITCH))
+        self.assertEqual(service_host.PHONE_OFF_REPORT, (json.dumps({"end": "phone_off"}, ensure_ascii=True) + "\n").encode("ascii"))
+        for choice, told in (("approve", "approved"), ("reject", "rejected")):
+            with self.subTest(choice):
+                starts, seen = self.make(), []
+                cards = [self.card(starts), self.card(starts, f"{0:016x}")]
+
+                def child(mode, facts, seen=seen):
+                    if mode in ("approve", "reject"):
+                        path = self.intake.calls[-1].get(flag)
+                        seen.append((mode, path, path and Path(path).read_bytes()))
+                    return facts
+                self.intake.change = child
+                self.assertEqual(self.phone(starts, cards[0], choice), (told, "Haftalık plan", False))
+                self.assertEqual([(mode, on) for mode, _path, on in seen], [(choice, b"on")])
+                self.assertFalse(Path(seen[0][1]).exists())  # the switch file does not outlive its child
+                self.assertIsNone(starts.tap(cards[1], choice))
+                self.assertTrue(until(lambda seen=seen: len(seen) == 2))
+                self.assertEqual(seen[1], (choice, None, None))  # the PC needs no switch
+                starts.close()
+
+    def test_neg_a_child_that_found_the_switch_off_decides_nothing_and_the_stored_answer_is_taken_back(self):
+        """F1 and F5: the child's phone_off line is no decision; the card file takes the stored answer back."""
+        for choice, told in (("approve", "approved"), ("reject", "rejected")):
+            with self.subTest(choice):
+                starts = self.make()
+                card = self.card(starts)
+
+                def child(mode, facts):
+                    if mode in ("approve", "reject") and child.off:
+                        Path(self.intake.calls[-1]["--report"]).write_bytes(service_host.PHONE_OFF_REPORT)
+                        return None
+                    return facts
+                child.off, self.intake.change = True, child
+                self.assertIsNone(self.phone(starts, card, choice))
+                self.assertEqual((self.runs.started, starts.waiting()), ([], ()))
+                self.assertEqual(starts._store.cards[card].status, "TAKEN_BACK")
+                fresh = [row["card_id"] for row in starts.card_rows()]
+                self.assertEqual((len(fresh), card in fresh), (1, False))
+                self.assertEqual(self.phone(starts, card, choice), "not taken")
+                child.off = False
+                self.assertEqual(self.phone(starts, fresh[0], choice), (told, "Haftalık plan", False))
+                starts.close()
+
+    def test_neg_a_switch_off_while_the_child_runs_empties_the_switch_file_the_child_reads(self):
+        """F1: the host's own poll round, with a child that is alive: off in the window reaches the file the child reads."""
+        starts, on, heard = self.make(), [True], []
+        card = self.card(starts)
+
+        def child(mode, facts):
+            if mode != "approve":
+                return facts
+            self.intake.live = True  # this child stays alive and has written nothing yet
+            return None
+        self.intake.change = child
+        starts.phone_tap(self.ask(card), lambda _cid: "Haftalık plan", lambda: on[0])(heard.append)
+        self.assertTrue(until(lambda: self.intake.live and self.intake.children and self.intake.children[-1].live))
+        args = self.intake.calls[-1]
+        pairs = {work_intake.PHONE_SWITCH: args[service_host.PHONE_SWITCH_FLAG]}
+        self.assertTrue(work_intake._phone_on(pairs))
+        on[0] = False
+        self.assertTrue(until(lambda: not Path(pairs[work_intake.PHONE_SWITCH]).exists()))
+        self.assertFalse(work_intake._phone_on(pairs))
+        self.assertEqual(heard, [])
+        Path(args["--report"]).write_bytes(service_host.PHONE_OFF_REPORT)  # what the child says once it has read "off"
+        self.intake.live = False
+        self.intake.children[-1].close()
+        self.assertTrue(until(lambda: heard))
+        self.assertEqual((heard, self.runs.started, starts.waiting()), ([None], [], ()))
+        self.assertEqual(starts._store.cards[card].status, "TAKEN_BACK")
+
+    def test_neg_an_answer_the_ledger_refused_is_taken_back_in_the_card_file(self):
+        """CLREV F2: ledger_refused, approval_refused and unknown_run leave no stored answer; no_report keeps it."""
+        for choice in ("approve", "reject"):
+            for end in ("ledger_refused", "approval_refused", "unknown_run"):
+                with self.subTest(choice=choice, end=end):
+                    starts = self.make()
+                    card = self.card(starts)
+                    self.intake.change = lambda mode, facts, c=choice, e=end: {**facts, "end": e} if mode == c else facts
+                    self.assertIsNone(self.phone(starts, card, choice))
+                    self.assertEqual(starts._store.cards[card].status, "TAKEN_BACK")
+                    self.assertEqual((self.runs.started, starts.waiting()), ([], ()))
+                    starts.close()
+        starts = self.make()
+        card = self.card(starts)
+        self.intake.change = lambda mode, facts: None if mode == "reject" else facts
+        self.assertIsNone(self.phone(starts, card, "reject"))
+        self.assertEqual(starts._store.cards[card].status, "REJECTED")  # no_report: what the ledger holds is unknown
+
+    def test_neg_a_refused_answer_after_a_lost_one_is_taken_back_too(self):
+        """CLREV F1 (RBFIX): the first yes was lost (no_report), so the next one goes through the check; a refused end
+        there leaves no stored answer either."""
+        for end in ("ledger_refused", "approval_refused", "unknown_run"):
+            with self.subTest(end=end):
+                starts, ends = self.make(), [None]
+
+                def child(mode, facts, ends=ends):
+                    if mode == "approve":
+                        return None if ends[0] is None else {**facts, "end": ends[0]}
+                    return {**facts, "end": "still_waiting"} if mode == "check" else facts
+                self.intake.change = child
+                card = self.card(starts)
+                self.assertIsNone(self.phone(starts, card))
+                self.assertEqual(starts._store.cards[card].status, "APPROVED")  # lost: what the ledger holds is unknown
+                self.assertTrue(until(lambda: [r for r in starts.card_rows() if r["card_id"] != card]), self.said)
+                fresh, = [r["card_id"] for r in starts.card_rows()]
+                ends[0] = end
+                self.assertIsNone(self.phone(starts, fresh))
+                self.assertEqual(starts._store.cards[fresh].status, "TAKEN_BACK")
+                self.assertEqual((self.runs.started, starts.waiting()), ([], ()))
+                starts.close()
+
+    def test_neg_a_switch_file_that_cannot_be_written_takes_the_stored_answer_back(self):
+        """CDX F6: no switch file, so no child and nothing in the ledger: the card file keeps no answer."""
+        write = Path.write_bytes
+
+        def held(path, data):
+            if data == service_host.PHONE_ON:
+                raise PermissionError(13, "held")
+            return write(path, data)
+        for choice in ("approve", "reject"):
+            with self.subTest(choice):
+                starts = self.make()
+                card = self.card(starts)
+                with mock.patch.object(Path, "write_bytes", held):
+                    self.assertIsNone(self.phone(starts, card, choice))
+                self.assertEqual([c["--mode"] for c in self.intake.calls if c["--mode"] in ("approve", "reject")], [])
+                self.assertEqual(starts._store.cards[card].status, "TAKEN_BACK")
+                self.assertEqual((self.runs.started, starts.waiting()), ([], ()))
+                starts.close()
+                self.intake.calls.clear()
+
+    def test_neg_a_press_whose_child_never_started_is_undone(self):
+        """CDX F2: the child of the decision was not started, so nothing reached the ledger: the card file keeps no answer."""
+        def broken(_argv):
+            raise OSError("private")
+        for choice in ("approve", "reject"):
+            for name, spawn in (("raises", broken), ("none", lambda _argv: None),
+                                ("no child", lambda _argv: NS(alive=lambda: False)),
+                                ("no close", lambda _argv: NS(alive=lambda: False, close=None)),
+                                ("no alive", lambda _argv: NS(alive=None, close=lambda: None))):
+                for press in (self.phone, lambda starts, card, choice: starts.tap(card, choice)):  # the phone, the window
+                    with self.subTest(choice=choice, spawn=name, phone=press == self.phone):
+                        starts = self.make()
+                        card = self.card(starts)
+                        starts._spawn_child, self.said[:] = spawn, []
+                        self.assertIsNone(press(starts, card, choice))
+                        self.assertTrue(until(lambda: self.said), "nothing was said")
+                        self.assertTrue(until(lambda: starts._store.cards[card].status == "TAKEN_BACK"),
+                                        starts._store.cards[card].status)
+                        self.assertEqual((self.runs.started, starts.waiting()), ([], ()))
+                        starts.close()
+
+    def test_neg_a_take_back_the_card_file_refuses_is_said(self):
+        """CDX F5: the card file still holds the answer the ledger never got; the problem line names why."""
+        for refusal, line in ((lambda *_a: talk_card.Outcome("REFUSED", "store_full"), "çok fazla açık kart var"),
+                              (OSError("disk"), "kart kaydı okunamadı ya da yazılamadı")):
+            with self.subTest(line):
+                starts = self.make()
+                card = self.card(starts)
+                self.intake.change = lambda mode, facts: {**facts, "end": "ledger_refused"} if mode == "approve" else facts
+                with mock.patch.object(starts._store, "take_back", side_effect=refusal):
+                    self.assertIsNone(self.phone(starts, card))
+                self.assertIn(f"Kart işlenemedi: {line}.", self.said)
+                self.assertEqual((starts._store.cards[card].status, self.runs.started), ("APPROVED", []))
+                starts.close()
+        starts = self.make()  # a take-back that worked says no such line
+        self.said.clear()
+        card = self.card(starts)
+        self.intake.change = lambda mode, facts: {**facts, "end": "ledger_refused"} if mode == "approve" else facts
+        self.assertIsNone(self.phone(starts, card))
+        self.assertEqual(starts._store.cards[card].status, "TAKEN_BACK")
+        self.assertEqual([line for line in self.said if "Kart işlenemedi" in line], [])
+
+    def held_switch(self, off_by, choice="approve", ends="still_waiting", left=None):
+        """CDX F1: a third program holds the switch file, so it can be neither emptied nor removed. off_by(starts, on)
+        sets the phone off; the live child of the decision must be ended before that returns. left: the bytes that child
+        had written as its report. ends: what the ledger then says (None: that child leaves no report).
+        Gives the start object, the card and what the phone heard; no child is left running."""
+        starts, on, heard = self.make(), [True], []
+        card = self.card(starts)
+
+        def child(mode, facts):
+            self.intake.live = mode == choice  # this child stays alive and has written no report yet
+            if mode == choice:
+                return None
+            return facts if mode != "check" else None if ends is None else {**facts, "end": ends}
+        self.intake.change = child
+        starts.phone_tap(self.ask(card, choice), lambda _cid: "Haftalık plan", lambda: on[0])(heard.append)
+        self.assertTrue(until(lambda: self.intake.children and self.intake.children[-1].live))
+        proc, args = self.intake.children[-1], self.intake.calls[-1]
+        with held_file(Path(args[service_host.PHONE_SWITCH_FLAG])) as path:
+            if left is not None:
+                Path(args["--report"]).write_bytes(left)
+            closed = off_by(starts, on, proc)
+            self.assertEqual(path.read_bytes(), service_host.PHONE_ON)  # the file itself still reads "on"
+            self.assertTrue(closed, "the child that could still read on was not ended")
+            self.assertTrue(until(lambda: heard), "no answer came")
+        self.assertEqual(len(heard), 1)
+        return starts, card, heard[0]
+
+    @staticmethod
+    def off_step(starts, on, proc):
+        starts.phone_off()  # on[0] stays True: no poll round ends the child, only the off step itself
+        return proc.closed.is_set()  # read right after the off returned, with no wait
+
+    @staticmethod
+    def off_poll(starts, on, proc):
+        on[0] = False  # no phone_off() call: only the poll round of the decision sees it
+        return proc.closed.wait(20)
+
+    def checks(self):
+        return [c["--mode"] for c in self.intake.calls].count("check")
+
+    def fresh(self, starts, card):
+        """The id of the card opened afresh after this one."""
+        self.assertTrue(until(lambda: [r for r in starts.card_rows() if r["card_id"] != card]), self.said)
+        return next(r["card_id"] for r in starts.card_rows() if r["card_id"] != card)
+
+    def taken_back(self, off_by, choice="approve"):
+        """The ended child had written nothing: the answer is taken back, and the PC can approve the fresh card."""
+        starts, card, heard = self.held_switch(off_by, choice)
+        self.assertEqual((heard, self.runs.started, starts.waiting()), (None, [], ()))
+        self.assertEqual((starts._store.cards[card].status, self.checks()), ("TAKEN_BACK", 1))
+        fresh = self.fresh(starts, card)
+        self.intake.change, self.intake.live = lambda mode, facts: facts, False
+        self.assertIsNone(starts.tap(fresh, "approve"))
+        self.assertTrue(until(lambda: self.runs.started or starts.waiting()), self.said)
+        self.assertEqual(starts._store.cards[fresh].status, "APPROVED")
+        starts.close()
+
+    def test_neg_an_off_that_cannot_empty_the_switch_file_ends_the_child_before_it_returns(self):
+        self.taken_back(self.off_step)
+
+    def test_neg_the_poll_that_cannot_empty_the_switch_file_ends_the_child(self):
+        self.taken_back(self.off_poll)
+
+    def test_neg_a_no_whose_child_was_ended_before_it_wrote_is_taken_back(self):
+        for off_by in (self.off_step, self.off_poll):
+            with self.subTest(off_by.__name__):
+                self.taken_back(off_by, "reject")
+
+    def test_neg_a_yes_in_the_ledger_whose_child_was_ended_is_kept_and_queued(self):
+        """CLREV F1 (RBFIX2): the child had committed the yes and not yet written its report when it was ended."""
+        for off_by, hears in ((self.off_step, ("approved", "Haftalık plan", False)), (self.off_poll, None)):
+            with self.subTest(off_by.__name__):
+                starts, card, heard = self.held_switch(off_by, ends="approved")
+                self.assertEqual(heard, hears)
+                self.assertTrue(until(lambda: self.runs.started or starts.waiting()), self.said)
+                self.assertEqual((starts._store.cards[card].status, self.checks()), ("APPROVED", 1))
+                self.assertEqual((starts.card_rows(), self.said), ([], []))  # no fresh card, no "not saved"
+                self.assertEqual(starts._unsure, {})
+                starts.close()
+
+    def test_neg_a_ledger_that_cannot_say_after_the_child_was_ended_keeps_the_answer_and_is_asked_again(self):
+        for off_by in (self.off_step, self.off_poll):
+            for ends in ("not_known", None):
+                with self.subTest(off_by=off_by.__name__, ends=ends):
+                    self.said.clear()
+                    starts, card, _heard = self.held_switch(off_by, ends=ends)
+                    self.assertEqual((starts._store.cards[card].status, self.checks()), ("APPROVED", 1))
+                    self.assertEqual((self.runs.started, starts.waiting(), starts.card_rows()), ([], (), []))
+                    self.assertEqual(len(self.said), 1)
+                    self.assertIn("iş kaydına yeniden sorar", self.said[0])
+                    self.intake.change = lambda mode, facts: facts  # the ledger can be read again: the yes stands there
+                    self.assertIsNone(starts.start(ITEM, "Tarif defteri"))
+                    self.assertTrue(until(lambda: self.runs.started or starts.waiting()), self.said)
+                    self.assertEqual([c["--mode"] for c in self.intake.calls][-2:], ["check", "check"])
+                    starts.close()
+
+    def test_neg_a_yes_to_a_plan_the_ledger_holds_as_rejected_is_taken_back(self):
+        starts, card, heard = self.held_switch(self.off_step, ends="rejected")
+        self.assertEqual((heard, self.runs.started, starts.waiting(), starts.card_rows()), (None, [], (), []))
+        self.assertEqual((starts._store.cards[card].status, self.checks()), ("TAKEN_BACK", 1))
+
+    def test_neg_a_no_whose_child_was_ended_ends_as_the_ledger_says(self):
+        """The same class for a No: written, against a yes that stands, and unknown."""
+        for ends, hears, status in (("rejected", ("rejected", "Haftalık plan", False), "REJECTED"),
+                                    ("approved", None, "TAKEN_BACK"), ("not_known", None, "REJECTED"), (None, None, "REJECTED")):
+            with self.subTest(ends=ends):
+                self.said.clear()
+                starts, card, heard = self.held_switch(self.off_step, "reject", ends)
+                self.assertEqual((heard, starts._store.cards[card].status, self.checks()), (hears, status, 1))
+                self.assertEqual((self.runs.started, starts.waiting(), starts.card_rows()), ([], (), []))
+                self.assertEqual(["reddi kaydedilemedi" in line for line in self.said], [] if ends == "rejected" else [True])
+                starts.close()
+
+    def test_neg_a_report_the_ended_child_did_leave_is_its_answer_and_the_ledger_is_not_asked(self):
+        def line(end):
+            session = {"session": "s1"} if end == "building" else {}  # what the real child writes for each end
+            return json.dumps({"end": end, "run": RUN, "plan_hash": HASH, **session}).encode()
+        for choice, left, status in (("approve", service_host.PHONE_OFF_REPORT, "TAKEN_BACK"),
+                                     ("reject", service_host.PHONE_OFF_REPORT, "TAKEN_BACK"),
+                                     ("approve", line("building"), "APPROVED"), ("reject", line("rejected"), "REJECTED")):
+            with self.subTest(choice=choice, status=status):
+                starts, card, heard = self.held_switch(self.off_step, choice, "approved", left)
+                self.assertEqual((starts._store.cards[card].status, self.checks()), (status, 0))
+                self.assertEqual(heard is None, status == "TAKEN_BACK")
+                if status == "TAKEN_BACK":
+                    self.fresh(starts, card)
+                starts.close()
+
+    def test_a_switch_file_that_was_emptied_keeps_its_child(self):
+        """CDX F1, the other side: an off that did empty the file ends no child; the child reads "off" itself."""
+        starts, heard = self.make(), []
+        card = self.card(starts)
+
+        def child(mode, facts):
+            if mode != "approve":
+                return facts
+            self.intake.live = True
+            return None
+        self.intake.change = child
+        starts.phone_tap(self.ask(card), lambda _cid: "Haftalık plan", lambda: True)(heard.append)
+        self.assertTrue(until(lambda: self.intake.live and self.intake.children and self.intake.children[-1].live))
+        proc = self.intake.children[-1]
+        starts.phone_off()
+        self.assertFalse(proc.closed.is_set())
+        self.assertFalse(Path(self.intake.calls[-1][service_host.PHONE_SWITCH_FLAG]).exists())
+        Path(self.intake.calls[-1]["--report"]).write_text(json.dumps(
+            {"end": "building", "run": self.intake.calls[-1]["--run"], "plan_hash": HASH, "session": "s1"}), encoding="utf-8")
+        proc.live = False
+        self.assertTrue(until(lambda: heard))
+        self.assertEqual(heard, [("approved", "Haftalık plan", False)])  # a write that had begun: the accepted limit
+
+    LONG_PLAN = " ".join(["a.py"] * 350)  # 1749 characters; its marked form ("a (.py)") is far over what a card shows
+
+    def test_neg_a_plan_whose_marked_text_does_not_fit_a_card_is_shown_as_given_and_stays_at_the_pc(self):
+        """CDX F7: the marked form is longer than the card may show; the PC card carries the given text, the phone none."""
+        self.assertGreater(len(talk_tg_wire.card_text(self.LONG_PLAN)), card_flow.MAX_SHOWN)
+        starts = self.make()
+        self.intake.contract = self.LONG_PLAN
+        card = self.card(starts)
+        self.assertIn(self.LONG_PLAN, self.rows[-1]["text"])
+        self.assertEqual(starts.card_rows(), [])
+        self.assertEqual(talk_tg_wire.phone_cards(starts.card_rows, lambda: True)(), [])
+        self.assertEqual(len(self.rows[-1]["text"]), 1872)  # the whole card text; marked it would be 2921
+        title = functools.partial(talk_tg_wire.phone_title, starts.card_rows)  # what the host asks at a press
+        self.assertIsNone(starts.phone_tap(self.ask(card), title, lambda: True))
+        self.assertIsNone(starts.tap(card, "approve"))
+        self.assertTrue(until(lambda: self.runs.started or starts.waiting()), self.said)  # approved: started or queued
+        self.assertEqual(([c["--mode"] for c in self.intake.calls], self.said), (["intake", "approve"], []))
+        self.assertEqual(starts._store.cards[card].status, "APPROVED")
+
+    def test_a_plan_whose_marked_text_fits_keeps_the_marked_form_and_its_phone_card(self):
+        starts = self.make()
+        self.intake.contract = "a.py dosyası"
+        card = self.card(starts)
+        self.assertIn("a (.py) dosyası", self.rows[-1]["text"])
+        self.assertEqual([row["card_id"] for row in starts.card_rows()], [card])
+        self.assertEqual([c[0] for c in talk_tg_wire.phone_cards(starts.card_rows, lambda: True)()], [card])
+
+    def test_neg_a_rejection_that_was_not_saved_is_not_told_as_rejected(self):
+        """F3: the phone hears what the ledger write gave, as the PC does."""
+        starts = self.make()
+        card = self.card(starts)
+        self.intake.change = lambda mode, facts: None if mode == "reject" else facts
+        self.assertIsNone(self.phone(starts, card, "reject"))
+        self.assertEqual([c["--mode"] for c in self.intake.calls if c["--mode"] == "reject"], ["reject"])
+
+    def test_neg_a_card_past_its_end_is_no_row_for_the_phone(self):
+        """F6: a card the store would refuse as expired is not sent to the phone."""
+        now = [START_NOW]
+        starts = self.make(wall=lambda: now[0])
+        card = self.card(starts)
+        now[0] = START_NOW + service_host.CARD_TTL_S - 1
+        self.assertEqual([row["card_id"] for row in starts.card_rows()], [card])
+        now[0] = START_NOW + service_host.CARD_TTL_S
+        self.assertEqual(starts.card_rows(), [])
+
+    def test_a_yes_whose_answer_was_lost_is_asked_for_though_the_switch_went_off_since(self):
+        starts, on, heard = self.make(), [True], []
+        card = self.card(starts)
+
+        def lost(mode, facts):  # the yes is written, its report is not
+            on[0] = on[0] and mode != "approve"
+            return None if mode == "approve" else facts
+        self.intake.change = lost
+        starts.phone_tap(self.ask(card), lambda _cid: "Haftalık plan", lambda: on[0])(heard.append)
+        self.assertTrue(until(lambda: heard), "no answer came")
+        self.assertEqual([c["--mode"] for c in self.intake.calls][-2:], ["approve", "check"])
+        self.assertTrue(until(lambda: self.runs.started or starts.waiting()), self.said)
+
+    def test_the_switch_of_the_phone_says_nothing_about_a_press_at_the_pc(self):
+        starts, heard = self.make(), []
+        starts.phone_tap(self.ask(self.card(starts), "reject"), lambda _cid: "Haftalık plan", lambda: False)(heard.append)
+        self.assertTrue(until(lambda: heard), "no answer came")  # and a fresh card is open
+        self.assertIsNone(starts.tap(starts.card_rows()[0]["card_id"], "approve"))
+        self.assertTrue(until(lambda: self.intake.calls[-1]["--mode"] == "approve"), self.said)
+
+    def test_card_rows_are_copies_of_the_cards_shown_and_open(self):
+        starts = self.make()
+        card = self.card(starts)
+        self.assertTrue(until(starts.card_rows))
+        starts.card_rows()[0]["text"] = "x"
+        self.assertEqual([(r["card_id"], r["text"], r["secret"]) for r in starts.card_rows()],
+                         [(card, self.rows[-1]["text"], False)])
+        self.assertIsNone(starts.tap(card, "reject"))
+        self.assertTrue(until(lambda: self.rows[-1]["state"] != "PENDING"))
+        self.assertEqual(starts.card_rows(), [])
+        row = {**self.rows[0], "card_id": "card-" + "9" * 32}
+        self.showing = False
+        self.assertFalse(starts._show(row))
+        self.assertEqual(starts.card_rows(), [])
+
+        def answered(_kind, _row):  # answered in the window while it is being shown
+            starts._open.discard(row["card_id"])
+            return True
+        with mock.patch.object(starts, "_tell", side_effect=answered):
+            self.assertTrue(starts._show(row))
+        self.assertEqual(starts.card_rows(), [])
+
+    def test_race_the_window_and_the_phone_decide_one_card_once(self):
+        """The second caller comes between the check and the act: the first press is held inside the card flow."""
+        for first in ("pc", "phone"):
+            with self.subTest(first=first):
+                starts = self.make()
+                card = self.card(starts)
+                inside, go, calls, got = threading.Event(), threading.Event(), [], []
+                real = starts._flow.tap
+
+                def held(entry, calls=calls, inside=inside, go=go, real=real):
+                    calls.append(entry["source"])
+                    inside.set()
+                    go.wait(10)
+                    return real(entry)
+
+                with mock.patch.object(starts._flow, "tap", side_effect=held):
+                    if first == "pc":
+                        self.assertIsNone(starts.tap(card, "approve"))
+                        self.assertTrue(inside.wait(10))
+                        self.assertEqual(self.phone(starts, card), "not taken")
+                        go.set()
+                    else:
+                        decide = starts.phone_tap(self.ask(card), lambda _cid: "Haftalık plan", lambda: True)
+                        self.assertEqual(starts._tapping, set())  # F4: a press that still waits its turn holds no card
+                        self.assertEqual(calls, [])
+                        decide(got.append)
+                        self.assertTrue(inside.wait(10))
+                        self.refused(starts.tap(card, "approve"), "busy")
+                        self.assertEqual(self.phone(starts, card), "not taken")
+                        self.assertEqual(got, [])
+                        go.set()
+                        self.assertTrue(until(lambda got=got: got))
+                        self.assertEqual(got, [("approved", "Haftalık plan", False)])
+                    self.assertTrue(until(lambda runs=self.runs: runs.started or starts.waiting()))
+                self.assertEqual(calls, ["pc" if first == "pc" else "telegram"])
+                self.assertIn(self.phone(starts, card), (None, "not taken"))  # a later press finds the card used
+                self.assertEqual(len(self.runs.started) + len(starts.waiting()), 1)
+                starts.close()
+
+    def test_two_presses_are_decided_one_at_a_time_and_neither_holds_its_caller(self):
+        starts = self.make()
+        cards = [self.card(starts), self.card(starts, f"{0:016x}")]
+        go, lock, now, most, order, got = threading.Event(), threading.Lock(), [], [], [], []
+
+        def held(entry):
+            with lock:
+                now.append(1)
+                most.append(len(now))
+                order.append(entry["card_id"])
+            go.wait(10)
+            with lock:
+                now.pop()
+            return NS(verdict="rejected", reason="")
+        with mock.patch.object(starts._flow, "tap", side_effect=held):
+            for card in cards:  # both calls return while the first decision is still held
+                starts.phone_tap(self.ask(card, "reject"), lambda _cid: "Haftalık plan", lambda: True)(got.append)
+            self.assertTrue(until(lambda: order))
+            self.assertEqual((got, len(order)), ([], 1))
+            self.assertEqual(starts._tapping, {order[0]})  # F4: the press that waits its turn holds no card, so the PC is not "busy"
+            go.set()
+            self.assertTrue(until(lambda: len(got) == 2))
+        self.assertEqual((most, sorted(order)), ([1, 1], sorted(cards)))
+
+    def test_neg_a_press_that_waited_is_not_decided_once_the_phone_may_not_or_the_host_stopped(self):
+        for stop in ("title", "halt"):
+            with self.subTest(stop=stop):
+                starts = self.make()
+                cards = [self.card(starts), self.card(starts, f"{0:016x}")]
+                go, titles, order, got = threading.Event(), ["Haftalık plan"], [], []
+
+                def held(entry, order=order, go=go):
+                    order.append(entry["card_id"])
+                    go.wait(10)
+                    return NS(verdict="rejected", reason="")
+                with mock.patch.object(starts._flow, "tap", side_effect=held):
+                    for n, card in enumerate(cards):
+                        starts.phone_tap(self.ask(card, "reject"), lambda _cid, t=titles: t[0], lambda: True)(
+                            lambda result, n=n, got=got: got.append((n, result)))
+                        self.assertTrue(until(lambda: order))
+                    if stop == "title":
+                        titles[0] = None  # the switch went off, or the card closed at the PC
+                    else:
+                        starts._halt.set()  # what close() sets before it waits for the threads
+                    go.set()
+                    self.assertTrue(until(lambda: len(got) == 2))
+                self.assertEqual(sorted(got), [(0, ("rejected", "Haftalık plan", False)), (1, None)])
+                self.assertEqual(order, cards[:1])
+                self.assertNotIn(cards[1], starts._tapping)
+
+    def test_neg_a_press_with_no_thread_or_after_close_is_answered_and_gives_the_card_back(self):
+        starts = self.make()
+        card, heard = self.card(starts), []
+        go = starts.phone_tap(self.ask(card, "reject"), lambda _cid: "Haftalık plan", lambda: True)
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("no thread")):
+            go(heard.append)
+        self.assertEqual((heard, card in starts._tapping), ([None], False))
+        go = starts.phone_tap(self.ask(card, "reject"), lambda _cid: "Haftalık plan", lambda: True)  # free: taken again
+        self.assertIsNotNone(go)
+        self.assertIs(starts.close(), True)  # no thread that never began is waited for
+        with mock.patch.object(starts._flow, "tap") as flow:
+            go(heard.append)
+        self.assertEqual((heard, card in starts._tapping, flow.call_count), ([None, None], False, 0))
+
+    def test_neg_a_card_flow_that_raises_after_the_act_keeps_the_card_used(self):
+        starts = self.make()
+        card, real = self.card(starts), starts._flow.tap
+
+        def broken(entry):
+            real(entry)
+            raise OSError("disk")
+        with mock.patch.object(starts._flow, "tap", side_effect=broken):
+            self.assertIsNone(self.phone(starts, card))  # told as stale: nobody knows what was done
+        before = list(self.runs.started)
+        self.assertIn(self.phone(starts, card), (None, "not taken"))
+        self.assertEqual(self.runs.started, before)
+
+
+class PhoneTapHostTest(unittest.TestCase):
+    """AC8: a Telegram press on what service_host.build builds; only the Telegram client is a fake."""
+    boot, view, press = StartHostTest.boot, StartHostTest.view, StartHostTest.press
+    item, open_card = StartHostTest.item, StartHostTest.open_card
+
+    def start(self, on=True, intake=None):
+        from tests.test_talk_tg_card_in import press
+        from tests.test_talk_tg_in import CHAT
+        from tests.test_talk_tg_wire import FakeClient, Reader
+        known_usage(self)
+        self.tg_press, self.clients = press, []
+
+        def make(getter, chat, *_a, **_kw):
+            self.clients.append(FakeClient(getter, chat))
+            return self.clients[-1]
+        patch = mock.patch("jarvis.talk_tg_wire.telegram_client.TelegramClient", make)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.boot(cfg={"telegram_live": True, "telegram_enabled": True, "telegram_chat": CHAT},
+                  secret_reader=Reader(), phone_interval=0.01, intake=intake)
+        self.press("send_text", text="hi")
+        self.assertTrue(until(lambda: "pong" in [r.text for r in self.view().rows]))
+        if on:
+            self.assertNotIsInstance(self.press("phone_approve_on"), port.Refusal)
+        return self.open_card()
+
+    def tap(self, uid, data):
+        for client in self.clients:
+            client.updates.append(self.tg_press(uid, data, cid=f"cbq-{uid}"))
+        self.assertTrue(until(lambda: any(m == "getUpdates" and b["offset"] > uid for c in self.clients for m, b in c.calls)),
+                        "the press was never read")
+
+    def told(self):
+        return [b["text"] for c in self.clients for b in c.sends() if "telefondan" in b["text"]]
+
+    def answer(self, uid):
+        """The text the press with this update id was answered with."""
+        def found():
+            return [b["text"] for c in self.clients for m, b in list(c.calls)
+                    if m == "answerCallbackQuery" and b["callback_query_id"] == f"cbq-{uid}"]
+        self.assertTrue(until(found), f"press {uid} was never answered")
+        self.assertEqual(len(found()), 1)
+        return found()[0]
+
+    def offers(self):
+        """Every message with buttons the running phone loop sent."""
+        return [b for c in self.clients for b in c.sends() if "reply_markup" in b]
+
+    def steps(self, more=5):
+        """Waits until the phone loop has made this many further whole steps."""
+        end = self.host._counts["phone_steps"] + more
+        self.assertTrue(until(lambda: self.host._counts["phone_steps"] >= end), "the phone loop stands still")
+
+    def button(self, choice):
+        """The callback data of this button, read from the message the running loop sent for the open card."""
+        self.assertTrue(until(self.offers), "no message with buttons left")
+        data = [b["callback_data"] for row in self.offers()[0]["reply_markup"]["inline_keyboard"] for b in row]
+        return next(d for d in data if d.endswith(choice))
+
+    def reader(self):
+        """A separate process that answers each path it is given with what work_intake._phone_on reads there."""
+        import subprocess
+        code = ("import sys\nfrom jarvis import work_intake\nsys.stdin.reconfigure(encoding='utf-8')\n"
+                "for line in sys.stdin:\n"
+                "    on = work_intake._phone_on({work_intake.PHONE_SWITCH: line.rstrip('\\n')})\n"
+                "    print('on' if on else 'off', flush=True)\n")
+        proc = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                cwd=str(Path(__file__).resolve().parent.parent), encoding="utf-8")
+
+        def end():
+            proc.stdin.close()
+            proc.wait(30)
+            proc.stdout.close()
+        self.addCleanup(end)
+
+        def read(path):
+            proc.stdin.write(path + "\n")
+            proc.stdin.flush()
+            return proc.stdout.readline().strip()
+        return read
+
+    def test_neg_the_off_step_empties_the_switch_file_before_it_returns_in_25_rounds(self):
+        """CLREV F1: a separate process that reads with work_intake._phone_on right after the off returned reads "off".
+        The poll is slowed (its next round comes long after the read), so the off step itself emptied the file; a
+        poll round that does come in between only empties too, so load cannot fail this."""
+        read, seen = self.reader(), []
+        with mock.patch.object(service_host, "PHONE_POLL_S", 0.3):
+            card = self.start()
+
+            def child(mode, facts):
+                if mode != "approve":
+                    return facts
+                self.intake.live = True  # this child stays alive and has written nothing yet
+                return None
+            self.intake.change = child
+            for uid in range(100, 125):
+                self.tap(uid, f"{card}:a")
+                self.assertTrue(until(lambda: self.intake.live and self.intake.children[-1].live), "no child runs")
+                args = self.intake.calls[-1]
+                path = args[service_host.PHONE_SWITCH_FLAG]
+                self.assertEqual(read(path), "on")
+                self.assertNotIsInstance(self.press("phone_approve_off"), port.Refusal)
+                seen.append(read(path))
+                Path(args["--report"]).write_bytes(service_host.PHONE_OFF_REPORT)  # what the child says once it read "off"
+                self.intake.live = False
+                self.intake.children[-1].close()
+                self.answer(uid)
+                self.assertTrue(until(lambda: card not in self.view().open_cards and self.view().open_cards))
+                card = next(iter(self.view().open_cards))
+                self.assertNotIsInstance(self.press("phone_approve_on"), port.Refusal)
+        self.assertEqual(seen, ["off"] * 25)
+        self.assertEqual(self.work.calls, [])
+
+    def held_off(self, ends):
+        """The phone's yes, its switch file held, then the PC's off: the card. ends: what the ledger says after it."""
+        card = self.start()
+
+        def child(mode, facts):
+            self.intake.live = mode == "approve"  # it stays alive and has written no report yet
+            return None if mode == "approve" else {**facts, "end": ends} if mode == "check" else facts
+        self.intake.change = child
+        self.tap(100, f"{card}:a")
+        self.assertTrue(until(lambda: self.intake.children and self.intake.children[-1].live), "no child runs")
+        proc = self.intake.children[-1]
+        with held_file(Path(self.intake.calls[-1][service_host.PHONE_SWITCH_FLAG])):
+            self.assertNotIsInstance(self.press("phone_approve_off"), port.Refusal)
+            self.assertTrue(proc.closed.is_set())
+            self.answer(100)
+        self.assertEqual([c["--mode"] for c in self.intake.calls].count("check"), 1)
+        return card
+
+    def test_neg_an_off_at_the_pc_while_the_switch_file_is_held_keeps_a_yes_the_ledger_holds(self):
+        """CLREV F1 (RBFIX2) on what build builds."""
+        card = self.held_off("approved")
+        self.assertTrue(until(lambda: self.work.calls), [r.text for r in self.view().rows])
+        self.assertNotIn(card, self.view().open_cards)
+        self.assertEqual([r.text for r in self.view().rows if "kaydedilmedi" in r.text], [])
+
+    def test_neg_an_off_at_the_pc_while_the_switch_file_is_held_reopens_a_plan_the_pc_can_approve(self):
+        card = self.held_off("still_waiting")
+        self.assertTrue(until(lambda: self.view().open_cards and card not in self.view().open_cards), "no fresh card")
+        self.assertEqual(self.work.calls, [])
+        self.intake.change = lambda mode, facts: facts
+        self.intake.live = False
+        self.assertNotIsInstance(self.press("card_tap", card_id=next(iter(self.view().open_cards)), choice="approve"), port.Refusal)
+        self.assertTrue(until(lambda: self.work.calls), [r.text for r in self.view().rows])
+
+    def test_neg_a_plan_too_long_in_its_marked_form_is_approved_at_the_pc_and_never_sent(self):
+        """CDX F7 on what build builds: a card text of the review's 1879 characters; the phone is on and hears nothing."""
+        intake = IntakeLaunch()
+        intake.contract = PhoneTapTest.LONG_PLAN + " " + "b" * 6  # 1756 characters of plan under the 123 of the card's head
+        card = self.start(intake=intake)
+        self.assertEqual([len(row.text) for row in self.view().rows if intake.contract in row.text], [1879])
+        self.steps()
+        self.assertEqual(self.offers(), [])
+        self.assertNotIsInstance(self.press("card_tap", card_id=card, choice="approve"), port.Refusal)
+        self.assertTrue(until(lambda: self.work.calls), [r.text for r in self.view().rows])
+        self.steps()
+        self.assertEqual((self.offers(), self.told()), ([], []))
+
+    def test_neg_a_switch_off_at_the_pc_while_the_card_file_is_written_approves_nothing(self):
+        from jarvis.talk_tg_in import STALE
+        card, store = self.start(), self.host._starts._flow._store
+        resolve = store.resolve
+
+        def used(tap):
+            out = resolve(tap)
+            self.assertNotIsInstance(self.press("phone_approve_off"), port.Refusal)
+            return out
+        with mock.patch.object(store, "resolve", side_effect=used):
+            self.tap(100, f"{card}:a")
+            self.assertEqual(self.answer(100), STALE)
+        self.assertEqual((self.work.calls, self.told()), ([], []))
+        self.assertTrue(until(lambda: self.view().open_cards and card not in self.view().open_cards), "no fresh card")
+
+    def test_phone_tap_on_a_pc_only_card_is_refused(self):
+        from jarvis.talk_tg_in import STALE
+        card = self.start()
+        starts, asked = self.host._starts, []
+        real = starts.phone_tap
+
+        def seen(request, *switches):
+            asked.append((request["id"], request["card_id"], real(request, *switches)))
+            return asked[-1][2]
+        patch = mock.patch.object(starts, "phone_tap", side_effect=seen)
+        patch.start()
+        self.addCleanup(patch.stop)
+        row = starts._rows[card]
+        kind, _, rest = row["text"].partition(" ")
+        self.assertEqual(kind, "plan")
+        for uid, change in enumerate(({"text": "action_approval " + rest}, {"text": "job_gate " + rest}, {"secret": True}), 100):
+            with self.subTest(change=str(change)[:40]):
+                before = dict(row)
+                row.update(change)
+                self.tap(uid, f"{card}:a")
+                self.assertEqual(self.answer(uid), STALE)
+                self.assertEqual(asked[-1], (f"tg.{uid}", card, None))
+                row.update(before)
+                self.assertEqual((self.work.calls, self.told()), ([], []))
+        self.assertEqual(len(asked), 3)
+        self.assertIn(card, self.view().open_cards)
+
+    def test_neg_a_press_with_the_switch_off_decides_nothing(self):
+        card = self.start(on=False)
+        self.steps()
+        self.assertEqual(self.offers(), [])  # and no card leaves
+        self.tap(7, f"{card}:a")
+        self.assertEqual((self.work.calls, self.told()), ([], []))
+        self.assertIn(card, self.view().open_cards)
+
+    def test_neg_no_words_from_telegram_reach_the_switch(self):
+        """LocalService.send cannot tell the window from a phone: Telegram has no path to it with these two names."""
+        from tests.test_talk_tg_in import text
+        self.start(on=False)
+        inner, names = self.host._service._inner, []
+        real = inner.send
+
+        def send(command, *a, **kw):
+            names.append(command.get("name"))
+            return real(command, *a, **kw)
+        with mock.patch.object(inner, "send", side_effect=send):
+            for uid, words in enumerate(("phone_approve_on", "/phone_approve_on", '{"name": "phone_approve_on"}',
+                                         "phone_approve_off"), 20):
+                for client in self.clients:
+                    client.updates.append(text(uid, words))
+            self.assertTrue(until(lambda: any(m == "getUpdates" and b["offset"] > 23
+                                              for c in self.clients for m, b in c.calls)))
+            for uid, data in enumerate(("phone_approve_on", "phone_approve_on:a"), 30):
+                self.tap(uid, data)
+        self.assertEqual([n for n in names if n in ("phone_approve_on", "phone_approve_off")], [])
+        self.assertIs(inner.phone_approve_on(), False)
+
+    def test_replayed_press_decides_once(self):
+        from jarvis.talk_tg_in import STALE
+        card = self.start()
+        for uid in (7, 8, 9):
+            self.tap(uid, f"{card}:a")
+        self.tap(10, f"{card}:r")
+        self.assertTrue(until(self.told))
+        self.assertTrue(until(lambda: self.work.calls), [r.text for r in self.view().rows])
+        self.assertEqual([self.answer(uid) for uid in (7, 8, 9, 10)], ["Onaylandı", STALE, STALE, STALE])
+        self.assertEqual((len(self.work.calls), len(self.told())), (1, 1))
+
+    def test_neg_a_switch_off_during_the_wait_for_the_card_decides_nothing(self):
+        from jarvis import talk_tg_wire
+        from jarvis.talk_tg_in import STALE
+        card = self.start()
+        data, real = self.button("a"), talk_tg_wire.phone_title
+        for uid, nth in ((7, 1), (8, 2)):  # while the press is taken; while it is about to be decided
+            with self.subTest(nth=nth):
+                asked = []
+
+                def title(rows, card_id, asked=asked, nth=nth):
+                    asked.append(real(rows, card_id))
+                    if len(asked) == nth:
+                        self.press("phone_approve_off")
+                    return asked[-1]
+                with mock.patch("jarvis.talk_tg_wire.phone_title", title):
+                    self.tap(uid, data)
+                    self.assertEqual(self.answer(uid), STALE)
+                self.assertEqual((len(asked), all(asked)), (nth, True))  # the card itself was fine each time
+                self.assertEqual((self.work.calls, self.told()), ([], []))
+                self.assertIn(card, self.view().open_cards)
+                self.assertNotIn(card, self.host._starts._tapping)
+                self.assertNotIsInstance(self.press("phone_approve_on"), port.Refusal)
+        self.tap(9, data)
+        self.assertEqual(self.answer(9), "Onaylandı")
+
+    def test_plan_card_can_be_approved_from_the_phone(self):
+        """The card opens after its reply went out; the press is the data of the message the live loop sent."""
+        card = self.start()
+        data = self.button("a")
+        self.assertEqual(data, f"{card}:a")
+        row = next(r for r in self.host._card_rows() if r["card_id"] == card)
+        title = row["text"].split("\n\n", 1)[1].split("\n")[0]
+        self.assertTrue(title)
+        self.assertIn(title, self.offers()[0]["text"])  # the plan it decides is shown
+        self.assertIn("İş boyu: ", self.offers()[0]["text"])
+        self.steps()
+        self.assertEqual(len(self.offers()), 1)  # once per card
+        self.tap(7, data)
+        self.assertEqual(self.answer(7), "Onaylandı")
+        self.assertTrue(until(self.told))
+        self.assertTrue(self.told()[0].startswith("Onaylandı (telefondan): "), self.told()[0][:80])
+        self.assertTrue(until(lambda: self.work.calls), [r.text for r in self.view().rows])
+        self.assertNotIn(card, self.view().open_cards)
+
+    def test_plan_card_can_be_rejected_from_the_phone(self):
+        card = self.start()
+        self.tap(7, self.button("r"))
+        self.assertEqual(self.answer(7), "Reddedildi")
+        self.assertTrue(until(self.told))
+        self.assertEqual(self.work.calls, [])
+        self.assertNotIn(card, self.view().open_cards)
+
+    def test_neg_a_press_after_the_pc_decided_is_stale(self):
+        from jarvis.talk_tg_in import STALE
+        self.start()
+        data = self.button("a")
+        self.assertNotIsInstance(self.press("card_tap", card_id=data[:-2], choice="reject"), port.Refusal)
+        self.assertTrue(until(lambda: not self.view().open_cards))
+        self.tap(7, data)
+        self.assertEqual((self.answer(7), self.told(), self.work.calls), (STALE, [], []))
+        self.steps()
+        self.assertEqual(len(self.offers()), 1)
+
+    def test_other_phone_messages_are_read_while_a_decision_is_held(self):
+        from tests.test_talk_tg_in import text
+        self.start()
+        data, inside, go = self.button("a"), threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+        real = self.host._starts._flow.tap
+
+        def held(entry):
+            inside.set()
+            go.wait(20)
+            return real(entry)
+        with mock.patch.object(self.host._starts._flow, "tap", side_effect=held):
+            self.tap(7, data)
+            self.assertTrue(inside.wait(10))
+            for client in self.clients:
+                client.updates.append(text(8, "selam"))
+            self.assertTrue(until(lambda: any(m == "getUpdates" and b["offset"] > 8 for c in self.clients for m, b in c.calls)),
+                            "the message after the press was not read")
+            self.assertEqual((self.told(), self.work.calls), ([], []))
+            go.set()
+            self.assertEqual(self.answer(7), "Onaylandı")
+        self.assertTrue(until(self.told))
+
+    def test_neg_a_host_without_starts_switch_or_rows_offers_nothing(self):
+        card = self.start()
+        ask = PhoneTapTest.ask(card)
+        with mock.patch.object(self.host, "_starts", None):
+            self.assertEqual(self.host._card_rows(), ())
+            self.assertIsNone(self.host._phone_press(ask))
+        with mock.patch.object(self.host._starts, "_rows", {}):
+            self.assertEqual(self.host._card_rows(), [])
+            self.assertIsNone(self.host._phone_press(ask))
+        for odd in (None, True, lambda: 1, lambda: "on", lambda: None):
+            with mock.patch.object(self.host, "_switch", odd):
+                self.assertIs(self.host._phone_on(), False)
+                self.assertIsNone(self.host._phone_press(ask))
+        self.assertEqual(self.work.calls, [])
 
 
 class StaticTest(unittest.TestCase):
@@ -3997,6 +5210,7 @@ class StaticTest(unittest.TestCase):
                                      "dataclasses", "pathlib", "jarvis", "jarvis.face",
                                      "datetime"})  # E3SERVICE1: the aware now of board.read
         self.assertEqual(used["jarvis"], {"app_version", "brain_choice", "brain_menu", "brain_runtime", "brain_standby", "card_command", "card_flow", "clarify", "cmd_run", "contract_dialog", "conv_job_source", "conv_request", "day_summary", "dora_screen", "job_sources",
+                                          "model_catalog",  # BRAINPICK4: the path of the catalog
                                           "n6_sensors", "run_registry", "shell_card", "talk_card", "talk_card_source", "talk_card_store",
                                           "talk_attach_index", "talk_boundary", "talk_tg_in", "talk_tg_out", "talk_tg_wire", "talk_topics", "talk_tts", "tts_engine",
                                           "voice_decode", "work_queue", "work_supervisor", "work_usage",
@@ -4004,7 +5218,7 @@ class StaticTest(unittest.TestCase):
                                           "attn_events", "attn_focus", "attn_ledger", "attn_plan", "attn_run", "attn_service",
                                           "attn_tiers", "ui_input"})
         self.assertEqual(used["jarvis.face"], {"devices", "dictation", "file_blobs", "keystore", "local_pair",
-                                               "local_service", "net_server", "service_config",
+                                               "local_service", "md_blocks", "net_server", "service_config", "tg_render",
                                                "board"})  # E3SERVICE1: the quota of the ladder
         each(self, ["subprocess", "os.system", "environ", "getenv", "token", "credential", "jarvis.face.port"],
              lambda word: self.assertNotIn(word, source))

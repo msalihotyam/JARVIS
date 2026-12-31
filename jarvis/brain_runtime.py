@@ -146,7 +146,8 @@ def _is_warm(warm):
 def adapter(config, service_root, attachments=None, out_root=None, choice=None, warm=None):
     """(runner, argv_for, env) for BrainPort, or a brain_session.Refused. env is the one scrubbed mapping both
     sides share. attachments: the injected source with for_entry(entry_id), or None (no images). choice: a
-    getter read on each argv_for, returning (alias, effort) or None (BRAINPICK1).
+    getter read on each argv_for, returning (alias, effort) or None (BRAINPICK1); not read when BrainPort set
+    argv_for.again: the second run of one ask uses the pick of the first (BRAINPICK4).
     warm (E1RUNTIME1): a getter read once on each argv_for; True: the CLI keeps the session and resumes the id
     BrainPort hands over."""
     refused = _refusal(config, service_root)
@@ -158,11 +159,15 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None, 
         return turns
     records = Path(service_root, *RECORDS)
     env = {}
+    held = [config]  # BRAINPICK4: the config with the pick of the ask that runs now
     built = []  # the BrainCommand argv_for made for the runner's next call; BrainPort's lock keeps calls in turn
 
     def argv_for(session_id, tool_server, entry=""):
         del tool_server  # fixed by the config
         argv_for.resumes = False  # BrainPort's E1RETRY1 mark: True only when this argv holds the session id
+        again, argv_for.again = argv_for.again, False  # taken at once: a raise below never holds a pick for the next ask
+        if again is not True:
+            held[0] = _picked(config, choice)
         # entry: the turn's view entry id, the manifest's "turn"; "" is a turn without images
         built.clear()
         record = records / (uuid.uuid4().hex + ".jsonl")
@@ -172,7 +177,7 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None, 
         args = ("-I", "-c", SERVE_CODE, "--root", str(config.root), "--home", str(service_root),
                 "--record", str(record), *view, *_out_args(out_root, config.root, service_root))
         is_open = _is_warm(warm)  # only a warm turn's session may be kept by the CLI
-        turn = _picked(config, choice)._replace(tool_server_args=args, resumable=is_open)
+        turn = held[0]._replace(tool_server_args=args, resumable=is_open)
         resumes = is_open and session_id is not None
         command = brain_session.resume(turn, session_id) if resumes else brain_session.build(turn)
         if type(command) is not brain_session.BrainCommand:
@@ -183,6 +188,8 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None, 
         env.clear()
         env.update(command.env)
         return command.argv
+
+    argv_for.again = False
 
     def runner(argv, stdin, timeout):
         command, record, _entry, images, session = built.pop() if built else (None, None, "", False, None)

@@ -26,12 +26,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from jarvis import (app_version, attn_events, attn_focus, attn_ledger, attn_plan, attn_run, attn_service, attn_tiers, brain_choice, brain_menu, brain_runtime, brain_standby, card_command, card_flow, clarify, cmd_run, contract_dialog, conv_job_source, conv_request, day_summary, dora_screen, job_sources, n6_sensors, run_registry, shell_card, talk_attach_index, talk_boundary,
+from jarvis import (app_version, attn_events, attn_focus, attn_ledger, attn_plan, attn_run, attn_service, attn_tiers, brain_choice, brain_menu, brain_runtime, brain_standby, card_command, card_flow, clarify, cmd_run, contract_dialog, conv_job_source, conv_request, day_summary, dora_screen, job_sources, model_catalog, n6_sensors, run_registry, shell_card, talk_attach_index, talk_boundary,
                     talk_card, talk_card_source, talk_card_store, talk_tg_in, talk_tg_out, talk_tg_wire, talk_topics, talk_tts, tts_engine, ui_input, voice_decode, work_queue, work_supervisor, work_usage)
-from jarvis.face import board, devices, dictation, file_blobs, keystore, local_pair, local_service, net_server, service_config
+from jarvis.face import board, devices, dictation, file_blobs, keystore, local_pair, local_service, md_blocks, net_server, service_config, tg_render
 
 LOOPBACK = "127.0.0.1"
 CODE = Path(__file__).resolve().parents[2]  # the checkout this code was loaded from
+PICTURE_DIR = "tgphoto"  # inside the client's store root; a picture is a file there only while it is uploaded
 PHONE_INTERVAL = 2.0  # no version hook beyond the view push: the loop also wakes on this interval
 PHONE_BUDGET = 100
 BACKOFF_START, BACKOFF_MAX = 0.5, 30.0
@@ -74,19 +75,37 @@ class _Pick:
     Every turn reaches the primary first (BrainStandby), so begin() on the primary's argv reads the file and
     snapshots it; the standby's current() reuses that snapshot, so a pick changed mid-turn waits for the next
     turn. No standby rebuild: brain_honey.prepare only writes the bait and the argv is built per ask.
-    shortcut: a rotation retry inside the primary's ask re-reads the file; pin per ask if that ever matters.
+    BRAINPICK4: begin() runs once per ask; the retry inside it keeps the pick (brain_runtime.adapter).
     BRAINPICK3A: catalog is the provider catalog's path (None: the four families with the whole ladder, no alias
-    id); save() shares begin()'s lock, or a turn that starts during the replace could read no file on Windows."""
+    id); save() shares begin()'s lock, or a turn that starts during the replace could read no file on Windows.
+    BRAINPICK4: ladder=True (the host) offers the four families with the whole ladder when the catalog offers none."""
 
-    def __init__(self, root, catalog=None):
+    def __init__(self, root, catalog=None, ladder=False):
         self._root, self._catalog, self._turn = root, catalog, None
+        self._ladder = ladder
         self._lock = threading.Lock()
+
+    def _rows(self):
+        rows = brain_menu.rows(self._catalog)
+        if self._ladder and not brain_menu.menu(rows):
+            return [{"id": family, "efforts": brain_menu.brain_override.EFFORT_LADDER}
+                    for family in brain_menu.brain_override.FAMILIES]
+        return rows
+
+    def read(self):
+        """BRAINPICK4: the saved pair (else the CLI defaults of the brain) and the menu, in the form the view reads.
+
+        Not a turn: the snapshot of the turn that runs stays as it is."""
+        with self._lock:
+            rows = self._rows()
+            family, effort = brain_choice.load(self._root, rows) or brain_choice.DEFAULT
+        return {"family": family, "effort": effort or "", "menu": brain_menu.menu(rows)}
 
     def save(self, family, effort):
         """The pair once written, else a Refused and the file as it was; effort "" is the CLI's own default."""
         try:
             with self._lock:
-                rows = brain_menu.rows(self._catalog)
+                rows = self._rows()
                 got = brain_menu.choose(family, None if effort == "" else effort, rows)
                 return got if type(got) is not tuple else brain_choice.save(self._root, *got, rows)
         except Exception:  # noqa: BLE001 - OSError: a full disk, a locked file
@@ -95,7 +114,7 @@ class _Pick:
     def begin(self):
         try:
             with self._lock:
-                got = brain_choice.load(self._root, brain_menu.rows(self._catalog))
+                got = brain_choice.load(self._root, self._rows())
         except Exception:  # noqa: BLE001 - no pick, the config's defaults stay
             got = None
         self._turn = got  # one assignment: a reader sees the old pick or the new one, never a half
@@ -103,6 +122,18 @@ class _Pick:
 
     def current(self):
         return self._turn
+
+
+def _catalog(root):
+    """BRAINPICK4: the provider catalog that the main app keeps, only for a host that serves this checkout; else None.
+
+    The path is built here because jarvis.ui is not loaded in the service; a test holds it equal to the app's own."""
+    try:
+        if Path(root).resolve() != CODE:
+            return None
+        return model_catalog.default_catalog_path(Path.home() / ".jarvis" / "ui-preferences.json")
+    except (OSError, RuntimeError, TypeError, ValueError):  # no home folder: the choice is not available
+        return None
 
 
 def make_brain(root, settings, attachments=None, pick=None):
@@ -218,6 +249,10 @@ _QUEUED = weakref.WeakSet()  # the runners that have their queue
 _QUEUED_LOCK = threading.Lock()
 INTAKE_WAIT_S = 1800.0  # an intake child still running after this is closed
 MAX_INTAKES = 3
+PHONE_ON = b"on"  # what the switch file of a phone decision holds while the switch is on; the child's word for it
+PHONE_SWITCH_FLAG = "--phone-switch"  # the child's flag for that file
+PHONE_OFF_REPORT = b'{"end": "phone_off"}\n'  # all a child writes that found the switch off: it wrote nothing else
+PHONE_POLL_S = 0.02  # how often the switch is copied into that file while the child of a phone decision runs
 CARD_TTL_S = 86400.0
 PUMP_S = 5.0
 COMMAND_POLL_S = 1.0  # how often the brain's command box is read
@@ -237,7 +272,7 @@ _WHY = {word: text for text, words in {  # every reason word a start or its plan
     # the dialog of a row without a brief
     "soru zamanında hazırlanamadı": ("dialog_timeout",), "soru gösterilemedi": ("not_said", "not_offered"),
     "soru yanıtlanmadı": ("no_answer",), "sorunun sonucu okunamadı": ("child_failed", "bad_report"),
-    "soru isteği geçersiz": ("bad_request", "bad_command", "bad_timeout"),
+    "soru isteği geçersiz": ("bad_request", "bad_command", "bad_timeout", "bad_time"),
     "bu satır bir proje isteği olarak anlaşılmadı": ("not_project",), "soru için klasör açılamadı": ("no_work_dir",),
     "metin tek satıra sığmıyor; amacı, sınırları ya da teslimi kısaltıp yeniden başlat": ("too_long",),
     "özette görünmeyen ya da özel bir karakter var; onu çıkarıp yeniden başlat": ("hidden_char",),
@@ -249,6 +284,7 @@ _WHY = {word: text for text, words in {  # every reason word a start or its plan
     "servis kapanıyor": ("closed",), "iş çalıştırma bu bilgisayarda hazır değil": ("not_available",),
     "iş listesine eklenemedi": ("no_jobs",), "istek geçersiz": ("bad argument", "bad_args"),
     # the plan card
+    "telefondan onay kapalı": ("phone_off", "phone_ended"), "kart henüz yanıtlanmamış": ("not_decided",),
     "kart bulunamadı": ("unknown card",), "kart zaten yanıtlanmış": ("already resolved",), "kartın süresi doldu": ("card expired",),
     "kart gösterilemedi": ("card not shown",), "plan metni okunamadı": ("no_text",),
     "plan metni karta sığmıyor": ("text too long to show",), "bu kart yalnız bilgisayardan yanıtlanır": ("security card needs the pc",),
@@ -308,7 +344,13 @@ class _Talk:
         return self.doubts[0] if self.doubts else None
 
 
-_LOST = ("timeout", "no_report", "tasks_incomplete", "failed")  # an approve child may end so after it wrote the yes
+_LOST = ("timeout", "no_report", "tasks_incomplete", "failed", "phone_ended")  # an approve child may end so after it wrote the yes
+_REFUSED = ("ledger_refused", "approval_refused", "unknown_run")  # the ledger kept nothing: the card store takes it back
+
+
+def _checked(got, run, plan_hash):
+    """What a check child read in the ledger for this run and plan; "not_known" when its report does not say."""
+    return got["end"] if type(got) is dict and got.get("run") == run and got.get("plan_hash") == plan_hash else "not_known"
 
 
 def _why(word):
@@ -345,6 +387,15 @@ def _is_item(value):
     return type(value) is str and len(value) == 16 and set(value) <= set("0123456789abcdef")
 
 
+def _phone_title(title_of, card_id):
+    """The title title_of gives for this card, else None: a title nobody can read is no card for the phone."""
+    try:
+        title = title_of(card_id)
+    except Exception:  # noqa: BLE001
+        return None
+    return title if type(title) is str else None
+
+
 def _reason(got):
     return got if type(got) is str else getattr(got, "reason", "") or "bilinmeyen"
 
@@ -361,6 +412,11 @@ class WorkStarts:
         self._spawn_child = spawn
         self._lock, self._shown_lock, self._halt = threading.Lock(), threading.Lock(), threading.Event()
         self._talker = None  # the child of the dialog's last turn
+        self._phone_lock = threading.Lock()  # held for one whole phone decision
+        self._press = threading.local()  # .still on the thread that decides a phone press: is the phone switch on now?
+        self._switches = {}  # switch file -> child (None before its start) of every phone decision that may run now (under _lock)
+        self._stopped = set()  # switch files that could not be set off: their child was ended instead (under _lock)
+        self._pc_only = set()  # runs whose plan text fits a card only unmarked: no phone card for them (under _lock)
         self._closed, self._busy, self._tapping, self._open, self._seq = False, set(), set(), set(), 0
         self._procs, self._threads, self._titles, self._since, self._shown = [], [], {}, {}, ()
         self._asked = {}  # card id -> (run, plan hash, wall time its card ends): what a rejection is recorded for
@@ -369,11 +425,13 @@ class WorkStarts:
         self._talk = None  # the one open dialog of a row without a brief
         self._lapsed = False  # V2DIALOGTEXT1: a question ran out of time and the next text has not been told so yet
         self._texts = {}  # run -> the text of its plan card, for a fresh card of the same plan
+        self._rows = {}  # card id -> the row of a card that is shown and open: what the phone may see
         self._ok_since, self._held = None, False  # only _memory uses them, under the queue's lock
         self._ui = None  # (say, show_card, changed, row_text) of the service
         self._commands, self._command_every = commands, command_every  # CARDSHELL1: None = no command card at all
         self._command_row = None  # the open command card as it was shown
         store, card_api, check_tap = cards
+        self._store = store  # asked to take a decision back when its ledger write did not happen
         self._flow = card_flow.CardFlow(store=store, card_api=card_api, check_tap=check_tap, write_row=self._show,
                                         actions={"plan": self._approve} if commands is None else
                                         {"plan": self._approve, card_command.KIND: self._command}, clock=wall,
@@ -514,6 +572,62 @@ class WorkStarts:
 
     def tap(self, card_id, choice):
         """None when the tap of an open card is being handled, else Refused. The service takes taps from this PC only."""
+        seq = self._reserve(card_id, choice)
+        if type(seq) is not int:
+            return seq
+        no = self._spawn(self._tap, card_id, choice, seq)
+        if no is not None:  # the card stays open
+            with self._lock:
+                self._tapping.discard(card_id)
+        return no
+
+    def phone_tap(self, request, title_of, still):
+        """PHONETOGGLE1: None when the phone may not make this press; else the card is reserved and go(answer) is returned.
+        go decides on a thread of its own, one press at a time, then calls answer((verdict, title, False)), or
+        answer(None) when it was no decision. title_of(card_id): the title of a card the phone may decide now, else
+        None; it is asked at the press and again right before the decision, and it reads the phone switch last.
+        still(): the switch alone, read once more right before the child that writes the answer to the ledger."""
+        if type(request) is not dict:
+            return None
+        origin, card_id, choice = request.get("origin"), request.get("card_id"), request.get("choice")
+        if type(origin) is not str or origin != "phone" or type(card_id) is not str:
+            return None
+        if _phone_title(title_of, card_id) is None:
+            return None
+        if self._reserve(card_id, choice, take=False) is not None:
+            return None
+        # the card is reserved only when its turn comes (under the phone lock): a queued press keeps no card from the PC
+        return lambda answer: self._phone_go(card_id, choice, title_of, still, answer)
+
+    def _phone_go(self, card_id, choice, title_of, still, answer):
+        if self._spawn(self._phone_decide, card_id, choice, title_of, still, answer) is not None:
+            answer(None)  # no thread to be had: nothing was decided
+
+    def _phone_decide(self, card_id, choice, title_of, still, answer):
+        verdict = title = None
+        off = []
+
+        def on():
+            if still() is not True:
+                off.append(True)
+            return not off
+        self._press.still = on  # this thread ends with the press
+        try:
+            with self._phone_lock:
+                # asked again: while this press waited the switch may have gone off, the card closed or the host stopped
+                title = _phone_title(title_of, card_id)  # the switch is read last in there: no wait from here to the tap
+                # reserved only now, when its turn has come: a press that waits for the lock keeps no card from the PC
+                seq = None if title is None or self._halt.is_set() else self._reserve(card_id, choice)
+                if type(seq) is int:  # else closed, gone, or the PC decides this card right now: nothing was decided
+                    verdict = self._tap(card_id, choice, seq, "telegram").verdict
+        except Exception:  # noqa: BLE001 - nobody knows what was done: the flow keeps the card used, the phone hears no decision
+            verdict = None
+        saved = not off and not getattr(self._press, "unsaved", True)  # the phone hears only what the ledger holds
+        answer((verdict, title, False) if verdict in ("approved", "rejected") and saved else None)
+
+    def _reserve(self, card_id, choice, take=True):
+        """The tap number once this card is taken for one tap, else Refused: PC and phone meet here.
+        take=False only asks: None when the card could be taken now."""
         if type(card_id) is not str or type(choice) is not str or choice not in ("approve", "reject"):
             return job_sources.Refused("bad_tap")
         with self._lock:
@@ -523,14 +637,11 @@ class WorkStarts:
                 return job_sources.Refused("unknown card")
             if card_id in self._tapping:
                 return job_sources.Refused("busy")
+            if not take:
+                return None
             self._tapping.add(card_id)
             self._seq += 1
-            seq = self._seq
-        no = self._spawn(self._tap, card_id, choice, seq)
-        if no is not None:  # the card stays open
-            with self._lock:
-                self._tapping.discard(card_id)
-        return no
+            return self._seq
 
     def go(self, run_id):
         """His click on "Gerçekten çalıştır", taken from this PC's own window only (the service checks that): None when this one
@@ -752,26 +863,80 @@ class WorkStarts:
     def _report(self, mode, read, code, *extra):
         report = self._folder / "work_intake" / f"{mode}-{_random_bytes(8).hex()}.json"
         argv = [sys.executable, "-I", "-c", code, *extra, "--report", str(report)]
+        still = getattr(self._press, "still", None) if mode in ("approve", "reject") else None  # None: the PC needs no switch
+        # A phone decision: the child reads the switch itself, last before its ledger write. The switch lives in this
+        # process, so its state is kept in a file for the child: "on" while it is on, emptied the moment it is seen off.
+        switch = None if still is None else report.with_name(f"switch-{report.stem}.on")
+        if switch is not None:
+            argv += [PHONE_SWITCH_FLAG, str(switch)]
         proc = None
-        with self._lock:  # close() cannot miss a child that is being started
-            if self._closed:
-                return "closed"
-            try:
-                report.parent.mkdir(parents=True, exist_ok=True)
-                proc = self._spawn_child(argv)  # None: this process cannot own a child
-                if not callable(proc.alive) or not callable(proc.close):
+        try:
+            with self._lock:  # close() cannot miss a child that is being started
+                if self._closed:
+                    return "closed"
+                try:
+                    report.parent.mkdir(parents=True, exist_ok=True)
+                    if switch is not None:
+                        try:
+                            switch.write_bytes(PHONE_ON)
+                        except Exception:  # noqa: BLE001
+                            self._press.undone = True  # no child, nothing in the ledger: the stored answer is taken back
+                            return "spawn_failed"
+                        self._switches[switch] = None  # from here on phone_off() empties it
+                        if not still():
+                            return "phone_off"  # read here, after every wait of the card flow: no child is started
+                    proc = self._spawn_child(argv)  # None: this process cannot own a child
+                    if not callable(proc.alive) or not callable(proc.close):
+                        raise OSError("no child")
+                except Exception:  # noqa: BLE001
+                    if mode in ("approve", "reject"):
+                        self._press.undone = True  # no child, nothing in the ledger: the stored answer is taken back
                     return "spawn_failed"
-            except Exception:  # noqa: BLE001
-                return "spawn_failed"
-            self._procs.append(proc)
+                self._procs.append(proc)
+                if switch is not None:
+                    self._switches[switch] = proc
+            return self._await(proc, report, read, switch, still)
+        finally:
+            with self._lock:
+                self._switches.pop(switch, None)
+                self._stopped.discard(switch)
+            _switch_off(switch)
+
+    def phone_off(self):
+        """The phone switch was set off: the switch file of every phone decision that runs is emptied before this
+        returns, so a child that reads it from now on reads "off". A file is written "on" and the switch is read under
+        the same lock, so a decision either saw the off itself or its file is emptied here. The poll in _await stays as
+        the second guard; a ledger write that has begun is the limit. A file that can be neither emptied nor removed
+        (another program holds it) would still read "on": the child of that decision is ended instead, the way close()
+        ends a child, before this returns. When it left no report, its decision ends as "phone_ended": it may have
+        written before it was ended, so the ledger is asked what stands."""
+        with self._lock:
+            held = [(path, proc) for path, proc in self._switches.items() if not _switch_off(path)]
+            self._stopped.update(path for path, _proc in held)
+        for _path, proc in held:
+            if proc is not None:
+                _quiet(proc.close)
+
+    def _await(self, proc, report, read, switch, still):
         try:
             began = self._clock()
             while proc.alive():
+                if switch is not None and not still() and not _switch_off(switch):  # the child reads this before it writes
+                    with self._lock:
+                        self._stopped.add(switch)
+                    _quiet(proc.close)  # the file still reads "on": the child is ended instead
                 if self._clock() - began > INTAKE_WAIT_S:
                     return "timeout"
-                if self._halt.wait(0.1):
+                if self._halt.wait(0.1 if switch is None else PHONE_POLL_S):
                     return "closed"
-            return read(report) or "no_report"
+            got = read(report)
+            if got is None and switch is not None:
+                if _said_phone_off(report):
+                    return "phone_off"  # the child's own word: it wrote nothing
+                with self._lock:
+                    if switch in self._stopped:
+                        return "phone_ended"  # ended by this process: only the ledger knows whether it had written
+            return got or "no_report"
         except Exception:  # noqa: BLE001
             return "no_report"
         finally:
@@ -797,8 +962,16 @@ class WorkStarts:
                         why = "no_text"
                     else:
                         self._sizes.setdefault(got["run"], (got["plan_hash"], got["plan_size"]))  # the first reading stands
-                        self._texts[got["run"]] = f"{title}\nİş boyu: {_SIZE[got['plan_size']]}\n\n{text}"
+                        # made once, in the form that may leave: the PC and the phone show and bind this same text
+                        given = f"{title}\nİş boyu: {_SIZE[got['plan_size']]}\n\n{text}"
+                        self._texts[got["run"]] = talk_tg_wire.card_text(given)
                         made = self._flow.create("plan", self._texts[got["run"]], got["run"], got["plan_hash"])
+                        if made.reason == "text too long to show" and self._texts[got["run"]] != given:
+                            # the marked form is the longer one: the PC shows the given text, and the phone gets no card
+                            with self._lock:
+                                self._pc_only.add(got["run"])
+                            self._texts[got["run"]] = given
+                            made = self._flow.create("plan", given, got["run"], got["plan_hash"])
                         if made.verdict == "created":
                             return
                         why = "text too long to show" if made.reason == "text too long to show" else "not_shown"
@@ -813,13 +986,24 @@ class WorkStarts:
     def _card(self, run, plan_hash):
         return self._flow.create("plan", self._texts[run], run, plan_hash).verdict == "created"
 
-    def _tap(self, card_id, choice, seq):
+    def _tap(self, card_id, choice, seq, source="pc"):
+        self._press.undone = self._press.unsaved = False  # this thread's press: stopped by the switch / not in the ledger
         try:
-            got = self._flow.tap({"card_id": card_id, "choice": choice, "source": "pc", "sequence": seq})
+            got = self._flow.tap({"card_id": card_id, "choice": choice, "source": source, "sequence": seq})
             if got.verdict == "refused":
                 self._tell(0, f"Kart işlenemedi: {_why(got.reason)}.")
-            elif got.verdict == "rejected" and card_id in self._asked:  # a command card has no plan to reject in the ledger
-                self._reject(*self._asked[card_id][:2])
+            elif got.verdict == "rejected" and card_id in self._asked and self._reject(*self._asked[card_id][:2]) is not True:
+                self._press.unsaved = True
+            if self._press.undone:  # the store holds an answer the ledger never got: taken back, so the card store is true
+                self._press.unsaved = True
+                try:
+                    back = self._store.take_back(card_id, self._wall())
+                    kept = back.reason if back.verdict == "REFUSED" else None
+                except Exception:  # noqa: BLE001
+                    kept = "write_failed"
+                if kept is not None:  # the card store still holds the answer: said, never silent
+                    self._tell(0, f"Kart işlenemedi: {_why(kept)}.")
+            return got
         finally:
             with self._lock:
                 self._tapping.discard(card_id)
@@ -846,13 +1030,26 @@ class WorkStarts:
                 self._asked[row["card_id"]] = (head[0].partition(" ")[2], head[1], self._wall() + CARD_TTL_S)
             elif pending:
                 self._command_row = row
+            else:
+                self._rows.pop(row["card_id"], None)
             (self._open.add if pending else self._open.discard)(row["card_id"])  # before it is shown: a tap may follow at once
         shown = self._tell(1, {**row, "secret": secret}) is True
-        if pending and not shown:
+        if pending:
             with self._lock:
-                self._open.discard(row["card_id"])
-                self._asked.pop(row["card_id"], None)
+                if not shown:
+                    self._open.discard(row["card_id"])
+                    self._asked.pop(row["card_id"], None)
+                elif row["card_id"] in self._open:  # not answered while it was being shown
+                    self._rows[row["card_id"]] = {**row, "secret": secret}
         return shown
+
+    def card_rows(self):
+        """PHONETOGGLE1: copies of the rows of the cards that are shown and open now."""
+        with self._lock:
+            now = self._wall()  # a card past its end is no card for the phone: the store would refuse its press
+            return [dict(row) for card_id, row in self._rows.items()
+                    if card_id in self._asked and now < self._asked[card_id][2]
+                    and self._asked[card_id][0] not in self._pc_only]
 
     def _still_asked(self, run):
         """Under _lock: a card of this row is open and has not ended, or its answer is being recorded."""
@@ -864,29 +1061,59 @@ class WorkStarts:
     def _reject(self, run, plan_hash):
         """Record the operator's No in the ledger, so that this row can start anew with a new plan."""
         got = self._child("reject", "--run", run, "--plan-hash", plan_hash)
+        if got == "phone_ended":  # the child may have written the No before it was ended
+            said = _checked(self._child("check", "--run", run, "--plan-hash", plan_hash), run, plan_hash)
+            got = {"end": said, "run": run, "plan_hash": plan_hash} if said != "still_waiting" else "phone_off"
+            self._press.undone = said == "approved"  # an earlier yes stands: this No is not in the ledger
+        if got == "phone_off":
+            self._press.undone = True
+            self._reopen(run, plan_hash)
+            return False
         if type(got) is not dict or got["end"] != "rejected" or got["run"] != run or got["plan_hash"] != plan_hash:
             why = got if type(got) is str else "no_report" if got["end"] == "rejected" else got["end"]
+            if why in _REFUSED:
+                self._press.undone = True  # the ledger said no: the stored answer is taken back
             self._tell(0, f"“{self._titles.get(run, run)}” reddi kaydedilemedi: {_why(why)}.")
-            return
+            return False
         with self._lock:
             self._unsure.pop(run[5:21], None)  # the No stands: the next "Başlat" makes a new plan
         if self._live is not None:
             self._runs.drop_trial(run)
+        return True
 
     def _approve(self, run, plan_hash):
         """The plan card's action: True only when the ledger says this run is building this plan; then it is queued. When the
         child's answer is lost, the ledger itself is asked, once."""
         got = self._child("approve", "--run", run, "--plan-hash", plan_hash)
+        if got == "phone_off":
+            self._press.undone = True
+            self._reopen(run, plan_hash)
+            return False
         if type(got) is not dict or got["end"] != "building" or got["run"] != run or got["plan_hash"] != plan_hash:
             why = got if type(got) is str else "no_report" if got["end"] == "building" else got["end"]
             if why in _LOST or run[5:21] in self._unsure:
-                return self._ask(run, plan_hash, why) == "approved"
+                said = self._ask(run, plan_hash, why)
+                if said == "approved":
+                    self._press.undone = False  # an earlier yes stands in the ledger: this answer is kept
+                elif why in _REFUSED or why == "phone_ended" and said in ("still_waiting", "rejected"):
+                    self._press.undone = True  # the ledger holds no yes: the stored answer is taken back
+                return said == "approved"
+            if why in _REFUSED:
+                self._press.undone = True  # the ledger said no: the stored answer is taken back
             self._tell(0, f"“{self._titles.get(run, run)}” onayı işlenemedi: {_why(why)}.")
             return False
         with self._lock:
             self._unsure.pop(run[5:21], None)
         self._ready(run, got)
         return True
+
+    def _reopen(self, run, plan_hash):
+        """The answer to this plan is not in the ledger. An answered card is closed for good, so the plan gets a fresh one."""
+        title = self._titles.get(run, run)
+        if self._card(run, plan_hash):
+            self._tell(0, f"“{title}” için yanıtın kaydedilmedi; plan kartı yeniden açıldı.")
+        else:
+            self._tell(0, f"“{title}” için yanıtın kaydedilmedi: {_why('not_shown')}. “Başlat” kartı yeniden açar.")
 
     def _ask(self, run, plan_hash, why=None):
         """Ask the ledger, with a child that only reads, whether the yes to this run and plan stands, and act on it: the run
@@ -895,7 +1122,7 @@ class WorkStarts:
         with self._lock:
             self._unsure[run[5:21]] = (run, plan_hash)
         got = self._child("check", "--run", run, "--plan-hash", plan_hash)
-        said = got["end"] if type(got) is dict and got.get("run") == run and got.get("plan_hash") == plan_hash else "not_known"
+        said = _checked(got, run, plan_hash)
         title = self._titles.get(run, run)
         refused = why is not None and (said == "rejected" or said == "still_waiting" and why not in _LOST)  # no lost answer
         if said in ("approved", "rejected") or refused:
@@ -906,10 +1133,7 @@ class WorkStarts:
         elif refused:
             self._tell(0, f"“{title}” onayı işlenemedi: {_why(why)}.")
         elif said == "still_waiting":
-            if self._card(run, plan_hash):  # an answered card is closed for good, so the same plan gets a fresh one
-                self._tell(0, f"“{title}” için yanıtın kaydedilmedi; plan kartı yeniden açıldı.")
-            else:
-                self._tell(0, f"“{title}” için yanıtın kaydedilmedi: {_why('not_shown')}. “Başlat” kartı yeniden açar.")
+            self._reopen(run, plan_hash)
         elif said != "rejected":
             self._tell(0, f"“{title}” başlatılmadı: {_why('not_known')}. “Başlat” iş kaydına yeniden sorar.")
         return said
@@ -1132,6 +1356,29 @@ def _command_broker(root, folder, wall, clock):
         str(folder / "command_box"), str(folder / "command_grants.jsonl"), [str(root), str(Path.home() / ".jarvis")],
         card=shell_card.card, run=shell_card.run_card, spawn=cmd_run._spawn_owned, screen=dora_screen.screen,
         alive=card_command.alive, wall=wall, clock=clock, random_bytes=_random_bytes)
+
+
+def _switch_off(path):
+    """The switch file says off from now on: emptied first (a reader that has it open sees no "on"), then removed.
+    False when it could be neither emptied nor removed: then it may still read "on"."""
+    done = False
+    if path is not None:
+        for step in (lambda: path.write_bytes(b""), lambda: path.unlink(missing_ok=True)):
+            try:
+                step()
+                done = True
+            except Exception:  # noqa: BLE001
+                continue
+    return done or path is None
+
+
+def _said_phone_off(report):
+    """True when this report is exactly the line of a child that found the switch off. Read as bytes, capped, not parsed."""
+    try:
+        with open(report, "rb") as handle:
+            return handle.read(len(PHONE_OFF_REPORT) + 1) == PHONE_OFF_REPORT
+    except OSError:
+        return False
 
 
 def _work_starts(runs, root, folder, boot, wall, clock, cards, **more):
@@ -1388,8 +1635,10 @@ def default_parts() -> dict:
             "voice": voice_decode.for_phone, "tts": tts_engine.make_tts, "work": _work_runs, "starts": _work_starts, "live_roots": _live_roots, "live_programs": _live_programs, "cards": _card_pieces,
             "screen": dora_screen.screen, "tz": local_service.local_offset,
             "output_folder": None,  # CHATFILEWIRE1: the file folder of an injected brain; None refuses output_get
-            "catalog": None,  # BRAINPICK3A: the provider catalog's path; None refuses brain_choice "not_available"
-            "out_root": job_sources.out_root}  # TGDOCWIRE1: (root, home) -> the folder JARVIS writes files to, or None
+            # BRAINPICK3A: the provider catalog's path, or root -> path; None refuses brain_choice "not_available"
+            "catalog": _catalog,
+            "out_root": job_sources.out_root,  # TGDOCWIRE1: (root, home) -> the folder JARVIS writes files to, or None
+            "picture_parse": md_blocks.parse, "picture_render": tg_render.render}  # TGPHOTOWIRE1
 
 
 def build(root, config, parts=None) -> Host:
@@ -1405,6 +1654,7 @@ class Host:
         self._lock = self._service = self._log = self._tg = self._thread = self._registry = self._attach = None
         self._documents = None
         self._day_thread, self._day_lock = None, threading.Lock()  # DAYTICK2: the timer; one tick at a time
+        self._pictures = self._picture_store = None  # TGPHOTOWIRE1: talk_tg_out's pictures port, None = the text alone
         self._speaker = self._outbox = None
         self._tts = self._closer = None  # F16: the Speaker's engine and the one thread that closes it
         self._boot = ""
@@ -1551,10 +1801,13 @@ class Host:
             phone = talk_tg_wire.phone_wiring(self._attach, self._tg, p["wall"], self._root, jobs=jobs)  # K39: K24 only
             # TGDOCWIRE1: one port per start; the phone step sends the files a reply names through it
             self._documents = talk_tg_wire.documents_wiring(self._tg, p["out_root"], self._root, self._halt, jobs=jobs)
+            self._sweep_left(store)
+            self._pictures = self._picture_port(jobs)
             pc = local_service.Inbox()
             inbox = pc if self._tg is None else _Inbox(pc, talk_tg_in.MergedInbox(pc, self._tg["tg_inbox"]))
             # the lock passes to the service here: its worker releases it when it stops
-            pick = _Pick(root, p["catalog"])  # BRAINPICK3A: one pick, read by the brain and saved by the window
+            catalog = p["catalog"](root) if callable(p["catalog"]) else p["catalog"]
+            pick = _Pick(root, catalog, ladder=True)  # BRAINPICK3A: one pick, read by the brain and saved by the window
             if p["brain"] is None:  # default: built through make_brain, off unless the settings say brain_live
                 brain, state = make_brain(root, self._config, self._attach, pick)
                 say("beyin: " + state)
@@ -1617,7 +1870,8 @@ class Host:
                                                  **{"attachments": self._attach, "runs": self._work, "tz": p["tz"],
                                                     "day_text": self.day_text, "out_root": out_root,
                                                     "own_device": own_device,  # OWNWIN1: the same id the loopback server gets
-                                                    "brain_choice": None if p["catalog"] is None else pick.save,
+                                                    "brain_choice": None if catalog is None else pick.save,
+                                                    "brain_pick": None if catalog is None else pick.read,
                                                     **phone,
                                                     **({} if self._starts is None else {"starts": self._starts}),
                                                     **({} if attention is None else {"attention": attention})})
@@ -1625,6 +1879,16 @@ class Host:
                 attention.bind(getattr(inner, "redraw", None))
             self._outbox = getattr(inner, "outbox", None)  # the net servers serve the service's own outbox
             self._words = getattr(inner, "fail_word_for", None)  # FAILSHOW1: the phone's failed-turn word
+            self._switch = getattr(inner, "phone_approve_on", None)  # PHONETOGGLE1: the dictation wrapper has none
+            send = getattr(inner, "send", None)
+            if self._starts is not None and callable(self._switch) and callable(send):
+                def switched(command, device="", _send=send):
+                    """The step that sets the switch off returns only after every running phone decision's file is empty."""
+                    got = _send(command, device=device)
+                    if not self._phone_on():
+                        self._starts.phone_off()
+                    return got
+                inner.send = switched
         except BaseException:
             close = getattr(stt, "close", None)  # a failed service leaves no queue
             if callable(close):
@@ -1634,6 +1898,7 @@ class Host:
             stt = job_sources.Dictations(stt, self._jobs, dictation._TRACKED)  # JOBSRC1FIX: upload = job
         self._service = dictation.DictationService(inner, stt, files=files)
         self._service.can_start = getattr(inner, "can_start", None) is True  # the view reads it on the outer service
+        self._service.brain_pick = getattr(inner, "brain_pick", None)  # BRAINPICK4: the view and the net door ask here
         return None
 
     def _make_speaker(self, say, said, jobs):
@@ -1671,6 +1936,47 @@ class Host:
         _engine_close(engine)  # F16: an engine no kept Speaker owns is closed here (no job ever used it)
         return None
 
+    def _picture_folder(self):
+        """The one check of the picture folder, asked at every write and every sweep: the folder inside the store root of
+        this start, or None when it is missing, leads elsewhere or cannot be read."""
+        try:
+            folder = self._picture_store / PICTURE_DIR
+            return folder if folder.is_dir() and folder.resolve() == folder else None
+        except Exception:  # noqa: BLE001 - no store root, or a path that cannot be read
+            return None
+
+    def _sweep_left(self, store):
+        """At the start, pictures on or off: remove every picture file an earlier host could not. store: the store root."""
+        try:
+            self._picture_store = store.resolve()
+            talk_tg_wire.sweep_pictures(self._picture_folder())
+        except Exception:  # noqa: BLE001 - no store or an unreadable folder: the service starts all the same
+            pass
+
+    def _picture_port(self, jobs):
+        """TGPHOTOWIRE1: the one Pictures of this start, or None (the text goes out alone); the raw client, not a Gate:
+        like PhoneSender, Pictures checks halt and asks the job gate itself."""
+        client, parse, render = (self._tg or {}).get("client"), self._p["picture_parse"], self._p["picture_render"]
+        if not (callable(getattr(client, "upload", None)) and callable(parse) and callable(render)):
+            return None
+        try:
+            (self._picture_store / PICTURE_DIR).mkdir(exist_ok=True)
+            if self._picture_folder() is None:
+                return None
+            return talk_tg_wire.Pictures(client, self._tg["redact"], self._picture_folder, self._halt, parse=parse,
+                                         render=render, jobs=jobs)
+        except Exception:  # noqa: BLE001 - no store or no folder: no pictures, the service starts all the same
+            return None
+
+    def _sweep_pictures(self):
+        """At the stop: remove the files this host's uploads could not remove; one still held waits for the next stop or
+        start."""
+        try:
+            if self._pictures is not None:  # without the port this host made no file
+                self._pictures.sweep()
+        except Exception:  # noqa: BLE001 - an unreadable folder must not keep the stop from its end
+            pass
+
     def _telegram(self, say, stt=None, jobs=None):
         """The phone pieces, or None (off): from talk_tg_wire by default, else from the injected factory.
         jobs: the host's one job_sources.Sources or None; phone media items become its jobs."""
@@ -1679,6 +1985,7 @@ class Host:
             got = talk_tg_wire.build(self._root, self._config, self._p["secret_reader"],
                                      keyed=local_service.KeyedFile, clock=_Now(self._p["wall"]), halt=self._halt,
                                      transcriber=self._p["voice"](stt, self._root / "talk"),
+                                     decide=self._phone_press, phone_approve_on=self._phone_on,
                                      jobs=jobs, attach=self._attach)
             if type(got) is dict:
                 say("telegram: on")
@@ -1711,7 +2018,7 @@ class Host:
 
     def _phone(self):
         p, tg, delay = self._p, self._tg, 0.0
-        client = tg["client"]
+        client = talk_tg_wire.Switched(tg["client"], self._phone_on)  # buttons: the switch is read next to the call
         if isinstance(getattr(self, "_jobs", None), job_sources.Sources):
             client = job_sources.PhoneSends(client, self._jobs)  # JOBSRC1FIX: each send call = a send_to_phone job
         client = talk_tg_wire.Gate(client, self._halt)  # halt is checked again before each send (and before its job)
@@ -1730,8 +2037,9 @@ class Host:
                                       {"enabled": True, "chat_id": tg["chat_id"], "budget": p["phone_budget"]},
                                       redact=tg["redact"], words=getattr(self, "_words", None),
                                       # the real step gets the files and their names; a test double keeps its call
-                                      **({"names": self._names, "documents": self._documents,
-                                          "states": self._states}
+                                      **({"names": self._names, "documents": self._documents, "pictures": self._pictures,
+                                          "states": self._states,
+                                          "cards": talk_tg_wire.phone_cards(self._card_rows, self._phone_on)}
                                          if p["phone_step"] is talk_tg_out.step else {}))
                 self._counts["phone_steps"] += 1
                 if getattr(got, "ok", None) is not True:
@@ -1819,6 +2127,21 @@ class Host:
         tmp.write_text(day, encoding="ascii")
         tmp.replace(path)
 
+    def _phone_on(self):
+        """PHONETOGGLE1: the phone switch as it is now; False before there is a service."""
+        switch = getattr(self, "_switch", None)
+        return callable(switch) and switch() is True
+
+    def _card_rows(self):
+        return () if self._starts is None else self._starts.card_rows()
+
+    def _phone_press(self, request):
+        """PHONETOGGLE1: a phone press goes to the card starts only, never through the service's send()."""
+        starts = self._starts
+        return None if starts is None else starts.phone_tap(
+            request, lambda cid: talk_tg_wire.allowed(lambda: talk_tg_wire.phone_title(self._card_rows, cid), self._phone_on),
+            lambda: talk_tg_wire.allowed(lambda: True, self._phone_on))
+
     def _names(self, key):
         """BRAINOUTCHIP1: reply key -> the file names its turn wrote, for the phone copy's last line; () when none."""
         got = getattr(getattr(self, "_port_brain", None), "outputs_for", None)
@@ -1886,6 +2209,7 @@ class Host:
             self._thread.join(max(0.0, end - time.monotonic()))
             if self._thread.is_alive():
                 return "still_running"  # the sender may be inside a send: the core keeps the lock until it exits
+        self._sweep_pictures()  # after the sender: it drops its own file, this one was held while it did
         if self._attention is not None:  # E3SERVICE1: the pass may take its time; no lock but the start/stop one is held
             if self._attn_closer is None:
                 return "still_running"  # no thread to close it with: the next stop tries again
@@ -1917,6 +2241,7 @@ class Host:
             if self._service is None and self._lock is not None:
                 self._lock.release()  # never handed to a service: release it here
             self._lock = self._service = self._thread = self._day_thread = self._tg = self._documents = None
+            self._pictures = None
             self._speaker = self._outbox = self._tts = self._closer = self._attention = self._attn_closer = None
 
     def stop(self, timeout=5.0):
@@ -1931,7 +2256,7 @@ class Host:
             if got == "stopped":
                 self._running, self._lock, self._service, self._thread, self._tg = False, None, None, None, None
                 self._day_thread = self._speaker = self._outbox = self._tts = self._closer = self._documents = None
-                self._attention = self._attn_closer = None
+                self._attention = self._attn_closer = self._pictures = None
             return got
 
     def status(self):

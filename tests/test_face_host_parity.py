@@ -7,7 +7,9 @@ is present, or absent with the reason the table gives, never silently empty.
 """
 from __future__ import annotations
 
+import io
 import itertools
+import json
 import os
 import threading
 import unittest
@@ -17,18 +19,26 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace as NS
 
-from jarvis import brain_choice, brain_port, talk_redact, talk_tg_wire, telegram_client
-from jarvis.face import holo_view, keystore, md_blocks, net_server, port, service_config, service_host, wire
+os.environ["QT_QPA_PLATFORM"] = "offscreen"  # before PySide6: BRAINPICK4 builds the real FaceView
+from PySide6.QtGui import QGuiApplication
+
+from jarvis import brain_choice, brain_port, brain_runtime, talk_redact, talk_tg_wire, telegram_client
+from jarvis.face import holo_view, keystore, local_service, md_blocks, net_client, net_server, port, service_config, service_host, wire
 from jarvis.face.port import Command
 from jarvis.face.local_service import LocalService
-from jarvis.face.view import chip_dict
+from jarvis.face.view import FaceView, chip_dict
 from tests.test_brain_menu import ROWS as MENU_ROWS, catalog_file
+from tests.test_brain_runtime import FIXED_NOW
 from tests.test_face_host_feed import FIRST_TOPICS, NOW, lane_ids, make_root
 from tests.test_face_local_service import until
 from tests.test_face_net_server import TAIL, FakeConn, live_run, req
 from tests.test_face_service_host import Brain, IntakeLaunch, WorkLaunch, put_brief, start_parts
+from tests.test_face_ui_gc import own_views
+from tests.test_face_view import settle
 from tests.test_remaining_add import INBOX, SHOWN, seed
+from tests.test_talk_tg_out import CHART, PNG
 
+APP = QGuiApplication.instance() or QGuiApplication([])
 SIDES = ("remote", "local")
 JOB = "0123456789abcdef0123456789abcdef"
 AUDIO = {"remote": "a" * 32, "local": "b" * 32}  # the fake transcriber's upload id is the audio body itself
@@ -271,6 +281,10 @@ def probe_alert(_run, _side, view):
     return view.alert is not None
 
 
+def probe_phone_pictures(run, _side, _view):
+    return run.host._pictures is not None
+
+
 ROWS = (
     Row("pane_feed", "local_service.default_feed(root, clock), polled by the host (HOSTFEED1)",
         "board lanes/queue, kalanlar rows and the Konular pane in the view", None, None, probe_pane_feed),
@@ -314,6 +328,9 @@ ROWS = (
     Row("alert", "parts['attention_mode'] -> _Attention -> AttnService (E3SERVICE1); shown live in test_e3_service, "
         "closed from both windows in test_e3_view.LadderTests",
         "view.alert is the open alert", "mode shadow shows nothing", None, probe_alert),
+    Row("phone_pictures", "talk_tg_wire.Pictures over the Telegram side -> talk_tg_out.step (TGPHOTOWIRE1)",
+        "the host holds the port; PhonePicturesTests: an answer to either side goes out as a picture",
+        "telegram off in this harness", None, probe_phone_pictures),
 )
 
 
@@ -334,10 +351,10 @@ def parity(run, views=None):
 
 
 class ParityCase(unittest.TestCase):
-    def start(self, tts=_speaking_tts, inbox=INBOX, **more):
+    def start(self, tts=_speaking_tts, inbox=INBOX, config=None, **more):
         """The real host over a temp root; fakes for the store, listener, brain, dictation engine and tts only.
 
-        more: further parts of a caller (E1LOCALWIRE1), put over the ones below."""
+        more: further parts of a caller (E1LOCALWIRE1), put over the ones below; config: a caller's own."""
         servers, lines, ticks = [], [], itertools.count(1000, 10)
 
         def serve(svc, registry, bind, port_number, interfaces, sink, local_device=None, **options):
@@ -362,7 +379,7 @@ class ParityCase(unittest.TestCase):
         (out / OUTPUT[0]).write_bytes(OUTPUT[1])
         parts.setdefault("output_folder", os.path.realpath(out))
         seed(root / "talk" / "inbox", inbox)  # deferred proposals: read by the host's own pane feed
-        host = service_host.build(root, service_config.ServiceConfig(port=47123), parts)
+        host = service_host.build(root, config or service_config.ServiceConfig(port=47123), parts)
         self.assertIsNone(host.start(say=lines.append))
         self.addCleanup(host.stop, 5.0)
         paired = host._registry.pair(host._registry.issue_code(NOW), "phone", NOW)
@@ -414,7 +431,7 @@ class HostParityTests(ParityCase):
                           "workbook_state",
                           "attachments", "csv_table", "local_answer", "day_answer", "job_detail", "work_starts",
                           "work_go",  # CHANGED ASSERT (VXMARK1FIX): the click on "Gerçekten çalıştır"
-                          "card_line", "phone_ready", "topics", "alert", "output_file"}, set(names))
+                          "card_line", "phone_ready", "topics", "alert", "output_file", "phone_pictures"}, set(names))
         for row in ROWS:
             with self.subTest(row=row.name):
                 self.assertTrue(row.reached and row.present)
@@ -465,6 +482,56 @@ class HostParityTests(ParityCase):
             worker.join(30)
         self.assertEqual([], problems)
         self.assertEqual([[]] * 20, seen)
+
+
+class PhonePicturesTests(ParityCase):
+    """TGPHOTOWIRE1: with the phone on, a chart answer to the remote or the local window reaches it as a picture."""
+
+    def test_ck10_remote_and_local_charts_at_once_go_out_once_each(self):
+        photos, drawn, texts = [], [], []
+
+        def runner(argv, stdin, timeout):
+            asked = stdin if type(stdin) is bytes else str(stdin).encode()
+            return 0, (CHART if b"grafik" in asked else CSV_ANSWER).encode(), "s-1", False
+
+        def upload(method, chat_id, path, name):
+            photos.append((method, chat_id, Path(path).read_bytes(), name))
+            return telegram_client.Ok({})
+
+        def call(method, body, **_k):
+            texts.append(body.get("text"))
+            return telegram_client.Ok({"message_id": len(texts)})
+
+        def telegram(root, _config):
+            return {"client": NS(call=call, upload=upload), "tg_inbox": NS(take=lambda _n: [], ack=lambda _v: None),
+                    "delivery_log": local_service.KeyedFile(root / "talk" / "sent.jsonl"), "chat_id": 7,
+                    "redact": talk_redact.redact}
+
+        def render(block):
+            drawn.append(block.kind)
+            return PNG
+        run = self.start(
+            config=service_config.ServiceConfig(port=47123, telegram_enabled=True), telegram=telegram,
+            phone_interval=0.01, picture_render=render, out_root=lambda *_a: None,
+            brain=lambda: brain_port.BrainPort(runner, lambda *_a: ("brain",), object(), {}, lambda: 0.0, 30.0, 1000))
+        for side in SIDES:
+            self.assertTrue(probe_phone_pictures(run, side, None))
+        gate, got = threading.Barrier(2), {}
+
+        def ask(side):
+            gate.wait(20)
+            got[side] = _command(run, side, Command("send_text", text="grafik " + side))
+        workers = [threading.Thread(target=ask, args=(side,)) for side in SIDES]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(30)
+        self.assertEqual(set(got), set(SIDES))
+        self.assertTrue(until(lambda: len(photos) >= 2))
+        self.assertEqual(run.host.stop(20.0), "stopped")
+        self.assertEqual(photos, [("sendPhoto", 7, PNG, "resim.png")] * 2)
+        self.assertEqual(drawn, ["chart"] * 2)
+        self.assertEqual(list((run.root / "data" / "talk_attachments" / "tgphoto").iterdir()), [])
 
 
 class EchoBrain(Brain):
@@ -562,7 +629,8 @@ class LocalWindowPinTests(unittest.TestCase):
 
 class BrainChoiceSetupTests(unittest.TestCase):
     """BRAINPICK3A on service_host.build: this PC's own window (its paired key over loopback) and
-    port.LOCAL_DEVICE save the pick; a paired phone or Nitro is refused. It shows nothing, so it is no ROWS row."""
+    port.LOCAL_DEVICE save the pick, and since HOSTPACK2 a paired remote window does too. BRAINPICK4: brain_pick() is no part of the view, so its row is
+    test_brain_pick_reaches_each_side and not one of ROWS."""
 
     boot = LocalWindowPinTests.boot
 
@@ -599,12 +667,55 @@ class BrainChoiceSetupTests(unittest.TestCase):
         with mock.patch.object(brain_choice.os, "replace", side_effect=OSError("full")):
             self.assertUnchanged(run, "save_failed", "sonnet", "low")
 
-    def test_neg_remote_device_cannot_change_brain(self):
+    def paired(self, run, name="Nitro"):
+        return run.host._registry.pair(run.host._registry.issue_code(NOW), name, NOW).key
+
+    def test_a_paired_remote_window_chooses_the_model(self):
+        """HOSTPACK2 (Salih 30 Ara 13:36), was test_neg_remote_device_cannot_change_brain: stored as this PC's pick is."""
         run = self.booted()
-        phone = run.host._registry.pair(run.host._registry.issue_code(NOW), "phone", NOW).key
-        self.assertEqual(200, run.rows(phone, TAIL)[0])  # control: this key is served from the tailnet
-        for peer in (TAIL, net_server.LOOPBACK):  # over loopback it is still not this PC's window
-            self.assertUnchanged(run, "local_only", "sonnet", "low", key=phone, peer=peer)
+        nitro = self.paired(run)
+        self.assertEqual(200, run.rows(nitro, TAIL)[0])  # control: this key is served from the tailnet
+        for peer, effort in ((TAIL, "low"), (net_server.LOOPBACK, "high")):
+            self.assertEqual((None, None), self.pick(run, "sonnet", effort, key=nitro, peer=peer))
+            self.assertEqual(("sonnet", effort), brain_choice.load(self.root))
+            there = self.file.read_bytes()
+            self.assertEqual((None, None), self.pick(run, "sonnet", effort))
+            self.assertEqual(there, self.file.read_bytes())  # the same bytes as this PC's window writes
+            self.assertUnchanged(run, "unknown_model", "gpt", "max", key=nitro, peer=peer)
+            self.assertUnchanged(run, "bad_effort", "sonnet", "max", key=nitro, peer=peer)
+
+    def test_neg_an_unpaired_or_revoked_device_chooses_nothing(self):
+        run = self.booted()
+        nitro, registry = self.paired(run), run.host._registry
+        self.assertEqual((None, None), self.pick(run, "sonnet", "low", key=nitro, peer=TAIL))  # control: paired
+        self.assertTrue(registry.revoke(next(d.id for d in registry.list() if d.name == "Nitro")))
+        before = self.file.read_bytes()
+        raw = wire.encode_command(Command("brain_choice", family="opus", effort="max"))
+        for who, key in (("no key", None), ("never paired", "x" * 43), ("revoked", nitro)):
+            for peer in (TAIL, net_server.LOOPBACK):
+                with self.subTest(who, peer=peer):
+                    self.assertEqual(401, run.ask(req("POST", "/command", raw, key), peer)[0])
+                    self.assertEqual(before, self.file.read_bytes())
+
+    def test_race_both_windows_choose_at_once(self):
+        """CK10: this PC and the Nitro save at the same moment: both are told yes, one whole pick stays."""
+        run = self.booted()
+        nitro, gate, got = self.paired(run), threading.Barrier(2, timeout=30), {}
+
+        def choose(side, family, effort, **kw):
+            gate.wait()
+            got[side] = self.pick(run, family, effort, **kw)
+        for _ in range(10):
+            got.clear()
+            threads = [threading.Thread(target=choose, args=("here", "opus", "high")),
+                       threading.Thread(target=choose, args=("there", "sonnet", "low"),
+                                        kwargs={"key": nitro, "peer": TAIL})]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(30)
+            self.assertEqual({"here": (None, None), "there": (None, None)}, got)
+            self.assertIn(brain_choice.load(self.root), (("opus", "high"), ("sonnet", "low")))
 
     def test_neg_a_host_without_a_catalog_saves_nothing(self):
         run = self.boot(self.root, self.saved, self.ticks)
@@ -629,6 +740,505 @@ class BrainChoiceSetupTests(unittest.TestCase):
         self.assertEqual([("opus", "max")], [pick.begin() for pick in made])
         self.assertEqual((None, None), self.pick(run, "haiku", ""))
         self.assertEqual([("haiku", None)], [pick.begin() for pick in made])  # the running host's next turn too
+
+    def read(self, run, key=None, peer=net_server.LOOPBACK, header="X-Face-Brain: 1\r\n", query="?since=0"):
+        """(status, body bytes) of one GET /view that asks for the pick, not for the view."""
+        return run.ask(req("GET", "/view" + query, key=key, extra=header), peer)
+
+    def test_brain_pick_reaches_each_side(self):
+        run = self.booted()
+        phone = run.host._registry.pair(run.host._registry.issue_code(NOW), "phone", NOW).key
+        local = run.host._service.brain_pick()
+        self.assertEqual(("opus", "max"), (local["family"], local["effort"]))
+        self.assertIn("max", local["menu"]["opus"])
+        for side, key, peer in (("window", self.saved["key"], net_server.LOOPBACK), ("second PC", phone, TAIL)):
+            with self.subTest(side=side):
+                status, body = self.read(run, key, peer)
+                self.assertEqual(200, status)
+                got = wire.decode_brain(body)
+                self.assertEqual({**local, "menu": {k: list(v) for k, v in local["menu"].items()}},
+                                 {**got, "menu": {k: list(v) for k, v in got["menu"].items()}})
+
+    def test_neg_the_pick_needs_a_key_and_the_exact_header(self):
+        run = self.booted()
+        key = self.saved["key"]
+        for bad, peer in ((None, net_server.LOOPBACK), ("x" * 43, net_server.LOOPBACK), (key, TAIL)):
+            status, body = self.read(run, bad, peer)
+            self.assertEqual(401, status)
+            self.assertNotIn(b"opus", body)
+        for header in ("", "X-Face-Brain: 0\r\n", "X-Face-Brain: true\r\n"):  # still the plain view
+            status, body = self.read(run, key, header=header, query="?since=0")
+            self.assertEqual(200, status)
+            wire.decode_view(body)
+        status, _ = run.ask(req("POST", "/view", b"{}", key, extra="X-Face-Brain: 1\r\n"))
+        self.assertNotEqual(200, status)
+
+    def test_neg_a_bad_view_query_is_malformed_with_the_header_too(self):
+        """BRAINPICK4FIX F4: the header changes what is answered, not which query is a good one."""
+        run = self.booted()
+        key = self.saved["key"]
+        phone = run.host._registry.pair(run.host._registry.issue_code(NOW), "phone", NOW).key
+        for query in ("", "?", "?since=garbage", "?since=-1", "?since=", "?since=0&x=1", "?since=0&since=0"):
+            for header in ("", "X-Face-Brain: 1\r\n"):
+                for who, peer in ((key, net_server.LOOPBACK), (phone, TAIL)):
+                    with self.subTest(query=query, header=header, peer=peer):
+                        status, body = self.read(run, who, peer, header, query)
+                        self.assertEqual(wire.STATUS_MALFORMED, status)
+                        self.assertNotIn(b"opus", body)
+            self.assertEqual(401, self.read(run, None, query=query)[0])  # the key is still asked for first
+
+    def test_neg_no_pick_is_a_404(self):
+        run = self.boot(self.root, self.saved, self.ticks)  # no catalog: no source
+        self.assertIsNone(run.host._service.brain_pick())
+        self.assertEqual(404, self.read(run, self.saved["key"])[0])
+        run.host._service.brain_pick = mock.Mock(side_effect=RuntimeError("C:\\secret"))
+        status, body = self.read(run, self.saved["key"])
+        self.assertEqual((404, False), (status, b"secret" in body))
+
+    def test_neg_no_path_reaches_the_window(self):
+        """Neither side ever gets a path or a text of the two files, whatever they hold."""
+        run = self.booted()
+        good = self.file.read_bytes()
+        hostile = [good, b"{\xff C:\\Users\\GIZLI", b"", json.dumps("C:/GIZLI/x").encode(),
+                   good.replace(b"opus", b"C:/GIZLI/opus"), good.replace(b"max", b"C:/GIZLI/max")]
+        rows = [{"id": "GIZLI C:/x", "efforts": ["C:/GIZLI"]}, *MENU_ROWS]
+        for catalog in (MENU_ROWS, rows, None):
+            for text in hostile:
+                with self.subTest(catalog=catalog is not None and len(catalog), text=text[:24]):
+                    self.file.write_bytes(text)
+                    if catalog is None:
+                        self.catalog.write_bytes(b"{GIZLI C:/x")
+                    else:
+                        catalog_file(self.catalog, catalog)
+                    status, body = self.read(run, self.saved["key"])
+                    seen = repr(run.host._service.brain_pick()) + body.decode("utf-8")
+                    for word in ("GIZLI", ":/", "\\", str(self.root), self.catalog.name, self.file.name):
+                        self.assertNotIn(word, seen)
+                    self.assertEqual(200, status)
+
+
+class HostOpener:
+    """The opener of a real RemoteService, over the in-process server of a booted host: no socket."""
+
+    def __init__(self, run, peer=net_server.LOOPBACK):
+        self.run, self.peer, self.brain_reads, self.posts = run, peer, 0, []
+        self.polls, self.readers = set(), []  # the threads that waited for a view; the thread of each brain read
+
+    def open(self, request, timeout=None):
+        body = request.data or b""
+        lines = ["%s %s HTTP/1.1" % (request.get_method(), request.selector), "Host: x"]
+        lines += ["%s: %s" % pair for pair in request.header_items()]
+        if request.data is not None:
+            lines.append("Content-Length: %d" % len(body))
+            self.posts.append(body)
+        brain = request.has_header(wire.VIEW_BRAIN_HEADER.capitalize())
+        self.brain_reads += brain
+        if brain:
+            self.readers.append(threading.get_ident())
+        elif request.selector.startswith("/view"):
+            self.polls.add(threading.get_ident())
+        return answer(*self.run.ask(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body, self.peer))
+
+
+class answer(io.BytesIO):
+    """One HTTP answer as net_client reads it."""
+
+    def __init__(self, status, body):
+        super().__init__(body)
+        self.status, self.length = status, str(len(body))
+
+    def getheader(self, name):
+        return self.length if name == "Content-Length" else None
+
+
+class FakeCli:
+    """subprocess.Popen of brain_runtime: notes each argv, answers one result line; never a process."""
+
+    def __init__(self):
+        self.argvs = []
+
+    def __call__(self, argv, **_kw):
+        self.argvs.append(list(argv))
+        line = json.dumps({"type": "result", "is_error": False, "result": "cevap", "session_id": "sess-1"})
+        proc = mock.MagicMock(pid=4242, returncode=0)
+        proc.__enter__.return_value = proc
+        proc.__exit__.return_value = False
+        proc.poll.return_value = proc.wait.return_value = 0
+        proc.communicate.return_value = (line.encode(), b"")
+        return proc
+
+
+class BrainChoiceEndToEndTests(unittest.TestCase):
+    """BRAINPICK4: menu -> RemoteService -> server -> host -> _Pick -> make_brain -> the argv of the CLI."""
+
+    boot = LocalWindowPinTests.boot
+
+    def setUp(self):
+        own_views(self)
+        self.root, self.saved, self.ticks = make_root(self), {}, itertools.count(1000, 10)
+        self.catalog = catalog_file(self.root / "catalog.json", MENU_ROWS)
+        self.cli, make = FakeCli(), service_host.make_brain
+
+        def live(root, settings, attachments=None, pick=None):  # the boot's settings have the brain off
+            return make(root, replace(settings, brain_live=True), attachments, pick)
+        names = {"SYSTEMROOT": "C:\\Windows", "CLAUDE_CODE_OAUTH_TOKEN": "tok-SENTINEL"}
+        for patch in (mock.patch.object(service_host, "make_brain", live),
+                      mock.patch.object(brain_runtime.shutil, "which", return_value=str(self.root / "bin" / "claude.exe")),
+                      mock.patch.object(brain_runtime.subprocess, "Popen", self.cli),
+                      mock.patch.object(brain_runtime, "_resume", return_value=True),
+                      mock.patch.object(brain_runtime, "_now", return_value=FIXED_NOW),
+                      mock.patch.dict(os.environ, names)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def window(self):
+        """The host as production builds it (its own make_brain) and this PC's own window on it."""
+        run = self.boot(self.root, self.saved, self.ticks, catalog=self.catalog, brain=None)
+        opener = HostOpener(run)
+        remote = net_client.RemoteService("127.0.0.1", 8765, self.saved["key"], opener=opener, jitter=lambda _d: 0)
+        self.addCleanup(remote.close)
+        face = FaceView(remote, lambda: 0.0)
+        face.setConnection("local", "127.0.0.1")
+        self.assertTrue(until(lambda: face.refresh() or bool(settle(face).brain)))
+        return run, face, opener
+
+    def second(self, run):
+        """The second PC's window on the same host: its own paired key, over the tailnet."""
+        key = run.host._registry.pair(run.host._registry.issue_code(NOW), "Nitro", NOW).key
+        opener = HostOpener(run, TAIL)
+        remote = net_client.RemoteService("100.64.0.7", 8765, key, opener=opener, jitter=lambda _d: 0)
+        self.addCleanup(remote.close)
+        face = FaceView(remote, lambda: 0.0)
+        face.setConnection("remote", "100.64.0.7")
+        self.assertTrue(until(lambda: face.refresh() or bool(settle(face).brain)))
+        return face, opener
+
+    def test_the_second_pc_draws_the_same_chip_and_menu(self):
+        """BRAINPICK4FIX F1: the real host, one window per PC: one family and effort. HOSTPACK2 (Salih 30 Ara 13:36):
+        the same menu too, and a choice there is stored."""
+        run, here, _ = self.window()
+        there, opener = self.second(run)
+        self.assertIsNone(here.chooseBrain("opus", "high"))
+        settle(here)
+        there.setConnection("remote", "100.64.0.7")
+        there.refresh()
+        settle(there)
+        self.assertEqual(("opus", "high"), (here.brain["family"], here.brain["effort"]))
+        self.assertEqual(here.brain, there.brain)  # CHANGED ASSERT (HOSTPACK2, Salih 30 Ara 13:36)
+        self.assertNotEqual([], here.brain["menu"])
+        before, opener.posts = self.file_bytes(), []
+        there.openBrain()
+        settle(there)
+        self.assertEqual(([], before), (opener.posts, self.file_bytes()))  # an open menu sends and stores nothing
+        self.assertIsNone(there.chooseBrain("sonnet", "low"))
+        settle(there)
+        self.assertEqual(1, len(opener.posts))
+        self.assertEqual(("sonnet", "low"), brain_choice.load(self.root))
+        self.assertEqual(("sonnet", "low"), (there.brain["family"], there.brain["effort"]))
+
+    def test_both_windows_show_the_choice_of_the_other(self):
+        """HOSTPACK2: Predator and Nitro on one host; the other window's menu shows what was chosen here."""
+        run, here, _ = self.window()
+        there, _ = self.second(run)
+        for chooser, other, family, effort in ((here, there, "opus", "high"), (there, here, "sonnet", "low"),
+                                               (here, there, "haiku", "")):
+            with self.subTest(family):
+                self.assertIsNone(chooser.chooseBrain(family, effort))
+                settle(chooser)
+                other.openBrain()
+                settle(other)
+                self.assertEqual((family, effort), (other.brain["family"], other.brain["effort"]))
+                self.assertEqual(chooser.brain, other.brain)
+                self.assertEqual((family, effort or None), brain_choice.load(self.root))
+
+    def test_neg_a_read_nobody_asked_for_opens_no_connection_beside_the_poll(self):
+        """HOSTPACK2RL: the server answers MAX_CONNECTIONS at once and closes the next one unanswered, a start or a
+        stop too; with a brain connection per window beside its long poll three open windows lost commands."""
+        run, here, mine = self.window()
+        there, other = self.second(run)
+        for name, face, opener in (("this PC", here, mine), ("second PC", there, other)):
+            with self.subTest(window=name):
+                self.assertNotEqual({}, face.brain)
+                self.assertEqual(1, len(opener.polls))
+                self.assertTrue(opener.readers)
+                self.assertEqual(opener.polls, set(opener.readers))  # the poll's own thread, between two waits
+                before = len(opener.readers)
+                face.openBrain()  # a person asked: read now, not after the wait of up to VIEW_TIMEOUT
+                settle(face)
+                self.assertEqual(before + 1, len(opener.readers))
+                self.assertNotIn(opener.readers[-1], opener.polls)
+
+    def file_bytes(self):
+        return brain_choice.path(self.root).read_bytes()
+
+    def ask(self, face, text):
+        """The (model, effort) pairs of every CLI start that the ask made."""
+        before = len(self.cli.argvs)
+        face.textEdited(text)
+        self.assertIsNone(face.send())
+        self.assertTrue(until(lambda: any("-p" in a or "--print" in a for a in self.cli.argvs[before:])))
+        return {(a[a.index("--model") + 1], a[a.index("--effort") + 1]) for a in self.cli.argvs[before:]
+                if "--model" in a}
+
+    def test_the_choice_reaches_the_argv_end_to_end(self):
+        _run, face, opener = self.window()
+        self.assertEqual("fable", face.brain["family"])
+        face.openBrain()
+        self.assertIsNone(face.chooseBrain("opus", "high"))
+        self.assertEqual(("opus", "high"), brain_choice.load(self.root))
+        face.openBrain()
+        settle(face)
+        self.assertEqual(("opus", "high"), (face.brain["family"], face.brain["effort"]))
+        reads = opener.brain_reads
+        self.assertEqual({("opus", "high")}, self.ask(face, "naber"))
+        self.assertEqual(reads, opener.brain_reads)  # asked for, never polled
+
+    def test_the_choice_survives_a_restart(self):
+        run, face, _ = self.window()
+        self.assertIsNone(face.chooseBrain("opus", "high"))
+        self.assertEqual({("opus", "high")}, self.ask(face, "naber"))
+        self.assertEqual("stopped", run.host.stop(5.0))
+        _run, face, _ = self.window()
+        self.assertEqual(("opus", "high"), (face.brain["family"], face.brain["effort"]))
+        self.assertEqual({("opus", "high")}, self.ask(face, "tekrar"))
+
+
+class BrainPickWireTests(unittest.TestCase):
+    """BRAINPICK4: the pick's own wire form and the guards of RemoteService.brain_pick."""
+
+    PICK = {"family": "opus", "effort": "high", "menu": {"opus": ["low", "high"], "haiku": []}}
+    KEY = "k" * 43
+
+    def client(self, status, body, key=KEY, view=NS(sent_ids=())):
+        calls = []
+
+        def opened(request, timeout=None):
+            calls.append((request.get_method(), request.selector, timeout))
+            return answer(status, body)
+        remote = net_client.RemoteService("127.0.0.1", 8765, key, opener=NS(open=opened))
+        self.addCleanup(remote.close)
+        remote._view = view
+        return remote, calls
+
+    def test_neg_wire_refuses_what_is_no_pick(self):
+        good = self.PICK
+        bad = {"path family": {**good, "family": "C:/x"}, "no family": {**good, "family": ""},
+               "alias id": {**good, "family": "opus-next"}, "long word": {**good, "effort": "h" * 17},
+               "number": {**good, "effort": 1}, "none": {**good, "effort": None},
+               "menu list": {**good, "menu": ["opus"]}, "menu none": {**good, "menu": None},
+               "ladder text": {**good, "menu": {"opus": "high"}}, "menu name": {**good, "menu": {"C:/x": []}},
+               "menu effort": {**good, "menu": {"opus": ["a b"]}}, "empty effort": {**good, "menu": {"opus": [""]}},
+               "extra": {**good, "path": "x"}, "missing": {"family": "opus", "effort": "high"},
+               "huge": {**good, "menu": {"opus": ["high"] * wire.MAX_BRAIN_BYTES}}}
+        self.assertEqual(good, wire.decode_brain(wire.encode_brain(good)))
+        self.assertEqual("", wire.decode_brain(wire.encode_brain({**good, "effort": ""}))["effort"])
+        for name, pick in bad.items():
+            with self.subTest(pick=name):
+                with self.assertRaises(wire.WireError):
+                    wire.decode_brain(json.dumps({"wire": wire.WIRE, **pick}).encode())
+                if name not in ("extra", "missing"):
+                    with self.assertRaises(wire.WireError):
+                        wire.encode_brain(pick)
+
+    def test_the_client_reads_one_pick_once(self):
+        remote, calls = self.client(200, wire.encode_brain(self.PICK))
+        self.assertEqual(self.PICK, remote.brain_pick())
+        self.assertEqual([("GET", "/view?since=0", net_client.CONNECT_TIMEOUT)], calls)
+
+    def test_neg_the_client_gives_no_pick_for_a_bad_answer(self):
+        good = wire.encode_brain(self.PICK)
+        for name, status, body in (("404", 404, good), ("500", 500, good), ("garbage", 200, b"{\xff"),
+                                   ("a view", 200, b"{}"), ("huge", 200, b" " * (wire.MAX_BRAIN_BYTES + 1))):
+            with self.subTest(answer=name), self.assertRaises(net_client.ServiceUnavailable):
+                self.client(status, body)[0].brain_pick()
+
+    def test_neg_an_unpaired_client_asks_nothing(self):
+        remote, calls = self.client(200, wire.encode_brain(self.PICK), key=None)
+        with self.assertRaisesRegex(net_client.ServiceUnavailable, "unpaired"):
+            remote.brain_pick()
+        self.assertEqual([], calls)
+
+    def test_neg_a_service_with_no_view_or_an_older_one_is_not_asked(self):
+        for view in (None, NS(sent_ids=None)):
+            remote, calls = self.client(200, wire.encode_brain(self.PICK), view=view)
+            with self.subTest(view=view), self.assertRaises(net_client.ServiceUnavailable):
+                remote.brain_pick()
+            self.assertEqual([], calls)
+
+    def test_neg_a_refused_key_is_told_as_every_call_tells_it(self):
+        remote, _ = self.client(401, b"{}")
+        with mock.patch.object(remote, "_unpair", wraps=remote._unpair) as unpair, \
+                self.assertRaises(net_client.ServiceUnavailable):
+            remote.brain_pick()
+        unpair.assert_called_once_with(self.KEY)
+
+
+class BrainAheadTests(unittest.TestCase):
+    """HOSTPACK2RL: the poll reads the pick between two waits (RemoteService.brain_ahead). Driven by hand: no poll runs,
+    round() is one good round of it, and `during` runs while an answer is on its way."""
+
+    KEY, OLD, NEW = BrainPickWireTests.KEY, BrainPickWireTests.PICK, {**BrainPickWireTests.PICK, "family": "haiku",
+                                                                        "effort": ""}
+
+    def setUp(self):
+        self.status, self.pick, self.during, self.calls = 200, self.OLD, None, 0
+        self.remote = net_client.RemoteService("127.0.0.1", 8765, self.KEY, opener=NS(open=self.opened))
+        self.addCleanup(self.remote.close)
+
+    def opened(self, _request, timeout=None):
+        self.calls += 1
+        status, body, (during, self.during) = self.status, wire.encode_brain(self.pick), (self.during, None)
+        if during is not None:
+            during()
+        if status is None:
+            raise OSError("no link")
+        return answer(status, body)
+
+    def view(self, *rows, sent_ids=()):
+        return NS(sent_ids=sent_ids, records=[NS(entry_id=row) for row in rows])
+
+    def plan(self, view):
+        with self.remote._lock:
+            self.remote._plan_pick(view)
+            if view is not None:
+                self.remote._view = view
+            self.remote._failed = False
+
+    def round(self, view=None):
+        self.plan(view)
+        self.remote._read_ahead(self.KEY)
+
+    def ahead(self):
+        """(what a window gets, the requests it cost)."""
+        before = self.calls
+        try:
+            got = self.remote.brain_ahead()
+        except net_client.ServiceUnavailable:
+            got = None
+        return got, self.calls - before
+
+    def test_neg_an_automatic_read_opens_no_connection_of_its_own(self):
+        self.remote.follow_brain(False)
+        self.round(self.view("a"))
+        self.assertEqual(1, self.calls)
+        self.assertEqual((self.OLD, 0), self.ahead())
+
+    def test_neg_a_pick_the_poll_was_refused_is_not_asked_beside_it(self):
+        self.remote.follow_brain(False)
+        self.status = 404
+        self.round(self.view("a"))
+        self.assertEqual((None, 0), self.ahead())
+
+    def test_a_window_by_rows_reads_on_a_new_row_and_this_pcs_window_per_link(self):
+        for rows, wanted in ((True, [1, 1, 2, 2, 3]), (False, [1, 1, 1, 1, 2])):
+            with self.subTest(rows=rows):
+                self.setUp()
+                self.remote.follow_brain(rows)
+                seen = []
+                for view in (self.view("a"), self.view("a"), self.view("a", "b"), None):
+                    self.round(view)
+                    seen.append(self.calls)
+                self.remote._failed = True  # the link was down: 204 brings it back too
+                self.round(None)
+                self.assertEqual(wanted, seen + [self.calls])
+
+    def test_a_refused_key_that_is_accepted_again_is_a_link_up(self):
+        self.remote.follow_brain(False)
+        self.round(self.view("a"))
+        self.remote._key = None  # 401; the poll goes on with the refused key, and this round is its first good answer
+        self.plan(None)
+        self.remote._key = self.KEY
+        self.remote._read_ahead(self.KEY)
+        self.assertEqual(2, self.calls)
+
+    def test_neg_without_a_following_window_the_poll_reads_nothing(self):
+        self.round(self.view("a"))
+        self.remote.follow_brain(True)
+        self.remote._view = None
+        self.round(None)
+        self.round(self.view("a", sent_ids=None))  # an older service has no pick
+        self.assertEqual(0, self.calls)
+        self.assertTrue(self.remote._pick_ready.is_set())
+
+    def test_before_the_first_ask_a_window_asks_itself(self):
+        self.remote._view = self.view("a")
+        self.assertEqual((self.OLD, 1), self.ahead())
+
+    def test_neg_with_no_view_or_no_key_nothing_waits(self):
+        self.remote._pick, self.remote._pick_read = self.OLD, True  # a pick kept from before is not shown either
+        with mock.patch.object(self.remote, "_pick_ready", NS(wait=lambda _s: self.fail("waited"))):
+            self.assertEqual((None, 0), self.ahead())
+            self.remote._view = self.view("a", sent_ids=None)
+            self.assertEqual((None, 0), self.ahead())
+            self.remote._view, self.remote._key = self.view("a"), None
+            self.assertEqual((None, 0), self.ahead())
+
+    def test_neg_a_window_that_begins_again_gets_no_pick_from_before(self):
+        self.remote.follow_brain(False)
+        self.round(self.view("a"))
+        self.pick = self.NEW
+        self.remote.follow_brain(False)
+        self.assertEqual((self.NEW, 1), self.ahead())
+
+    def test_race_a_window_that_begins_again_during_an_ask_reads_anew(self):
+        self.remote.follow_brain(False)
+        self.during = lambda: self.remote.follow_brain(False)
+        self.round(self.view("a"))  # its answer was made for the window before
+        self.pick = self.NEW
+        self.assertEqual((self.NEW, 1), self.ahead())
+
+    def test_race_a_pick_for_the_window_before_stays_away_when_the_next_ask_fails(self):
+        self.remote.follow_brain(False)
+        self.during = lambda: self.remote.follow_brain(False)
+        self.round(self.view("a"))
+        self.status, self.remote._failed = 404, True
+        self.round(None)
+        self.assertEqual((None, 0), self.ahead())
+
+    def test_race_an_ask_begun_before_a_newer_one_does_not_replace_it(self):
+        self.remote.follow_brain(False)
+
+        def saved():
+            self.pick = self.NEW
+            self.assertEqual(self.NEW, self.remote.brain_pick())  # a person chose and read while the poll's answer flew
+        self.during = saved
+        self.round(self.view("a"))
+        self.assertEqual((self.NEW, 0), self.ahead())
+
+    def test_neg_an_answer_to_an_older_key_is_not_kept(self):
+        self.remote.follow_brain(False)
+
+        def paired():
+            with self.remote._lock:
+                self.remote._key = "n" * 43
+        self.during = paired
+        self.round(self.view("a"))
+        self.assertEqual((None, 0), self.ahead())
+
+    def test_neg_a_new_key_forgets_the_pick(self):
+        self.remote.follow_brain(False)
+        self.round(self.view("a"))
+        self.remote.take_key("n" * 43)
+        self.assertIsNone(self.remote._pick)
+        self.assertFalse(self.remote._pick_read)
+
+    def test_a_failed_read_keeps_the_last_good_pick_and_the_poll_goes_on(self):
+        for status in (500, None):
+            with self.subTest(status=status):
+                self.setUp()
+                self.remote.follow_brain(True)
+                self.round(self.view("a"))
+                self.status = status
+                self.round(self.view("a", "b"))  # never raises into the poll
+                self.assertEqual(2, self.calls)
+                self.assertTrue(self.remote._pick_ready.is_set())
+                self.assertEqual((self.OLD, 0), self.ahead())
+
+    def test_neg_a_read_that_hangs_is_given_up(self):
+        self.remote.follow_brain(False)
+        self.plan(self.view("a"))  # due, and never read
+        with mock.patch.object(net_client, "CONNECT_TIMEOUT", 0.01):
+            self.assertEqual((None, 0), self.ahead())
 
 
 class DocumentsSetupTests(unittest.TestCase):

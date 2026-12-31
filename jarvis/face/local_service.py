@@ -626,7 +626,7 @@ class LocalService:
                  speaker=None, said=None, speak_wait=0.2, requests=None, wall=None, holo_open=None,
                  files=None, phone=None, phone_ready=None, attachments=None, runs=None, tz=None, day_text=None,
                  starts=None, brain_choice=None, attention=None, out_root=None,
-                 own_device=None):
+                 brain_pick=None, own_device=None):
         # ATTINTAKE1R: files is the uploaded-file store (FileBlobs), attachments the one AttachIndex writer;
         # either None refuses attach_blob / detach "not_available".
         self._files, self._attach = files, attachments
@@ -651,6 +651,7 @@ class LocalService:
         self._tz = tz  # E1LOCALWIRE1: wall time -> local offset in minutes; None: no turn is answered locally
         self._day_text = day_text  # AC9ASK1: wall -> the host's screened day summary; None: the question stays chat
         self._brain_choice = brain_choice  # BRAINPICK3A: (family, effort) -> tuple saved, or a Refused; None: no catalog
+        self._brain_saved = brain_pick  # BRAINPICK4: () -> {family, effort, menu}; None: no catalog
         self._attention = attention  # E3SERVICE1: the host's alert ladder (shown(), seen(id)); None: no alert
         self._out_root = out_root  # CHATFILEWIRE1: the folder of the brain's files; None refuses "not_available"
         self._no_local = set()  # E1LOCALWIRE1: typed ids that go to the brain whatever they say, until acked
@@ -1995,8 +1996,8 @@ class LocalService:
     def _choose_brain(self, command):
         """BRAINPICK3A: save the brain pick for the next turn; the view does not change, the file is the only effect.
 
-        This PC only: net_server judges the origin (REMOTE_COMMANDS, then port.validate). No device check here: this
-        PC's own window sends its paired id over loopback, which looks like any other id to this service."""
+        This PC's window and a paired remote one (HOSTPACK2): net_server lets only a paired device in and judges the
+        command (REMOTE_COMMANDS, then port.validate). No device check here, both are stored the same way."""
         if self._brain_choice is None:
             return self._refuse(Refusal("not_available"))
         try:
@@ -2005,10 +2006,17 @@ class LocalService:
         except Exception:  # noqa: BLE001 - a raising saver never reaches the window
             return self._refuse(Refusal("save_failed"))
 
+    def brain_pick(self):
+        """BRAINPICK4: the saved brain pick and its menu in the form the view reads, or None; read when asked."""
+        try:
+            return None if self._brain_saved is None else self._brain_saved()
+        except Exception:  # noqa: BLE001 - no path and no file text of a failed read reaches the window
+            return None
+
     def _view_open(self, command, device, shown):
         """E2WIRE1: show the file of the shown answer as this window's card; every failure is a Refusal and no card.
 
-        This PC only: net_server judges the origin, as for _choose_brain. The file is read outside the lock; of two
+        This PC only: net_server judges the origin (REMOTE_COMMANDS, then port.validate). The file is read outside the lock; of two
         opens at the same moment the first one stays, and one that an open or a close overtook is refused."""
         if self._holo_open is None:
             return self._refuse(Refusal("not_available"))

@@ -1,0 +1,5 @@
+{"version": 1, "classes": {
+"tests.test_face_host_parity.PhonePicturesTests": 2.2,
+"tests.test_face_service_tg.HostPicturesTest": 0.9,
+"tests.test_talk_tg_wire.PhoneWiringGateTest": 0.2
+}}

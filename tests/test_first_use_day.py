@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 from jarvis import attn_ledger, brain_port, job_sources, talk_tg_wire, work_inbox
-from jarvis.face import md_blocks, port, service_host, wire
+from jarvis.face import md_blocks, port, service_host, tg_render, wire
 from jarvis.face.port import Command
 from tests import test_face_host_parity as parity
 from tests.test_e3_service import HERE, ladder_live
@@ -40,6 +40,7 @@ WORK = "Tarif defterini kur"
 REMAINING = {"v": 1, "title": "Kalanlar", "updated": START_NOW,
              "rows": [{"part": "Ev", "work": WORK, "status": "bekliyor", "tone": "normal"}]}
 ALERT = "data_loss_risk:disk1"
+DRAWN = "[grafik: yukarıda, 1. resim]"  # TGPHOTOWIRE1: the line of a chart that went out as a picture
 
 
 class DayWire(Wire):
@@ -47,11 +48,11 @@ class DayWire(Wire):
 
     def __init__(self):
         super().__init__()
-        self.documents = []
+        self.documents, self.photos = [], []
 
     def __call__(self, request, timeout):
         if request.full_url.endswith(("/sendDocument", "/sendPhoto")):
-            self.documents.append(bytes(request.data))
+            (self.photos if request.full_url.endswith("/sendPhoto") else self.documents).append(bytes(request.data))
             return Reply(json.dumps({"ok": True, "result": {"message_id": 1}}).encode())
         return super().__call__(request, timeout)
 
@@ -112,6 +113,7 @@ class DayCase(unittest.TestCase):
     def start_service(self, **more):
         self.run = self.boot(self.root, self.saved, self.ticks, brain=lambda: self.brain,
                              secret_reader=Reader(), wall=lambda: self.wall[0], tz=lambda _now: 180,
+                             picture_render=lambda block: tg_render.render(block, timeout_s=60.0),  # a busy machine
                              phone_interval=0.01, day_interval=0.01, out_root=lambda *_a: str(self.out),
                              **{**start_parts(self.intake, self.work), **more})
 
@@ -167,9 +169,11 @@ class DayCase(unittest.TestCase):
         return [c.text for c in work_inbox.read(given["--inbox"], given["--run"])]
 
     def table_on_phone(self):
-        """The table as one phone message, each month with its own amount."""
-        self.wait(lambda: any("[grafik: PC'de]" in line for line in self.phone.lines), "the table is not on the phone")
-        on_phone = next(line for line in self.phone.lines if "[grafik: PC'de]" in line)
+        """The chart as one picture, then the table as one phone message, each month with its own amount."""
+        self.wait(lambda: any(DRAWN in line for line in self.phone.lines), "the table is not on the phone")
+        on_phone = next(line for line in self.phone.lines if DRAWN in line)
+        [photo] = self.phone.photos
+        self.assertIn(b"\r\n\r\n\x89PNG\r\n\x1a\n", photo)
         for month, amount in (("Ocak", "120"), ("Şubat", "90")):
             self.assertRegex(on_phone, rf"(?m)^[^\w\n]*{month}[^\w\n]+{amount}[^\w\n]*$")
         self.assertNotIn("```", on_phone)

@@ -544,6 +544,7 @@ class QmlSmokeTest(unittest.TestCase):  # negative 7
         v = QQuickView()
         v.engine().warnings.connect(lambda found: warnings.extend(f"{name}: {w.toString()}" for w in found))
         v.rootContext().setContextProperty("face", face)
+        v.face = face   # QML does not own it: without this a collection can take it while the window is open
         v.setInitialProperties(props)
         v.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
         v.resize(900, 700)
@@ -2627,10 +2628,83 @@ class BrainScript(Script):
         return self.answer
 
 
+def settle(face):
+    """Every brain read the window has asked for is answered, the one asked meanwhile included."""
+    for _ in range(9):
+        drain()
+        if face._brain_job is None:
+            return face
+    raise AssertionError("the brain read never ends")
+
+
 def brain_face(service, mode="local", address=""):
     face = view.FaceView(service, lambda: T0)
     face.setConnection(mode, address)
-    return face
+    return settle(face)
+
+
+class AheadScript(BrainScript):
+    """A service whose poll reads the pick (net_client.RemoteService): brain_ahead for a read no person asked for."""
+
+    def __init__(self):
+        super().__init__()
+        self.asked, self.follows, self.gate = [], [], None
+
+    def follow_brain(self, rows):
+        self.follows.append(rows)
+
+    def brain_ahead(self):
+        self.asked.append("ahead")
+        if self.gate is not None:
+            self.gate.wait(10)
+        return super().brain_pick()
+
+    def brain_pick(self):
+        self.asked.append("person")
+        return super().brain_pick()
+
+
+class BrainAheadViewTest(unittest.TestCase):
+    """HOSTPACK2RL: only a read that a person asked for opens a connection of its own."""
+
+    setUp = own_views
+
+    def test_neg_only_a_click_or_a_choice_asks_beside_the_poll(self):
+        for mode, address in (("local", ""), ("remote", "100.64.0.7")):
+            with self.subTest(mode=mode):
+                service = AheadScript()
+                face = brain_face(service, mode, address)
+                face.refresh()
+                settle(face)
+                self.assertEqual({"ahead"}, set(service.asked))
+                service.asked.clear()
+                face.openBrain()
+                settle(face)
+                self.assertEqual(["person"], service.asked)
+                service.asked.clear()
+                self.assertIsNone(face.chooseBrain("fable", "low"))
+                settle(face)
+                self.assertEqual(["person"], service.asked)
+
+    def test_the_poll_is_told_whom_it_reads_for(self):
+        for mode, address, told in (("local", "", [False]), ("remote", "100.64.0.7", [True]), ("remote", None, [])):
+            with self.subTest(mode=mode, address=address):
+                service = AheadScript()
+                brain_face(service, mode, address)
+                self.assertEqual(told, service.follows)
+
+    def test_race_a_click_during_an_automatic_read_is_asked_for_itself(self):
+        service = AheadScript()
+        face = brain_face(service)
+        service.asked.clear()
+        service.gate = threading.Event()
+        self.addCleanup(service.gate.set)
+        face._read_brain(True)
+        face.openBrain()
+        face._read_brain(True)  # an automatic one after the click does not take its place
+        service.gate.set()
+        settle(face)
+        self.assertEqual(["ahead", "person"], service.asked)
 
 
 class BrainChoiceViewTest(unittest.TestCase):
@@ -2642,7 +2716,8 @@ class BrainChoiceViewTest(unittest.TestCase):
         return face.brain.get("family"), face.brain.get("effort")
 
     def test_neg_refused_choice_leaves_chip_unchanged(self):
-        for reason, text in list(view.FaceView._BRAIN_NOTICES.items()) + [("service", "İşlem yapılamadı")]:
+        for reason, text in list(view.FaceView._BRAIN_NOTICES.items()) + [("service", "İşlem yapılamadı"),
+                                                                              ("local_only", "İşlem yapılamadı")]:
             with self.subTest(reason=reason):
                 service = BrainScript()
                 face = brain_face(service)
@@ -2652,6 +2727,7 @@ class BrainChoiceViewTest(unittest.TestCase):
                 self.assertEqual(face.brainNotice, text)
                 service.answer = None
                 self.assertIsNone(face.chooseBrain("fable", "low"))
+                settle(face)
                 self.assertEqual((self.shown(face), face.brainNotice), (("fable", "low"), ""))
 
     def test_neg_choice_outside_the_menu_is_not_sent(self):
@@ -2689,26 +2765,218 @@ class BrainChoiceViewTest(unittest.TestCase):
 
     def test_neg_no_source_or_a_raising_one_draws_no_chip(self):
         self.assertEqual(brain_face(Script(vm)).brain, {})
+        for broken in (lambda: 1 / 0, "opus", lambda: None, lambda: {"family": "opus"}):  # broken from the start
+            with self.subTest(broken=broken):
+                service = BrainScript()
+                service.brain_pick = broken
+                face = brain_face(service)
+                self.assertEqual(face.brain, {})
+                face.openBrain()
+                settle(face)
+                self.assertEqual(face.brain, {})
+
+    def test_neg_a_failed_read_keeps_the_last_choice(self):
+        """BRAINPICK4 F1: a raising source, no source and an unusable record keep the last good record."""
+        service = BrainScript()
+        face, read = brain_face(service), service.brain_pick
+        before = face.brain
+        self.assertEqual(self.shown(face), ("opus", "high"))
+        for broken in (lambda: 1 / 0, "opus", lambda: None, lambda: {}, lambda: {"family": "gpt", "effort": "", "menu": {}},
+                       lambda: {"family": "opus", "effort": "high", "menu": None}):
+            with self.subTest(broken=broken):
+                service.brain_pick = broken
+                face.openBrain()
+                settle(face)
+                self.assertEqual(face.brain, before)
+        service.brain_pick, service.saved = read, ("fable", "low")
+        face.openBrain()  # a read that works is shown again
+        settle(face)
+        self.assertEqual(self.shown(face), ("fable", "low"))
+
+    def test_neg_a_new_service_does_not_keep_the_old_ones_choice(self):
         service = BrainScript()
         face = brain_face(service)
+        self.assertTrue(face.brain)
         service.brain_pick = lambda: 1 / 0
-        face.openBrain()
-        self.assertEqual(face.brain, {})
-        service.brain_pick = "opus"
-        face.openBrain()
+        face.setConnection("local", "")
+        settle(face)
         self.assertEqual(face.brain, {})
 
-    def test_neg_another_machine_sees_no_choice(self):
-        """Setups: Predator local and its own loopback window may choose; a remote window (Nitro) may not."""
+    def test_another_machines_window_shows_the_same_menu(self):
+        """BRAINPICK4FIX F1: it asks for the pick and shows it. HOSTPACK2 (Salih 30 Ara 13:36): with the menu of this
+        PC's window; opening it sends no change."""
+        local = brain_face(BrainScript()).brain
+        self.assertNotEqual([], local["menu"])
+        service = BrainScript()
+        face = brain_face(service, "remote", "192.168.1.20")
+        self.assertGreater(service.reads, 0)
+        self.assertEqual(face.brain, local)  # CHANGED ASSERT (HOSTPACK2, Salih 30 Ara 13:36)
+        face.openBrain()
+        settle(face).refresh()
+        self.assertEqual(face.brain, local)
+        self.assertEqual(service.sent, [])
+
+    def test_neg_another_machines_window_without_a_pick_draws_no_chip(self):
+        """An older service has no brain_pick, or refuses the read: no chip, and no error in the window."""
+        old = BrainScript()
+        old.brain_pick = Mock(side_effect=net_client.ServiceUnavailable("no brain pick"))
+        for service in (Script(*[vm] * 9), old):
+            with self.subTest(service=type(service).__name__):
+                face, seen = view.FaceView(service, lambda: T0), []
+                face.lastRefusalChanged.connect(lambda seen=seen, face=face: seen.append(face.last_refusal))
+                face.setConnection("remote", "192.168.1.20")
+                settle(face).refresh()
+                settle(face).openBrain()
+                settle(face)
+                self.assertEqual((face.brain, face.brainNotice, seen), ({}, "", []))
+
+    def test_another_machines_window_follows_the_choice(self):
+        """A click need not come there, so a new row and a link that comes back do; a quiet poll does not."""
+        class Rows(BrainScript):
+            rows = ()
+
+            def view(self):
+                return vm(*self.rows, link=self.link)
+
+        for mode, address, follows in (("remote", "192.168.1.20", True), ("local", "", False)):
+            with self.subTest(mode=mode):
+                service = Rows()
+                face = brain_face(service, mode, address)
+                face.refresh()
+                before = settle(face) and service.reads
+                service.saved = ("fable", "low")
+                face.refresh()
+                self.assertEqual(settle(face) and service.reads, before)
+                service.rows = (row(1),)
+                face.refresh()
+                self.assertEqual(settle(face) and service.reads, before + follows)
+                self.assertEqual(self.shown(face), ("fable", "low") if follows else ("opus", "high"))
+                service.saved = ("haiku", "")
+                for service.link in ("unreachable", "ok"):
+                    face.refresh()
+                self.assertEqual(settle(face) and service.reads, before + 2 * follows)
+                self.assertEqual(self.shown(face), ("haiku", "") if follows else ("opus", "high"))
+
+    def gated(self, service):
+        """service.brain_pick waits for the gate; the threads that ran it are listed."""
+        gate, entered, threads, read = threading.Event(), threading.Event(), [], service.brain_pick
+
+        def slow():
+            threads.append(threading.current_thread())
+            entered.set()
+            gate.wait(30)
+            return read()
+        service.brain_pick = slow
+        self.addCleanup(gate.set)
+        return gate, entered, threads
+
+    def test_a_slow_service_does_not_hold_the_window(self):
+        """BRAINPICK4FIX F6: every call that asks for the pick returns while the service is still silent."""
+        for mode, address in (("local", ""), ("remote", sorted(view.FaceView._LOOPBACK)[0]), ("remote", "192.168.1.20")):
+            with self.subTest(mode=mode, address=address):
+                service = BrainScript()
+                gate, entered, threads = self.gated(service)
+                face = view.FaceView(service, lambda: T0)
+                face.setConnection(mode, address)
+                self.assertTrue(entered.wait(30))
+                face.refresh()
+                face.openBrain()
+                self.assertFalse(gate.is_set())  # all three came back with the read still waiting
+                self.assertEqual((face.brain, len(threads)), ({}, 1))  # and one read at a time
+                gate.set()
+                settle(face)
+                self.assertEqual(self.shown(face), ("opus", "high"))
+                self.assertEqual(len(threads), 2)  # the asks made meanwhile are one more read
+                self.assertNotIn(threading.current_thread(), threads)
+
+    def test_race_a_choice_made_during_a_read_is_not_answered_by_it(self):
+        """The read in flight saw the old file; the one asked after the save shows the new choice."""
+        service = BrainScript()
+        face, read = brain_face(service), service.brain_pick
+        gate, entered = threading.Event(), threading.Event()
+        self.addCleanup(gate.set)
+
+        def old():
+            got = read()
+            entered.set()
+            gate.wait(30)
+            return got
+        service.brain_pick = old
+        face.openBrain()
+        self.assertTrue(entered.wait(30))
+        service.brain_pick = read
+        self.assertIsNone(face.chooseBrain("fable", "low"))
+        gate.set()
+        settle(face)
+        self.assertEqual(self.shown(face), ("fable", "low"))
+
+    def test_race_a_read_older_than_a_save_is_not_published(self):
+        """CDX-BRAINPICK4FIX F2: a save began after the read; its older pick is not shown, not even for a moment."""
+        service = BrainScript()
+        face, read = brain_face(service), service.brain_pick
+        gate, entered = threading.Event(), threading.Event()
+        self.addCleanup(gate.set)
+        service.saved = ("haiku", "")
+
+        def old():
+            got = read()
+            entered.set()
+            gate.wait(30)
+            return got
+        service.brain_pick = old
+        face.openBrain()
+        self.assertTrue(entered.wait(30))
+        service.brain_pick = lambda: 1 / 0  # the read after the save fails, so what the old one published would stay
+        self.assertIsNone(face.chooseBrain("fable", "low"))
+        gate.set()
+        settle(face)
+        self.assertEqual(self.shown(face), ("opus", "high"))
+
+    def test_neg_a_late_answer_of_the_old_connection_is_dropped(self):
+        service = BrainScript()
+        gate, entered, _ = self.gated(service)
+        face = view.FaceView(service, lambda: T0)
+        face.setConnection("local", "")
+        self.assertTrue(entered.wait(30))
+        service.brain_pick = lambda: 1 / 0
+        face.setConnection("remote", "192.168.1.20")
+        gate.set()
+        settle(face).refresh()
+        self.assertEqual(settle(face).brain, {})
+
+    def test_a_service_that_comes_up_later_is_read_once(self):
+        """The window opened before its service: the first good link reads the choice, no timer and no second read."""
+        service = BrainScript(link="unreachable")
+        read, service.brain_pick = service.brain_pick, lambda: 1 / 0
+        face = brain_face(service, "remote", sorted(view.FaceView._LOOPBACK)[0])
+        face.refresh()
+        self.assertEqual((face.brain, service.reads), ({}, 0))
+        service.link, service.brain_pick = "ok", read
+        for _ in range(5):
+            face.refresh()
+            settle(face)
+        self.assertEqual((self.shown(face), service.reads), (("opus", "high"), 1))
+        service.link = "unreachable"
+        face.refresh()
+        service.link = "ok"
+        face.refresh()  # the record is there already
+        settle(face)
+        self.assertEqual((self.shown(face), service.reads), (("opus", "high"), 1))
+
+    def test_every_window_with_an_address_may_choose(self):
+        """Setups: Predator local, its own loopback window and (HOSTPACK2, Salih 30 Ara 13:36) a remote one (Nitro)."""
         loop = sorted(view.FaceView._LOOPBACK)[0]
-        for mode, address, seen in (("local", "", True), ("remote", loop, True), ("remote", "192.168.1.20", False),
-                                    ("remote", None, False), (None, None, False)):
+        for mode, address, seen, may in (("local", "", True, True), ("remote", loop, True, True),
+                                         ("remote", "192.168.1.20", True, True), ("remote", None, False, False),
+                                         (None, None, False, False)):
             with self.subTest(mode=mode, address=address):
                 service = BrainScript()
                 face = brain_face(service, mode, address)
+                self.assertEqual(self.shown(face), ("opus", "high") if seen else (None, None))
                 self.assertEqual(bool(face.brain), seen)
-                self.assertEqual(face.chooseBrain("fable", "low") is None, seen)
-                self.assertEqual(len(service.sent), int(seen))
+                self.assertEqual(bool(face.brain.get("menu")), may)
+                self.assertEqual(face.chooseBrain("fable", "low") is None, may)
+                self.assertEqual(len(service.sent), int(may))
 
     def test_neg_lost_link_draws_no_chip(self):
         service = BrainScript()
@@ -2730,6 +2998,7 @@ class BrainChoiceViewTest(unittest.TestCase):
             return send(d)
         service.send = nested
         self.assertIsNone(face.chooseBrain("fable", "low"))
+        settle(face)
         self.assertEqual([r.reason for r in inner], ["brain_busy"])
         self.assertEqual([d["family"] for d in service.sent], ["fable"])
         self.assertEqual((self.shown(face), face.brainNotice), (("fable", "low"), ""))
@@ -2738,6 +3007,7 @@ class BrainChoiceViewTest(unittest.TestCase):
         service = BrainScript()
         face = brain_face(service)
         self.assertIsNone(face.chooseBrain("haiku", ""))
+        settle(face)
         self.assertEqual(service.sent, [{"name": "brain_choice", "family": "haiku", "effort": ""}])
         self.assertEqual(self.shown(face), ("haiku", ""))
 
@@ -2748,6 +3018,7 @@ class BrainChoiceViewTest(unittest.TestCase):
         self.assertIsNone(one.chooseBrain("fable", "low"))
         self.assertEqual(self.shown(two), ("opus", "high"))
         two.openBrain()
+        settle(two)
         self.assertEqual(self.shown(two), ("fable", "low"))
         send = service.send
 
@@ -2757,6 +3028,7 @@ class BrainChoiceViewTest(unittest.TestCase):
             return answer
         service.send = overtaken
         self.assertIsNone(one.chooseBrain("opus", "max"))
+        settle(one)
         self.assertEqual(self.shown(one), ("haiku", ""))
 
     def test_a_lost_answer_shows_what_was_saved_once_the_link_is_back(self):
@@ -2769,7 +3041,7 @@ class BrainChoiceViewTest(unittest.TestCase):
             raise OSError("answer lost")
         service.send = lost
         self.assertEqual(face.chooseBrain("fable", "low").reason, "service")
-        face.refresh()
+        settle(face).refresh()
         self.assertEqual(self.shown(face), ("fable", "low"))
 
     def test_a_refresh_does_not_read_the_choice(self):
@@ -2777,6 +3049,7 @@ class BrainChoiceViewTest(unittest.TestCase):
         face = brain_face(service)
         before = service.reads
         face.refresh()
+        settle(face)
         self.assertEqual(service.reads, before)
 
     def test_opening_the_menu_drops_the_old_notice(self):

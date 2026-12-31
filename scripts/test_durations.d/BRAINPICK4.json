@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_host_parity.BrainChoiceEndToEndTests": 0.6,
+    "tests.test_face_host_parity.BrainPickWireTests": 0.2,
+    "tests.test_face_service_host.PickReadTest": 0.5
+  }
+}

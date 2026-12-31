@@ -1276,6 +1276,55 @@ class IntakeCardAgainTests(IntakeBase):
         self.core.recover_project_runs("f" * 16, now=self.now)
         self.assertIs(RunState.INTERRUPTED, self.state())
 
+    def switch(self, content):
+        path = self.dir / "switch.on"
+        path.unlink(missing_ok=True)
+        if content is not None:
+            path.write_bytes(content)
+        return str(path)
+
+    def test_neg_a_phone_decision_reads_the_switch_itself_and_off_writes_nothing(self):
+        """F1: the child is the last reader; a missing, empty or changed switch file is off, for yes and for no."""
+        plan_hash = self.intake()["plan_hash"]
+        before, sessions = self.events(), len(self.memory.list_sessions(50))
+        for decide in (self.approve, self.reject):
+            for content in (None, b"", b"off", b"on\n", b"on ", b"ON", b"o"):
+                with self.subTest(decide=decide.__name__, content=content):
+                    self.assertEqual({"end": "phone_off"}, decide(plan_hash, phone_switch=self.switch(content)))
+                    self.assertEqual(before, self.events())
+                    self.assertEqual(sessions, len(self.memory.list_sessions(50)))
+                    self.assertIs(RunState.AWAITING_APPROVAL, self.state())
+        self.assertEqual("building", self.approve(plan_hash, phone_switch=self.switch(b"on"))["end"])
+
+    def test_a_phone_rejection_with_the_switch_on_is_saved(self):
+        plan_hash = self.intake()["plan_hash"]
+        self.assertEqual("rejected", self.reject(plan_hash, phone_switch=self.switch(b"on"))["end"])
+
+    def test_neg_a_switch_turned_off_after_the_session_started_still_stops_the_approval(self):
+        """F1: the last read stands right before the ledger write, after every wait of the child."""
+        plan_hash = self.intake()["plan_hash"]
+        before, reads = self.events(), []
+
+        def on(pairs):
+            reads.append(pairs[work_intake.PHONE_SWITCH])
+            return len(reads) < 2
+        with mock.patch.object(work_intake, "_phone_on", on):
+            self.assertEqual({"end": "phone_off"}, self.approve(plan_hash, phone_switch=self.switch(b"on")))
+        self.assertEqual(2, len(reads))
+        self.assertEqual(before, self.events())
+        self.assertIs(RunState.AWAITING_APPROVAL, self.state())
+
+    def test_neg_the_switch_flag_is_taken_only_for_a_decision_and_never_names_the_report(self):
+        plan_hash = self.intake()["plan_hash"]
+        for mode in ("intake", "show"):
+            self.assertIsNone(work_intake._pairs(self.argv(mode, phone_switch=self.switch(b"on"))), mode)
+        for mode in ("approve", "reject"):
+            self.assertIsNotNone(work_intake._pairs(self.argv(mode, plan_hash=plan_hash, phone_switch=self.switch(b"on"))))
+            self.assertIsNone(work_intake._pairs(
+                self.argv(mode, plan_hash=plan_hash, phone_switch=str(self.report_path))), mode)
+            self.assertIsNone(work_intake._pairs(self.argv(mode, plan_hash=plan_hash) + [work_intake.PHONE_SWITCH, ""]))
+        self.assertIn("phone_off", work_intake.ENDS)
+
     def test_neg_showing_a_card_again_makes_no_plan_and_no_call(self):
         for name, large in (("small", False), ("large", True)):
             with self.subTest(name):

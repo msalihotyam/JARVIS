@@ -3225,6 +3225,25 @@ class BrainChoiceTest(Case):
         got = self.ask_with(brain_choice=lambda *a: saved.append(a) or a)
         self.assertEqual((self.PICK, [("opus", "max")]), (got, saved))
 
+    def test_neg_no_source_or_a_raising_one_is_no_pick(self):
+        """BRAINPICK4: the window then draws no chip; nothing raises into it."""
+        self.assertIsNone(self.service().brain_pick())
+        for error in (OSError("disk"), ValueError("junk"), RecursionError()):
+            with self.subTest(error=type(error).__name__):
+                self.assertIsNone(self.service(brain_pick=mock.Mock(side_effect=error)).brain_pick())
+
+    def test_the_pick_is_read_only_when_asked(self):
+        """BRAINPICK4: neither the start nor a view reads it, so no timer of the window does."""
+        got = {"family": "opus", "effort": "high", "menu": {"opus": ("low", "high")}}
+        source = mock.Mock(return_value=got)
+        svc = self.service(brain_pick=source)
+        before = svc.view()
+        self.assertEqual(before, svc.view())
+        source.assert_not_called()
+        self.assertEqual(got, svc.brain_pick())
+        source.assert_called_once_with()
+        self.assertEqual(before, svc.view())
+
 
 def old_refeed_turns(lines, entry, screen, same=None):
     """LONGFAST1: _refeed_turns as it was before (oldest first, every text screened), kept as the reference."""

@@ -37,6 +37,7 @@ REMOTE_COMMANDS = frozenset({"send_text", "stop_job", "set_mode", "talk_start", 
                              "show_older", "show_newest", "remaining_add", "remaining_remove",  # FACECILA4C: paging, the requesting device only
                              "output_get",  # CHATFILEGATE1: a reply's file into the requesting device's own outbox
                              "topic_open",  # TOPICWIRE1RL: an id of the shown list only, as from the local window
+                             "brain_choice",  # HOSTPACK2: Salih, 30 December 13:36: the Nitro's window chooses the model too
                              "alert_seen"})  # E3SEEN2: "Gördüm" for the alert shown now; it closes that alert, nothing else
 _OWN_COMMANDS = frozenset({"remaining_start", "card_tap", "work_go"})  # AC2WIRE2, VXMARK1: this PC's window only, never in REMOTE_COMMANDS
 ROUTES = frozenset({("POST", "/pair"), ("GET", "/view"), ("POST", "/command"), ("POST", "/blob")})
@@ -434,6 +435,8 @@ class Server:
         if method == "GET":
             if headers.get("content-length", "0") != "0" or rest:
                 raise _Bad(wire.STATUS_MALFORMED)
+            if headers.get(wire.VIEW_BRAIN_HEADER.lower()) == "1":
+                return (*self._brain(query), found)
             return (*self._view(query, found, _bearer(headers), headers.get("x-face-waits") == "1",
                                 headers.get("x-face-sends") == "1",
                                 local and headers.get("x-face-starts") == "1"), found)
@@ -600,6 +603,17 @@ class Server:
         except Exception:
             return False
         return type(found) is devices.Refusal and found.reason in ("revoked", "unknown_key")
+
+    def _brain(self, query):
+        """BRAINPICK4: the service's brain pick at once, or 404; nothing of a failed read leaves this method."""
+        try:
+            wire.parse_view_query(query)
+        except wire.WireError:
+            raise _Bad(wire.STATUS_MALFORMED) from None
+        try:
+            return wire.STATUS_OK, wire.encode_brain(self._service.brain_pick())
+        except Exception:  # noqa: BLE001 - no such source, no pick, or one the window would not read
+            raise _Bad(wire.STATUS_NOT_FOUND) from None
 
     def _view(self, query, device, key=None, waits=False, sends=False, starts=False):
         try:

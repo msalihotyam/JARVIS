@@ -1,0 +1,1 @@
+{"version": 1, "classes": {}, "tests": {"tests.test_face_service_host.PhoneTapHostTest.test_neg_the_off_step_empties_the_switch_file_before_it_returns_in_25_rounds": 28.0, "tests.test_face_service_host.PhoneTapTest.test_neg_an_answer_the_ledger_refused_is_taken_back_in_the_card_file": 1.0}}

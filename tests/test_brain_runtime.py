@@ -784,6 +784,88 @@ class WarmTest(Base):
         port.ask(PACKET)
         self.assertEqual(self.usage(), [False, True, False])
 
+    def picking_port(self, **over):
+        """(port, now, reads): a warm port whose pick is now[0]; reads holds the pick of every read of it."""
+        now, reads = [("opus", "high")], []
+
+        def choice():
+            reads.append(now[0])
+            return now[0]
+        return self.warm_port(warm=lambda: True, choice=choice, **over), now, reads
+
+    def models(self):
+        """(--model, --effort or None) of each CLI call so far."""
+        return [(argv[argv.index("--model") + 1], argv[argv.index("--effort") + 1] if "--effort" in argv else None)
+                for argv, _kw in self.calls]
+
+    def test_neg_a_choice_during_an_ask_waits_for_the_next_turn(self):
+        """BRAINPICK4: the resume fails while another pick is saved; the second run keeps the pick of its ask."""
+        port, now, reads = self.picking_port()
+        self.assertIsNotNone(port.ask(PACKET))
+
+        def during():  # a run's own answer comes after this hook
+            if len(self.calls) == 1:
+                now[0], self.outcome = ("haiku", None), (1, b"")
+            else:
+                self.outcome = (0, result_line())
+        self.during = during
+        self.assertIsNotNone(port.ask(PACKET))
+        self.assertEqual(self.resumed(), [None, "sess-1", None])  # the second ask ran twice
+        self.assertEqual(self.models(), [("opus", "high")] * 3)
+        self.assertEqual(reads, [("opus", "high")] * 2)  # one read per ask
+        self.during = None
+        self.assertIsNotNone(port.ask(PACKET))
+        self.assertEqual(self.models()[3:], [("haiku", None)])
+        self.assertEqual(len(reads), 3)
+
+    def test_neg_a_second_run_that_cannot_start_holds_no_pick(self):
+        """BRAINPICK4: argv_for raises on the second run (its mark is taken first); the next ask reads the new pick."""
+        now = [("opus", "high")]
+        _runner, argv_for = self.made(choice=lambda: now[0])
+
+        def model(*args):
+            argv = argv_for(*args)
+            return argv[argv.index("--model") + 1]
+        self.assertEqual(model(None, None), "opus")
+        now[0] = ("haiku", None)
+        argv_for.again = True
+        with mock.patch.object(br.uuid, "uuid4", side_effect=OSError("no id")):
+            with self.assertRaises(OSError):
+                argv_for(None, None)
+        self.assertEqual(model(None, None), "haiku")
+
+    def test_neg_a_builder_that_takes_no_mark_still_gets_its_retry(self):
+        class Builder:
+            __slots__ = ()
+            resumes = True
+
+            def __call__(self, session, tools):
+                return ("brain", session or "new", tools)
+        now, calls = [100.0], []
+        steps = [(0, b"hello", "s-1", False), (1, b"", None, False), (0, b"next", "s-2", False)]
+
+        def runner(argv, **_kw):
+            calls.append(argv[1])
+            now[0] += 1.0
+            return steps.pop(0)
+        port = brain_port.BrainPort(runner, Builder(), "tools", {}, lambda: now[0], 30.0, 1000)
+        self.assertEqual("hello", port.ask("bir").text)
+        self.assertEqual("next", port.ask("iki").text)
+        self.assertEqual(["new", "s-1", "new"], calls)
+
+    def test_neg_only_true_holds_the_pick(self):
+        now = [("opus", "high")]
+        _runner, argv_for = self.made(choice=lambda: now[0])
+
+        def check(mark):
+            now[0] = ("opus", "high")
+            argv_for(None, None)  # each mark starts from a held pick that is not the new one
+            now[0] = ("haiku", None)
+            argv_for.again = mark
+            argv = argv_for(None, None)
+            self.assertEqual(argv[argv.index("--model") + 1], "haiku")
+        each(self, [False, None, 1, "yes", [True]], check)
+
     def test_build_port_forwards_warm(self):
         warm = lambda: True  # noqa: E731
         with mock.patch.object(br, "adapter", wraps=br.adapter) as spy:

@@ -140,9 +140,9 @@ def net_server_local_name():
 class AlertSeenTests(unittest.TestCase):
     """E3SEEN2: "Gördüm" from the paired second PC. The service gets it only for the alert that is shown now."""
     ALERT = {"id": "job_blocked:a-1", "tier": "A", "text": "Acil: veri kaybı riski var.", "step": "telegram"}
-    THIS_PC_ONLY = frozenset({"attach_screenshot", "pair_code", "phone_approve_on", "phone_approve_off", "brain_choice",
+    THIS_PC_ONLY = frozenset({"attach_screenshot", "pair_code", "phone_approve_on", "phone_approve_off",
                               "remaining_start", "card_tap", "attach_file", "send_to_phone", "resize", "recap", "view_open", "view_close",
-                              "work_go"})  # VXMARK1
+                              "work_go"})  # VXMARK1; HOSTPACK2 (Salih 30 Ara 13:36): brain_choice left
 
     def setUp(self):
         view = port.present([], {"ring": "idle"}, None, "yazili", "small", "ok", alert=self.ALERT)
@@ -756,7 +756,7 @@ class PeerMapTests(unittest.TestCase):
             "send_text", "stop_job", "set_mode", "talk_start", "talk_stop", "talk_cancel", "transcript_clear",
             "attach_blob", "detach", "attachment_to_phone", "speak_request", "speak_stop", "conveyor_control",
             "show_older", "show_newest", "remaining_add", "remaining_remove", "output_get", "topic_open",
-            "alert_seen"}))
+            "alert_seen", "brain_choice"}))  # CHANGED ASSERT (HOSTPACK2, Salih 30 Ara 13:36)
 
     def test_hostile_peer_strings_stay_bounded(self):
         h = Harness(self, max_peers=4)

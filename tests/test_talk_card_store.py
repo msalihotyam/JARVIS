@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 import stat
+import sys
 import tempfile
 import threading
 import types
@@ -79,6 +80,77 @@ class StoreTest(_Base):
         third = again.resolve(tap(card.card_id, choice="reject", seq=3))
         self.assertEqual((third.verdict, third.reason), (talk_card.REFUSED, "already resolved"))
         self.assertEqual(len(self.data().splitlines()), 2)
+
+    def test_a_decision_taken_back_closes_the_card_for_good(self):
+        """F5: a stored yes or no whose ledger write never happened is closed by the store's own record."""
+        for start, choice in ((1, "approve"), (50, "reject")):
+            with self.subTest(choice):
+                store = self.open()
+                card = self.make(store, start=start)
+                store.resolve(tap(card.card_id, choice=choice))
+                lines = len(self.data().splitlines())
+                out = store.take_back(card.card_id, 1011.0)
+                self.assertEqual((out.verdict, out.record), (cs.TAKEN_BACK, {
+                    "event": cs.TAKEN_BACK_EVENT, "card_id": card.card_id, "time": 1011.0}))
+                self.assertEqual(len(self.data().splitlines()), lines + 1)
+                for seen in (store, self.open()):  # now and after a restart
+                    self.assertEqual(seen.cards[card.card_id].status, cs.TAKEN_BACK)
+                    self.assertFalse(seen.resolve(tap(card.card_id, seq=2)).approved)
+                    self.assertEqual(seen.take_back(card.card_id, 1012.0).reason, "not_decided")
+
+    def test_neg_only_a_decided_card_is_taken_back(self):
+        store = self.open()
+        card = self.make(store)
+        before = self.data()
+        for card_id in (card.card_id, "c" * 32, "", None, 7, [card.card_id]):
+            out = store.take_back(card_id, 1011.0)
+            self.assertEqual((out.verdict, out.reason), (talk_card.REFUSED, "not_decided"))
+        store.resolve(tap(card.card_id))
+        before = self.data()
+        for now in (999.0, float("nan"), float("inf"), "1011", None, True):
+            out = store.take_back(card.card_id, now)
+            self.assertEqual((out.verdict, out.reason), (talk_card.REFUSED, "bad_time"), now)
+        self.assertEqual(self.data(), before)
+        self.assertEqual(store.cards[card.card_id].status, talk_card.APPROVED)
+
+    def test_neg_a_huge_time_is_a_bad_time(self):
+        """CDX F10: an int too large for a float is refused like any bad time, by the call and by a start on its record."""
+        store = self.open()
+        card = self.make(store)
+        store.resolve(tap(card.card_id))
+        before = self.data()
+        for now in (10 ** 400, -10 ** 400, 2 * int(sys.float_info.max)):
+            with self.subTest(now=str(now)[:8]):
+                self.write(before)
+                out = store.take_back(card.card_id, now)
+                self.assertEqual((out.verdict, out.reason), (talk_card.REFUSED, "bad_time"))
+                self.assertEqual((self.data(), store.cards[card.card_id].status), (before, talk_card.APPROVED))
+                record = {"event": cs.TAKEN_BACK_EVENT, "card_id": card.card_id, "time": now}
+                self.write(before + (json.dumps(record) + "\n").encode("ascii"))
+                self.assertEqual(cs.open_store(self.path).reason, "corrupt_log")
+
+    def test_neg_a_forged_taking_back_refuses_the_file(self):
+        store = self.open()
+        card = self.make(store)
+        created = self.data()
+        store.resolve(tap(card.card_id))
+        answered = self.data()
+
+        def back(**changes):
+            record = {"event": cs.TAKEN_BACK_EVENT, "card_id": card.card_id, "time": 1011.0, **changes}
+            return (json.dumps(record) + "\n").encode("ascii")
+        self.write(answered + back())
+        self.assertEqual(self.open().cards[card.card_id].status, cs.TAKEN_BACK)  # the true form opens
+        for name, data in (("before its answer", created + back() + answered[len(created):]),
+                           ("no answer at all", created + back()),
+                           ("twice", answered + back() + back()),
+                           ("extra key", answered + back(why="x")),
+                           ("other card", answered + back(card_id="c" * 32)),
+                           ("time before the card", answered + back(time=1.0)),
+                           ("time as text", answered + back(time="1011"))):
+            with self.subTest(name):
+                self.write(data)
+                self.assert_refused("corrupt_log")
 
     def test_expired_card_is_refused_and_stays_expired(self):
         store = self.open()

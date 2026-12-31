@@ -194,7 +194,7 @@ class SecondPcTests(SecondPcCase):
         nitro = self.open_nitro()
         work = self.here_view().remaining_ids[0]
         for name, fields in (("remaining_start", {"item_id": work}), ("phone_approve_on", {}),
-                             ("phone_approve_off", {}), ("brain_choice", {"family": "opus", "effort": "high"}),
+                             ("phone_approve_off", {}),  # HOSTPACK2 (Salih 30 Ara 13:36): brain_choice left this list
                              ("pair_code", {}), ("recap", {}), ("attach_screenshot", {})):
             with self.subTest(name):
                 self.assertEqual("local_only", nitro.service.send({"name": name, **fields}).reason)

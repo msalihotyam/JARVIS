@@ -8,7 +8,8 @@ import unicodedata
 from dataclasses import dataclass
 
 PC_ONLY = frozenset({"cap_over", "admin_task", "wide_envelope_start"})
-PHONE_OK = frozenset({"plan", "action_approval", "promotion", "job_gate"})
+# CROSSREV1 F6: only the kind the card source also takes from Telegram (a test compares the two lists).
+PHONE_OK = frozenset({"plan"})
 TITLE_MAX = 80
 
 # K1/K6: the window shows the same lines; it imports this table when it is wired.

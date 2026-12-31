@@ -63,11 +63,12 @@ Item {
     // E1SHOW1: "" (no chip) unless the service said warm or cold
     readonly property string warmText: !face.warm || typeof face.warm.on !== "boolean" ? ""
         : face.warm.on ? "Sıcak · " + face.warm.minutes + " dk" : "Soğuk"
-    // BRAINPICK3B: "" (no chip) unless the service told this PC's window the saved choice
+    // BRAINPICK3B: "" (no chip) unless the service told the saved choice; the rows in this PC's window and the second PC's
     readonly property var brainMenuRows: face.brain && face.brain.menu ? face.brain.menu : []
     readonly property string brainText: !face.brain || typeof face.brain.family !== "string" ? ""
         : brainName(face.brain.family) + (face.brain.effort ? " · " + effortName(face.brain.effort) : "")
     onBrainTextChanged: if (brainText === "") brainMenu.close()
+    onBrainMenuRowsChanged: if (brainMenuRows.length === 0) brainMenu.close()  // the re-read left nothing to choose
     function pickBrain(family, effort) {                  // not in the entry: an accepted choice rebuilds the entries
         face.chooseBrain(family, effort)
         if (face.brainNotice === "")
@@ -369,7 +370,8 @@ Item {
                     brainMenu.close()
                 } else {
                     face.openBrain()
-                    brainMenu.open()
+                    if (head.brainMenuRows.length > 0)
+                        brainMenu.open()
                 }
             }
         }

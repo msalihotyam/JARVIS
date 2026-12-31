@@ -239,7 +239,7 @@ COMMANDS = {
     "work_go": ("job_id",),  # VXMARK1: Gerçekten çalıştır, this PC only; never in net_server.REMOTE_COMMANDS
     "phone_approve_on": (),  # PHONETOGGLESW1: the phone-approve switch, this PC only; never in REMOTE_COMMANDS
     "phone_approve_off": (),
-    "brain_choice": ("family", "effort"),  # BRAINPICK3A: "" effort = the CLI's own default; this PC only, as above
+    "brain_choice": ("family", "effort"),  # BRAINPICK3A: "" effort = the CLI's own default; HOSTPACK2: from a paired remote window too
     "alert_seen": ("alert_id",),  # E3PORT1: "Gördüm" for the alert the view shows; not in REMOTE_COMMANDS yet
     "view_open": ("entry_id", "index"),  # E2WIRE1: show a reply's file as the card; this PC only, never in REMOTE_COMMANDS
     "view_close": (),  # E2WIRE1: likewise
@@ -713,7 +713,7 @@ def _command(command, view, origin):
     name = command.get("name")
     if type(name) is not str or name not in COMMANDS:
         return Refusal("unknown command")
-    if name in ("pair_code", "remaining_start", "work_go", "phone_approve_on", "phone_approve_off", "brain_choice",
+    if name in ("pair_code", "remaining_start", "work_go", "phone_approve_on", "phone_approve_off",
                 "view_open", "view_close") and origin == "remote":
         return Refusal("local_only")
     if view is not None and name not in ("resize", "pair_code"):
