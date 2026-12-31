@@ -25,7 +25,7 @@ from types import SimpleNamespace as NS
 from unittest import mock
 
 from jarvis import (job_registry as jr, job_sources, n6_lease, owned_process, work_card, work_checks, work_deliver, work_finish,
-                    work_inbox, work_intake, work_live_boot, work_live_finish, work_live_ports, work_ports, work_proc,
+                    work_inbox, work_intake, work_ledger, work_live_boot, work_live_finish, work_live_ports, work_ports, work_proc,
                     work_provider)
 from jarvis.clarify import MAX_EXAMPLES, AcceptanceExample
 from jarvis.contracts import MAX_JOB_LEASE
@@ -450,6 +450,27 @@ class RunGrantTest(Tmp):
         with mock.patch.object(AgentCore, "_approval_gate", return_value=None):
             self.core.advance_project_run("r", RunState.BUILDING, boot_id=BOOT, at=NOW)
         self.assertEqual((run_state(self.db), self.grant()), (RunState.BUILDING, ()))
+
+    def six(self):
+        names = [f"src/f{n}.py" for n in range(6)]
+        return dict(slices=tuple(PlanSlice(f"s{n}", "one part", (name,), ("c1",)) for n, name in enumerate(names)),
+                    targets=tuple(names), budgets=PlanBudget(12, 5, 3, 7200, 50), child_count=6)
+
+    def test_neg_six_slices_get_no_grant_without_the_size_he_approved(self):
+        self.build(**self.six())
+        bound = self.newest("plan")
+        for size in ("small", "huge", None, ["large"]):
+            with self.subTest(size=size):
+                self.record({**bound, "size": size})
+                self.assertEqual(self.grant(), ())
+        self.record({key: value for key, value in bound.items() if key != "size"})
+        self.assertEqual(self.grant(), ())
+
+    def test_a_medium_plan_with_six_slices_passes_the_start_check(self):
+        """PROJRESUME2: with the size of the approved plan, not with the small limit; the ports have their own test."""
+        plan = self.build(**self.six())
+        self.record({**self.newest("plan"), "size": "medium"})
+        self.assertEqual(self.grant(), plan.targets)
 
     def test_neg_another_plan_hash_gets_an_empty_grant(self):
         self.build()
@@ -1934,6 +1955,13 @@ class LiveChildTest(tlc.Chain):
         self.assert_untouched(self.child(roots={}), "live: closed")
         self.asked.assert_not_called()
 
+    def test_the_ports_are_asked_with_the_size_of_the_mark(self):
+        self.ready()
+        from jarvis import work_live_ports
+        with mock.patch.object(work_live_ports, "live_ports", return_value=work_live_ports.Refused("plan")) as ports:
+            self.assertEqual("failed", self.child()["end"])
+        self.assertEqual(["small"], [call.kwargs.get("size") for call in ports.call_args_list])
+
     def test_neg_without_the_trial_mark_no_live_program_starts(self):
         self.approve()
         self.assert_untouched(self.child(), "live: closed")
@@ -2624,6 +2652,197 @@ class LiveChildTest(tlc.Chain):
                 self.assertFalse([p for p in self.root.glob("ledger.db*") if b"X:\\a" in p.read_bytes()])
 
 
+class CutLiveJobTest(LiveChildTest):
+    """PROJRESUME3: a medium job whose child died while its writer worked goes on with what is left of its own plan."""
+
+    for _name in [name for name in dir(LiveChildTest) if name.startswith("test")]:
+        locals()[_name] = None  # only the fixtures of the live child: its tests run once, in their own class
+    del _name
+
+    def cut(self, size="medium", **budgets):
+        """The first live child is killed while its writer works; the next boot recovers the ledger."""
+        self.of_size(size, **{"worker_sessions": 40, "wall_clock_seconds": 40000, "model_calls": 50, **budgets})
+        self.approve()  # the ledger calls every run large; the size of the job is that of its plan
+        self.assertIsNone(self.mark(size=size))
+        self.scenario(hang=True)
+        dead = mock.patch.object(SQLiteMemoryStore, "_connection", side_effect=tlc.Died)  # it writes no last rows
+
+        def die():
+            dead.start()
+            raise tlc.Died
+
+        self.on_sleep = lambda: die() if self.starts("claude") else None
+        try:
+            with self.assertRaises(tlc.Died):
+                self.child()
+        finally:
+            dead.stop()
+        self.on_sleep = lambda: None
+        self.end_programs()
+        self.scenario()
+        self.assertTrue(job_sources.end_trial(self.state, tlc.RUN, BOOT))
+        self.pass_time(1801)  # the lease of the dead child is over
+        self.open(BOOT_B)
+        self.core.recover_project_runs(BOOT_B, now=work_proc.datetime.now.return_value)
+        self.assertEqual(1, len(self.starts("claude")))
+
+    def mode(self, word):
+        argv = ["--mode", word, "--db", str(self.db), "--state", str(self.state),
+                "--lease-dir", str(self.root / "leases"), "--boot", BOOT_B]
+        argv += ["--run", tlc.RUN] if word == "resume" else []
+        work_proc.main([*argv, "--report", str(self.report)])
+        return job_sources.read_work_report(self.report)
+
+    def goes_on(self, **mark):
+        """The two steps of the click: the ledger is put back, then the new mark is written."""
+        self.assertEqual("done", self.mode("resume")["end"])
+        self.assertIsNone(self.mark(**{"size": "medium", "boot": BOOT_B, "at": work_proc.datetime.now.return_value, **mark}))
+
+    def second(self):
+        """The report of the child of the resume, and what it gave to ``live_ports``."""
+        from jarvis import work_live_ports
+        self.usage = write_usage(self.root, work_proc.time.time.return_value)  # the conveyor keeps the two files fresh
+        with mock.patch.object(work_live_ports, "live_ports", wraps=work_live_ports.live_ports) as ports:
+            got = self.child(boot=BOOT_B)
+        return got, [call.kwargs for call in ports.call_args_list]
+
+    def clicks(self):
+        rows = [json.loads(e.payload_json) for e in self.memory.work_events(tlc.RUN)]
+        return [row[work_proc.LIVE_CLICK] for row in rows if work_proc.LIVE_CLICK in row]
+
+    def assert_no_second_writer(self, got):
+        self.assertNotEqual("done", got["end"])
+        self.assertEqual((1, 0), (len(self.claude.started), len(self.codex.started)))
+        self.assert_none_out()
+
+    def test_a_cut_medium_job_goes_on_with_what_is_left(self):
+        self.cut()
+        offered = {"run": tlc.RUN, "plan_hash": self.plan.plan_hash, "size": "medium"}
+        self.assertEqual([offered], self.mode("cut")["cut"])
+        self.goes_on(size=offered["size"])
+        used = work_proc.run_usage(self.db, tlc.RUN)
+        self.assertEqual((1, 1), (used.sessions, used.model_calls))
+        got, [given] = self.second()
+        self.assertEqual("done", got["end"], got)
+        self.assertEqual((Budget(30, 28800, 50), "medium"), (given["budget"], given["size"]))
+        self.assertEqual(tlc.NOW, datetime.fromisoformat(given["started"]))  # the first click, not the new one
+        self.assertEqual([tlc.NOW.isoformat()], self.clicks())
+        used = work_proc.run_usage(self.db, tlc.RUN)
+        self.assertEqual((2, 3), (used.sessions, used.model_calls))  # the lost writer, the new one, its reviewer
+        self.assert_delivered()
+
+    def test_neg_a_resumed_medium_job_never_gets_more_than_its_plan(self):
+        self.cut(worker_sessions=2, wall_clock_seconds=5000, model_calls=6)
+        self.goes_on()
+        got, given = self.second()
+        self.assertEqual([Budget(2, 5000, 6)], [one["budget"] for one in given])
+        self.assertNotEqual("done", got["end"])
+        self.assertEqual((2, 0), (len(self.claude.started), len(self.codex.started)))  # the lost one and one more
+        self.assertEqual(2, work_proc.run_usage(self.db, tlc.RUN).sessions)  # so its reviewer gets none
+        self.assert_none_out()
+
+    def test_neg_the_model_calls_before_the_cut_stay_spent(self):
+        self.cut(model_calls=1)
+        self.goes_on()
+        self.assertEqual(1, work_proc.run_usage(self.db, tlc.RUN).model_calls)
+        self.assert_no_second_writer(self.second()[0])
+
+    def test_neg_the_call_before_the_cut_is_one_the_reviewer_no_longer_has(self):
+        self.cut(model_calls=2)
+        self.goes_on()
+        got = self.second()[0]
+        self.assertNotEqual("done", got["end"])
+        self.assertEqual((2, 0), (len(self.claude.started), len(self.codex.started)))  # the lost one and the last one
+        self.assertEqual(2, work_proc.run_usage(self.db, tlc.RUN).model_calls)
+        self.assert_none_out()
+
+    def test_neg_a_resume_after_the_clock_ran_out_starts_nothing(self):
+        self.cut()
+        self.pass_time(28800 - 1801)  # eight hours since the click: a medium job has no more, whatever its plan says
+        before = self.memory.work_events(tlc.RUN), self.memory.work_steps(tlc.RUN)
+        self.assertEqual([], self.mode("cut")["cut"])
+        got = self.mode("resume")
+        self.assertEqual(("failed", "the time of the job ran out"), (got["end"], got["reason"]))
+        self.assertEqual(before, (self.memory.work_events(tlc.RUN), self.memory.work_steps(tlc.RUN)))
+        self.assertIsNone(self.mark(size="medium", boot=BOOT_B, at=work_proc.datetime.now.return_value))
+        self.assert_no_second_writer(self.second()[0])
+
+    def test_neg_the_clock_that_ran_out_after_the_resume_starts_no_writer(self):
+        self.cut()
+        self.pass_time(20000)
+        self.goes_on()
+        self.pass_time(28800 - 21801)
+        self.assertIsNone(self.mark(size="medium", boot=BOOT_B, at=work_proc.datetime.now.return_value))  # a click of this moment
+        self.assert_no_second_writer(self.second()[0])
+
+    def test_neg_a_resume_mark_of_another_size_is_refused(self):
+        self.cut()
+        self.goes_on()
+        for size in ("small", "large"):
+            with self.subTest(size), mock.patch("jarvis.work_live_boot.classify", return_value=("medium", ())):
+                self.assertIsNone(self.mark(size=size, boot=BOOT_B))
+                got = self.child(boot=BOOT_B)
+                self.assertEqual("live: too_large", got["reason"])
+                self.assert_no_second_writer(got)
+
+    def test_the_question_names_the_size_of_the_plan_and_not_of_the_run(self):
+        self.approve()
+        bound = work_proc._latest(NS(memory=self.memory), tlc.RUN, "plan")
+        self.assertEqual("large", bound["size"])  # every run that waits for a card
+        for size in ("small", "medium"):
+            with self.subTest(size), mock.patch("jarvis.work_plan.classify", return_value=(size, ())) as asked:
+                self.assertEqual(size, work_proc._plan_size(self.state, tlc.RUN, bound))
+                self.assertIs(asked.call_args.args[0]["existing_repo"], False)  # as the live start asks
+        self.assertEqual("large", work_proc._plan_size(self.state / "gone", tlc.RUN, bound))
+        self.assertEqual("large", work_proc._plan_size(self.state, "r", bound))
+
+    def test_neg_a_cut_run_without_its_click_counts_from_its_making(self):
+        with mock.patch.object(work_proc._Live, "_clock", lambda _live, _run, mark, _resumed: mark["at"]):
+            self.cut()  # a child of the version before
+        self.goes_on()
+        got, [given] = self.second()
+        made = self.memory.latest_work_run(tlc.RUN).created_at
+        self.assertEqual(made, datetime.fromisoformat(given["started"]))
+        self.assertEqual([made.isoformat()], self.clicks())
+        self.assertEqual("done", got["end"], got)  # half an hour of its eight is gone, and not a second is given back
+
+    def test_neg_a_click_that_cannot_be_written_starts_no_program(self):
+        self.of_size("medium")
+        self.ready(size="medium")
+        real = SQLiteMemoryStore.append_work_event
+
+        def append(store, event):
+            if work_proc.LIVE_CLICK in event.payload_json:
+                raise OSError("disk")
+            return real(store, event)
+
+        with mock.patch.object(SQLiteMemoryStore, "append_work_event", append):
+            self.assert_untouched(self.child(), "live: ports_failed: OSError")
+
+    def test_neg_the_click_is_written_once(self):
+        self.of_size("medium")
+        self.ready(size="medium")
+        self.handed()
+        later = tlc.NOW + timedelta(minutes=5)
+        self.assertIsNone(self.mark(size="medium", at=later))
+        self.assertEqual(later, datetime.fromisoformat(self.handed()["started"]))  # no cut: a start by a new click
+        self.assertEqual([tlc.NOW.isoformat()], self.clicks())
+
+    def test_neg_the_time_is_up_at_the_wall_of_the_approved_size(self):
+        self.of_size("medium", wall_clock_seconds=40000)
+        self.approve()
+        click = tlc.NOW.isoformat()
+        for size, wall in (("small", 7200), ("medium", 28800), ("large", 40000)):
+            for first, after, up in ((click, wall - 1, False), (click, wall, True), (click, 0, False),
+                                     (click, -1, True), ("yesterday", 1, True), ("2026-01-01T09:00:00", 1, True),
+                                     (7, 1, True), (None, wall, False)):
+                with self.subTest(size=size, click=first, after=after), \
+                        mock.patch("jarvis.work_plan.classify", return_value=(size, ())), \
+                        mock.patch.object(work_proc, "_first_click", return_value=first):
+                    self.assertIs(up, work_proc._time_is_up(
+                        self.memory, self.state, tlc.RUN, tlc.NOW + timedelta(seconds=after)))
+
+
 class Unspeakable(Exception):
     def __str__(self):
         raise RuntimeError("no text")
@@ -3178,3 +3397,590 @@ class SnapshotTest(Tmp):
         self.assertIsNotNone(self.other_lease())
         self.assertEqual(self.run_child(lambda: None), (1, "busy"))
         self.assertFalse(self.file.exists())
+
+
+FAR = NOW + timedelta(days=36500)
+SOON = NOW + timedelta(days=1)  # long past on any day these tests run: NOW is a fixed day in the past
+
+
+def cut_build(db, run_id="r", *, expires=FAR, cut=StepState.INTERRUPTED, recover=True):
+    """A three-slice build that a restart cut: s1 accepted, s2 cut in its first attempt, s3 never started."""
+    db.parent.mkdir(parents=True, exist_ok=True)
+    memory = SQLiteMemoryStore(db)
+    core = AgentCore(ToolRegistry(), memory)
+    names = ("a", "b", "c")
+    plan = Plan(goal="repair source", project_root="C:/PM26W1-project",
+                slices=tuple(PlanSlice(f"s{i}", f"repair {n}", (f"src/{n}.py",), ("c1",)) for i, n in enumerate(names, 1)),
+                targets=tuple(f"src/{n}.py" for n in names), connector_classes=(), operation_classes=(),
+                checks=(PlanCheck("c1", ("python", "-m", "unittest", "tests.test_a"), 60, 4096, ()),),
+                budgets=PlanBudget(10, 5, 3, 7200, 50), child_count=1, expires_at=4102444800, new_dependencies=())
+    core.create_project_run(run_id, plan, project_root="C:/PM26W1-project", jarvis_repo=False,
+                            size=RunSize.LARGE, boot_id="old", at=NOW)
+    core.advance_project_run(run_id, RunState.AWAITING_APPROVAL, boot_id="old", at=NOW)
+    core.approve_project_plan(run_id, plan.plan_hash, approver="operator", boot_id="old", at=NOW, expires_at=expires)
+    paths = {"s1": (StepState.RUNNING, StepState.ACCEPTING, StepState.ACCEPTED),
+             "s2": (StepState.RUNNING,) + ((StepState.INTERRUPTED,) if cut is StepState.INTERRUPTED else ()), "s3": ()}
+    for ordinal, (slug, path) in enumerate(paths.items(), 1):
+        step = WorkStep(run_id, step_key(run_id, ordinal, slug), ordinal, slug, StepState.PENDING, NOW)
+        memory.append_work_step(step)
+        for state in path:
+            step = work_ledger.advance_step(step, state, at=NOW)
+            memory.append_work_step(step)
+    if recover:
+        core.recover_project_runs(BOOT_B, now=NOW)
+    return memory
+
+
+class ProjResume1Test(Tmp):
+    """PROJRESUME1: a build cut by a restart goes on at its cut slice, only while the approval holds."""
+
+    def resume_argv(self, run="r", boot=BOOT):
+        return ["--mode", "resume", "--db", str(self.db), "--state", str(self.state), "--lease-dir", str(self.leases),
+                "--boot", boot, "--report", str(self.report), "--run", run]
+
+    def resume(self, argv=None):
+        code = work_proc.main(self.resume_argv() if argv is None else argv)
+        return code, job_sources.read_work_report(self.report)
+
+    def steps(self):
+        return {s.slug: s for s in SQLiteMemoryStore(self.db).work_steps("r")}
+
+    def events(self):
+        return [(e.kind, e.step_key, json.loads(e.payload_json)) for e in SQLiteMemoryStore(self.db).work_events("r")]
+
+    def sessions(self):
+        return work_proc.run_usage(self.db, "r").sessions
+
+    def unchanged(self, before):
+        self.assertEqual((self.steps(), self.events(), run_state(self.db)), before)
+
+    def cut(self, **kw):
+        cut_build(self.db, **kw)
+        return self.steps(), self.events(), run_state(self.db)
+
+    def test_neg_an_expired_approval_does_not_resume(self):
+        before = self.cut(expires=SOON)
+        self.assertIs(before[2], RunState.INTERRUPTED)
+        used = self.sessions()
+        code, said = self.resume()
+        self.assertEqual((code, said["end"], said["runs"]), (1, "failed", []))
+        self.assertTrue(said["reason"].startswith("approval refused: "), said)
+        self.unchanged(before)  # no slice went back to pending, no marker, the run is still interrupted
+        self.assertEqual(self.sessions(), used)
+        self.assertEqual(work_proc.run_grant(self.db, "r", SOON + timedelta(seconds=1)), ())
+
+    def test_neg_accepted_slices_are_not_run_again(self):
+        for cut in (StepState.INTERRUPTED, StepState.RUNNING):
+            with self.subTest(cut=cut), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                self.db = Path(tmp).joinpath(*job_sources.WORK_DB)
+                before = self.cut(cut=cut)[0]
+                self.assertEqual(self.resume()[0], 0)
+                after = self.steps()
+                self.assertEqual((after["s1"], after["s3"]), (before["s1"], before["s3"]))
+                self.assertIs(after["s1"].state, StepState.ACCEPTED)
+                self.assertEqual([s for s in after if after[s].state is StepState.PENDING], ["s2", "s3"])
+                self.assertEqual([e[1] for e in self.events() if e[0] == EventKind.STEP_STATE], [after["s2"].key])
+
+    def test_neg_a_restart_gives_no_sessions_back(self):
+        for cut in (StepState.INTERRUPTED, StepState.RUNNING):
+            with self.subTest(cut=cut), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                self.db = Path(tmp).joinpath(*job_sources.WORK_DB)
+                memory = cut_build(self.db, cut=cut)
+                self.assertEqual(self.sessions(), 2)  # s1 and the cut attempt of s2; s3 never started
+                self.assertEqual(self.resume()[0], 0)
+                self.assertEqual(self.sessions(), 2)  # pending again, and its session is still spent
+                step = self.steps()["s2"]
+                memory.append_work_step(work_ledger.advance_step(step, StepState.RUNNING, at=step.updated_at))
+                self.assertEqual(self.sessions(), 3)  # the second run of the slice is a new session
+                self.assertEqual(self.resume()[1]["reason"], "not a cut build")
+                self.assertEqual(self.sessions(), 3)
+
+    def test_a_cut_run_goes_on_at_the_cut_slice(self):
+        for cut in (StepState.INTERRUPTED, StepState.RUNNING):
+            with self.subTest(cut=cut), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                self.db, self.leases = Path(tmp).joinpath(*job_sources.WORK_DB), Path(tmp) / "leases"
+                before = self.cut(cut=cut)
+                self.assertEqual(self.resume(), (0, {"end": "done", "runs": ["r"]}))
+                self.assertIs(run_state(self.db), RunState.BUILDING)
+                step = self.steps()["s2"]
+                self.assertEqual((step.state, step.attempt), (StepState.PENDING, 1))
+                new = self.events()[len(before[1]):]
+                self.assertEqual([e[0] for e in new], [EventKind.PROGRESS, EventKind.STEP_STATE, EventKind.RUN_STATE])
+                self.assertEqual(new[0][1:], (step.key, {"resumed_cut": True}))
+                self.assertEqual(new[1][1:], (step.key, {"state": "pending", "attempt": 1}))
+                self.assertEqual(new[2][2], {"resumed": True, "from": "interrupted", "to": "building", "boot_id": BOOT})
+                self.assertIsNotNone(self.other_lease())  # the driver lease was given back
+
+    def marks(self):
+        return [e[1] for e in self.events() if e[0] == EventKind.PROGRESS and "resumed_cut" in e[2]]
+
+    def test_neg_the_mark_of_one_cut_slice_is_not_taken_for_that_of_another(self):
+        memory = cut_build(self.db)
+        step = self.steps()["s3"]
+        for state in (StepState.RUNNING, StepState.INTERRUPTED):
+            step = work_ledger.advance_step(step, state, at=step.updated_at)
+            memory.append_work_step(step)
+        real, calls = SQLiteMemoryStore.append_work_step, itertools.count(1)
+
+        def call(*args, **kw):
+            if next(calls) == 2:  # s2 is pending with its event, s3 has only its mark
+                raise work_ledger.WorkLedgerError("disk")
+            return real(*args, **kw)
+        with mock.patch.object(SQLiteMemoryStore, "append_work_step", autospec=True, side_effect=call):
+            self.assertEqual(self.resume()[1]["reason"], "disk")
+        keys, before = {s: self.steps()[s].key for s in ("s2", "s3")}, len(self.events())
+        self.assertEqual(self.marks(), [keys["s2"], keys["s3"]])
+        self.assertEqual(self.resume()[0], 0)
+        self.assertEqual(self.marks(), [keys["s2"], keys["s3"]])
+        self.assertEqual([e[:2] for e in self.events()[before:]],  # s2 owes nothing any more
+                         [(EventKind.STEP_STATE, keys["s3"]), (EventKind.RUN_STATE, None)])
+
+    def test_neg_a_resume_stopped_between_its_writes_counts_the_cut_once(self):
+        class Stop(BaseException):
+            """The child ends here: no handler of the resume may swallow it."""
+
+        def failing(owner, name, nth, exc):
+            real, calls = getattr(owner, name), itertools.count(1)
+
+            def call(*args, **kw):
+                if next(calls) == nth:
+                    raise exc
+                return real(*args, **kw)
+            return mock.patch.object(owner, name, autospec=True, side_effect=call)
+
+        # Every write of the resume after the mark, in order: failing at one is dying after the one before.
+        points = {StepState.INTERRUPTED: [(SQLiteMemoryStore, "append_work_step", 1),   # the pending row
+                                          (SQLiteMemoryStore, "append_work_event", 2),  # its step event
+                                          (AgentCore, "advance_project_run", 1)],       # the run
+                  StepState.RUNNING: [(SQLiteMemoryStore, "append_work_step", 1),       # the interrupted row
+                                      (SQLiteMemoryStore, "append_work_step", 2),
+                                      (SQLiteMemoryStore, "append_work_event", 2),
+                                      (AgentCore, "advance_project_run", 1)]}
+        for cut, places in points.items():
+            for (owner, name, nth), exc in itertools.product(places, (Stop(), work_ledger.WorkLedgerError("disk"))):
+                with self.subTest(cut=cut, at=(name, nth), exc=type(exc).__name__), \
+                        tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                    self.db, self.leases = Path(tmp).joinpath(*job_sources.WORK_DB), Path(tmp) / "leases"
+                    before = self.cut(cut=cut)
+                    self.assertEqual(self.sessions(), 2)
+                    with failing(owner, name, nth, exc):
+                        if isinstance(exc, Stop):
+                            with self.assertRaises(Stop):
+                                work_proc.main(self.resume_argv())
+                        else:
+                            self.assertEqual(self.resume(), (1, {"end": "failed", "runs": [], "reason": "disk"}))
+                    step = self.steps()["s2"]
+                    self.assertEqual(self.marks(), [step.key])  # written before the stop, and it stays
+                    self.assertIs(run_state(self.db), RunState.INTERRUPTED)
+                    self.assertEqual(self.resume(), (0, {"end": "done", "runs": ["r"]}))
+                    step = self.steps()["s2"]
+                    self.assertEqual(self.marks(), [step.key])  # the same cut: no second mark
+                    self.assertEqual(self.sessions(), 2)
+                    self.assertEqual((step.state, step.attempt), (StepState.PENDING, 1))
+                    new = self.events()[len(before[1]):]  # what one unbroken resume writes, nothing twice
+                    self.assertEqual([e[:2] for e in new], [(EventKind.PROGRESS, step.key),
+                                                            (EventKind.STEP_STATE, step.key),
+                                                            (EventKind.RUN_STATE, None)])
+                    self.assertEqual(new[1][2], {"state": "pending", "attempt": 1})
+                    self.assertIs(run_state(self.db), RunState.BUILDING)
+                    self.assertEqual(work_proc.run_usage(self.db, "r").sessions, 2)
+
+    def test_neg_a_stop_before_the_mark_writes_nothing(self):
+        before = self.cut()
+        with mock.patch.object(SQLiteMemoryStore, "append_work_event", autospec=True,
+                               side_effect=work_ledger.WorkLedgerError("disk")):
+            self.assertEqual(self.resume(), (1, {"end": "failed", "runs": [], "reason": "disk"}))
+        self.unchanged(before)
+        self.assertEqual(self.resume()[0], 0)
+        self.assertEqual((len(self.marks()), self.sessions()), (1, 2))
+
+    def test_a_second_cut_of_the_same_slice_gets_its_own_mark(self):
+        memory = cut_build(self.db)
+        self.assertEqual(self.resume()[0], 0)
+        step = self.steps()["s2"]
+        memory.append_work_step(work_ledger.advance_step(step, StepState.RUNNING, at=step.updated_at))
+        AgentCore(ToolRegistry(), memory).recover_project_runs(BOOT_B, now=memory.latest_work_run("r").updated_at)
+        self.assertIs(run_state(self.db), RunState.INTERRUPTED)
+        self.assertEqual((len(self.marks()), self.sessions()), (1, 3))
+        self.assertEqual(self.resume()[0], 0)
+        self.assertEqual(self.marks(), [step.key, step.key])  # the first mark is of the first cut
+        self.assertEqual(self.sessions(), 3)  # two cut sessions of s2 and the one of s1
+
+    def test_a_mark_before_a_stage_row_is_of_an_earlier_cut(self):
+        memory = cut_build(self.db)
+        step = self.steps()["s2"]
+        for payload in ({"resumed_cut": True}, {"gate": "stage"}):  # an earlier cut, then the slice staged again
+            memory.append_work_event(WorkEvent(
+                "r", memory.work_events("r")[-1].seq + 1, EventKind.PROGRESS, step.updated_at, step.key,
+                event_payload_json(payload)))
+        self.assertEqual(self.resume()[0], 0)
+        self.assertEqual(self.marks(), [step.key, step.key])
+
+    def test_neg_a_run_that_is_not_a_cut_build_is_refused(self):
+        before = self.cut(cut=StepState.RUNNING, recover=False)  # still BUILDING: nothing cut it
+        self.assertEqual(self.resume()[1], {"end": "failed", "runs": [], "reason": "not a cut build"})
+        self.unchanged(before)
+
+    def test_neg_a_run_cut_outside_building_is_refused(self):
+        memory = cut_build(self.db)
+        run = memory.latest_work_run("r")
+        memory.append_work_run_at(dataclasses.replace(run, resume_state=RunState.PLANNING), version=memory.work_events("r")[-1].seq,
+                                  event_kind=EventKind.RUN_STATE, event_payload={})
+        before = self.steps(), self.events(), run_state(self.db)
+        self.assertEqual(self.resume()[1], {"end": "failed", "runs": [], "reason": "not a cut build"})
+        self.unchanged(before)
+
+    def test_neg_a_waiting_run_that_no_restart_cut_is_refused(self):
+        memory = cut_build(self.db, cut=StepState.RUNNING, recover=False)
+        for state in (RunState.NEEDS_INPUT, RunState.BLOCKED_BUDGET):  # they wait out of BUILDING too
+            run = memory.latest_work_run("r")
+            memory.append_work_run_at(dataclasses.replace(run, state=state, resume_state=RunState.BUILDING),
+                                      version=memory.work_events("r")[-1].seq, event_kind=EventKind.RUN_STATE,
+                                      event_payload={})
+            before = self.steps(), self.events(), run_state(self.db)
+            self.assertEqual(self.resume()[1], {"end": "failed", "runs": [], "reason": "not a cut build"})
+            self.unchanged(before)
+
+    def test_neg_resume_of_an_unknown_run_takes_no_lease(self):
+        self.cut()
+        self.assertEqual(self.resume(self.resume_argv(run="other")), (1, {"end": "unknown_run", "runs": []}))
+        self.assertFalse((self.leases / "other.json").exists())
+
+    def test_neg_resume_is_busy_while_a_driver_holds_the_run(self):
+        before = self.cut()
+        self.assertIsNotNone(self.other_lease())
+        self.assertEqual(self.resume(), (1, {"end": "busy", "runs": []}))
+        self.unchanged(before)
+
+    def test_neg_resume_refuses_bad_arguments(self):
+        before = self.cut()
+        for argv in (self.resume_argv(run="../r"), self.resume_argv(boot="XYZ")):
+            self.assertEqual(self.resume(argv), (1, {"end": "bad_args", "runs": []}))
+        self.report.unlink()
+        for argv in (self.resume_argv() + ["--job", "work_run-1"], self.resume_argv()[:-2]):
+            self.assertEqual(work_proc.main(argv), 2)
+        self.assertFalse(self.report.exists())
+        self.unchanged(before)
+
+    # -- job_sources.WorkRuns.resume ------------------------------------------------------------------------------
+
+    def runs(self, launch, **kw):
+        sources = job_sources.make(self.state)
+        kw.setdefault("available", lambda: True)
+        return sources, job_sources.WorkRuns(sources, self.root, self.state, BOOT, launch=launch, **kw)
+
+    def answering(self, report, seen=None):
+        def launch(argv):
+            if seen is not None:
+                seen.append(argv)
+            Path(argv[argv.index("--report") + 1]).write_text(json.dumps(report), "ascii")
+            child = FakeChild()
+            child.live = False
+            return child
+        return launch
+
+    def test_neg_work_runs_resume_refuses_before_any_child(self):
+        seen = []
+        launch = self.answering({"end": "done", "runs": ["r"]}, seen)
+        sources, work = self.runs(launch)
+        self.assertEqual(work.resume("r").reason, "no_db")
+        self.cut()
+        each(self, [None, 7, "", "../r", "a b", "r" * 65, "r\x00"],
+             lambda bad: self.assertEqual(work.resume(bad).reason, "bad run id"))
+        self.assertEqual(self.runs(launch, available=lambda: False)[1].resume("r").reason, "not_available")
+        bad = job_sources.WorkRuns(sources, self.root, self.state, "XYZ", launch=launch, available=lambda: True)
+        self.assertEqual(bad.resume("r").reason, "bad argument")
+        work._live["r"] = ("work_run-1", FakeChild())  # its run child is alive
+        self.assertEqual(work.resume("r").reason, "busy")
+        work._live.clear()
+        work.close_all()
+        self.assertEqual(work.resume("r").reason, "closed")
+        self.assertEqual((seen, list(sources.jobs())), ([], []))
+
+    def test_neg_work_runs_resume_refuses_a_child_that_did_not_resume(self):
+        self.cut()
+
+        def boom(_argv):
+            raise OSError("no job object")
+        self.assertEqual(self.runs(boom)[1].resume("r").reason, "spawn_failed")
+        for report in ({"end": "failed", "runs": [], "reason": "approval refused: x"}, {"end": "busy", "runs": []},
+                       {"end": "done", "runs": []}, {"end": "done", "runs": ["other"]}):
+            self.assertEqual(self.runs(self.answering(report))[1].resume("r").reason, "resume_failed", report)
+        hung, ticks = FakeChild(), itertools.count(0, 10 ** 6)  # an injected clock: the wait is over at once
+        work = self.runs(lambda _argv: hung, clock=lambda: next(ticks))[1]
+        self.assertEqual(work.resume("r").reason, "resume_failed")
+        self.assertFalse(hung.live)  # shut, not left behind
+
+    def test_work_runs_resume_runs_one_resume_child_and_makes_no_job(self):
+        before = self.cut()
+        seen = []
+
+        def launch(argv):  # the child, in this process: python -I -c <code> <flags>
+            seen.append(argv)
+            work_proc.main(argv[4:])
+            child = FakeChild()
+            child.live = False
+            return child
+        sources, work = self.runs(launch)
+        self.assertEqual(work.resume("r"), "r")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][4:6] + seen[0][-2:], ["--mode", "resume", "--run", "r"])
+        self.assertIs(run_state(self.db), RunState.BUILDING)
+        self.assertIs(self.steps()["s2"].state, StepState.PENDING)
+        self.assertEqual(self.steps()["s1"], before[0]["s1"])
+        self.assertEqual((list(sources.jobs()), work._live), ([], {}))
+        self.assertEqual(work.resume("r").reason, "resume_failed")  # BUILDING now: not a cut build
+
+
+ITEM, ITEM2, ITEM3 = ("item-" + c * 16 for c in "123")  # ids as the service gives them; "r" is none
+
+
+class ProjResume2Test(Tmp):
+    """PROJRESUME2: one click, and only that, lets a build that a restart cut go on; in-process children."""
+
+    AT = datetime(2026, 12, 30, 9, 0, tzinfo=timezone.utc)
+
+    def setUp(self):
+        super().setUp()
+        self.sent, self.children, self.hooks = [], [], {}
+        self.reviewer = mock.patch.object(job_sources, "reviewer_present", return_value=True).start()
+        self.addCleanup(mock.patch.stopall)
+        self.addCleanup(self.join)
+
+    @staticmethod
+    def join():
+        for thread in threading.enumerate():
+            if thread.name.endswith("(_watch)"):
+                thread.join(30)
+
+    def service(self, boot=BOOT, state=None, **kw):
+        """A start of the service. The question and the resume run in this process; the run child runs no code."""
+        def launch(argv):
+            mode = argv[argv.index("--mode") + 1]
+            self.sent.append(mode)
+            self.hooks.pop(mode, lambda: None)()
+            child = FakeChild()
+            if mode == "run":
+                self.children.append(child)
+            else:
+                work_proc.main(argv[4:])
+                child.live = False
+            return child
+        state = self.state if state is None else state
+        kw = {"available": lambda: True, "poll": 0.01, "live": tuple(self.root / n for n in "swd"), **kw}
+        work = job_sources.WorkRuns(job_sources.make(state), self.root, state, boot, launch=launch, **kw)
+        self.addCleanup(work.close_all)
+        return work
+
+    def ended(self):
+        self.children[-1].live = False
+        self.join()
+
+    def state_of(self, run=ITEM):
+        return SQLiteMemoryStore(self.db).latest_work_run(run).state
+
+    def mark_file(self):
+        path = self.state / job_sources.TRIAL_FILE
+        return json.loads(path.read_text("utf-8")) if path.exists() else None
+
+    def rows(self, run=ITEM):
+        memory = SQLiteMemoryStore(self.db)
+        return memory.latest_work_run(run), memory.work_steps(run), memory.work_events(run)
+
+    def move(self, *states, run=ITEM, **kw):
+        core = AgentCore(ToolRegistry(), SQLiteMemoryStore(self.db))
+        for state in states:
+            core.advance_project_run(run, state, boot_id=BOOT_B, at=NOW, **kw)
+
+    def names(self, work):
+        return [one["run"] for one in work.cut_runs()]
+
+    def test_neg_no_resume_without_a_click(self):
+        cut_build(self.db, ITEM)
+        before = self.rows()
+        for boot in (BOOT, "a" * 16):  # two starts of the service, each with all it does by itself
+            work = self.service(boot)
+            self.assertEqual(work.recover(), [])
+            self.assertEqual(self.names(work), [ITEM])  # it asks, and nothing goes on by the question
+            work.close_all()
+        self.assertEqual(self.sent, ["recover", "cut"] * 2)
+        self.assertEqual((self.rows(), self.mark_file(), self.children), (before, None, []))
+        # and no code calls the click yet: the button is a slice of its own
+        callers = [p.name for p in Path(job_sources.__file__).parent.rglob("*.py")
+                   if re.search(r"\.resume_trial\(", p.read_text("utf-8"))]
+        self.assertLessEqual(set(callers), {"service_host.py"})
+
+    def test_neg_a_withdrawn_approval_is_not_resumed(self):
+        cut_build(self.db, ITEM, expires=SOON)  # it lapsed
+        cut_build(self.db, ITEM2)
+        self.move(RunState.CANCELLED, run=ITEM2)  # he withdrew the job
+        work, before = self.service(), (self.rows(), self.rows(ITEM2))
+        self.assertEqual(work.cut_runs(), [])
+        for run in (ITEM, ITEM2):
+            self.assertEqual(work.resume_trial(run).reason, "not_cut")
+        self.assertEqual((self.rows(), self.rows(ITEM2)), before)
+        self.assertEqual((set(self.sent), self.mark_file()), ({"cut"}, None))
+
+    def test_neg_a_run_withdrawn_after_the_question_is_not_resumed(self):
+        cut_build(self.db, ITEM)
+        work = self.service()
+        self.hooks["resume"] = lambda: self.move(RunState.CANCELLED)
+        self.assertEqual(work.resume_trial(ITEM).reason, "resume_failed")
+        self.assertEqual((self.sent, self.children, self.mark_file()), (["cut", "resume"], [], None))
+        self.assertIs(self.state_of(), RunState.CANCELLED)
+
+    def test_neg_a_mark_of_the_last_start_is_not_enough(self):
+        cut_build(self.db, ITEM)
+        plan = self.service().cut_runs()[0]["plan_hash"]
+        self.assertIsNone(job_sources.write_trial(self.state, BOOT_B, ITEM, plan, "large", self.AT))
+        self.assertIsNone(job_sources.read_trial(self.state, BOOT, ITEM))
+        self.reviewer.return_value = False
+        self.assertEqual(self.service().resume_trial(ITEM).reason, "no_reviewer")
+        self.assertIsNone(job_sources.read_trial(self.state, BOOT, ITEM))
+        self.assertIs(self.state_of(), RunState.INTERRUPTED)
+        self.reviewer.return_value = True
+        at = self.AT + timedelta(minutes=5)
+        self.assertIs(type(self.service().resume_trial(ITEM, at)), str)
+        self.assertEqual(self.mark_file(), {"boot": BOOT, "run": ITEM, "plan_hash": plan, "size": "large",
+                                            "at": at.isoformat()})  # a new one, of this start and this click
+
+    def test_neg_two_clicks_start_one_child(self):
+        cut_build(self.db, ITEM)
+        work, second = self.service(), []
+        for mode in ("cut", "resume"):  # the second click comes between the check and the act
+            self.hooks[mode] = lambda: second.append(work.resume_trial(ITEM).reason)
+        self.assertIs(type(work.resume_trial(ITEM)), str)
+        self.assertEqual(second, ["busy", "busy"])
+        self.assertEqual(work.resume_trial(ITEM).reason, "busy")  # its child lives
+        self.ended()
+        self.assertEqual(work.resume_trial(ITEM).reason, "once")
+        self.assertEqual((self.sent, len(self.children)), (["cut", "resume", "run"], 1))
+
+    def test_neg_two_clicks_from_two_threads_start_one_child(self):
+        cut_build(self.db, ITEM)
+        work, gate, got = self.service(), threading.Barrier(2), []
+
+        def click():
+            gate.wait(30)
+            got.append(work.resume_trial(ITEM))
+        threads = [threading.Thread(target=click) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        self.assertEqual(sorted(type(one) is str for one in got), [False, True], got)
+        self.assertEqual((self.sent.count("resume"), len(self.children)), (1, 1))
+
+    def test_neg_a_finished_or_stopped_run_cannot_go_on(self):
+        store = jr.FileStopMarkStore
+        cases = {
+            "finished": lambda: self.move(RunState.BUILDING, RunState.ACCEPTING, RunState.INTEGRATING, RunState.DONE),
+            "failed": lambda: self.move(RunState.FAILED),
+            "cancelled": lambda: self.move(RunState.CANCELLED),
+            "stopped, then swept": lambda: store(self.state).append(job_sources.run_job_prefix(ITEM) + "0" * 16),
+            "stopped by its driver": lambda: self.move(RunState.BUILDING, RunState.INTERRUPTED),
+        }
+        for name, act in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                self.root = Path(tmp)
+                self.db, self.state = self.root.joinpath(*job_sources.WORK_DB), self.root / "talk" / "state"
+                self.leases, self.sent = self.root / "leases", []
+                self.report = self.root / "rep.json"
+                cut_build(self.db, ITEM)
+                work = self.service()
+                self.assertEqual(self.names(work), [ITEM])
+                act()
+                before = self.rows()
+                self.assertEqual(work.cut_runs(), [])
+                self.assertEqual(work.resume_trial(ITEM).reason, "not_cut")
+                self.assertEqual(work.resume(ITEM).reason, "resume_failed")  # the child says the same by itself
+                self.assertEqual((self.rows(), self.children, self.mark_file()), (before, [], None))
+                work.close_all()
+
+    def test_neg_a_second_live_job_is_refused(self):
+        cut_build(self.db, ITEM)
+        cut_build(self.db, ITEM2)
+        work = self.service()
+        self.assertIs(type(work.resume_trial(ITEM)), str)
+        mark = self.mark_file()
+        self.assertEqual(work.resume_trial(ITEM2).reason, "busy")
+        self.assertEqual(work.open_trial(ITEM2, "a" * 64, "small", self.AT).reason, "busy")
+        self.assertEqual((self.mark_file(), self.names(work)), (mark, [ITEM2]))
+        self.assertIs(self.state_of(ITEM2), RunState.INTERRUPTED)
+        self.ended()
+        self.assertIs(type(work.resume_trial(ITEM2)), str)  # the refusal took nothing from it
+
+    def test_neg_a_mark_of_another_job_of_this_start_is_not_replaced(self):
+        cut_build(self.db, ITEM)
+        self.assertIsNone(job_sources.write_trial(self.state, BOOT, ITEM2, "a" * 64, "small", self.AT))
+        mark, work = self.mark_file(), self.service()
+        self.assertEqual(work.resume_trial(ITEM).reason, "trial_taken")
+        self.assertEqual((self.sent, self.mark_file()), (["cut"], mark))
+        self.assertIs(self.state_of(), RunState.INTERRUPTED)
+
+    def test_the_spent_budget_stays_spent(self):
+        cut_build(self.db, ITEM)
+        before = work_proc.run_usage(self.db, ITEM)
+        self.assertEqual(before.sessions, 2)  # s1 and the cut attempt of s2
+        self.assertIs(type(self.service().resume_trial(ITEM)), str)
+        self.assertEqual(work_proc.run_usage(self.db, ITEM), before)
+        memory = SQLiteMemoryStore(self.db)
+        step = next(s for s in memory.work_steps(ITEM) if s.slug == "s2")
+        memory.append_work_step(work_ledger.advance_step(step, StepState.RUNNING, at=step.updated_at))
+        self.assertEqual(work_proc.run_usage(self.db, ITEM).sessions, 3)  # its next session comes on top
+
+    def test_a_cut_run_goes_on_with_mode_resume(self):
+        memory = cut_build(self.db, ITEM)
+        plan = [e for e in memory.work_events(ITEM) if "plan_hash" in json.loads(e.payload_json)]
+        plan = json.loads(plan[0].payload_json)["plan_hash"]
+        work = self.service()
+        self.assertEqual(work.cut_runs(), [{"run": ITEM, "plan_hash": plan, "size": "large"}])
+        job = work.resume_trial(ITEM, self.AT, "Tarif defteri")
+        self.assertTrue(job.startswith(job_sources.run_job_prefix(ITEM)), job)
+        self.assertEqual(self.sent, ["cut", "cut", "resume", "run"])
+        self.assertIs(self.state_of(), RunState.BUILDING)
+        self.assertEqual([s.state for s in SQLiteMemoryStore(self.db).work_steps(ITEM)],
+                         [StepState.ACCEPTED, StepState.PENDING, StepState.PENDING])
+        self.assertEqual(job_sources.read_trial(self.state, BOOT, ITEM)["at"], self.AT.isoformat())
+        self.assertEqual(work.cut_runs(), [])
+        self.ended()
+        self.assertIsNone(self.mark_file())  # the mark ends with its job
+
+    # -- the question, in the child ---------------------------------------------------------------------------------
+
+    def ask(self):
+        code = work_proc.main(["--mode", "cut", "--db", str(self.db), "--state", str(self.state), "--lease-dir",
+                               str(self.leases), "--boot", BOOT, "--report", str(self.report)])
+        return code, job_sources.read_work_report(self.report)
+
+    def test_neg_the_question_leaves_out_what_a_click_could_not_take(self):
+        for run in (ITEM, ITEM2, ITEM3):
+            cut_build(self.db, run)
+        cut_build(self.db, "r")  # no id of an intake: no mark can name it
+        before = [self.rows(run) for run in (ITEM, ITEM2, ITEM3, "r")]
+        code, got = self.ask()
+        self.assertEqual((code, got["end"], got["runs"]), (0, "done", []))
+        self.assertEqual([one["run"] for one in got["cut"]], [ITEM, ITEM2, ITEM3])
+        self.assertEqual([self.rows(run) for run in (ITEM, ITEM2, ITEM3, "r")], before)  # it writes nothing
+        with mock.patch.object(job_sources, "CUT_CAP", 2):
+            self.assertEqual([one["run"] for one in self.ask()[1]["cut"]], [ITEM2, ITEM3])
+        latest = work_proc._latest
+
+        def odd(core, run, key):
+            if run == ITEM:
+                raise ValueError("a record nobody can read")
+            got = latest(core, run, key)
+            return {"approval": {**got["approval"], "approver": "orchestrator"}} if (run, key) == (
+                ITEM2, "approval") else got
+        with mock.patch.object(work_proc, "_latest", odd):
+            self.assertEqual([one["run"] for one in self.ask()[1]["cut"]], [ITEM3])
+
+    def test_neg_stop_marks_that_cannot_be_read_count_as_a_stop(self):
+        cut_build(self.db, ITEM)
+        work = self.service()
+        with mock.patch.object(jr.FileStopMarkStore, "load", return_value=jr.Refused("x")):
+            self.assertEqual(self.ask()[1]["cut"], [])
+            self.assertEqual(work.resume(ITEM).reason, "resume_failed")
+        self.assertIs(self.state_of(), RunState.INTERRUPTED)
+        jr.FileStopMarkStore(self.state).append(job_sources.run_job_prefix(ITEM2) + "0" * 16)
+        self.assertEqual([one["run"] for one in self.ask()[1]["cut"]], [ITEM])  # the stop of another run

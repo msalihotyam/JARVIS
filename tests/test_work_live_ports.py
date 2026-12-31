@@ -16,11 +16,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from jarvis import new_project, stage_git, work_live_ports, work_provider
+from jarvis import new_project, stage_git, work_live_ports, work_proc, work_provider
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.n6_lease import _os_lock
 from jarvis.work_controls import Budget, Usage, budget_for
-from jarvis.work_ledger import MAX_REVISIONS, RunState, StepState, WorkRun, WorkStep, step_key
+from jarvis.work_ledger import MAX_REVISIONS, EventKind, RunState, StepState, WorkRun, WorkStep, step_key
 from jarvis.work_live_ports import LivePorts, Refused, live_ports
 from jarvis.work_live_writer import LiveClaudeWriter
 from jarvis.work_plan import Plan, PlanBudget, PlanCheck, PlanSlice
@@ -171,6 +171,24 @@ class _Case(unittest.TestCase):
         if rows is None:
             self.store.add()
         return ports["review"](stage, DIFF)
+
+
+class SizeTests(_Case):
+    """PROJRESUME2: the plan is held to the limits of the size in his mark."""
+
+    def six(self):
+        names = tuple(f"f{n}.py" for n in range(6))
+        return plan(slices=tuple(PlanSlice(f"S{n}", "one part", (name,), ("unit",)) for n, name in enumerate(names)),
+                    targets=names, child_count=6, budgets={"worker_sessions": 12})
+
+    def test_neg_six_slices_without_a_known_larger_size_are_refused(self):
+        self.assertNothingMade("plan_too_many_children", plan=self.six())
+        for size in ("small", "huge", "", None, 6, ["medium"]):
+            with self.subTest(size=size):
+                self.assertNothingMade("plan_too_many_children", plan=self.six(), size=size)
+
+    def test_a_medium_plan_with_six_slices_passes_the_start_check(self):
+        self.live(plan=self.six(), size="medium")
 
 
 class FolderTests(_Case):
@@ -979,6 +997,42 @@ class SliceCapTests(_Case):
             for attempt, answer in ((1, False), (3, False), (4, True)):
                 with self.subTest(state=state, attempt=attempt):
                     self.assertIs(self.exhausted(replace(step(state=state), attempt=attempt)), answer)
+
+    # PROJRESUME1FIX: a session cut by a restart was spent; the resume marker counts as in run_usage.
+    def cut(self, of, **payload):
+        self.store.events.append(SimpleNamespace(
+            step_key=of.key, payload_json=json.dumps(payload or {work_proc.RESUMED_CUT: True})))
+
+    def test_the_marker_is_the_one_the_resume_writes(self):
+        self.assertEqual(work_live_ports._RESUMED_CUT, work_proc.RESUMED_CUT)
+
+    def test_neg_a_resumed_run_gets_no_sessions_back(self):
+        for attempt, cuts, answer in ((3, 0, False), (3, 1, True), (2, 1, False), (2, 2, True), (1, 3, True)):
+            with self.subTest(attempt=attempt, cuts=cuts):
+                self.store.events = []
+                row = replace(step(state=StepState.PENDING), attempt=attempt)
+                for _ in range(cuts):
+                    self.cut(row)
+                self.assertIs(self.exhausted(row), answer)
+
+    def test_neg_the_sessions_a_killed_child_left_only_in_its_events_count(self):
+        """PROJRESUME3: its row is still as before the drive; the events tell how many sessions it began."""
+        row = step(state=StepState.PENDING)
+        for begun, cuts, answer in ((2, 1, False), (3, 1, True), (3, 0, False)):  # no mark: a run that nothing cut
+            with self.subTest(begun=begun, cuts=cuts):
+                self.store.events = []
+                for state in ("running", "pending") * begun:
+                    self.store.events.append(SimpleNamespace(
+                        kind=EventKind.STEP_STATE, step_key=row.key, payload_json=json.dumps({"state": state})))
+                for _ in range(cuts):
+                    self.cut(row)
+                self.assertIs(self.exhausted(row), answer)
+
+    def test_the_cut_of_another_slice_and_other_rows_do_not_count(self):
+        row = replace(step(state=StepState.PENDING), attempt=3)
+        self.cut(step(2))
+        self.cut(row, gate="regression", passed=True)
+        self.assertIs(self.exhausted(row, step(2)), False)
 
     def test_revisions_of_another_slice_do_not_count(self):
         other = replace(step(2, state=StepState.BLOCKED_BY_GATE), attempt=6)

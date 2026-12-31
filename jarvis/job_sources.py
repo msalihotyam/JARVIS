@@ -69,10 +69,15 @@ def _not_stoppable(job):
 _RUN_JOB = re.compile(r"(work_run-[0-9a-f]{16})-[0-9a-f]{16}")
 
 
+def run_job_prefix(run_id):
+    """What the id of every job of this run starts with; an operator's stop mark is the id of the job he stopped."""
+    return f"work_run-{hashlib.sha256(run_id.encode('utf-8', 'surrogatepass')).hexdigest()[:16]}-"
+
+
 def _new_id(kind, text):
     """A new job id. A project run's id starts with its run key, so each job of one run id shares that part."""
     if type(kind) is str and kind == "work_run" and type(text) is str:
-        kind += "-" + hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+        return run_job_prefix(text) + secrets.token_hex(8)
     return f"{kind}-{secrets.token_hex(8)}"
 
 
@@ -795,6 +800,7 @@ REASON_CAP = 200
 LOST_CAP = 99
 TAIL_CAP = 2000  # characters of a cause text; == work_proc.TAIL_CAP
 RUNS_CAP = 64
+CUT_CAP = 20  # entries of the answer "which cut runs can go on"; about 140 bytes each, so they fit REPORT_CAP
 DETAIL_CAP = 8  # job_detail rows in one view
 DETAIL_AGE = 3600  # seconds; the child writes only at a checkpoint and one step may be long
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -840,8 +846,18 @@ def read_work_report(path):
     return _checked_report(_split_cause(_report_json(path))[0])
 
 
+def cut_ok(one):
+    """One cut run as the child names it: exactly the run, the plan and the size a trial mark is made of."""
+    return type(one) is dict and set(one) == {"run", "plan_hash", "size"} and all(
+        type(value) is str and _INTAKE_FACTS["plan_size" if key == "size" else key].fullmatch(value)
+        for key, value in one.items())
+
+
 def _checked_report(got):
-    if type(got) is not dict or not {"end", "runs"} <= set(got) <= {"end", "runs", "reason", "lost_notices"}:
+    if type(got) is not dict or not {"end", "runs"} <= set(got) <= {"end", "runs", "reason", "lost_notices", "cut"}:
+        return None
+    cut = got.get("cut", [])  # only of mode "cut"
+    if type(cut) is not list or len(cut) > CUT_CAP or not all(map(cut_ok, cut)):
         return None
     reason, lost = got.get("reason", "-"), got.get("lost_notices", 1)  # both optional: work_proc._extras
     if type(reason) is not str or not 0 < len(reason) <= REASON_CAP or not reason.isprintable():
@@ -971,6 +987,16 @@ LIVE_WHY = {
     "plan_invalid": "Plan gerçek çalıştırmaya uymuyor",
 }
 LIVE_OTHER = "Beklenmeyen bir nedenle durdu"
+RESUME_WHY = {  # what resume_trial and cut_runs can answer beside the words a start can end with; for the row (VZRESUME1)
+    "not_cut": "Bu iş artık kaldığı yerden sürdürülemez",
+    "once": "Bu iş zaten bir kez sürdürüldü; servis yeniden başlayınca yeniden dene",
+    "cut_failed": "Yarım kalan işler okunamadı; yeniden bas",
+    "resume_failed": "İş kaldığı yerden sürdürülemedi",
+    "no_reviewer": LIVE_WHY["no_reviewer"],
+    "trial_taken": "Başka bir iş gerçek çalıştırma için sırada; bitince yeniden bas",
+    "io": "Çalıştırma izni yazılamadı; yeniden bas",
+    "bad_argument": "İstek geçersiz",
+}
 # VXMARK1: the part of a live job that was at work, as jarvis.work_live_ports leaves it in the work folder
 LIVE_STEPS = {"write": "Yazma", "test": "Test", "review": "İnceleme", "delivery": "Teslim"}
 _STEP_OF = {"not_delivered": "delivery", "destination_exists": "delivery", "unavailable": "delivery",
@@ -1145,6 +1171,9 @@ class WorkRuns:
         self._watchers = []  # (run id, thread) of each watcher that may still write its job's end
         self._starting = None  # the run id whose start() holds _lock
         self._marked = set()  # run ids whose ended job left a trial mark that could not be removed
+        self._resuming = None  # the run id whose resume_trial() is on its way; no other job starts meanwhile
+        self._resumed = set()  # run ids that went on in this service, or may have: each goes on once
+        self._asking = threading.Lock()  # one question for the cut runs at a time: they share a report file
         self._unclosed = False  # a child's close failed; it stays set, for a second close of that child says nothing
         try:
             self._db, self._leases = Path(root).joinpath(*WORK_DB), Path(root) / "build" / "work_leases"
@@ -1211,12 +1240,17 @@ class WorkRuns:
         return False
 
     def _not_begun(self, run_id):
-        """Under _lock: a start in which no job began ends its mark too, but never that of a live run."""
-        if run_id not in self._live:
+        """Under _lock: a start in which no job began ends its mark too, but never that of a live run, or of one
+        that is being resumed: resume_trial ends its own."""
+        if run_id not in self._live and run_id != self._resuming:
             self._end_mark(run_id)
 
     def start(self, run_id, shown=None):
         """Start run_id in its own child: the job id, or a typed refusal (one live child per run id). shown: the row's title."""
+        return self._start(run_id, shown, None)
+
+    def _start(self, run_id, shown, resuming):
+        """start(), or with ``resuming`` the last step of the resume_trial() of that run, which alone may pass it."""
         if type(run_id) is not str or not _RUN_ID.fullmatch(run_id):
             return Refused("bad run id")
         if self._bad is not None and self._bad != "no_jobs":
@@ -1229,7 +1263,7 @@ class WorkRuns:
             if self._closed:
                 self._not_begun(run_id)
                 return Refused("closed")
-            if run_id in self._live:
+            if run_id in self._live or self._resuming != resuming:
                 return Refused("busy")
             try:
                 job_id = self._sources.begin("work_run", run_id, stoppable=True, shown=shown)
@@ -1307,7 +1341,7 @@ class WorkRuns:
         with self._lock:
             if self._closed:
                 return Refused("closed")
-            if self._live:
+            if self._live or self._resuming is not None:
                 return Refused("busy")
             no = write_trial(self._state, self._boot, run_id, plan_hash, size, at)
             if no is None:
@@ -1317,7 +1351,91 @@ class WorkRuns:
     def drop_trial(self, run_id):
         """The mark of a job that will not start any more; one that cannot be removed closes the next start."""
         with self._lock:
-            return run_id in self._live or self._end_mark(run_id)
+            return run_id in self._live or run_id == self._resuming or self._end_mark(run_id)
+
+    def cut_runs(self):
+        """Which runs that a restart cut can go on now, newest last: [{"run", "plan_hash", "size"}], or a Refused.
+
+        A child reads the ledger and writes nothing; this waits for it, at most WORK_WAIT. It starts no job. A run
+        that already went on in this service is not named again."""
+        got = self._cut_facts()
+        if type(got) is Refused:
+            return got
+        with self._lock:
+            return [one for one in got if one["run"] not in self._resumed and one["run"] not in self._live]
+
+    def _cut_facts(self):
+        if self._bad is not None:
+            return Refused(self._bad)
+        try:
+            if not self._db.is_file():
+                return []  # no ledger yet: nothing was cut
+        except OSError:
+            return Refused("no_db")
+        if not self._ready():
+            return Refused("not_available")
+        with self._asking:
+            if self._closed:
+                return Refused("closed")
+            got = self._ask("cut", self._reports / f"cut-{self._boot}.json")
+        if type(got) is Refused:
+            return got
+        return got["cut"] if got is not None and got["end"] == "done" and "cut" in got else Refused("cut_failed")
+
+    def resume_trial(self, run_id, at=None, shown=None):
+        """The click on a run that a restart cut: it goes on once, with a NEW mark. The job id, or a typed refusal.
+
+        Only a click calls this, no boot and no timer. The rules are those of open_trial (three folders, a
+        reviewer, no other live job) and the child's: a build a restart cut, whose approval still holds. The run
+        is claimed before the first step, so a second click is "busy", and "once" when it already went on in this
+        service. The claim ends only when it is sure that the run did not go on; without a job the mark ends too.
+        It waits for two short children, each at most WORK_WAIT, so never call it on a window's thread.
+        at: the moment of the click as write_trial takes it. The budget of the run counts on (run_usage)."""
+        if type(run_id) is not str or not _INTAKE_FACTS["run"].fullmatch(run_id):
+            return Refused("bad run id")
+        if not self.live:
+            return Refused("closed")
+        with self._lock:
+            if self._closed:
+                return Refused("closed")
+            if self._live or self._resuming is not None:
+                return Refused("busy")
+            if run_id in self._resumed:
+                return Refused("once")
+            self._resuming = run_id
+            self._resumed.add(run_id)
+        sure, job = True, None  # sure: the run did not go on
+        try:
+            if not reviewer_present():
+                return Refused("no_reviewer")
+            facts = self._cut_facts()
+            if type(facts) is Refused:
+                return facts
+            facts = next((one for one in facts if one["run"] == run_id), None)
+            if facts is None:
+                return Refused("not_cut")
+            with self._lock:
+                no = Refused("closed") if self._closed else write_trial(
+                    self._state, self._boot, run_id, facts["plan_hash"], facts["size"], at)
+                if no is not None:
+                    return no
+                self._marked.discard(run_id)  # as in open_trial
+            sure = False
+            got = self._resume_child(run_id)
+            sure = type(got) is Refused or (got is not None and got["end"] != "done")
+            if sure or got is None or got["runs"] != [run_id]:
+                return Refused("busy" if type(got) is dict and got["end"] == "busy" else "resume_failed")
+            job = self._start(run_id, shown, run_id)
+            return job
+        except Exception:  # noqa: BLE001 - nobody knows how far it came: the claim stays
+            return Refused("resume_failed")
+        finally:
+            with self._lock:
+                self._resuming = None
+                if sure:
+                    self._resumed.discard(run_id)
+                if type(job) is not str:
+                    self._not_begun(run_id)
 
     def lives(self, run_id):
         """Has this work-run a live child now?"""
@@ -1374,20 +1492,10 @@ class WorkRuns:
             got = work_inbox.append(self._reports, run_id, correction_id, text)
         return None if got is None else Refused(got.reason)
 
-    def recover(self):
-        """Once at start: a child runs recover_project_runs. The interrupted run ids, or a typed refusal."""
-        if self._bad is not None:
-            return Refused(self._bad)
-        try:
-            if not self._db.is_file():
-                return []  # no ledger yet: nothing to recover and no child
-        except OSError:
-            return Refused("no_db")
-        if not self._ready():
-            return Refused("not_available")
-        report = self._reports / f"recover-{self._boot}.json"
+    def _ask(self, mode, report, extra=()):
+        """One short child, waited for: its report, Refused when none started, None when nobody knows how it ended."""
         _take(report)
-        proc = self._spawn("recover", report)
+        proc = self._spawn(mode, report, extra)
         if type(proc) is Refused:
             return proc
         finished = False
@@ -1403,12 +1511,60 @@ class WorkRuns:
             finished = False
         finally:
             self._shut(proc)
-        got = _take(report) if finished else None
+        return _take(report) if finished else None
+
+    def _resume_child(self, run_id):
+        return self._ask("resume", self._reports / f"resume-{run_id}.json", ("--run", run_id))
+
+    def recover(self):
+        """Once at start: a child runs recover_project_runs. The interrupted run ids, or a typed refusal."""
+        if self._bad is not None:
+            return Refused(self._bad)
+        try:
+            if not self._db.is_file():
+                return []  # no ledger yet: nothing to recover and no child
+        except OSError:
+            return Refused("no_db")
+        if not self._ready():
+            return Refused("not_available")
+        got = self._ask("recover", self._reports / f"recover-{self._boot}.json")
+        if type(got) is Refused:
+            return got
         if got is None or got["end"] != "done":
             return Refused("recover_failed")
         if type(self._sources.recovered_work(got["runs"])) is Refused:
             return Refused("recover_record_failed")  # K95: the unknown_outcome rows must not vanish silently
         return list(got["runs"])
+
+    def resume(self, run_id):
+        """PROJRESUME1: one child puts a build that a restart cut back to BUILDING; resume_trial is the click.
+
+        The run id, or a Refused. The child decides: it refuses a run that is not a cut build and one whose
+        approval no longer holds. No job is made and nothing is driven here."""
+        if type(run_id) is not str or not _RUN_ID.fullmatch(run_id):
+            return Refused("bad run id")
+        if self._bad is not None:
+            return Refused(self._bad)
+        try:
+            if not self._db.is_file():
+                return Refused("no_db")
+        except OSError:
+            return Refused("no_db")
+        if not self._ready():
+            return Refused("not_available")
+        with self._lock:
+            if self._closed:
+                return Refused("closed")
+            if run_id in self._live:
+                return Refused("busy")  # its run child is alive: the run is not cut
+            if self._resuming is not None:
+                return Refused("busy")  # they would share a report file
+        got = self._resume_child(run_id)
+        if type(got) is Refused:
+            return got
+        if got is None or got["end"] != "done" or got["runs"] != [run_id]:
+            return Refused("resume_failed")
+        return run_id
 
     def close_all(self, timeout=CLOSE_TIMEOUT):
         """Service stop: closing each job object kills its child; at most timeout seconds in all for the lock and the

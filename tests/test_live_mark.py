@@ -418,8 +418,10 @@ class ClickTest(LiveCase):
         root = self.temp / "live_delivery_root" / "tarif-defteri"
         job = NS(), NS(), root
         world = {"writer_command": "x", "reviewer_exe": "y", "writer_runner": NS(), "reviewer_runner": NS()}
+        rows = [NS(seq=1, payload_json="{}")]  # the run's own record; the first live start writes its click to it
+        ledger = NS(work_events=lambda asked: list(rows), append_work_event=rows.append)
         with mock.patch.object(work_proc, "_latest", return_value={"plan_hash": HASH}), \
-                mock.patch.object(work_proc._Live, "_store", return_value=object()), \
+                mock.patch.object(work_proc._Live, "_store", return_value=ledger), \
                 mock.patch.object(work_proc._Live, "_load", return_value=job), \
                 mock.patch.object(work_proc, "_finish_misfit", return_value=None), \
                 mock.patch.object(work_proc, "_live_world", return_value=world), \
@@ -436,6 +438,8 @@ class ClickTest(LiveCase):
         self.assertEqual([(kw["run_id"], kw["stage_root"], kw["work_root"]) for kw in seen],
                          [(run, Path(self.folders[ROOTS[0]]), Path(self.folders[ROOTS[1]]))])
         self.assertEqual(work_live_ports._moment(seen[0]["started"]).timestamp(), START_NOW + 3 * 3600)  # the time counts from it
+        self.assertEqual([(row.seq, json.loads(row.payload_json)) for row in rows[1:]],
+                         [(2, {work_proc.LIVE_CLICK: seen[0]["started"]})])
 
 
 class LiveRowsTest(LiveCase):

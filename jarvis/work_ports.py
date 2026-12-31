@@ -52,6 +52,7 @@ _T = TypeVar("_T")
 _Repo = str | os.PathLike[str]
 
 _OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_RESUMED_CUT = "resumed_cut"  # the mark the resume of a run writes for the slice a restart cut
 _ID = r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}"
 # DRIVERLEASE1: life of the per-run driver lease. DRIVERLEASE1-PSFIX F1: longer than the longest
 # single blocking call (a check's 900 s timeout), and renewed around every non-write port call.
@@ -132,6 +133,17 @@ def model_calls(store: Any, run_id: str) -> int | None:
         return sum(1 for row in rows if row.get("gate") == _CALL)  # a row that is no object has no get
     except Exception:  # noqa: BLE001 - an unreadable count is unknown
         return None
+
+
+def cut_sessions(events: Any, key: str) -> tuple[int, int]:
+    """What a restart took from the slice: its cut marks, and the sessions its events tell of (PROJRESUME3).
+
+    A child that is killed writes no last row of its slice, so the attempt of the row knows nothing of the
+    sessions it had; each of them left a "running" event. (0, 0) for a slice that no resume has marked."""
+    rows = [(event, _payload(event)) for event in events if event.step_key == key]
+    cuts = sum(_RESUMED_CUT in row for _event, row in rows)
+    return cuts, cuts and sum(
+        row.get("state") == "running" and event.kind == EventKind.STEP_STATE for event, row in rows)
 
 
 class _Counted:
@@ -524,14 +536,28 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
         return _lease_call(n6_lease.check, held_lease, clock().timestamp())
 
     def stage_create(step: WorkStep):
-        # A resumed step reattaches to its recorded stage; a slice never gets two.
+        # A resumed step reattaches to its recorded stage; a slice never gets two that are alive.
         for event in reversed(events()):
             payload = _payload(event)
-            if event.step_key == step.key and payload.get("gate") == "stage":
+            if event.step_key != step.key:
+                continue
+            if payload.get("gate") == "stage":
                 stage = Stage(Path(payload["target"]), Path(payload["path"]),
                               payload["branch"], payload["base"])
                 _identity(manager, stage)
                 return stage
+            if _RESUMED_CUT in payload:
+                # The session that wrote into the stage was cut: what it left is moved to a name of its
+                # own (no slice can have it: a dot), never opened and never deleted; a fresh one follows.
+                home = Path(manager.root) / run_id
+                try:
+                    if os.path.lexists(home / step.key):
+                        if os.path.lexists(home / f"{step.key}.cut-{event.seq}"):
+                            raise FileExistsError
+                        os.rename(home / step.key, home / f"{step.key}.cut-{event.seq}")
+                except OSError as exc:
+                    raise StageError("stage of the cut slice cannot be set aside; operator") from exc
+                break
         # A later slice builds on what the earlier ones applied; only the first starts at HEAD.
         current = _ref(target, f"refs/heads/jarvis/{run_id}/main")
         # The ledger says where the ref must be; anything else would drop or absorb foreign work.

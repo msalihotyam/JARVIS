@@ -58,6 +58,7 @@ from jarvis.work_ledger import MAX_REVISIONS, REVISION_FROM, RunState, StepState
 from jarvis.work_live_review import LiveReview
 from jarvis.work_live_writer import LiveClaudeWriter
 from jarvis.work_plan import Plan, PlanSlice
+from jarvis.work_ports import _RESUMED_CUT as _RESUMED_CUT, cut_sessions  # pyright: ignore[reportPrivateUsage]
 from jarvis.work_regress import TestResult, fixture_list_hash
 from jarvis.work_review import REVIEW_TOOLS, GateDecision, ReviewRefused
 from jarvis.workers.base import AgentProfile, Worker, WorkerResult
@@ -757,8 +758,12 @@ class LivePorts:
         """True when the next session of the slice would be one revision too many or that cannot be read."""
         try:
             rows = [row for row in self._fixed.store.work_steps(step.run_id) if row.key == step.key] or [step]
+            # A session that a restart cut was spent although the attempt did not grow: the resume marks it.
+            # PROJRESUME3: a killed child left no row of its sessions; their events count then.
+            cut, begun = cut_sessions(self._fixed.store.work_events(step.run_id), step.key)
             return any(type(row.attempt) is not int  # the first attempt is no revision
-                       or row.attempt - (row.state not in REVISION_FROM) > self._fixed.revisions for row in rows)
+                       or max(row.attempt - (row.state not in REVISION_FROM) + cut, begun) > self._fixed.revisions
+                       for row in rows)
         except Exception:
             return True
 
@@ -845,6 +850,7 @@ def live_ports(
     renew_s: float = 300.0,
     started: object = _INTAKE,
     budget: object = None,
+    size: object = None,
 ) -> LivePorts | Refused:
     """The ports of one run, with its project folder made or found again; see the module docstring.
 
@@ -858,6 +864,7 @@ def live_ports(
     ``now`` gives the time of the ledger, with its time zone. ``started`` is the moment his click
     wrote into the trial mark: the wall time counts from it, and one that cannot be read gives no
     time at all. Only a caller that does not name it counts from the making of the run.
+    ``size`` is the size in the same mark; the plan is held to its limits, and to the small ones when it is unknown.
     """
     try:
         if type(run_id) is not str or not _RUN_ID.fullmatch(run_id):
@@ -888,7 +895,7 @@ def live_ports(
         if os.path.normcase(_real(stages + "-repos", "stage_root_invalid")) != os.path.normcase(stages + "-repos"):
             raise _Stop("stage_root_linked")
         _apart(own_home, repo, stages, work, folder)
-        _plan(plan, folder)
+        _plan(plan, folder, size)
         try:
             float(clock())
             aware = now().utcoffset() is not None
@@ -962,7 +969,7 @@ def live_ports(
         stopped=stop_requested, step=told))
 
 
-def _plan(plan: Plan, folder: str) -> None:
+def _plan(plan: Plan, folder: str, size: object) -> None:
     """The plan by the rules of ``work_plan``; and none of its checks may stay without a slice that runs it."""
     limits: list[object] = [plan.budgets.worker_sessions, plan.budgets.wall_clock_seconds, plan.budgets.model_calls]
     for check in plan.checks:
@@ -971,7 +978,7 @@ def _plan(plan: Plan, folder: str) -> None:
     if any(type(limit) is not int or limit < 1 for limit in limits) \
             or type(revisions) is not int or revisions < 0:
         raise _Stop("plan_invalid")
-    refusals = work_plan.validate(plan, folder, jarvis_repo=False)
+    refusals = work_plan.validate(plan, folder, jarvis_repo=False, size=work_plan.known_size(size))
     if refusals:
         raise _Stop("plan_" + refusals[0].code)
     if {check.check_id for check in plan.checks} - {name for part in plan.slices for name in part.check_ids}:

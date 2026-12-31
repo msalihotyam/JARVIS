@@ -303,9 +303,7 @@ class PlanTests(unittest.TestCase):
         return sorted(uses)
 
     def test_neg_every_caller_names_the_size_except_the_two_not_yet(self):
-        # Not yet: PROJLIVE1 changes these two. They hold the small limit until then, so nothing live starts
-        # for a medium plan. A third caller without a size, or one of these two changed, fails here.
-        not_yet = ["work_live_ports.py", "work_proc.py"]
+        not_yet: list[str] = []
         uses = self.size_callers(Path(work_plan.__file__).parent)
         self.assertEqual(not_yet, [name for name, named in uses if not named])
         named = [name for name, named in uses if named]

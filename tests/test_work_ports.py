@@ -17,10 +17,11 @@ from enum import Enum
 from pathlib import Path
 from unittest import mock
 
-from jarvis import n6_boot, n6_lease, stage_git, work_driver, work_ports
+from jarvis import n6_boot, n6_lease, stage_git, work_driver, work_ports, work_proc
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.work_checks import CheckResult
-from jarvis.work_ledger import EventKind, RunState, StepState, WorkLedgerError, WorkRun, WorkStep, step_key
+from jarvis.work_ledger import (EventKind, RunState, StepState, WorkEvent, WorkLedgerError, WorkRun, WorkStep,
+                                event_payload_json, step_key)
 from jarvis.work_ports import _changes, build_ports
 from jarvis.work_regress import TestResult
 from jarvis.write_stage import Stage, StageError, StageManager
@@ -456,6 +457,21 @@ class SpendTests(Base):
                 with self.assertRaisesRegex(StageError, work_ports.CALLS_USED_UP):
                     self.counted(2).worker("w").start("third")
                 self.assertEqual((self.started, self.count()), (["second", "first"], 2))
+        # PROJRESUME3: the second enters right after the first has counted. A first that read its number only then
+        # would take the next free one, and both would start.
+        self.db, self.started = self.home / "at-once-counted.db", []
+        second, real, waiting = self.counted(1), work_ports.model_calls, [True]
+
+        def model_calls(*given):
+            seen = real(*given)
+            while waiting:
+                waiting.pop()
+                second.worker("w").start("second")
+            return seen
+        with mock.patch.object(work_ports, "model_calls", model_calls), \
+                self.assertRaisesRegex(StageError, work_ports.CALLS_USED_UP):
+            self.counted(1).worker("w").start("first")
+        self.assertEqual((self.started, self.count()), (["second"], 1))
 
     def test_neg_a_call_that_never_gets_its_row_is_not_started(self):
         ports = self.counted(5)
@@ -617,6 +633,109 @@ class WiringTests(Base):
         gates = [e for e in store.work_events(RUN) if '"gate":"stage"' in e.payload_json
                  or '"gate": "stage"' in e.payload_json]
         self.assertEqual(len(gates), 1)
+
+    # PROJRESUME1FIX: the stage of a cut slice is set aside, never reused and never deleted.
+    def cut(self, key=None):
+        store = SQLiteMemoryStore(self.db)
+        seq = store.work_events(RUN)[-1].seq + 1
+        store.append_work_event(WorkEvent(RUN, seq, EventKind.PROGRESS, self.clock(), key or self.step.key,
+                                          event_payload_json({work_proc.RESUMED_CUT: True})))
+        return seq
+
+    def stage_rows(self):
+        rows = [json.loads(e.payload_json) for e in SQLiteMemoryStore(self.db).work_events(RUN)
+                if e.step_key == self.step.key]
+        return [row for row in rows if row.get("gate") == "stage"]
+
+    def beside(self, stage):
+        return sorted(p.name for p in stage.path.parent.iterdir() if p != stage.path)
+
+    def test_the_marker_is_the_one_the_resume_writes(self):
+        self.assertEqual(work_ports._RESUMED_CUT, work_proc.RESUMED_CUT)
+
+    def test_a_cut_slice_gets_a_fresh_stage_from_the_run_branch(self):
+        old = self.based_stage()
+        left = self.commit_in(old.path, "allowed.txt", "half written\n")
+        branch = self.git(self.repo, "rev-parse", f"refs/heads/jarvis/{RUN}/main").strip()
+        seq = self.cut()
+        fresh = self.build().stage_create(self.step)
+        self.assertEqual((fresh.path, fresh.branch, fresh.target), (old.path, old.branch, old.target))
+        self.assertEqual(fresh.base, branch)
+        self.assertEqual(self.git(fresh.path, "rev-parse", "HEAD").strip(), branch)
+        self.assertFalse((fresh.path / "allowed.txt").exists())
+        rows = self.stage_rows()
+        self.assertEqual(len(rows), 2)  # the ledger row names the new one
+        self.assertEqual((rows[-1]["path"], rows[-1]["base"]), (str(fresh.path), fresh.base))
+        self.assertEqual(self.beside(fresh), [f"{self.step.key}.cut-{seq}"])
+        # A restart after the resume reattaches to the fresh stage; nothing is set aside twice.
+        self.assertEqual(self.build().stage_create(self.step), fresh)
+        self.assertEqual(len(self.stage_rows()), 2)
+        self.assertEqual(self.beside(fresh), [f"{self.step.key}.cut-{seq}"])
+        self.assertNotEqual(left, branch)
+
+    def test_neg_the_old_stage_is_not_read_not_merged_and_not_removed(self):
+        old = self.based_stage()
+        left = self.commit_in(old.path, "allowed.txt", "half written\n")
+        (old.path / ".git" / "HEAD").write_bytes(b"\x00 not a ref \xff")  # reading it as a repo would fail
+        (old.path / "loose.bin").write_bytes(b"\x00\x01 kept as it is")
+        branch = self.git(self.repo, "rev-parse", f"refs/heads/jarvis/{RUN}/main").strip()
+        seq = self.cut()
+        with mock.patch.object(StageManager, "cleanup", side_effect=AssertionError("never deleted")), \
+                mock.patch.object(StageManager, "_remove", side_effect=AssertionError("never deleted")):
+            fresh = self.build().stage_create(self.step)
+        aside = old.path.parent / f"{self.step.key}.cut-{seq}"
+        self.assertEqual((aside / ".git" / "HEAD").read_bytes(), b"\x00 not a ref \xff")
+        self.assertEqual((aside / "loose.bin").read_bytes(), b"\x00\x01 kept as it is")
+        self.assertEqual((aside / "allowed.txt").read_text(), "half written\n")
+        self.assertEqual(self.git(self.repo, "rev-parse", f"refs/heads/jarvis/{RUN}/main").strip(), branch)
+        for repo in (self.repo, fresh.path):  # the commit of the cut session went nowhere
+            with self.assertRaises(StageError):
+                self.git(repo, "cat-file", "-e", left)
+        self.assertFalse((fresh.path / "loose.bin").exists())
+
+    def test_neg_a_stage_that_cannot_be_set_aside_ends_with_a_sentence_and_nothing_runs(self):
+        old = self.based_stage()
+        self.commit_in(old.path, "allowed.txt", "half written\n")
+        self.cut()
+        before = len(SQLiteMemoryStore(self.db).work_events(RUN))
+        with mock.patch.object(work_ports.os, "rename", side_effect=PermissionError("in use")), \
+                mock.patch.object(StageManager, "create", side_effect=AssertionError("nothing runs")):
+            with self.assertRaisesRegex(StageError, "stage of the cut slice cannot be set aside; operator"):
+                self.build().stage_create(self.step)
+        self.assertEqual(len(SQLiteMemoryStore(self.db).work_events(RUN)), before)
+        self.assertEqual(self.beside(old), [])
+        self.assertEqual((old.path / "allowed.txt").read_text(), "half written\n")
+
+    def test_neg_a_name_that_is_taken_is_never_written_over(self):
+        old = self.based_stage()
+        seq = self.cut()
+        taken = old.path.parent / f"{self.step.key}.cut-{seq}"
+        taken.mkdir()
+        (taken / "earlier.txt").write_text("earlier\n")
+        before = len(SQLiteMemoryStore(self.db).work_events(RUN))
+        # No move is tried at all: where a move onto an empty folder succeeds it would write over it.
+        with mock.patch.object(work_ports.os, "rename") as move, \
+                self.assertRaisesRegex(StageError, "cannot be set aside"):
+            self.build().stage_create(self.step)
+        move.assert_not_called()
+        self.assertEqual((taken / "earlier.txt").read_text(), "earlier\n")
+        self.assertTrue((old.path / ".git").exists())
+        self.assertEqual(len(SQLiteMemoryStore(self.db).work_events(RUN)), before)
+
+    def test_a_stage_already_moved_before_the_cut_is_not_moved_again(self):
+        old = self.based_stage()
+        seq = self.cut()
+        aside = old.path.parent / f"{self.step.key}.cut-{seq}"
+        os.rename(old.path, aside)  # the process died between the move and the new row
+        fresh = self.build().stage_create(self.step)
+        self.assertEqual(self.beside(fresh), [aside.name])
+        self.assertEqual(len(self.stage_rows()), 2)
+
+    def test_neg_the_cut_of_another_slice_moves_nothing(self):
+        stage = self.based_stage()
+        self.cut(step_key(RUN, 2, "two"))
+        self.assertEqual(self.build().stage_create(self.step), stage)
+        self.assertEqual((self.beside(stage), len(self.stage_rows())), ([], 1))
 
     def test_lease_is_held_and_released_under_the_run(self):
         self.assertTrue(self.ports.lease_claim(self.step))

@@ -1515,6 +1515,183 @@ def deny_list(test, folder):
     test.addCleanup(patch.stop)
 
 
+class ResumeClickTest(Base):
+    """PROJRESUME2: the claim of resume_trial(), with children that only leave a report behind."""
+
+    BOOT, RUN, OTHER, HASH = TrialMarkTest.BOOT, TrialMarkTest.RUN, TrialMarkTest.OTHER, TrialMarkTest.HASH
+    ROW = {"run": RUN, "plan_hash": HASH, "size": "medium"}
+    ROW2 = {**ROW, "run": OTHER}
+    runs, live_runs = TrialMarkTest.runs, TrialMarkTest.live_runs
+
+    def setUp(self):
+        super().setUp()
+        self.state, self.children, self.sent = self.dir / "state", [], []
+        self.mark = self.state / src.TRIAL_FILE
+        self.db = self.dir.joinpath(*src.WORK_DB)
+        self.db.parent.mkdir(parents=True, exist_ok=True)
+        self.db.touch()
+        self.modes, self.hooks = [], {}
+        self.reports = {"cut": {"end": "done", "runs": [], "cut": [self.ROW, self.ROW2]},
+                        "resume": {"end": "done", "runs": [self.RUN]}}
+        patched = mock.patch.object(src, "reviewer_present", return_value=True)
+        self.reviewer = patched.start()
+        self.addCleanup(patched.stop)
+        self.addCleanup(join_watchers)
+
+    def click_runs(self, **more):
+        def launch(argv):
+            mode = argv[argv.index("--mode") + 1]
+            self.modes.append(mode)
+            self.hooks.pop(mode, lambda: None)()
+            child = Child()
+            if mode == "run":
+                self.children.append(child)
+                return child
+            report = pathlib.Path(argv[argv.index("--report") + 1])
+            if self.reports[mode] is not None:
+                report.parent.mkdir(parents=True, exist_ok=True)
+                report.write_text(json.dumps(self.reports[mode]), "utf-8")
+            child.live = False
+            return child
+        runs = self.live_runs(**{"launch": launch, **more})
+        self.addCleanup(runs.close_all)
+        return runs
+
+    def refused(self, runs, reason, modes, run=None):
+        self.modes.clear()
+        self.assertEqual(runs.resume_trial(run or self.RUN), src.Refused(reason))
+        self.assertEqual(self.modes, modes)
+        self.assertEqual(self.children, [])
+
+    def test_neg_a_click_that_changed_nothing_can_be_made_again(self):
+        """Each sure "no" gives the claim back and leaves no mark; then the same service takes the click."""
+        runs, good = self.click_runs(), dict(self.reports)
+        for bad in ("r", "item-1", None, self.RUN.encode(), self.RUN + "\n"):
+            self.assertEqual(runs.resume_trial(bad), src.Refused("bad run id"))
+        self.assertEqual(self.modes, [])
+        self.reviewer.return_value = False
+        self.refused(runs, "no_reviewer", [])
+        self.reviewer.return_value = True
+        self.reports["cut"] = {"end": "done", "runs": [], "cut": [self.ROW2]}
+        self.refused(runs, "not_cut", ["cut"])
+        for report in (None, {"end": "failed", "runs": []}, {"end": "done", "runs": []},
+                       {"end": "failed", "runs": [], "cut": [self.ROW]}):
+            self.reports["cut"] = report
+            self.refused(runs, "cut_failed", ["cut"])
+        self.reports["cut"] = good["cut"]
+
+        def broken():
+            raise OSError("no child")
+        self.hooks["cut"] = broken
+        self.refused(runs, "spawn_failed", ["cut"])  # the word of the launch, not "nobody knows"
+        for end, named, reason in (("busy", [], "busy"), ("failed", [], "resume_failed"),
+                                   ("unknown_run", [], "resume_failed"), ("busy", [self.RUN], "busy"),
+                                   ("failed", [self.RUN], "resume_failed")):  # the end counts, not the list
+            self.reports["resume"] = {"end": end, "runs": named}
+            self.refused(runs, reason, ["cut", "resume"])
+            self.assertFalse(self.mark.exists(), end)
+        self.reports.update(good)
+        self.modes.clear()
+        self.assertIs(type(runs.resume_trial(self.RUN)), str)
+        self.assertEqual(self.modes, ["cut", "resume", "run"])
+        self.assertEqual(json.loads(self.mark.read_bytes())["size"], "medium")
+
+    def test_neg_the_claim_stays_when_nobody_knows_how_far_it_came(self):
+        for name, change in (("no report", lambda: self.reports.update(resume=None)),
+                             ("another run", lambda: self.reports.update(resume={"end": "done", "runs": [self.OTHER]})),
+                             ("it raises", lambda: None)):
+            with self.subTest(name):
+                self.reports["resume"] = {"end": "done", "runs": [self.RUN]}
+                change()
+                runs = self.click_runs()
+                raising = mock.patch.object(runs, "_resume_child", side_effect=RuntimeError("after the act"))
+                with raising if name == "it raises" else contextlib.nullcontext():
+                    self.assertEqual(runs.resume_trial(self.RUN), src.Refused("resume_failed"))
+                self.assertFalse(self.mark.exists())
+                self.refused(runs, "once", [])
+                self.assertEqual(runs.cut_runs(), [self.ROW2])  # and it is not offered again
+
+    def test_neg_nothing_else_starts_while_a_resume_is_on_its_way(self):
+        runs, got = self.click_runs(), []
+
+        def others():
+            got.extend((runs.open_trial(self.OTHER, self.HASH, "small"), runs.start(self.OTHER), runs.start(self.RUN),
+                        runs.resume(self.RUN), runs.drop_trial(self.RUN)))
+        self.hooks["cut"] = others  # a second click at this moment: the test with two threads
+        self.hooks["resume"] = lambda: (got.append(runs.resume_trial(self.OTHER)), others())
+        self.assertIs(type(runs.resume_trial(self.RUN)), str)
+        self.assertEqual(got, [*[src.Refused("busy")] * 4, True, *[src.Refused("busy")] * 5, True])
+        self.assertEqual(self.modes, ["cut", "resume", "run"])
+        self.assertIsNotNone(src.read_trial(self.state, self.BOOT, self.RUN))  # drop_trial took no mark from it
+
+    def test_neg_a_start_that_fails_meanwhile_takes_no_mark_from_a_resume(self):
+        ready, got = [True], []
+        runs = self.click_runs(available=lambda: ready[0])
+
+        def failing_start():
+            ready[0] = False
+            got.extend((runs.start(self.RUN), self.mark.exists()))
+            ready[0] = True
+        self.hooks["resume"] = failing_start
+        self.assertIs(type(runs.resume_trial(self.RUN)), str)
+        self.assertEqual(got, [src.Refused("not_available"), True])
+        self.assertTrue(self.mark.exists())
+
+    def test_neg_an_old_mark_that_stayed_does_not_cost_the_new_one(self):
+        runs = self.click_runs()
+        self.reports["resume"] = {"end": "failed", "runs": []}
+        with mock.patch.object(src, "end_trial", return_value=False):
+            self.refused(runs, "resume_failed", ["cut", "resume"])
+        self.assertTrue(self.mark.exists())  # it could not be removed
+        self.reports["resume"] = {"end": "done", "runs": [self.RUN]}
+        self.assertIs(type(runs.resume_trial(self.RUN)), str)
+        self.assertIsNotNone(src.read_trial(self.state, self.BOOT, self.RUN))  # the child finds the mark of its click
+
+    def test_neg_a_service_that_closes_or_has_no_folders_resumes_nothing(self):
+        self.assertEqual(self.runs().resume_trial(self.RUN), src.Refused("closed"))
+        runs = self.click_runs()
+        self.hooks["cut"] = lambda: setattr(runs, "_closed", True)
+        self.refused(runs, "closed", ["cut"])
+        self.refused(runs, "closed", [])
+        self.reviewer.reset_mock()
+        self.refused(runs, "closed", [])
+        self.reviewer.assert_not_called()  # a closed service looks at nothing more
+        self.assertEqual(runs.cut_runs(), src.Refused("closed"))
+        self.assertFalse(self.mark.exists())
+
+    def test_neg_the_question_refuses_and_is_empty_without_a_ledger(self):
+        self.assertEqual(self.click_runs(available=lambda: False).cut_runs(), src.Refused("not_available"))
+        with mock.patch.object(type(self.db), "is_file", side_effect=PermissionError):
+            self.assertEqual(self.click_runs().cut_runs(), src.Refused("no_db"))
+        self.db.unlink()
+        self.assertEqual(self.click_runs().cut_runs(), [])
+        for state in (object(), None):  # a service without its folders has no question either
+            self.assertIs(type(src.WorkRuns(self.sources, self.dir, state, self.BOOT).cut_runs()), src.Refused)
+        self.assertEqual(self.modes, [])
+
+    def test_a_run_that_lives_or_went_on_is_not_offered(self):
+        runs = self.click_runs()
+        self.assertEqual(runs.cut_runs(), [self.ROW, self.ROW2])
+        self.assertIs(type(runs.start(self.OTHER)), str)
+        self.assertEqual(runs.cut_runs(), [self.ROW])
+        self.children.pop().live = False
+        join_watchers()
+        self.assertIs(type(runs.resume_trial(self.RUN)), str)
+        self.children.pop().live = False
+        join_watchers()
+        self.assertEqual(runs.cut_runs(), [self.ROW2])
+
+    def test_neg_the_report_takes_only_whole_rows(self):
+        good = {"end": "done", "runs": [], "cut": [self.ROW]}
+        self.assertEqual(src._checked_report(good), good)
+        rows = [{**self.ROW, "run": "r"}, {**self.ROW, "plan_hash": "A" * 64}, {**self.ROW, "size": "tiny"},
+                {**self.ROW, "size": None}, {**self.ROW, "more": 1}, {"run": self.RUN}, [self.RUN], None]
+        for cut in ([row] for row in rows):
+            self.assertIsNone(src._checked_report({**good, "cut": cut}), cut)
+        for cut in (None, self.ROW, (), "x", [self.ROW] * (src.CUT_CAP + 1)):
+            self.assertIsNone(src._checked_report({**good, "cut": cut}), cut)
+
+
 class DayJournalTest(unittest.TestCase):
     """AC9JOURNALWIRE1: ended jobs go to the day journal; day_rows gives each job of the day once."""
 

@@ -3658,14 +3658,14 @@ class StartHostTest(unittest.TestCase):
                 parts = node.args[1:]
             return set().union(*map(said, parts))
 
-        def words(module, *skip, only=None, names=()):
+        def words(module, *skip, only=None, names=(), parts=()):
             """The words of the refusals (and of what is assigned to one of `names`) in a module, or only in one of its classes."""
             found, tops = set(), ast.parse(Path(module.__file__).read_text(encoding="utf-8")).body
             for top in tops:
                 if only not in (None, getattr(top, "name", "")):
                     continue
                 for part in top.body if isinstance(top, ast.ClassDef) else [top]:
-                    if getattr(part, "name", "") in skip:
+                    if getattr(part, "name", "") in skip or parts and getattr(part, "name", "") not in parts:
                         continue
                     for node in ast.walk(part):
                         if isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(node.func, "id", "")) in (
@@ -3680,9 +3680,18 @@ class StartHostTest(unittest.TestCase):
         pressed = words(service_host, only="WorkStarts") | {"unknown_item"}
         # Left out: a run's own later answers, and what only making a card can answer (said as "not_shown").
         later = ("correct", "recover", "detail")
+        # PROJRESUME2: the click on a cut run is no start of a card; each of its words has a text here or in RESUME_WHY
+        going_on = ("_cut_facts", "resume_trial", "resume")
+        resumed = set().union(*(words(job_sources, only="WorkRuns", parts=(name,)) for name in going_on))
+        resumed |= words(job_sources, only="write_trial") | words(job_sources, only="_put_trial")
+        self.assertLessEqual({"not_cut", "once", "busy", "closed", "trial_taken", "io"}, resumed)
+        self.assertEqual(resumed - set(service_host._WHY) - set(job_sources.RESUME_WHY), set())
+        self.assertEqual(set(job_sources.RESUME_WHY) - resumed, set())
+        for word, text in job_sources.RESUME_WHY.items():
+            self.assertTrue(type(text) is str and 5 < len(text) < 120 and word not in text, word)
         told = (words(service_host, "_line", only="WorkStarts", names=("why",)) - pressed - {""}) | {"closed"}  # "": already said
         told |= set(work_intake.ENDS) - {"done", "approved"}
-        told |= words(job_sources, *later, only="WorkRuns", names=("_bad",)) | words(work_queue, "cancel") | words(talk_card_source)
+        told |= words(job_sources, *later, *going_on, only="WorkRuns", names=("_bad",)) | words(work_queue, "cancel") | words(talk_card_source)
         told |= words(card_flow, "_create") | words(talk_card, "create") | words(talk_card_store)
         told |= set(re.findall(r'Refusal\("(\w+)"', Path(contract_dialog.__file__).read_text(encoding="utf-8"))) | {"dialog_timeout"}
         for known in ("started", "waiting", "busy", "closed", "no_jobs", "start_error", "start_failed", "not_available", "timeout", "no_report"):

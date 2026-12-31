@@ -217,17 +217,21 @@ class PlannerTests(unittest.TestCase):
         # resume
         self.create("six", self.sliced(6), RunSize.MEDIUM)
         self.assertNotResumed(self.resume("six", size="small"), "too_many_children")
-        # the live ports do not know a size yet, so not even a medium plan of six starts there
-        with self.assertRaises(work_live_ports._Stop) as stop:
-            work_live_ports._plan(Plan.from_json(self.sliced(6)), self.root)
-        self.assertEqual("plan_too_many_children", stop.exception.args[0])
+        # the live ports: six start only with a mark that says a larger size; small, none or an unknown one does not
+        for size in ("small", None, "huge", self):
+            with self.subTest(size=size if type(size) is str else "no text"), \
+                    self.assertRaises(work_live_ports._Stop) as stop:
+                work_live_ports._plan(Plan.from_json(self.sliced(6)), self.root, size)
+            self.assertEqual("plan_too_many_children", stop.exception.args[0])
+        work_live_ports._plan(Plan.from_json(self.sliced(6)), self.root, "medium")
         work_live_ports._plan(Plan.from_json(self.sliced(5, slices=[
-            {**covering("unit", "contract-1")["slices"][0], "slice_id": f"s{n}"} for n in range(5)])), self.root)
+            {**covering("unit", "contract-1")["slices"][0], "slice_id": f"s{n}"} for n in range(5)])), self.root, "small")
 
-    def test_neg_no_grant_for_a_run_of_more_than_five_slices_yet(self):
+    def test_neg_no_grant_for_more_than_five_slices_without_the_approved_larger_size(self):
         Path(self.root).mkdir()
         self.root = str(Path(self.root).resolve())
-        for pieces, granted in ((6, ()), (5, ("a.py",))):
+        latest, now = work_proc._latest, T0 + timedelta(minutes=1)
+        for pieces, other in ((6, ()), (5, ("a.py",))):
             with self.subTest(pieces=pieces):
                 run_id, text = f"run{pieces}", self.sliced(pieces)
                 self.create(run_id, text, RunSize.LARGE)
@@ -235,7 +239,10 @@ class PlannerTests(unittest.TestCase):
                 self.core.approve_project_plan(run_id, Plan.from_json(text).plan_hash, approver="operator",
                                                boot_id="boot-1", at=T0, expires_at=T0 + timedelta(days=1))
                 self.assertIs(self.memory.latest_work_run(run_id).state, RunState.BUILDING)
-                self.assertEqual(granted, tuple(work_proc.run_grant(self.db, run_id, T0 + timedelta(minutes=1))))
+                self.assertEqual(("a.py",), tuple(work_proc.run_grant(self.db, run_id, now)))  # approved as large
+                for size in ("small", None, "huge"):  # the approved record says no larger size: six get nothing
+                    with mock.patch.object(work_proc, "_latest", lambda *key, size=size: {**latest(*key), "size": size}):
+                        self.assertEqual(other, tuple(work_proc.run_grant(self.db, run_id, now)), size)
 
     def test_neg_a_plan_that_lies_about_its_size_is_refused(self):
         run_id, _ = self.confirm(FakePlanner(self.sliced(6)))

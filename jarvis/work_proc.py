@@ -28,6 +28,12 @@ TRIALCAUSE1: a live run that failed leaves its cause in the report file: ``error
 failed, ``ports_error`` about an unexpected error in the ports. No piece of the foreign text is ever written: it is
 only searched, and what is written are fixed words of our own, names of fixed sets and numbers counted here.
 Both are for the operator and stay in that file: job_sources.read_work_report never hands them on.
+
+PROJRESUME1, mode "resume", launched only by one click (job_sources.WorkRuns.resume_trial), never by a boot
+or a timer: a build that a restart cut (run INTERRUPTED out of BUILDING) goes on. Its cut slices go back to pending and the run to BUILDING, only while the approval of
+the plan still holds; an accepted slice is not touched. Each cut slice leaves a marker that run_usage
+counts, so the session it had used stays used. A run the operator stopped is not cut and stays where it is.
+Mode "cut" only reads: it names the runs mode "resume" would take now.
 """
 from __future__ import annotations
 
@@ -101,7 +107,9 @@ _PARTS = frozenset(("--inbox", "--snapshot"))
 _USAGE = frozenset(("--usage-status", "--usage-ledger"))  # optional: without them the quota is unknown
 _LIVE = ("--stage-root", "--work-root", "--delivery-root")  # == job_sources.LIVE_FLAGS; one missing: live is off
 _FLAGS = {"recover": frozenset(_COMMON), "run": frozenset(_COMMON + ("--run", "--job")) | _PARTS | _USAGE
-          | frozenset(_LIVE)}
+          | frozenset(_LIVE), "resume": frozenset(_COMMON + ("--run",)), "cut": frozenset(_COMMON)}
+RESUMED_CUT = "resumed_cut"  # payload key of the marker a resumed slice leaves; run_usage counts it
+LIVE_CLICK = "live_click"  # payload key of the row with the click of a live run's first start; its clock counts on
 
 
 def _pairs(argv):
@@ -125,8 +133,11 @@ def _values_ok(pairs):
         return False
     if any(flag in pairs and not Path(pairs[flag]).is_absolute() for flag in _LIVE):
         return False  # the child has no working folder that means anything
-    return pairs["--mode"] == "recover" or (_RUN_ID.fullmatch(pairs["--run"]) is not None
-                                            and jr._id_ok(pairs["--job"]) and _parts_ok(pairs))
+    if pairs["--mode"] in ("recover", "cut"):
+        return True
+    if _RUN_ID.fullmatch(pairs["--run"]) is None:
+        return False
+    return pairs["--mode"] == "resume" or (jr._id_ok(pairs["--job"]) and _parts_ok(pairs))
 
 
 def _parts_ok(pairs):
@@ -167,7 +178,8 @@ def _extras(notes):
         said = "the reason is not text"
     reason = "".join(c if c.isprintable() else " " for c in said)[:REASON_CAP]
     lost = min(notes.get("lost_notices", 0), LOST_CAP)
-    return {**({"reason": reason} if reason else {}), **({"lost_notices": lost} if lost else {})}
+    return {**({"reason": reason} if reason else {}), **({"lost_notices": lost} if lost else {}),
+            **({"cut": notes["cut"]} if "cut" in notes else {})}
 
 
 def _redact(text):
@@ -296,6 +308,179 @@ def _now_after(run):
     return max(now, run.updated_at) if run is not None else now
 
 
+def _why_not_cut(memory, run, marks):
+    """None when a restart cut this build, else why it cannot go on. ``marks`` are the operator's stop marks.
+
+    A run he stopped is INTERRUPTED too. His stop leaves a mark under the id of its job, which starts with the
+    key of the run, and only the boot sweep writes ``old_boot_id``. A job that was killed while it stopped is
+    found by the sweep, so both are asked; what cannot be read counts as a stop."""
+    from jarvis.job_sources import run_job_prefix
+    from jarvis.work_ledger import RunState
+
+    if run is None or run.state is not RunState.INTERRUPTED or run.resume_state is not RunState.BUILDING:
+        return "not a cut build"
+    if type(marks) is not set:
+        return "the stop marks cannot be read"
+    if any(mark.startswith(run_job_prefix(run.run_id)) for mark in marks):
+        return "the operator stopped it"
+    for event in reversed(memory.work_events(run.run_id)):
+        payload = json.loads(event.payload_json)
+        if isinstance(payload, dict) and payload.get("to") == RunState.INTERRUPTED.value:
+            return None if "old_boot_id" in payload else "no restart cut it"
+    return "no restart cut it"
+
+
+def _first_click(events):
+    """The click that the first live start wrote to the run's own record, as it stands there; None without one."""
+    return next((p[LIVE_CLICK] for e in events if LIVE_CLICK in (p := json.loads(e.payload_json))), None)
+
+
+def _plan_facts(brief):
+    """The facts a live start sizes its plan by. A mark keeps the size that the intake read before the project folder
+    was made. The folder is there from the first start on, and would make a small job medium."""
+    from jarvis import work_planner
+
+    return {**work_planner.brief_facts(brief, large_forced=False)[1], "existing_repo": False}
+
+
+def _plan_size(state, run_id, bound):
+    """The size of the approved plan as ``_Live._prepare`` reads it (PROJRESUME3). The size in the run's own record
+    is not it: only a large run may wait for a card, so that one is always large. A brief that cannot be read makes
+    it large, as on the card, and the child of the run refuses such a job anyway."""
+    from jarvis import work_brief_store, work_intake
+    from jarvis.work_plan import Plan, classify
+
+    item = _ITEM_RUN.fullmatch(run_id)
+    brief = item and work_intake._read_brief(Path(state) / work_brief_store.DIR_NAME / f"{item.group(1)}.json")
+    if not brief:
+        return "large"
+    brief = replace(brief, target_location=work_intake._real_target(brief.target_location))
+    return classify(_plan_facts(brief), Plan.from_dict(bound["plan"]))[0]
+
+
+def _time_is_up(memory, state, run_id, now):
+    """True when the wall time of the approved plan is over since the first click (PROJRESUME3): a cut does not set
+    the clock back. A click that cannot be read is no time left. A run without the row is not judged here: its
+    first live start after the resume counts from the making of the run (``_Live._clock``)."""
+    click = _first_click(memory.work_events(run_id))
+    if click is None:
+        return False
+    from jarvis.work_controls import budget_for
+    from jarvis.work_live_ports import _moment
+    from jarvis.work_plan import Plan
+
+    bound = _latest(SimpleNamespace(memory=memory), run_id, "plan")
+    size, wall = _plan_size(state, run_id, bound), Plan.from_dict(bound["plan"]).budgets.wall_clock_seconds
+    if size != "large":  # as live_budget: the envelope of the size, cut to the plan's cap
+        wall = min(wall, budget_for(size, model_calls=0).wall_seconds)
+    start = _moment(click)
+    return start is None or not 0 <= (now - start).total_seconds() < wall
+
+
+def _cut(core, pairs, notes):
+    """The builds mode "resume" would take now, newest last, with what a trial mark names. Writes nothing but
+    the report. A run that cannot be read is left out; it does not hide the others."""
+    from jarvis.job_sources import CUT_CAP, cut_ok
+
+    marks = jr.FileStopMarkStore(Path(pairs["--state"])).load()
+    found = []
+    for run in core.memory.work_runs_open():
+        try:
+            if _why_not_cut(core.memory, run, marks) is not None:
+                continue
+            if core.project_approval_refusal(run.run_id, at=_now_after(run)) is not None:
+                continue
+            if _time_is_up(core.memory, pairs["--state"], run.run_id, _now_after(run)):
+                continue
+            bound, approval = _latest(core, run.run_id, "plan"), _latest(core, run.run_id, "approval")["approval"]
+            one = {"run": run.run_id, "plan_hash": bound["plan_hash"],
+                   "size": _plan_size(pairs["--state"], run.run_id, bound)}
+            if approval["approver"] == "operator" and cut_ok(one):  # run_grant would refuse any other yes
+                found.append((run.updated_at, run.run_id, one))
+        except Exception:  # noqa: BLE001 - one bad record must not take the question away from the rest
+            continue
+    notes["cut"] = [one for _at, _run, one in sorted(found, key=lambda f: f[:2])[-CUT_CAP:]]
+    return "done", []
+
+
+def _resume(core, pairs, notes):
+    """PROJRESUME1: put a build that a restart cut back to BUILDING, at its cut slices.
+
+    Slices first, the run last, each in writes of their own: the mark, the step rows, the step event, the
+    run. A stop or a ledger error after any of them leaves the run INTERRUPTED and the next resume goes on
+    from there: one cut gets one mark (a mark that no step event and no stage row follows is this cut's and
+    is not written again), a slice already pending gets only the step event it still lacks, and a run with
+    all slices pending is only moved. The stage a cut slice had is not removed here and not used again: by
+    the mark the stage port of the run moves it aside and starts a fresh one."""
+    from jarvis.work_ledger import (EventKind, RunState, StepState, WorkEvent, WorkLedgerError, advance_step,
+                                    event_payload_json)
+
+    run_id, boot, memory = pairs["--run"], pairs["--boot"], core.memory
+    if memory.latest_work_run(run_id) is None:
+        return "unknown_run", []
+    path = Path(pairs["--lease-dir"]) / f"{run_id}.json"
+    lease = n6_lease.acquire(path, boot, run_id, DRIVER_TTL_S, time.time())
+    if lease is None:
+        return "busy", []  # a driver holds the run: it is not cut
+    try:
+        run = memory.latest_work_run(run_id)
+        why = _why_not_cut(memory, run, jr.FileStopMarkStore(Path(pairs["--state"])).load())
+        if why is not None:
+            notes["reason"] = why
+            return "failed", []
+        steps = memory.work_steps(run_id)
+        now = max([_now_after(run)] + [s.updated_at for s in steps])
+        refusal = core.project_approval_refusal(run_id, at=now)
+        if refusal is not None:
+            notes["reason"] = f"approval refused: {refusal}"
+            return "failed", []
+        if _time_is_up(memory, pairs["--state"], run_id, now):
+            notes["reason"] = "the time of the job ran out"
+            return "failed", []
+        try:
+            for step in steps:
+                events = memory.work_events(run_id)
+                # One cut, one mark: an earlier resume that stopped after the mark has written it already.
+                marked = lost = False
+                for event in reversed(events):
+                    payload = json.loads(event.payload_json)
+                    if event.step_key != step.key or not isinstance(payload, dict):
+                        continue
+                    if event.kind == EventKind.STEP_STATE or payload.get("gate") == "stage":
+                        # A killed child wrote its events, but no row: the row still says pending.
+                        lost = step.state is StepState.PENDING and \
+                            payload.get("state", StepState.PENDING.value) != StepState.PENDING.value
+                        break  # the slice went on after any older mark: that one was of an earlier cut
+                    if event.kind == EventKind.PROGRESS and RESUMED_CUT in payload:
+                        marked = True
+                        break
+                if lost or step.state in (StepState.INTERRUPTED, StepState.RUNNING):
+                    if not marked:
+                        memory.append_work_event(WorkEvent(
+                            run_id, events[-1].seq + 1 if events else 1, EventKind.PROGRESS,
+                            now, step.key, event_payload_json({RESUMED_CUT: True})))
+                    if step.state is StepState.RUNNING:  # killed before recovery could mark it
+                        step = advance_step(step, StepState.INTERRUPTED, at=now)
+                        memory.append_work_step(step)
+                    if step.state is not StepState.PENDING:
+                        step = advance_step(step, StepState.PENDING, at=now)
+                        memory.append_work_step(step)
+                elif not (marked and step.state is StepState.PENDING):
+                    continue  # accepted, pending and waiting slices stay as they are
+                # else: an earlier resume stopped between the pending row and its event; only that is owed
+                events = memory.work_events(run_id)
+                memory.append_work_event(WorkEvent(
+                    run_id, events[-1].seq + 1, EventKind.STEP_STATE, now, step.key,
+                    event_payload_json({"state": step.state.value, "attempt": step.attempt})))
+            core.advance_project_run(run_id, RunState.BUILDING, boot_id=boot, at=now, extra={"resumed": True})
+        except WorkLedgerError as exc:
+            notes["reason"] = str(exc)
+            return "failed", []
+        return "done", [run_id]
+    finally:
+        n6_lease.release(path, lease, time.time())
+
+
 class _Sending:
     """The caller's worker; ``sent`` runs once ``start`` has returned, so never for a task that was not sent."""
 
@@ -383,6 +568,10 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
     if pairs["--mode"] == "recover":
         runs = core.recover_project_runs(boot, now=datetime.now(timezone.utc))
         return "done", [r for r in runs if type(r) is str and _RUN_ID.fullmatch(r)][-RUNS_CAP:]
+    if pairs["--mode"] == "resume":
+        return _resume(core, pairs, notes)
+    if pairs["--mode"] == "cut":
+        return _cut(core, pairs, notes)
     run_id, job_id = pairs["--run"], pairs["--job"]
     if core.memory.latest_work_run(run_id) is None:
         return "unknown_run", []
@@ -589,7 +778,7 @@ def run_grant(db, run_id, now):
         from jarvis.registry import ToolRegistry
         from jarvis.work_intake import _real_target
         from jarvis.work_ledger import RunState
-        from jarvis.work_plan import Plan, validate
+        from jarvis.work_plan import Plan, known_size, validate
 
         if not Path(db).is_file():  # the store would make a new file
             return ()
@@ -606,7 +795,8 @@ def run_grant(db, run_id, now):
             return ()
         if type(root) is not str or _real_target(root) != root:
             return ()
-        if validate(plan, root, jarvis_repo=bound["jarvis_repo"]):  # a target outside the run's own folder
+        # a target outside the run's own folder, or more than the size he approved may hold
+        if validate(plan, root, jarvis_repo=bound["jarvis_repo"], size=known_size(bound.get("size"))):
             return ()
         return _plan_targets(plan)
     except Exception:  # noqa: BLE001 - an unreadable record grants nothing
@@ -629,15 +819,20 @@ def run_usage(db, run_id):
     from jarvis.memory import SQLiteMemoryStore
     from jarvis.work_controls import Usage
     from jarvis.work_ledger import StepState
-
-    from jarvis.work_ports import model_calls
+    from jarvis.work_ports import cut_sessions, model_calls
 
     # VXBUDGET1: the model calls are the rows that the ports wrote to the run's own record before each call.
     try:
         store = SQLiteMemoryStore(Path(db))
         steps, calls = store.work_steps(run_id), model_calls(store, run_id)
-        return Usage(sessions=sum(s.attempt - (s.state is StepState.PENDING) for s in steps),
-                     model_calls=calls)  # type: ignore[arg-type]  # a count of None is refused by Usage itself
+        # PROJRESUME1: a slice put back to pending after a cut had used a session; its marker keeps it counted.
+        # PROJRESUME3: a child that was killed wrote no row of its sessions; their events count then.
+        sessions = sum(s.attempt - (s.state is StepState.PENDING) for s in steps)
+        events = store.work_events(run_id)
+        for step in steps if any(RESUMED_CUT in event.payload_json for event in events) else ():
+            own, (cut, begun) = step.attempt - (step.state is StepState.PENDING), cut_sessions(events, step.key)
+            sessions += max(cut, begun - own)
+        return Usage(sessions=sessions, model_calls=calls)  # type: ignore[arg-type]  # a count of None is refused by Usage itself
     except Exception:  # noqa: BLE001 - a record that cannot be read counts as budget spent: core refuses None
         return None
 
@@ -834,6 +1029,21 @@ class _Live:
         except Exception as exc:  # noqa: BLE001 - a torn brief or ledger is an ending with a reason, not a crash
             self._crashed(exc)
 
+    def _clock(self, run_id, mark, resumed):
+        """The moment the wall time of the job counts from. The first live start writes its click to the run's own
+        record, for the mark ends with its job. A run that goes on after a cut counts from that click, never from
+        the new one; one that has no such row counts from its making. A row that cannot be written raises."""
+        from jarvis.work_ledger import EventKind, WorkEvent, event_payload_json
+
+        store = self._store()
+        events = store.work_events(run_id)
+        first = _first_click(events)
+        if first is None:
+            first = store.latest_work_run(run_id).created_at.isoformat() if resumed else mark["at"]
+            store.append_work_event(WorkEvent(run_id, events[-1].seq + 1, EventKind.PROGRESS, _utc_now(), None,
+                                              event_payload_json({LIVE_CLICK: first})))
+        return first if resumed else mark["at"]
+
     def _prepare(self, run_id):
         mark = self._mark(run_id) if self.on else None
         if mark is None:
@@ -841,18 +1051,17 @@ class _Live:
         size = mark["size"]
         if size not in ("small", "medium", "large"):
             return self._say("size_invalid")
-        from jarvis import work_live_ports, work_planner, work_ports
+        from jarvis import work_live_ports, work_ports
         from jarvis.clarify import render_readback
         from jarvis.work_plan import Refusal, classify
 
+        payloads = [json.loads(e.payload_json) for e in self._store().work_events(run_id)]
+        resumed = any(p.get("resumed") is True for p in payloads)
         plan, brief, root = self._load(run_id)
         misfit = _finish_misfit(self._pairs, run_id, root)
         if misfit is not None:
             return self._say(f"root_invalid: {misfit}")
-        known = work_planner.brief_facts(brief, large_forced=False)[1]
-        # The mark keeps the size that the intake read before the project folder was made. The folder is there from
-        # the first start on, and would make a small job medium. live_ports refuses a folder that is not the run's.
-        facts = {**known, "existing_repo": False}
+        facts = _plan_facts(brief)  # live_ports refuses a folder that is not the run's
         if size != "small" and classify(facts, plan)[0] != size:  # small_job_budget asks this of a small mark
             return self._say("too_large")
         budget = live_budget(plan, facts, size)
@@ -888,7 +1097,7 @@ class _Live:
             work_root=Path(self._pairs["--work-root"]), store=self._store(), usage=lambda run: run_usage(db, run),
             fixtures={}, max_budget_usd=LIVE_USD, time_limit_s=LIVE_SESSION_S, stop_requested=stop_requested,
             renew_lease=renew_lease, now=_utc_now,
-            started=mark["at"], budget=budget, **world)  # the time of the job counts from the click
+            started=self._clock(run_id, mark, resumed), budget=budget, size=size, **world)
         if isinstance(got, work_live_ports.Refused):
             return self._say(_live_word(got.reason))
         self._ports, self.budget = got, budget
