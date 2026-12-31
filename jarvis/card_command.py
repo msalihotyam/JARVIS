@@ -73,7 +73,7 @@ _FILE = re.compile(
     r"(?<=\w)\.(?i:exe|dll|sys|msi|lnk|py|pyc|pyi|js|ts|cs|cpp|java|go|rs|php|rb|sh|ps1|psm1|bat|cmd|vbs|txt|log|md|csv|json|xml|ya?ml"
     r"|toml|ini|cfg|conf|html?|css|sql|db|pdf|docx?|xlsx?|pptx?|png|jpe?g|svg|zip)(?!\w)")
 # The only three lines with "token" in them that name no secret (the owner's choice): one switch and two file names, each
-# the whole line and in ASCII letters, before _plain() folds any other letter onto them.
+# the whole line and in ASCII letters, before _plain() folds any other letter onto them. _harmless() says when they count.
 _HARMLESS = re.compile(r"(?ai:detokenize) *: *(?:True|False)|token\.(?:pyd|psd1)")
 # Every character the output may hold: ASCII, the Turkish letters, box drawing and a few signs. Closed on purpose: any
 # other one can hide a key, look like another letter or show nothing, so it withholds the whole output.
@@ -275,29 +275,15 @@ def _labelled(text):
     return _SECRET.search(plain) is not None or _headed(plain)
 
 
-def _above(text):
-    """text without the _HARMLESS lines at its very end and the blank ones among them; as it is when there are none."""
-    lines, end = text.split("\n"), None
-    while lines:
-        line = lines.pop().strip(" \t\r")
-        if _HARMLESS.fullmatch(line):
-            end = len(lines)
-        elif line:
-            break
-    return text if end is None else "\n".join(text.split("\n")[:end])
-
-
 def _harmless(said, marked):
-    """True when only _HARMLESS lines can have made a reading _labelled.
+    """True when the output is _HARMLESS lines and blank ones and nothing else, in the text and in the other reading.
 
-    They end the output, so no value stands behind one or beside it, and what is above them holds no label word at all in
-    any reading, with a value or without. With words in both streams nobody can tell what came behind the line.
+    Any other line withholds it: it may be a value under a word that no list here knows. So do words in both streams.
     """
     if all(map(str.strip, said)):
         return False
-    above = [_above(part) for part in said]
-    return not any(_labelled(text) or _HEAD.search(_plain(text))
-                   for text in _readings(above, [_above(part) for part in marked]))
+    lines = [line.strip(" \t\r") for part in (*said, *marked) for line in part.split("\n")]
+    return all(not line or _HARMLESS.fullmatch(line) for line in lines)
 
 
 def _readings(said, marked):

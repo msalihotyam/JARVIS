@@ -1039,11 +1039,29 @@ class OutputTest(Case):
 
     def test_the_three_harmless_forms_are_shown(self):
         for form in (*self.FORMS, "detokenize: True", "DETOKENIZE: False", "Detokenize : True", "Detokenize   :   False", "Detokenize:True"):
-            self.passes(form, f"{form}\n", f"  {form} \t\r\n\r\n", f"\r\nName\r\n----\r\n{form}\r\n\r\n", f"types.pyd\n{form}",
-                        f"Enabled: True\n\n{form}\n", f"{form}\n{form}")
+            self.passes(form, f"{form}\n", f"  {form} \t\r\n\r\n", f"\r\n \t\n{form}\r\n\r\n", f"{form}\n{form}")
             self.assertEqual(self.ran(FakeChild(b"", form.encode())), ("done", f"exit code 0\n[stdout]\n\n[stderr]\n{form}"))
             self.assertEqual(self.ran(FakeChild(form.encode(), b"\r\n")), ("done", f"exit code 0\n[stdout]\n{form}\n[stderr]\n\r\n"))
-        self.passes("\r\n".join(self.FORMS), "a.txt\ntoken.psd1\n\ntoken.pyd\n")
+        self.passes("\r\n".join(self.FORMS), "token.psd1\n\ntoken.pyd\n")
+
+    def test_neg_a_harmless_form_with_any_other_line_is_withheld(self):
+        self.withheld("hunter2 API.md Key\ntoken.psd1", "hunter2\nAPI.txt Key:\ntoken.pyd", "a.txt\ntoken.psd1\n\ntoken.pyd\n")
+        for form in self.FORMS:
+            for line in ("Passcode: 1234", "hunter2", "Kod: 1234", "G\u00fcvenlik kodu: 1234", "PUK 12345678", "Recovery phrase: a b c",
+                         "Pass.txt word: hunter2", "Name\n----", "types.pyd", "Enabled: True", "x", ".", "\u2022", "---", "0"):
+                self.withheld(f"{line}\n{form}", f"{line}\r\n\r\n\r\n{form}\r\n", f"{form}\n{line}", f"{form}\n{line}\n{form}")
+                for parts in ((line, form), (form, line), (f"{line}\n{form}", ""), ("", f"{line}\n{form}")):
+                    with self.subTest(parts=parts):
+                        data = [part.encode() for part in parts]
+                        self.assertEqual(self.ran(FakeChild(*data)), ("done", HELD.format(0, len(b"".join(data)))))
+            self.withheld(*(f"hunter2{mark}{form}" for mark in "\v\f\x85\u2028"), *(f"{form}{mark}hunter2" for mark in "\v\f\x85\u2028"))
+            with self.subTest(both=form):  # a form in each stream
+                self.assertEqual(self.ran(FakeChild(form.encode(), form.encode())), ("done", HELD.format(0, 2 * len(form))))
+            for said, marked in ((form, f"x\n{form}"), (form, f"{form}\ufffd"), (f"x\n{form}", form)):  # each reading has to be clean
+                with self.subTest(said=said, marked=marked):
+                    self.assertTrue(card_command._harmless((form, ""), (form, "")))
+                    self.assertFalse(card_command._harmless((said, ""), (marked, "")))
+                    self.assertFalse(card_command._harmless(("", said), ("", marked)))
 
     def test_neg_the_screen_still_sees_a_harmless_form(self):
         seen = []
