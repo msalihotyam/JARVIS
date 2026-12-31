@@ -1,5 +1,6 @@
 """JOBSRC1: real job sources and stoppers (temp dirs and fakes only)."""
 
+import ast
 import contextlib
 import itertools
 import json
@@ -17,7 +18,7 @@ from jarvis import clarify, day_summary, dora_screen, job_day
 from jarvis import job_registry as jr
 from jarvis import job_sources as src
 from jarvis import turn_jobs as tj
-from jarvis import talk_redact, work_card, work_inbox
+from jarvis import talk_redact, work_card, work_inbox, work_proc
 from jarvis.work_ledger import RunState, StepState, WorkRun, WorkStep, step_key
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, each
 
@@ -2818,6 +2819,46 @@ class DayJournalTest(unittest.TestCase):
         runs._db.write_text("", encoding="utf-8")
         self.assertIsInstance(runs.recover(), src.Refused)
         self.assertIs(runs.close_all(30.0), False)
+
+
+class PausedWordsTest(unittest.TestCase):
+    """PROJPAUSE2: the words the child refuses a click on a paused job with, each with its text, ready for VZPACK1."""
+
+    WORDS = ("the run is not paused", "the stop marks cannot be read", "the operator stopped it", "not one stuck slice",
+             "it was tried again already", "it is stuck for the second time", "the finding cannot be read",
+             "the slice cannot be tried again", "approval refused", "the time of the job ran out",
+             "the brief is not ready", "the budget is spent", "the inbox cannot be read",
+             "the sentence says nothing new", "busy", "unknown_run")
+
+    def test_every_refusal_of_a_paused_job_has_one_clean_text(self):
+        self.assertEqual(set(src.PAUSED_WHY), set(self.WORDS))
+        for word, text in {**src.PAUSED_WHY, "stuck_twice": src.LIVE_WHY["stuck_twice"]}.items():
+            with self.subTest(word=word):
+                self.assertTrue(jr._title_ok(text), text)
+                self.assertNotIn(word, text)
+                self.assertLess(len(text), 90)
+                self.assertFalse(text.endswith("."))
+
+    def test_the_child_says_no_word_that_has_no_text(self):
+        """Read from the code of the child: a new refusal there without a text here turns this red."""
+        tree = ast.parse(pathlib.Path(work_proc.__file__).read_text(encoding="utf-8"))
+        parts = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+        said = set()
+        for node in ast.walk(parts["_why_not_again"]):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "no":
+                word = node.args[0].values[0] if isinstance(node.args[0], ast.JoinedStr) else node.args[0]
+                said.add(word.value.removesuffix(": "))
+        self.assertEqual(len(said), 14)
+        for name in ("_stop", "_again"):
+            for node in ast.walk(parts[name]):
+                if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
+                    said.add(node.value.value)
+                if isinstance(node, ast.Return) and isinstance(node.value, ast.Tuple):
+                    said.add(node.value.elts[0].value)
+        self.assertEqual(said - {"done", "failed"}, set(src.PAUSED_WHY))
+
+    def test_a_job_that_is_stuck_twice_says_so_in_its_row(self):
+        self.assertEqual(src.live_why("live: stuck_twice"), src.LIVE_WHY["stuck_twice"])
 
 
 class RowWordsTest(Base):
