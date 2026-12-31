@@ -2020,7 +2020,7 @@ class LiveChildTest(tlc.Chain):
 
     def test_small_job_ends_done_after_delivery(self):
         self.ready()
-        self.assertEqual({"end": "done", "runs": []}, {**self.child(), "runs": []})
+        self.assertEqual({"end": "done", "runs": [], "delivery": f"adder-teslim-{tlc.RUN}"}, {**self.child(), "runs": []})
         self.assert_delivered()
         self.assertEqual((1, 1), (len(self.claude.started), len(self.codex.started)))
         text = (self.out / f"adder-teslim-{tlc.RUN}" / work_deliver.PAGE).read_text("utf-8-sig")
@@ -2603,7 +2603,8 @@ class LiveChildTest(tlc.Chain):
             got = self.child()
         self.assertEqual(f"{work_proc.MARKER}; çıkış kodu 2; 27 bayt; 1 satır", self.raw()["error_tail"])
         self.assertEqual("", out.getvalue() + err.getvalue())
-        self.assertEqual({"end", "runs", "reason"}, set(got))
+        self.assertEqual({"end", "runs", "reason", "stuck"}, set(got))
+        self.assertEqual([1, 1, "review"], got["stuck"])
         self.assertNotIn("MARK77", json.dumps(got))
         self.assertTrue(self.starts("claude"))
         # ledger, prompts, stages, work folders; the slot lock is held and empty
@@ -2616,7 +2617,7 @@ class LiveChildTest(tlc.Chain):
         self.noisy("claude", "a warning MARK77\n")
         self.noisy("codex", "a warning MARK77\n")
         self.assertEqual("done", self.child()["end"])
-        self.assertEqual({"end", "runs"}, set(self.raw()))
+        self.assertEqual({"end", "runs", "delivery"}, set(self.raw()))
 
     def test_neg_a_stopped_run_leaves_no_tail(self):
         self.ready()
@@ -2659,7 +2660,7 @@ class CutLiveJobTest(LiveChildTest):
         locals()[_name] = None  # only the fixtures of the live child: its tests run once, in their own class
     del _name
 
-    def cut(self, size="medium", **budgets):
+    def cut(self, size="medium", wait=1801, **budgets):
         """The first live child is killed while its writer works; the next boot recovers the ledger."""
         self.of_size(size, **{"worker_sessions": 40, "wall_clock_seconds": 40000, "model_calls": 50, **budgets})
         self.approve()  # the ledger calls every run large; the size of the job is that of its plan
@@ -2681,7 +2682,7 @@ class CutLiveJobTest(LiveChildTest):
         self.end_programs()
         self.scenario()
         self.assertTrue(job_sources.end_trial(self.state, tlc.RUN, BOOT))
-        self.pass_time(1801)  # the lease of the dead child is over
+        self.pass_time(wait)  # by 1801 the lease of the dead child is over
         self.open(BOOT_B)
         self.core.recover_project_runs(BOOT_B, now=work_proc.datetime.now.return_value)
         self.assertEqual(1, len(self.starts("claude")))
@@ -2689,7 +2690,7 @@ class CutLiveJobTest(LiveChildTest):
     def mode(self, word):
         argv = ["--mode", word, "--db", str(self.db), "--state", str(self.state),
                 "--lease-dir", str(self.root / "leases"), "--boot", BOOT_B]
-        argv += ["--run", tlc.RUN] if word == "resume" else []
+        argv += ["--run", tlc.RUN] if word in ("resume", "stop") else []
         work_proc.main([*argv, "--report", str(self.report)])
         return job_sources.read_work_report(self.report)
 
@@ -2730,6 +2731,102 @@ class CutLiveJobTest(LiveChildTest):
         used = work_proc.run_usage(self.db, tlc.RUN)
         self.assertEqual((2, 3), (used.sessions, used.model_calls))  # the lost writer, the new one, its reviewer
         self.assert_delivered()
+
+    def owner(self, **change):
+        """The note of the process that took the lease, after ``change``; the driver of ``cut`` is this process."""
+        path = self.root / "leases" / f"{tlc.RUN}.owner"
+        note = {**json.loads(path.read_bytes()), **change}
+        path.write_text(json.dumps(note), encoding="ascii")
+        return note
+
+    def lease(self):
+        return json.loads((self.root / "leases" / f"{tlc.RUN}.json").read_bytes())
+
+    def assert_waits(self, why):
+        """The resume is refused as busy, writes nothing, and the run stays offered."""
+        before = self.lease()
+        with self.subTest(why):
+            got = self.mode("resume")
+            self.assertEqual(("busy", []), (got["end"], got["runs"]))
+            self.assertEqual(before, self.lease())
+            self.assertIs(RunState.INTERRUPTED, self.memory.latest_work_run(tlc.RUN).state)
+            self.assertEqual([tlc.RUN], [one["run"] for one in self.mode("cut")["cut"]])
+
+    def test_neg_a_living_driver_keeps_its_lease(self):
+        self.cut(wait=5)
+        note = self.owner()
+        self.assertEqual((str(os.getpid()), BOOT, self.lease()["epoch"]), (note["pid"], note["boot"], note["epoch"]))
+        self.assertTrue(note["born"].isdigit())
+        self.assert_waits("alive")
+
+    def test_neg_an_owner_that_cannot_be_judged_is_not_taken_over(self):
+        self.cut(wait=5)
+        whole, path = self.owner(born="1"), self.root / "leases" / f"{tlc.RUN}.owner"  # by itself: provably dead
+        with mock.patch.object(work_proc, "_gone", return_value=True):
+            for change in ({"boot": BOOT_B}, {"epoch": whole["epoch"] + 1}):
+                self.owner(**change)
+                self.assert_waits(str(change))
+                self.owner(**whole)
+            for raw in (b"", b"{", b"[]", b"7", b"\xff", b"{}", b"[" * 1000):
+                path.write_bytes(raw)
+                self.assert_waits(raw[:9])
+            path.unlink()
+            self.assert_waits("no note")
+        path.write_text(json.dumps(whole), encoding="ascii")
+        for change in ({"born": ""}, {"born": 1}, {"pid": 7}, {"pid": "0"}, {"pid": "4294967296"}, {"pid": "x"}):
+            self.owner(**change)
+            self.assert_waits(str(change))
+            self.owner(**whole)
+        lease = self.lease()
+        with mock.patch.object(n6_lease, "release", return_value=False) as ended:  # somebody took it in between
+            self.assert_waits("not that lease any more")
+        ended.assert_called_once()
+        self.assertEqual(lease, self.lease())
+
+    def test_neg_the_lease_of_another_slice_is_not_taken_over(self):
+        self.cut(wait=5)
+        self.owner(born="1")
+        path = self.root / "leases" / f"{tlc.RUN}.json"
+        path.write_text(json.dumps({**self.lease(), "slice_id": "other"}), encoding="utf-8")
+        self.assert_waits("another slice")
+
+    def test_a_dead_driver_gives_its_lease_to_the_resume(self):
+        self.cut(wait=5)
+        epoch = self.lease()["epoch"]
+        self.owner(born="1")  # the number is in use again, by a process that was born at another time
+        self.goes_on()
+        self.assertEqual((BOOT_B, epoch + 1), (self.lease()["owner"], self.lease()["epoch"]))
+        self.assertEqual("done", self.second()[0]["end"])  # the resume has ended its own lease
+        self.assert_delivered()
+
+    def test_only_a_provably_dead_process_is_gone(self):
+        from jarvis.card_command import born_of
+
+        gone, me = work_proc._gone, str(os.getpid())
+        self.assertIs(False, gone(me, born_of(os.getpid())))
+        self.assertIs(True, gone(me, "1"))
+        self.assertIs(True, gone("4294967292", "1"))  # no process has it
+        with mock.patch.object(work_proc.ctypes, "get_last_error", return_value=5):
+            self.assertIs(False, gone("4294967292", "1"))  # access denied proves nothing
+        with mock.patch.object(work_proc.ctypes, "WinDLL", side_effect=OSError):
+            self.assertIs(False, gone(me, "1"))
+        child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        try:
+            born = born_of(child.pid)
+            self.assertIs(False, gone(str(child.pid), born))
+        finally:
+            child.communicate(b"\n", timeout=30)
+        self.assertIs(True, gone(str(child.pid), born))  # its handle is still open here: the number is kept
+        for pid, birth in ((None, "1"), (7, "1"), (me, None), (me, ""), (me, "x"), ("0", "1"), ("-1", "1"),
+                           (me + " ", "1"), ("99999999999", "1"), ("4294967296", "1"), (me, "9" * 21), ([], {})):
+            self.assertIs(False, gone(pid, birth), (pid, birth))
+
+    def test_neg_an_owner_note_that_cannot_be_written_stops_no_run(self):
+        (self.root / "leases").mkdir(exist_ok=True)
+        with mock.patch.object(work_proc.os, "replace", side_effect=OSError("disk")) as moved:
+            work_proc._own(self.root / "leases" / "r.json", n6_lease.Lease(BOOT, "r", 1, 2.0))
+        moved.assert_called_once()
+        self.assertEqual([], list((self.root / "leases").glob("*.tmp")))
 
     def test_neg_a_resumed_medium_job_never_gets_more_than_its_plan(self):
         self.cut(worker_sessions=2, wall_clock_seconds=5000, model_calls=6)
@@ -2791,10 +2888,10 @@ class CutLiveJobTest(LiveChildTest):
         self.assertEqual("large", bound["size"])  # every run that waits for a card
         for size in ("small", "medium"):
             with self.subTest(size), mock.patch("jarvis.work_plan.classify", return_value=(size, ())) as asked:
-                self.assertEqual(size, work_proc._plan_size(self.state, tlc.RUN, bound))
+                self.assertEqual((size, True), work_proc._size_and_brief(self.state, tlc.RUN, bound))
                 self.assertIs(asked.call_args.args[0]["existing_repo"], False)  # as the live start asks
-        self.assertEqual("large", work_proc._plan_size(self.state / "gone", tlc.RUN, bound))
-        self.assertEqual("large", work_proc._plan_size(self.state, "r", bound))
+        self.assertEqual(("large", False), work_proc._size_and_brief(self.state / "gone", tlc.RUN, bound))
+        self.assertEqual(("large", True), work_proc._size_and_brief(self.state, "r", bound))
 
     def test_neg_a_cut_run_without_its_click_counts_from_its_making(self):
         with mock.patch.object(work_proc._Live, "_clock", lambda _live, _run, mark, _resumed: mark["at"]):
@@ -2860,6 +2957,7 @@ class CutLiveJobTest(LiveChildTest):
                     got = self.mode(mode)
                     self.assertEqual([], got["cut" if mode == "cut" else "runs"])
                     self.assertIs(RunState.INTERRUPTED, self.memory.latest_work_run(tlc.RUN).state)
+                    self.assertEqual(1, len(reads))  # the size and the brief are one answer
 
     def test_neg_a_click_that_cannot_be_written_starts_no_program(self):
         self.of_size("medium")
@@ -2887,15 +2985,180 @@ class CutLiveJobTest(LiveChildTest):
         self.of_size("medium", wall_clock_seconds=40000)
         self.approve()
         click = tlc.NOW.isoformat()
+        bound = work_proc._latest(NS(memory=self.memory), tlc.RUN, "plan")
         for size, wall in (("small", 7200), ("medium", 28800), ("large", 40000)):
             for first, after, up in ((click, wall - 1, False), (click, wall, True), (click, 0, False),
                                      (click, -1, True), ("yesterday", 1, True), ("2026-01-01T09:00:00", 1, True),
                                      (7, 1, True), (None, wall - 1, False), (None, wall, True)):
                 with self.subTest(size=size, click=first, after=after), \
-                        mock.patch("jarvis.work_plan.classify", return_value=(size, ())), \
                         mock.patch.object(work_proc, "_first_click", return_value=first):
                     self.assertIs(up, work_proc._time_is_up(
-                        self.memory, self.state, tlc.RUN, tlc.NOW + timedelta(seconds=after)))
+                        self.memory, tlc.RUN, size, bound, tlc.NOW + timedelta(seconds=after)))
+
+
+class PausedLiveJobTest(LiveChildTest):
+    """PROJPAUSE1: a live job whose review found something waits, says where, and ends only at his word."""
+
+    for _name in [name for name in dir(LiveChildTest) if name.startswith("test")]:
+        locals()[_name] = None  # as in CutLiveJobTest: those tests run once, in their own class
+    del _name
+    mode, cut_lease = CutLiveJobTest.mode, CutLiveJobTest.lease
+
+    def paused(self):
+        self.ready()
+        self.scenario(review=tlc.BLOCKER)
+        got = self.child()
+        self.assertIs(RunState.PAUSED, self.memory.latest_work_run(tlc.RUN).state)
+        return got
+
+    def states(self):
+        return self.memory.latest_work_run(tlc.RUN).state, [s.state for s in self.memory.work_steps(tlc.RUN)]
+
+    def test_a_paused_run_names_its_failed_slice(self):
+        got = self.paused()
+        self.assertEqual(("failed", "live: paused", [1, 1, "review"]), (got["end"], got["reason"], got["stuck"]))
+        self.assertNotIn("delivery", got)
+        row = json.loads((self.state / "work_runs" / "work_run-1.snap.json").read_text("utf-8"))["row"]["blocked"]
+        slug = self.memory.work_steps(tlc.RUN)[0].slug
+        self.assertIn(f"{slug} takıldı (inceleme): ", row)
+        finding = [json.loads(e.payload_json) for e in self.memory.work_events(tlc.RUN)]
+        finding = [p for p in finding if p.get("gate") == "review" and p.get("passed") is False][-1]["findings"][-1]
+        self.assertIn(finding[:20], row)
+        self.assertEqual(1, len(self.starts("claude")))  # it never tries again by itself
+
+    def test_a_done_job_reports_only_the_name_of_its_folder(self):
+        self.ready()
+        got = self.child()
+        self.assertEqual("done", got["end"], got)
+        self.assertNotIn("stuck", got)
+        self.assertEqual([got["delivery"]], [p.name for p in self.out.iterdir()])
+
+    def test_neg_a_folder_name_that_is_not_clean_is_not_said(self):
+        live = work_proc._Live.__new__(work_proc._Live)
+        live._pairs = {"--run": "r"}
+        for name, said in (("kasa", True), ("k" * 191, True), ("k" * 192, False), ("a\u202eb", False),
+                           ("AKIAIOSFODNN7EXAMPLE", False)):
+            with self.subTest(name[:20]):
+                live._load, notes = (lambda _run, name=name: (None, None, NS(name=name))), {}
+                live._name_delivery(notes)
+                self.assertEqual({"delivery": f"{name}-teslim-r"} if said else {}, notes)
+        live._load, notes = mock.Mock(side_effect=OSError("disk")), {}
+        live._name_delivery(notes)
+        live._store = mock.Mock(side_effect=sqlite3.OperationalError("locked"))
+        live._name_stuck(notes)
+        self.assertEqual({}, notes)
+
+    def test_neg_a_place_that_has_no_words_is_not_said(self):
+        live = work_proc._Live.__new__(work_proc._Live)
+        live._pairs, live._store = {"--run": "r"}, mock.Mock()
+        for stuck, said in (((2, 5, "review", "x", "s2"), {"stuck": [2, 5, "review"]}),
+                            ((2, 100, "review", "x", "s2"), {}), (None, {})):
+            with self.subTest(stuck=stuck), mock.patch.object(work_proc, "_stuck", return_value=stuck):
+                notes = {}
+                live._name_stuck(notes)
+                self.assertEqual(said, notes)
+
+    def test_his_stop_ends_a_paused_run_and_starts_nothing(self):
+        self.paused()
+        used, budget = work_proc.run_usage(self.db, tlc.RUN), len(self.claude.started)
+        got = self.mode("stop")
+        self.assertEqual(("done", [tlc.RUN]), (got["end"], got["runs"]))
+        self.assertIs(RunState.CANCELLED, self.states()[0])
+        self.assertEqual((used, budget), (work_proc.run_usage(self.db, tlc.RUN), len(self.claude.started)))
+        self.assert_none_out()
+        path, now = self.root / "leases" / f"{tlc.RUN}.json", tlc.NOW.timestamp()
+        held = n6_lease.acquire(path, BOOT_B, "x", 60, now)
+        self.assertIsNotNone(held)  # the place was given back
+        n6_lease.release(path, held, now)
+        before = self.states()
+        again = self.mode("stop")  # a second tap changes nothing
+        self.assertEqual(("failed", "the run is not paused", []), (again["end"], again["reason"], again["runs"]))
+        self.assertEqual(before, self.states())
+
+    def test_neg_only_a_paused_run_is_stopped(self):
+        self.assertEqual("unknown_run", self.mode("stop")["end"])
+        self.approve()
+        before = self.states()
+        got = self.mode("stop")
+        self.assertEqual(("failed", "the run is not paused"), (got["end"], got["reason"]))
+        self.assertEqual(before, self.states())
+
+    def test_neg_a_run_that_someone_holds_is_not_stopped(self):
+        self.paused()
+        path, now = self.root / "leases" / f"{tlc.RUN}.json", tlc.NOW.timestamp()
+        self.assertIsNotNone(n6_lease.acquire(path, BOOT, "other", 1800, now))
+        before, lease = self.states(), self.cut_lease()
+        self.assertEqual(("busy", []), tuple(self.mode("stop")[k] for k in ("end", "runs")))
+        self.assertEqual((before, lease), (self.states(), self.cut_lease()))
+
+    def test_neg_a_stop_the_ledger_refuses_is_said(self):
+        from jarvis.work_ledger import WorkLedgerError
+        self.paused()
+        with mock.patch.object(AgentCore, "advance_project_run", side_effect=WorkLedgerError("no such move")):
+            got = self.mode("stop")
+        self.assertEqual(("failed", "no such move", []), (got["end"], got["reason"], got["runs"]))
+        self.assertIs(RunState.PAUSED, self.states()[0])
+
+    def test_each_part_of_a_larger_job_is_told_before_it_runs(self):
+        told = []
+        with mock.patch.object(work_proc._Live, "_tell_part", side_effect=lambda *a: told.append(a)):
+            self.ready()
+            self.assertEqual("done", self.child()["end"])
+        self.assertEqual([], told)  # one part: the row needs no number
+        live, records = work_proc._Live.__new__(work_proc._Live), self.root / "work" / "projects"
+        live._pairs = {"--work-root": str(self.root / "work")}
+        records.mkdir(parents=True, exist_ok=True)
+        (records / "step-r.txt").write_text("deliver", "ascii")
+        live._tell_part("r", "2/5")
+        self.assertFalse((records / "step-r.txt").exists())  # the last word of part 1 does not stand behind 2/5
+        self.assertEqual(("2/5", False), ((records / "part-r.txt").read_text("ascii"), (records / "part-r.new").exists()))
+        self.assertEqual("2/5", job_sources.read_part(self.root / "work", "r"))
+        with mock.patch.object(work_proc.os, "replace", side_effect=PermissionError("in use")):
+            self.assertIsNone(live._tell_part("r", "3/5"))
+
+
+class StuckTest(unittest.TestCase):
+    """PROJPAUSE1: which slice a paused run waits at, read from its rows alone."""
+
+    def steps(self, *states):
+        return [NS(ordinal=n, key=f"k{n}", slug=f"s{n}", state=state) for n, state in enumerate(states, 1)]
+
+    def rows(self, *rows):
+        return [NS(step_key=key, payload_json=p if isinstance(p, (str, type(None))) else json.dumps(p)) for key, p in rows]
+
+    def stuck(self, steps, *rows, state=RunState.PAUSED):
+        return work_proc._stuck(NS(state=state), steps, self.rows(*rows))
+
+    def bad(self, gate="review", findings=("f",), **more):
+        return {"gate": gate, "passed": False, "findings": list(findings), **more}
+
+    def test_the_first_open_slice_with_a_failed_gate_is_named(self):
+        steps = self.steps(StepState.ACCEPTED, StepState.BLOCKED_BY_GATE, StepState.PENDING)
+        got = self.stuck(steps[::-1], ("k1", self.bad(findings=["old"])), ("k2", self.bad("scope", ["a"])),
+                         ("k2", self.bad("review", ["b", "c", " ", 7])), ("k2", self.bad("retry_cap", ["cap"])),
+                         ("k2", self.bad("root_cause", ["none"])), ("k2", self.bad("non_retriable", ["no"])),
+                         ("k2", {"gate": "apply", "passed": True}))
+        self.assertEqual((2, 3, "review", "c", "s2"), got)
+
+    def test_neg_only_a_paused_run_is_stuck(self):
+        steps, row = self.steps(StepState.BLOCKED_BY_GATE), ("k1", self.bad())
+        self.assertIsNotNone(self.stuck(steps, row))
+        for state in RunState:
+            if state is not RunState.PAUSED:
+                with self.subTest(state):
+                    self.assertIsNone(self.stuck(steps, row, state=state))
+        self.assertIsNone(work_proc._stuck(None, steps, self.rows(row)))
+
+    def test_neg_strange_rows_name_no_slice_and_no_finding(self):
+        steps = self.steps(StepState.BLOCKED_BY_GATE)
+        for strange in (None, "", "{", "[]", "7", {"passed": False}, {"gate": 7, "passed": False},
+                        {"gate": ["review"], "passed": False}, {"gate": "review", "passed": 0}, {"gate": "review"}):
+            with self.subTest(row=strange):
+                self.assertIsNone(self.stuck(steps, ("k1", strange)))
+        for findings in (None, "text", 7, {}, [], [None, 7, "  "]):
+            with self.subTest(findings=findings):
+                self.assertEqual((1, 1, "review", "", "s1"),
+                                 self.stuck(steps, ("k1", {"gate": "review", "passed": False, "findings": findings})))
 
 
 class Unspeakable(Exception):
@@ -3297,7 +3560,7 @@ class SnapshotTest(Tmp):
         self.assertIs(seen[0], drive)
         built.assert_not_called()
         new = {p.name for p in self.root.rglob("*") if p.is_file()} - {p.name for p in before}
-        self.assertEqual({n for n in new if not n.startswith(("r.json", self.db.name))}, {self.report.name})
+        self.assertEqual({n for n in new if not n.startswith(("r.json", self.db.name))}, {self.report.name, "r.owner"})
         self.assertEqual([c.id for c in work_inbox.read(inbox, "r")], ["c1"])
 
     def test_snapshot_changes_at_every_checkpoint(self):
@@ -3816,7 +4079,7 @@ class ProjResume2Test(Tmp):
         self.addCleanup(self.join)
         still_now(self)
         # these ledgers have no briefs; CutLiveJobTest reads real ones
-        mock.patch("jarvis.work_brief_store.read_brief_state", return_value="ready").start()
+        mock.patch.object(work_proc, "_size_and_brief", return_value=("large", True)).start()
 
     @staticmethod
     def join():

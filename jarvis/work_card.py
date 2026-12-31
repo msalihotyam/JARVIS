@@ -169,6 +169,19 @@ def _row_ok(row):
         return False
 
 
+# The gate a part of a job stood at, in plain words; every other gate is "kontrol".
+GATE_WORDS = {"worker": "yazma", "scope": "kapsam", "checks": "test", "regression": "test", "review": "inceleme",
+              "apply": "uygulama", "outage": "bağlantı", "preflight": "hazırlık", "refcheck": "kaynak kontrolü"}
+
+
+def stuck_words(part, parts, gate):
+    """Which part of a job stands and at which gate, in fixed words; "" for anything but two counts and a gate."""
+    if type(part) is not int or type(parts) is not int or not 1 <= part <= parts <= 99 or type(gate) is not str:
+        return ""
+    word = GATE_WORDS.get(gate, "kontrol")
+    return word if parts == 1 else f"{part}/{parts}. parça, {word}"
+
+
 def build_row(run, steps, *, job_id, at, redact, blocked="", preview="", openable=False):
     """One job_detail row from a WorkRun and its latest WorkStep rows, or Refused.
 

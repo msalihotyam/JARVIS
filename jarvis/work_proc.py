@@ -34,14 +34,20 @@ or a timer: a build that a restart cut (run INTERRUPTED out of BUILDING) goes on
 the plan still holds; an accepted slice is not touched. Each cut slice leaves a marker that run_usage
 counts, so the session it had used stays used. A run the operator stopped is not cut and stays where it is.
 Mode "cut" only reads: it names the runs mode "resume" would take now.
+
+PROJPAUSE1, mode "stop", for one click of Salih (no caller yet: the click needs its texts in the window): a run that waits
+paused at a stuck slice is ended. It starts nothing. "resume" and "stop" take over the lease of a driver
+only when that process is provably dead (``_take_over``).
 """
 from __future__ import annotations
 
 import builtins
+import ctypes
 import itertools
 import json
 import os
 import re
+import stat
 import sys
 import time
 from collections.abc import Mapping
@@ -107,7 +113,8 @@ _PARTS = frozenset(("--inbox", "--snapshot"))
 _USAGE = frozenset(("--usage-status", "--usage-ledger"))  # optional: without them the quota is unknown
 _LIVE = ("--stage-root", "--work-root", "--delivery-root")  # == job_sources.LIVE_FLAGS; one missing: live is off
 _FLAGS = {"recover": frozenset(_COMMON), "run": frozenset(_COMMON + ("--run", "--job")) | _PARTS | _USAGE
-          | frozenset(_LIVE), "resume": frozenset(_COMMON + ("--run",)), "cut": frozenset(_COMMON)}
+          | frozenset(_LIVE), "resume": frozenset(_COMMON + ("--run",)), "cut": frozenset(_COMMON),
+          "stop": frozenset(_COMMON + ("--run",))}
 RESUMED_CUT = "resumed_cut"  # payload key of the marker a resumed slice leaves; run_usage counts it
 LIVE_CLICK = "live_click"  # payload key of the row with the click of a live run's first start; its clock counts on
 
@@ -137,7 +144,7 @@ def _values_ok(pairs):
         return True
     if _RUN_ID.fullmatch(pairs["--run"]) is None:
         return False
-    return pairs["--mode"] == "resume" or (jr._id_ok(pairs["--job"]) and _parts_ok(pairs))
+    return pairs["--mode"] in ("resume", "stop") or (jr._id_ok(pairs["--job"]) and _parts_ok(pairs))
 
 
 def _parts_ok(pairs):
@@ -179,7 +186,7 @@ def _extras(notes):
     reason = "".join(c if c.isprintable() else " " for c in said)[:REASON_CAP]
     lost = min(notes.get("lost_notices", 0), LOST_CAP)
     return {**({"reason": reason} if reason else {}), **({"lost_notices": lost} if lost else {}),
-            **({"cut": notes["cut"]} if "cut" in notes else {})}
+            **{key: notes[key] for key in ("cut", "delivery", "stuck") if key in notes}}
 
 
 def _redact(text):
@@ -343,31 +350,35 @@ def _plan_facts(brief):
     return {**work_planner.brief_facts(brief, large_forced=False)[1], "existing_repo": False}
 
 
-def _plan_size(state, run_id, bound):
-    """The size of the approved plan as ``_Live._prepare`` reads it (PROJRESUME3). The size in the run's own record
-    is not it: only a large run may wait for a card, so that one is always large. A brief that cannot be read makes
-    it large, as on the card, and the child of the run refuses such a job anyway."""
-    from jarvis import work_brief_store, work_intake
+def _size_and_brief(state, run_id, bound):
+    """(size, ready) of a run from ONE read of its brief (PROJPAUSE1), so the two never speak of different files.
+
+    The size is that of the approved plan as ``_Live._prepare`` reads it (PROJRESUME3). The size in the run's own
+    record is not it: only a large run may wait for a card, so that one is always large. ``ready`` is False when the
+    brief of an intake run is not there whole: its live child refuses such a job (``_Live._load``), and the size of
+    its plan, and so its time, is not known; it then counts as large, as on the card. A run id that is none of an
+    intake has no brief."""
+    from jarvis import work_brief_store as store, work_intake
     from jarvis.work_plan import Plan, classify
 
     item = _ITEM_RUN.fullmatch(run_id)
-    brief = item and work_intake._read_brief(Path(state) / work_brief_store.DIR_NAME / f"{item.group(1)}.json")
+    if item is None:
+        return "large", True
+    brief = None
+    try:  # the looks of ``store.read_brief_state``, around the one read
+        folder = store._home(state) / store.DIR_NAME
+        path = folder / f"{item.group(1)}.json"
+        if store._plain(folder, stat.S_ISDIR) and store._plain(path, stat.S_ISREG):
+            brief = work_intake._read_brief(path)
+    except Exception:  # noqa: BLE001 - any doubt is a brief that is not ready
+        brief = None
     if not brief:
-        return "large"
+        return "large", False
     brief = replace(brief, target_location=work_intake._real_target(brief.target_location))
-    return classify(_plan_facts(brief), Plan.from_dict(bound["plan"]))[0]
+    return classify(_plan_facts(brief), Plan.from_dict(bound["plan"]))[0], True
 
 
-def _no_brief(state, run_id):
-    """True when the brief of an intake run is not there whole: its live child refuses such a job (``_Live._load``),
-    and the size of its plan, and so its time, is not known. A run id that is none of an intake has no brief."""
-    from jarvis import work_brief_store
-
-    item = _ITEM_RUN.fullmatch(run_id)
-    return item is not None and work_brief_store.read_brief_state(state, item.group(1)) != "ready"
-
-
-def _time_is_up(memory, state, run_id, now):
+def _time_is_up(memory, run_id, size, bound, now):
     """True when the wall time of the approved plan is over since the first click (PROJRESUME3): a cut does not set
     the clock back. A click that cannot be read is no time left. A run without the row counts from its making, as
     in ``_Live._clock``."""
@@ -378,8 +389,7 @@ def _time_is_up(memory, state, run_id, now):
     from jarvis.work_live_ports import _moment
     from jarvis.work_plan import Plan
 
-    bound = _latest(SimpleNamespace(memory=memory), run_id, "plan")
-    size, wall = _plan_size(state, run_id, bound), Plan.from_dict(bound["plan"]).budgets.wall_clock_seconds
+    wall = Plan.from_dict(bound["plan"]).budgets.wall_clock_seconds
     if size != "large":  # as live_budget: the envelope of the size, cut to the plan's cap
         wall = min(wall, budget_for(size, model_calls=0).wall_seconds)
     start = _moment(click)
@@ -399,19 +409,77 @@ def _cut(core, pairs, notes):
                 continue
             if core.project_approval_refusal(run.run_id, at=_now_after(run)) is not None:
                 continue
-            if _time_is_up(core.memory, pairs["--state"], run.run_id, _now_after(run)):
-                continue
             bound, approval = _latest(core, run.run_id, "plan"), _latest(core, run.run_id, "approval")["approval"]
-            one = {"run": run.run_id, "plan_hash": bound["plan_hash"],
-                   "size": _plan_size(pairs["--state"], run.run_id, bound)}
-            if _no_brief(pairs["--state"], run.run_id):  # asked last: a brief lost before this gave no true size
+            size, ready = _size_and_brief(pairs["--state"], run.run_id, bound)
+            if not ready or _time_is_up(core.memory, run.run_id, size, bound, _now_after(run)):
                 continue
+            one = {"run": run.run_id, "plan_hash": bound["plan_hash"], "size": size}
             if approval["approver"] == "operator" and cut_ok(one):  # run_grant would refuse any other yes
                 found.append((run.updated_at, run.run_id, one))
         except Exception:  # noqa: BLE001 - one bad record must not take the question away from the rest
             continue
     notes["cut"] = [one for _at, _run, one in sorted(found, key=lambda f: f[:2])[-CUT_CAP:]]
     return "done", []
+
+
+def _gone(pid, born):
+    """True only when the process ``pid`` that was born at ``born`` is provably dead: no process has the
+    number, the one that has it ended, or it was born at another time. Anything untellable is False."""
+    try:
+        if not (type(pid) is str and type(born) is str and re.fullmatch("[1-9][0-9]{0,9}", pid)
+                and re.fullmatch("[1-9][0-9]{0,19}", born) and int(pid) <= 0xFFFFFFFF):
+            return False
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes, k32.OpenProcess.restype = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32], \
+            ctypes.c_void_p
+        k32.WaitForSingleObject.argtypes, k32.WaitForSingleObject.restype = [ctypes.c_void_p, ctypes.c_uint32], \
+            ctypes.c_uint32
+        k32.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(ctypes.c_uint64)] * 4
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = k32.OpenProcess(0x1000 | 0x00100000, False, int(pid))  # QUERY_LIMITED_INFORMATION, SYNCHRONIZE
+        if not handle:
+            return ctypes.get_last_error() == 87  # no such process; any other error (access) proves nothing
+        try:
+            if k32.WaitForSingleObject(handle, 0) == 0:
+                return True  # it ended, only a handle keeps the number
+            times = [ctypes.c_uint64() for _ in range(4)]
+            return bool(k32.GetProcessTimes(handle, *map(ctypes.byref, times))) and times[0].value != int(born)
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:  # no such system call here
+        return False
+
+
+def _own(path, lease):
+    """Say next to the lease which process took it (a run id has no dot: never a lease file). A note that
+    cannot be written costs only the proof: the next resume then waits for the end of the lease."""
+    from jarvis.card_command import born_of
+
+    note, pid = path.with_suffix(".owner"), os.getpid()
+    fresh = note.with_name(f"{note.name}.{pid}.tmp")
+    try:
+        fresh.write_text(json.dumps({"boot": lease.owner, "epoch": lease.epoch, "pid": str(pid),
+                                     "born": born_of(pid)}), encoding="ascii")
+        os.replace(fresh, note)
+    except (OSError, ValueError):
+        fresh.unlink(missing_ok=True)
+
+
+def _take_over(path, boot, run_id):
+    """The lease of a driver that is provably dead, for the resume; None while that is not proved. Only the
+    exact lease the note speaks of is ended, so a lease that somebody took in between stays his."""
+    try:
+        held = n6_lease.Lease(**{k: v for k, v in json.loads(path.read_text(encoding="utf-8")).items()
+                                 if k in ("owner", "slice_id", "epoch", "expires")})
+        with open(path.with_suffix(".owner"), "rb") as file:
+            note = json.loads(file.read(1024))
+        if (note["boot"], note["epoch"], run_id) != (held.owner, held.epoch, held.slice_id) \
+                or not _gone(note["pid"], note["born"]):
+            return None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return None
+    now = time.time()
+    return n6_lease.acquire(path, boot, run_id, DRIVER_TTL_S, now) if n6_lease.release(path, held, now) else None
 
 
 def _resume(core, pairs, notes):
@@ -430,9 +498,10 @@ def _resume(core, pairs, notes):
     if memory.latest_work_run(run_id) is None:
         return "unknown_run", []
     path = Path(pairs["--lease-dir"]) / f"{run_id}.json"
-    lease = n6_lease.acquire(path, boot, run_id, DRIVER_TTL_S, time.time())
+    lease = n6_lease.acquire(path, boot, run_id, DRIVER_TTL_S, time.time()) or _take_over(path, boot, run_id)
     if lease is None:
-        return "busy", []  # a driver holds the run: it is not cut
+        return "busy", []  # a driver holds the run, or one of which nobody can say that it is dead
+    _own(path, lease)
     try:
         run = memory.latest_work_run(run_id)
         why = _why_not_cut(memory, run, jr.FileStopMarkStore(Path(pairs["--state"])).load())
@@ -446,10 +515,12 @@ def _resume(core, pairs, notes):
             notes["reason"] = f"approval refused: {refusal}"
             return "failed", []
         # The size of the trial mark is not read here: the live child is the one gate for it (``_Live._prepare``).
-        if _time_is_up(memory, pairs["--state"], run_id, now):
+        bound = _latest(core, run_id, "plan")
+        size, ready = _size_and_brief(pairs["--state"], run_id, bound)
+        if _time_is_up(memory, run_id, size, bound, now):
             notes["reason"] = "the time of the job ran out"
             return "failed", []
-        if _no_brief(pairs["--state"], run_id):  # asked last: a brief lost before this gave no true time
+        if not ready:
             notes["reason"] = "the brief is not ready"
             return "failed", []
         try:
@@ -549,15 +620,74 @@ def _checkpoint(events):
     return None
 
 
+def _stuck(run, steps, events):
+    """PROJPAUSE1: (number, count, gate, finding, slug) of the slice a paused run waits at, or None.
+
+    It is the first slice that is not accepted and whose gates failed. Its state does not name it: a first
+    failed try leaves it at the gate, a second one after the cap, and the slices that wait for it have no
+    failed gate at all. The rows that only close a try (no written cause, the cap) are not the finding."""
+    if run is None or run.state.value != "paused":
+        return None
+    failed = {}
+    for event in events:
+        try:
+            payload = json.loads(event.payload_json)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(payload, dict) and payload.get("passed") is False and type(payload.get("gate")) is str \
+                and payload["gate"] not in ("root_cause", "retry_cap", "non_retriable"):
+            failed[event.step_key] = payload
+    for step in sorted(steps, key=lambda s: s.ordinal):
+        if step.state.value != "accepted" and step.key in failed:
+            payload = failed[step.key]
+            texts = payload.get("findings")
+            texts = [t for t in texts if type(t) is str and t.strip()] if isinstance(texts, list) else []
+            return step.ordinal, len(steps), payload["gate"], texts[-1] if texts else "", step.slug
+    return None
+
+
+def _stop(core, pairs, notes):
+    """PROJPAUSE1, "durdur": end a run that waits paused. Any other state is refused and stays as it is."""
+    from jarvis.work_ledger import RunState, WorkLedgerError
+
+    run_id, boot, memory = pairs["--run"], pairs["--boot"], core.memory
+    if memory.latest_work_run(run_id) is None:
+        return "unknown_run", []
+    path = Path(pairs["--lease-dir"]) / f"{run_id}.json"
+    lease = n6_lease.acquire(path, boot, run_id, DRIVER_TTL_S, time.time()) or _take_over(path, boot, run_id)
+    if lease is None:
+        return "busy", []
+    _own(path, lease)
+    try:
+        run = memory.latest_work_run(run_id)  # under the lease: nobody moves it now
+        if run.state is not RunState.PAUSED:
+            notes["reason"] = "the run is not paused"
+            return "failed", []
+        core.advance_project_run(run_id, RunState.CANCELLED, boot_id=boot, at=_now_after(run),
+                                 extra={"stopped": True})
+        return "done", [run_id]
+    except WorkLedgerError as exc:
+        notes["reason"] = str(exc)
+        return "failed", []
+    finally:
+        n6_lease.release(path, lease, time.time())
+
+
 def _row(memory, run_id, job_id, redact, git):
-    """The run's row now, with the preview of its newest checkpoint, or work_card's refusal."""
+    """The run's row now, with the preview of its newest checkpoint, or work_card's refusal.
+    The row of a paused run names the slice it is stuck at, the gate and the finding."""
     from jarvis import work_card, work_preview
 
     got = work_preview.build_preview(_checkpoint(memory.work_events(run_id)), git, redact)
     preview = got.text if type(got) is work_preview.Preview else ""  # refused, or no checkpoint yet
     run = memory.latest_work_run(run_id)  # after git, which may take long: the row says it is true now
-    return work_card.build_row(run, memory.work_steps(run_id), job_id=job_id, at=_now_after(run),
-                               redact=redact, preview=preview)
+    steps, blocked = memory.work_steps(run_id), ""
+    stuck = _stuck(run, steps, memory.work_events(run_id))
+    if stuck is not None:
+        part, parts, gate, finding, slug = stuck
+        blocked = f"{slug} takıldı ({work_card.stuck_words(part, parts, gate)})" + (f": {finding}" if finding else "")
+    return work_card.build_row(run, steps, job_id=job_id, at=_now_after(run),
+                               redact=redact, blocked=blocked, preview=preview)
 
 
 def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None, held=None, finish=None,
@@ -587,6 +717,8 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
         return _resume(core, pairs, notes)
     if pairs["--mode"] == "cut":
         return _cut(core, pairs, notes)
+    if pairs["--mode"] == "stop":
+        return _stop(core, pairs, notes)
     run_id, job_id = pairs["--run"], pairs["--job"]
     if core.memory.latest_work_run(run_id) is None:
         return "unknown_run", []
@@ -595,6 +727,7 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
     lease = n6_lease.acquire(path, boot, run_id, DRIVER_TTL_S, time.time())
     if lease is None:
         return "busy", []  # another driver holds this run (or held it and died before its TTL)
+    _own(path, lease)
     if held is not None:
         # Once is enough: a renewal keeps the epoch, and the lease file has the newest expiry.
         held.update(lease_dir=path.parent, held_lease=lease)
@@ -1149,11 +1282,26 @@ class _Live:
                 self._say(f"boot: {boot.code}")
                 return {}
             got["run_check"] = self._checked(got["run_check"])
+            if len(plan.slices) > 1:
+                self._tell_part(run_id, f"{step.ordinal}/{len(plan.slices)}")
             return {**got, **boot, "wrap_checks": review.wrap_checks, "wrap_regress": review.wrap_regress,
                     "model_call_cap": plan.budgets.model_calls}
         except Exception as exc:  # noqa: BLE001 - as in prepare
             self._crashed(exc)
             return {}
+
+    def _tell_part(self, run_id, words):
+        """PROJPAUSE1: which slice runs now, one atomic write next to the record of its step. The step of the
+        slice before it goes first, so its last word never stands behind this number. Never raises."""
+        records = Path(self._pairs["--work-root"], "projects")
+        fresh = records / f"part-{run_id}.new"
+        try:
+            (records / f"step-{run_id}.txt").unlink(missing_ok=True)
+            records.mkdir(parents=True, exist_ok=True)
+            fresh.write_text(words, encoding="ascii")
+            os.replace(fresh, records / f"part-{run_id}.txt")
+        except OSError:
+            pass  # the row then says less; the run goes on
 
     def finish(self, core, run_id, halt=None, answer=None):
         """The finish step of main. It runs the checks of the written program again, so it needs the mark too."""
@@ -1208,7 +1356,10 @@ class _Live:
             return end
         state = self._state()
         if end == "done" and state == "done":
+            self._name_delivery(notes)
             return end
+        if state == "paused":
+            self._name_stuck(notes)
         old = notes.get("reason")
         if self._reason is not None and (end == "failed" or self._reason == "live: closed"):  # also of a slice at rest
             notes["reason"] = self._reason
@@ -1218,6 +1369,29 @@ class _Live:
                 word = self._budget_word()
             notes["reason"] = f"live: {word}: {old}" if old else f"live: {word}"
         return "failed"
+
+    def _name_delivery(self, notes):
+        """The folder name of the delivery for the row of the job, never its path. Said only when it is clean."""
+        try:
+            run_id = self._pairs["--run"]
+            name = f"{self._load(run_id)[2].name}-teslim-{run_id}"
+            clean = _redact(name)
+            if len(name) <= REASON_CAP and name.isprintable() and clean.text == name and not clean.flagged:
+                notes["delivery"] = name
+        except Exception:  # noqa: BLE001 - the job is done either way, only its folder stays unnamed
+            pass
+
+    def _name_stuck(self, notes):
+        """Where a paused run is stuck, as [number, count, gate]: the finding itself stays in the card."""
+        from jarvis import work_card
+
+        try:
+            run_id, store = self._pairs["--run"], self._store()
+            stuck = _stuck(store.latest_work_run(run_id), store.work_steps(run_id), store.work_events(run_id))
+            if stuck is not None and work_card.stuck_words(*stuck[:3]):
+                notes["stuck"] = list(stuck[:3])
+        except Exception:  # noqa: BLE001 - the run stays paused either way, only the place stays unnamed
+            pass
 
     def _budget_word(self):
         """Why a run stopped at its budget: the plain sentence when its model calls are used up, else paused."""

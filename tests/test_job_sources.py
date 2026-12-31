@@ -627,7 +627,8 @@ class WorkReportTest(unittest.TestCase):
 
     def test_optional_keys_are_read(self):
         for extra in ({}, {"reason": "x" * src.REASON_CAP}, {"lost_notices": src.LOST_CAP},
-                      {"reason": "ş \U0001f600", "lost_notices": 1}):
+                      {"reason": "ş \U0001f600", "lost_notices": 1}, {"delivery": "x" * src.REASON_CAP},
+                      {"stuck": [2, 5, "review"]}, {"stuck": [1, 1, "worker"]}):
             report = {"end": "failed", "runs": [], **extra}
             self.assertEqual(self.read(report), report)
 
@@ -635,7 +636,10 @@ class WorkReportTest(unittest.TestCase):
         for extra in ({"reason": ""}, {"reason": "x" * (src.REASON_CAP + 1)}, {"reason": "a\nb"}, {"reason": None},
                       {"reason": ["a"]}, {"reason": "\u202e"}, {"lost_notices": 0}, {"lost_notices": True},
                       {"lost_notices": -1}, {"lost_notices": 1.0}, {"lost_notices": src.LOST_CAP + 1},
-                      {"lost_notices": "1"}, {"lost": 1}, {"reason": "a", "more": 1}):
+                      {"lost_notices": "1"}, {"lost": 1}, {"reason": "a", "more": 1}, {"delivery": ""},
+                      {"delivery": "x" * (src.REASON_CAP + 1)}, {"delivery": "a\nb"}, {"delivery": 7},
+                      {"stuck": [6, 5, "review"]}, {"stuck": [2, 5]}, {"stuck": [2, 5, "review", 1]},
+                      {"stuck": [2, 5, 7]}, {"stuck": "abc"}, {"stuck": None}):
             with self.subTest(extra=extra):
                 self.assertIsNone(self.read({"end": "failed", "runs": [], **extra}))
 
@@ -1524,7 +1528,7 @@ class ResumeClickTest(Base):
     runs, live_runs = TrialMarkTest.runs, TrialMarkTest.live_runs
 
     def setUp(self):
-        super().setUp()
+        Base.setUp(self)  # by name: RowWordsTest borrows this
         self.state, self.children, self.sent = self.dir / "state", [], []
         self.mark = self.state / src.TRIAL_FILE
         self.db = self.dir.joinpath(*src.WORK_DB)
@@ -1584,8 +1588,8 @@ class ResumeClickTest(Base):
             raise OSError("no child")
         self.hooks["cut"] = broken
         self.refused(runs, "spawn_failed", ["cut"])  # the word of the launch, not "nobody knows"
-        for end, named, reason in (("busy", [], "busy"), ("failed", [], "resume_failed"),
-                                   ("unknown_run", [], "resume_failed"), ("busy", [self.RUN], "busy"),
+        for end, named, reason in (("busy", [], "lease_held"), ("failed", [], "resume_failed"),
+                                   ("unknown_run", [], "resume_failed"), ("busy", [self.RUN], "lease_held"),
                                    ("failed", [self.RUN], "resume_failed")):  # the end counts, not the list
             self.reports["resume"] = {"end": end, "runs": named}
             self.refused(runs, reason, ["cut", "resume"])
@@ -2814,3 +2818,240 @@ class DayJournalTest(unittest.TestCase):
         runs._db.write_text("", encoding="utf-8")
         self.assertIsInstance(runs.recover(), src.Refused)
         self.assertIs(runs.close_all(30.0), False)
+
+
+class RowWordsTest(Base):
+    """PROJPAUSE1: the stage, the part, the folder and the stop behind the title of a live job."""
+
+    BOOT, RUN, OTHER, HASH = TrialMarkTest.BOOT, TrialMarkTest.RUN, TrialMarkTest.OTHER, TrialMarkTest.HASH
+    ROW, ROW2, setUp = ResumeClickTest.ROW, ResumeClickTest.ROW2, ResumeClickTest.setUp
+    runs, live_runs, click_runs = TrialMarkTest.runs, TrialMarkTest.live_runs, ResumeClickTest.click_runs
+    AT, NAME, TITLE = datetime(2026, 12, 30, 9, 0, tzinfo=timezone.utc), "defter-teslim-" + RUN, "Tarif defteri"
+
+    def start(self, run=RUN, **more):
+        """A living job whose watcher rests, so that only the test looks at the record: (runs, its job id)."""
+        runs = self.click_runs(poll=60, now=lambda: self.AT + timedelta(seconds=5), **more)
+        with mock.patch.object(runs, "_tell_stage", return_value=""):
+            job_id = runs.start(run, self.TITLE)
+            self.assertIs(type(job_id), str, job_id)
+        return runs, job_id
+
+    def stage(self, step=None, part=None, run=RUN):
+        for path, raw in ((src.step_path(self.dir / "w", run), step), (src.part_path(self.dir / "w", run), part)):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.unlink(missing_ok=True)
+            if raw is not None:
+                path.write_bytes(raw if type(raw) is bytes else raw.encode("ascii"))
+
+    def look(self, runs, job_id):
+        runs._tell_stage(self.RUN, job_id, None)
+        return self.record(job_id).title
+
+    def finish(self, job_id, run=RUN, end="done", **more):
+        """The child leaves this report and ends; the row afterwards."""
+        (self.state / "work_runs" / f"{job_id}.json").write_text(json.dumps({"end": end, "runs": [run], **more}), "utf-8")
+        self.children[-1].live = False
+        return job_id
+
+    def ended(self, name=NAME, run=RUN, end="done", **more):
+        runs = self.live_runs()
+        with mock.patch.object(src.WorkRuns, "_tell_stage", return_value=""):
+            job_id = runs.start(run, self.TITLE)
+            self.finish(job_id, run, end, **({} if name is None else {"delivery": name}), **more)
+            join_watchers()
+        return self.record(job_id)
+
+    def snap(self, run, job_id):
+        step = WorkStep(run, step_key(run, 1, "write"), 1, "write", StepState.BLOCKED_BY_GATE, self.AT)
+        row = work_card.build_row(WorkRun(run, RunState.PAUSED, self.AT, self.AT, None, RunState.BUILDING), (step,), job_id=job_id, at=self.AT,
+                                  redact=talk_redact.redact, blocked="defter takıldı")
+        self.assertIs(work_card.write_snapshot(src.snapshot_path(self.state / "work_runs", job_id), run, row), True)
+        return row
+
+    def test_neg_a_torn_or_strange_stage_reads_as_running(self):
+        runs, job_id = self.start()
+        for raw in (None, "", "wri", "WRITE", "write\n", " write", "deploy", b"\xff\xfe", b"\x00" * 16, "write" * 4000):
+            with self.subTest(step=str(raw)[:20]):
+                self.stage("write")
+                self.assertEqual(self.look(runs, job_id), f"{self.TITLE} · yazılıyor")
+                self.stage(raw)
+                self.assertEqual(self.look(runs, job_id), self.TITLE)
+        for raw in (None, "", "2/", "0/5", "6/5", "1/1", "2/100", "02/5", "2/5\n", "-1/5", b"\xff/5", "2/5" * 4000):
+            with self.subTest(part=str(raw)[:20]):  # the part goes, the stage stays
+                self.stage("write", raw)
+                self.assertEqual(self.look(runs, job_id), f"{self.TITLE} · yazılıyor")
+        self.stage("write")
+        src.step_path(self.dir / "w", self.RUN).unlink()
+        src.step_path(self.dir / "w", self.RUN).mkdir()
+        self.assertEqual(self.look(runs, job_id), self.TITLE)
+        for bad in (None, 7, [], b"write"):
+            self.assertEqual(src.stage_words(bad), "")
+            self.assertEqual(src.stage_words("write", bad), "yazılıyor")
+            self.assertIsNone(src.read_part(bad, self.RUN))
+
+    def test_neg_a_finished_job_shows_no_stage(self):
+        for end, state, why in (("done", "done", ""), ("failed", "failed", " · Yazma")):
+            with self.subTest(end=end):
+                runs, job_id = self.start()
+                self.stage("write")
+                self.assertEqual(self.look(runs, job_id), f"{self.TITLE} · yazılıyor")
+                self.finish(job_id, end=end)
+                runs._halt.set()  # the watcher rests between two looks; this ends its rest
+                join_watchers()
+                row = self.record(job_id)
+                self.assertEqual(row.state, state)
+                self.assertTrue(row.title.startswith(self.TITLE + why), row.title)
+                self.assertNotIn("yazılıyor", row.title)
+                self.assertEqual(self.sources.tell(job_id, "yazılıyor"), src.Refused("not_running"))
+                self.assertEqual(self.look(runs, job_id), row.title)
+
+    def test_neg_a_new_job_does_not_begin_with_the_stage_of_the_last(self):
+        self.stage("delivery", "5/5")
+        runs, job_id = self.start()
+        self.assertEqual(self.look(runs, job_id), self.TITLE)
+        self.assertFalse(src.part_path(self.dir / "w", self.RUN).exists())
+
+    def test_neg_the_words_of_a_row_are_few_and_of_a_running_job(self):
+        job_id = self.sources.begin("work_run", "x" * 200, stoppable=True)
+        own = self.record(job_id).title
+        for bad in (None, 7, b"a", ["a"], "x" * (src.TELL_CAP + 1)):
+            self.assertEqual(self.sources.tell(job_id, bad), src.Refused("bad words"))
+        for bad in (None, 7, [], "job-x"):
+            self.assertEqual(self.sources.tell(bad, "a"), src.Refused("unknown job"))
+        self.assertEqual(self.record(job_id).title, own)
+        self.assertIsNone(self.sources.tell(job_id, "x" * src.TELL_CAP))
+        self.assertLessEqual(len(self.record(job_id).title), jr.TITLE_CAP)
+        self.assertIsNone(self.sources.tell(job_id, "b"))
+        self.assertTrue(self.record(job_id).title.endswith("xx · b"), self.record(job_id).title[-9:])  # not one behind another
+        self.assertIsNone(self.sources.tell(job_id, ""))
+        self.assertEqual(self.record(job_id).title, own)
+
+    def test_the_row_names_each_stage(self):
+        runs, job_id = self.start()
+        for step, words in (("write", "yazılıyor"), ("test", "test ediliyor"), ("review", "inceleniyor"),
+                            ("delivery", "teslim ediliyor")):
+            self.stage(step)
+            self.assertEqual(self.look(runs, job_id), f"{self.TITLE} · {words}")
+            self.assertEqual(self.record(job_id).state, "running")
+        self.assertEqual(set(src.STAGE_WORDS), set(src.LIVE_STEPS))
+
+    def test_the_row_names_the_part_of_a_larger_job(self):
+        runs, job_id = self.start()
+        self.stage("write", "2/5")
+        self.assertEqual(self.look(runs, job_id), f"{self.TITLE} · 2/5. parça yazılıyor")
+        self.stage("review", "12/99")
+        self.assertEqual(self.look(runs, job_id), f"{self.TITLE} · 12/99. parça inceleniyor")
+        self.stage("delivery", "5/5")  # of the whole job
+        self.assertEqual(self.look(runs, job_id), f"{self.TITLE} · teslim ediliyor")
+
+    def test_the_watcher_looks_at_most_once_a_second_and_only_for_a_live_run(self):
+        for live, looks in ((True, 3), (False, 0)):
+            with self.subTest(live=live):
+                times, told = iter((0.0, 0.0, 0.5, 0.99, 1.0, 1.0, 1.5, 2.1, 2.1)), []
+                runs = (self.live_runs if live else self.runs)(clock=lambda: next(times))
+                child = mock.Mock()
+                child.alive.side_effect = [True] * 7 + [False]
+                runs._tell_stage = lambda run, job, was: told.append((run, was)) or f"w{len(told)}"
+                with mock.patch.object(runs, "_shut"):
+                    runs._watch(self.RUN, "job-x", child, self.dir / "none.json")
+                self.assertEqual(told, [(self.RUN, was) for was in ("", "w1", "w2")][:looks])
+
+    def test_a_finished_job_names_its_folder(self):
+        (self.dir / "d" / self.NAME).mkdir(parents=True)
+        row = self.ended()
+        self.assertEqual((row.state, row.title), ("done", f"{self.TITLE} · Teslim: {self.NAME}"))
+        long = "k" * 60 + "-teslim-" + self.RUN
+        (self.dir / "d" / long).mkdir()
+        self.assertEqual(self.ended(long).title, f"{self.TITLE} · Teslim: {'k' * 39}…-teslim-{self.RUN}")
+
+    def test_neg_a_folder_outside_the_delivery_root_is_not_named(self):
+        root = self.dir / "d"
+        for name in (self.NAME, "x-teslim-" + self.OTHER, "x"):
+            (root / name).mkdir(parents=True)
+        (self.dir / self.NAME).mkdir()
+        (root / ("f-teslim-" + self.RUN)).write_text("a file", "utf-8")
+        for name in (f"../{self.NAME}", f"..\\{self.NAME}", str(self.dir / self.NAME), "x-teslim-" + self.OTHER, "x",
+                     "f-teslim-" + self.RUN, "none-teslim-" + self.RUN, None):
+            with self.subTest(name=str(name)[-40:]):
+                row = self.ended(name)
+                self.assertEqual((row.state, row.title), ("done", self.TITLE))
+        self.assertNotIn("Teslim:", self.ended(self.NAME, end="failed").title)  # only a job that is done
+        with mock.patch.object(src.os.path, "realpath", lambda p: str(p).replace(self.NAME, "elsewhere")):  # a link
+            self.assertEqual(self.ended().title, self.TITLE)
+        with mock.patch.object(src.os.path, "realpath", side_effect=OSError("no disk")):
+            self.assertEqual(self.ended().title, self.TITLE)
+        self.assertEqual(self.ended().title, f"{self.TITLE} · Teslim: {self.NAME}")  # the same folder, unharmed
+
+    def test_a_stopped_row_says_where_it_stands_and_its_card_stays(self):
+        runs, job_id = self.start()
+        card = self.snap(self.RUN, job_id)
+        self.finish(job_id, end="failed", reason=src.LIVE + "paused", stuck=[2, 5, "review"])
+        runs._halt.set()
+        join_watchers()
+        row = self.record(job_id)
+        self.assertEqual(row.state, "failed")
+        self.assertTrue(row.title.endswith("(2/5. parça, inceleme)"), row.title)
+        self.assertEqual(runs.detail(), [card])
+        runs.detail()[0]["blocked"] = "x"
+        self.assertEqual(runs.detail(), [card])  # a copy each time
+
+    def test_neg_only_a_stopped_job_leaves_a_card_and_at_most_the_cap(self):
+        runs, job_id = self.start()
+        self.snap(self.RUN, job_id)
+        self.finish(job_id, end="failed", reason=src.LIVE + "run_failed")
+        runs._halt.set()
+        join_watchers()
+        self.assertEqual(runs.detail(), [])
+        report = self.state / "work_runs" / "r.json"
+        ids = [f"item-{n:016x}" for n in range(src.DETAIL_CAP + 2)]
+        done = Child()
+        done.live = False
+        for run in ids:
+            self.snap(run, "job-" + run)
+            report.write_text(json.dumps({"end": "failed", "runs": [run], "stuck": [1, 1, "review"]}), "utf-8")
+            runs._watch(run, "job-" + run, done, report)
+        self.assertEqual([row["id"] for row in runs.detail()], ["job-" + run for run in ids[:1:-1]])
+        self.assertEqual(len(runs._paused), src.DETAIL_CAP)
+
+    def test_neg_live_and_stopped_cards_together_stay_under_the_cap(self):
+        runs, job_id = self.start()
+        card = self.snap(self.RUN, job_id)
+        runs._paused = {f"item-{n:016x}": {"id": f"p{n}"} for n in range(src.DETAIL_CAP)}
+        rows = runs.detail()
+        self.assertEqual(len(rows), src.DETAIL_CAP)
+        self.assertEqual(rows[:2], [card, {"id": f"p{src.DETAIL_CAP - 1}"}])  # the running job first
+        self.finish(job_id, end="done")
+        runs._halt.set()
+        join_watchers()
+
+    def test_neg_a_new_job_of_a_run_takes_its_old_card_away(self):
+        runs = self.click_runs(poll=60)
+        runs._paused = {self.RUN: {"id": "a"}, self.OTHER: {"id": "b"}}
+        self.assertIs(type(runs.start(self.RUN)), str)
+        self.assertEqual(list(runs._paused), [self.OTHER])
+
+    def test_neg_an_owner_that_cannot_be_judged_names_the_wait(self):
+        runs = self.click_runs()
+        self.reports["resume"] = {"end": "busy", "runs": []}
+        self.assertEqual(runs.resume_trial(self.RUN), src.Refused("lease_held"))
+        self.assertEqual(src.RESUME_WHY["lease_held"].count("30 dakika"), 1)
+        self.assertNotIn(".", src.RESUME_WHY["lease_held"].rstrip("."))  # one sentence
+        self.assertFalse(self.mark.exists())
+        self.assertEqual(self.children, [])
+        self.assertIn(self.ROW, runs.cut_runs())  # still offered
+        self.reports["resume"] = {"end": "done", "runs": [self.RUN]}
+        self.assertIs(type(runs.resume_trial(self.RUN)), str)  # and taken once the owner is judged
+
+    def test_two_boots_name_two_resume_reports(self):
+        names = []
+
+        def launch(argv):
+            names.append(pathlib.Path(argv[argv.index("--report") + 1]).name)
+            child = Child()
+            child.live = False
+            return child
+        for boot in (self.BOOT, "f" * 16):
+            with mock.patch.object(self, "BOOT", boot):
+                runs = self.live_runs(launch=launch)
+            runs._resume_child(self.RUN)
+        self.assertEqual(names, [f"resume-{self.RUN}-{boot}.json" for boot in (self.BOOT, "f" * 16)])

@@ -37,6 +37,7 @@ from jarvis import job_stop as js
 from jarvis import telegram_out, turn_jobs, work_card, work_inbox
 
 ELLIPSIS = "…"
+TELL_CAP = 60  # characters of Sources.tell: the title of the job stays readable
 CLOSE_TIMEOUT, CLOSE_TIMEOUT_CAP = 5.0, 3600.0  # seconds of WorkRuns.close_all; the cap also of write_unsaved
 NO_CANCEL_KINDS = ("dictation",)
 TALK_KINDS = ("dictation", "speech")  # a part of talking to JARVIS, not a piece of work: no line of the day
@@ -49,6 +50,11 @@ SEND_TALK = (_SEND_TEXT,)  # the delivery of a text is a part of talking: a job 
 SEND_NO_JOB = ("answerCallbackQuery",)  # the answer to a button press: no job at all
 Refused = js.Refused  # the engine reads only its own Refused as a stopper refusal
 _log = logging.getLogger(__name__)
+
+
+def _behind(text, words):
+    """A title with words behind it: the words always fit, the title gives way."""
+    return f"{title(text, 'job')[:max(1, jr.TITLE_CAP - len(words) - 3)]} · {words}"
 
 
 def title(text, default="job"):
@@ -184,6 +190,7 @@ class Sources:
         self._sent, self._cancelled = set(), set()
         self._saved = set()  # held ids whose ended row is in the day journal
         self._talk = set()  # held ids begun with talk=True: like TALK_KINDS, no line of the day
+        self._plain = {}  # id of a running job that tell() gave words -> its own title
         self._late = {}  # id -> ended job the day journal has not taken yet, oldest first, at most UNSAVED_CAP
         self._order = {}  # id in _jobs or _late -> number of its last change of state, higher = later; -1 = superseded
         self._count = itertools.count(1)
@@ -202,6 +209,25 @@ class Sources:
         """Bind the stopper for kind; None or Refused."""
         got = self._engine.register(kind, stopper)
         return Refused(got.reason) if got is not None else None
+
+    def tell(self, job_id, words):
+        """Put a few fixed words behind the title of a running job, "" takes them away; None, or Refused. They are only
+        shown: no new state, no line of the day, and the next state of the job drops them."""
+        if type(words) is not str or len(words) > TELL_CAP:
+            return Refused("bad words")
+        with self._lock:
+            job = self._jobs.get(job_id) if type(job_id) is str else None
+            if job is None:
+                return Refused("unknown job")
+            if job.state != "running":
+                return Refused("not_running")
+            plain = self._plain.setdefault(job_id, job.title)
+            self._jobs[job_id] = dataclasses.replace(job, title=_behind(plain, words) if words else plain)
+        return None
+
+    def _bare(self, job):
+        """Under _lock: the job with its own title again."""
+        return dataclasses.replace(job, title=self._plain.pop(job.id, job.title))
 
     def begin(self, kind, text, *, stoppable, parent=None, handle=None, shown=None, talk=False):
         """Start a running job; its id, or Refused (e.g. "stopped_root"). Its title is shown, else text; the id comes
@@ -231,6 +257,7 @@ class Sources:
         self._saved.discard(job.id)  # an older state may be in the file: this one is not
 
     def _set(self, job, state, now):
+        job = self._bare(job)
         ended = max(now if now is not None else job.started, job.started) if state in jr.ENDED_STATES else None
         got = jr.make_job(job.id, job.kind, job.title, state, job.parent, job.stoppable, job.started, ended)
         if not isinstance(got, jr.Refused):
@@ -351,9 +378,10 @@ class Sources:
             self._prune()
             return sum(job_id in self._jobs for job_id in ids)
 
-    def end(self, job_id, ok, why=None):
+    def end(self, job_id, ok, why=None, where=None):
         """The job ended on its own: done/failed, or stopped when a stop reached it. why: a short reason behind the
-        title of a failed job; the caller has made it fit for a window (a fixed sentence, never text of a child)."""
+        title of a failed job; the caller has made it fit for a window (a fixed sentence, never text of a child).
+        where: the same for a job that is done, the words for where its result lies."""
         now = self._now()
         with self._lock:
             job = self._jobs.get(job_id) if type(job_id) is str else None
@@ -362,9 +390,9 @@ class Sources:
             if job.state not in jr.ENDED_STATES:
                 stopped = job_id in self._cancelled or self._engine.states().get(job_id) in (js.PENDING, js.CONFIRMED)
                 state = "stopped" if stopped or job.state == "stopping" else ("done" if ok is True else "failed")
-                if type(why) is str and state == "failed":  # the reason always fits; the title gives way
-                    job = dataclasses.replace(
-                        job, title=f"{title(job.title, 'job')[:max(1, jr.TITLE_CAP - len(why) - 3)]} · {why}")
+                job, behind = self._bare(job), {"failed": why, "done": where}.get(state)
+                if type(behind) is str:
+                    job = dataclasses.replace(job, title=_behind(job.title, behind))
                 self._set(job, state, now)
             self._engine.finish(job_id)
             self._prune()
@@ -853,8 +881,16 @@ def cut_ok(one):
         for key, value in one.items())
 
 
+
+
 def _checked_report(got):
-    if type(got) is not dict or not {"end", "runs"} <= set(got) <= {"end", "runs", "reason", "lost_notices", "cut"}:
+    if type(got) is not dict or not {"end", "runs"} <= set(got) <= {"end", "runs", "reason", "lost_notices", "cut",
+                                                                    "delivery", "stuck"}:
+        return None
+    folder, stuck = got.get("delivery", "-"), got.get("stuck", [1, 1, "-"])  # of a live job: its end, its stand
+    if type(folder) is not str or not 0 < len(folder) <= REASON_CAP or not folder.isprintable():
+        return None
+    if type(stuck) is not list or len(stuck) != 3 or not work_card.stuck_words(*stuck):
         return None
     cut = got.get("cut", [])  # only of mode "cut"
     if type(cut) is not list or len(cut) > CUT_CAP or not all(map(cut_ok, cut)):
@@ -995,6 +1031,7 @@ RESUME_WHY = {  # what resume_trial and cut_runs can answer beside the words a s
     "resume_failed": "İş kaldığı yerden sürdürülemedi",
     "no_reviewer": LIVE_WHY["no_reviewer"],
     "trial_taken": "Başka bir iş gerçek çalıştırma için sırada; bitince yeniden bas",
+    "lease_held": "Önceki çalışmanın kapandığı kesin değil; en çok 30 dakika sonra yeniden bas",
     "io": "Çalıştırma izni yazılamadı; yeniden bas",
     "bad_argument": "İstek geçersiz",
 }
@@ -1028,6 +1065,39 @@ def read_step(work, run_id):
     return word if word in LIVE_STEPS else None
 
 
+# What the row of a running live job says; "" (the row stays plain) for every other word.
+STAGE_WORDS = {"write": "yazılıyor", "test": "test ediliyor", "review": "inceleniyor", "delivery": "teslim ediliyor"}
+STAGE_EVERY = 1.0  # seconds between two looks at the step record
+_PART = re.compile(r"([1-9][0-9]?)/([1-9][0-9]?)")
+
+
+def part_path(work, run_id):
+    """Where the live child of run_id says which part of a job of more than one part is at work: "2/5"."""
+    return Path(work) / "projects" / f"part-{run_id}.txt"
+
+
+def read_part(work, run_id):
+    """That text, checked at byte level; None for everything else."""
+    try:
+        with open(part_path(work, run_id), "rb") as f:
+            got = _PART.fullmatch(f.read(17).decode("ascii"))
+    except (OSError, TypeError, ValueError):
+        return None
+    return got[0] if got and int(got[1]) <= int(got[2]) and got[2] != "1" else None
+
+
+def stage_words(step, part=None):
+    """The words for a step of LIVE_STEPS and a text of read_part; the delivery is of the whole job."""
+    words = STAGE_WORDS.get(step, "") if type(step) is str else ""
+    return f"{part}. parça {words}" if words and step != "delivery" and type(part) is str else words
+
+
+def _folder_words(name):
+    """The name of a delivery folder, short enough for a row."""
+    head, _, run = name.rpartition(DELIVERY)
+    return f"{head if len(head) <= 40 else head[:39] + ELLIPSIS}{DELIVERY}{run}"
+
+
 def reviewer_present():
     """True when this computer has the reviewer program a real run needs. Starts nothing."""
     from jarvis import trusted_exec  # here and not jarvis.codex: that one would load jarvis.intent into the service
@@ -1043,8 +1113,7 @@ def live_why(reason, step=None):
     if word == "delivery_unknown":  # the one word that names a folder; nothing is tried again by itself
         if not _DELIVERY.fullmatch(more) or not more.isprintable():
             return LIVE_UNKNOWN
-        name, _, run = more.rpartition(DELIVERY)
-        return f"{LIVE_UNKNOWN}: {name if len(name) <= 40 else name[:39] + ELLIPSIS}{DELIVERY}{run}"
+        return f"{LIVE_UNKNOWN}: {_folder_words(more)}"
     if word == "root_invalid" and (which := next((n for w, n in _ROOT_NAMES if more.startswith(w)), None)):
         return f"Klasör uygun değil: {which}"
     why, known = LIVE_WHY.get(word, LIVE_OTHER), LIVE_STEPS.get(_STEP_OF.get(word))
@@ -1186,6 +1255,8 @@ class WorkRuns:
             roots = () if live is None else tuple(zip(LIVE_FLAGS, map(os.fspath, live), strict=True))
             self._roots = tuple(itertools.chain.from_iterable(roots))
             self._work_root = dict(roots).get("--work-root")
+            self._delivery_root = dict(roots).get("--delivery-root")
+            self._paused = {}  # run id of a job that stands -> its last card; only of this run of the service
         except (TypeError, ValueError):
             self._bad = "bad argument"
         if self._bad is None and (type(boot) is not str or not _BOOT.fullmatch(boot) or type(code) is not str
@@ -1281,6 +1352,9 @@ class WorkRuns:
             if self._roots:
                 with contextlib.suppress(OSError):  # the word of an earlier job of this run is not the one of this job
                     step_path(self._work_root, run_id).unlink(missing_ok=True)
+                with contextlib.suppress(OSError):
+                    part_path(self._work_root, run_id).unlink(missing_ok=True)
+                self._paused.pop(run_id, None)
             report = self._reports / f"{job_id}.json"
             # the folder correct() writes to and the file detail() reads; work_proc refuses any other pair
             proc = self._spawn("run", report, ("--run", run_id, "--job", job_id, "--inbox", str(self._reports),
@@ -1304,22 +1378,29 @@ class WorkRuns:
         return job_id
 
     def _watch(self, run_id, job_id, proc, report):
+        told, due = "", None
         try:
             while proc.alive() is True and not self._halt.is_set():
+                if self._roots and (due is None or self._clock() >= due):
+                    told, due = self._tell_stage(run_id, job_id, told), self._clock() + STAGE_EVERY
                 self._halt.wait(self._poll)
         except Exception:  # noqa: BLE001
             pass
         self._shut(proc)
         got = _take(report)
         self._end_mark(run_id)  # the mark ends with its job, also when the child died
+        card = self._card(run_id, job_id) if got is not None and "stuck" in got else None
         try:
             snapshot_path(self._reports, job_id).unlink(missing_ok=True)
         except OSError:
             pass
         with self._lock:  # the run is busy until its end is recorded: a new start is then always the later job
-            why = self._why(run_id, got)
+            why, where = self._why(run_id, got), self._where(run_id, got)
+            if type(card) is dict:  # the latest DETAIL_CAP of them
+                self._paused = dict([*self._paused.items(), (run_id, card)][-DETAIL_CAP:])
             try:
-                self._sources.end(job_id, got is not None and got["end"] == "done", *(() if why is None else (why,)))
+                self._sources.end(job_id, got is not None and got["end"] == "done", *(() if why is None else (why,)),
+                                  **({} if where is None else {"where": where}))
             finally:
                 self._live.pop(run_id, None)
 
@@ -1329,7 +1410,39 @@ class WorkRuns:
         if not self._roots or got is not None and got["end"] == "done":
             return live_why(reason)
         step = read_step(self._work_root, run_id)
-        return live_why(reason, step) or live_why(LIVE + "-", step)
+        why = live_why(reason, step) or live_why(LIVE + "-", step)
+        return why if got is None or "stuck" not in got else f"{why} ({work_card.stuck_words(*got['stuck'])})"
+
+    def _where(self, run_id, got):
+        """Where the result of a live job lies: the name of its own folder in the delivery root, or None."""
+        name = None if got is None or got["end"] != "done" else got.get("delivery")
+        if name is None or not _DELIVERY.fullmatch(name) or not name.endswith(DELIVERY + run_id):
+            return None
+        try:
+            path = os.path.join(os.path.realpath(self._delivery_root), name)
+            if os.path.realpath(path) != path or not os.path.isdir(path):  # a link leads elsewhere
+                return None
+        except (OSError, TypeError, ValueError):
+            return None
+        return f"Teslim: {_folder_words(name)}"
+
+    def _tell_stage(self, run_id, job_id, told):
+        """Give the row the words of the step at work; the words it has now."""
+        step = read_step(self._work_root, run_id)
+        words = stage_words(step, read_part(self._work_root, run_id))
+        if words != told:
+            self._sources.tell(job_id, words)
+        return words
+
+    def _card(self, run_id, job_id):
+        """The last card the child of a job left, checked and redacted, or None."""
+        if not callable(self._redact):
+            return None
+        try:
+            return work_card.read_snapshot(snapshot_path(self._reports, job_id), run_id=run_id, job_id=job_id,
+                                           now=self._now(), max_age_s=self._detail_age, redact=self._redact)
+        except Exception:  # noqa: BLE001 - the clock is injected
+            return None
 
     @property
     def live(self):
@@ -1432,7 +1545,7 @@ class WorkRuns:
             got = self._resume_child(run_id)
             sure = type(got) is Refused or (got is not None and got["end"] != "done")
             if sure or got is None or got["runs"] != [run_id]:
-                return Refused("busy" if type(got) is dict and got["end"] == "busy" else "resume_failed")
+                return Refused("lease_held" if type(got) is dict and got["end"] == "busy" else "resume_failed")
             job = self._start(run_id, shown, run_id)
             return job
         except Exception:  # noqa: BLE001 - nobody knows how far it came: the claim stays
@@ -1478,6 +1591,7 @@ class WorkRuns:
                                               now=now, max_age_s=self._detail_age, redact=self._redact)
                 if type(row) is dict:
                     rows.append(row)
+            rows += [dict(row) for row in reversed(self._paused.values())][:DETAIL_CAP - len(rows)]
         return rows
 
     def correct(self, job_id, correction_id, text):
@@ -1522,7 +1636,7 @@ class WorkRuns:
         return _take(report) if finished else None
 
     def _resume_child(self, run_id):
-        return self._ask("resume", self._reports / f"resume-{run_id}.json", ("--run", run_id))
+        return self._ask("resume", self._reports / f"resume-{run_id}-{self._boot}.json", ("--run", run_id))
 
     def recover(self):
         """Once at start: a child runs recover_project_runs. The interrupted run ids, or a typed refusal."""

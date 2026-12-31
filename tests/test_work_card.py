@@ -213,6 +213,20 @@ class RowTest(Case):
         for redact in (None, 5, lambda text: 1 / 0, lambda text: None):
             self.assertEqual(build(blocked="plain", redact=redact)["blocked"], SECRET_LINE)
 
+    def test_the_place_of_a_stuck_job_is_said_in_fixed_words(self):
+        self.assertEqual(work_card.stuck_words(1, 1, "review"), "inceleme")
+        self.assertEqual(work_card.stuck_words(2, 5, "review"), "2/5. parça, inceleme")
+        self.assertEqual(work_card.stuck_words(99, 99, "checks"), "99/99. parça, test")
+        for gate in ("", "new_gate", SECRET, "review\n"):  # a gate it does not know is never repeated
+            with self.subTest(gate=gate[:12]):
+                self.assertEqual(work_card.stuck_words(1, 1, gate), "kontrol")
+
+    def test_neg_a_strange_place_has_no_words(self):
+        for bad in ((0, 1, "review"), (3, 2, "review"), (1, 100, "review"), (True, 1, "review"), (1, True, "review"),
+                    ("1", 1, "review"), (1, 1.0, "review"), (None, None, "review"), (1, 1, None), (1, 1, ["review"])):
+            with self.subTest(bad=bad):
+                self.assertEqual(work_card.stuck_words(*bad), "")
+
     def test_long_text_is_cut_to_the_cap(self):
         row = build(blocked="x" * 121, preview="word " * 400)
         self.assertEqual(row["blocked"], "x" * 119 + ELLIPSIS)

@@ -1,0 +1,8 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_job_sources.RowWordsTest": 3.0,
+  "tests.test_work_proc.PausedLiveJobTest": 25.0,
+  "tests.test_work_proc.StuckTest": 0.1
+ }
+}
