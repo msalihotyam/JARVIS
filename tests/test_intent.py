@@ -1553,7 +1553,7 @@ class CodexProviderTests(IntentTestCase):
         for feature in codex.CODEX_DISABLED_FEATURES:
             self.assertIn(feature, argv)
         for pair in (["-s", "read-only"], ["-m", "gpt-5.6-luna"], ["-c", "forced_login_method=chatgpt"], ["-c", "approval_policy=never"],
-                     ["-c", "web_search_mode=disabled"]):                               # the CLI's real key: no native web tool in chat
+                     ["-c", "web_search=disabled"]):                               # the CLI's real key: no native web tool in chat
             self.assertIn(pair, [argv[i:i + 2] for i in range(len(argv) - 1)])
         self.assertIn("--ignore-user-config", argv)
         self.assertNotIn("OPENAI_API_KEY", {k.upper() for k in kwargs["env"]})
@@ -2118,7 +2118,7 @@ class ContextItemsTests(IntentTestCase):
             self.assertTrue(adapter.complete(task, SessionState(objective="x")).ok)
         argv = popen.call_args[0][0]
         self.assertEqual(["-i", files[0][2], files[1][2], files[2][2], "--", "-"], argv[-6:])
-        for flag in ("--ephemeral", "--ignore-user-config", "--ignore-rules", "read-only", "web_search_mode=disabled"):
+        for flag in ("--ephemeral", "--ignore-user-config", "--ignore-rules", "read-only", "web_search=disabled"):
             self.assertIn(flag, argv)
         sent = process.stdin.write.call_args[0][0]
         self.assertTrue(all(path not in sent for _, _, path in files))

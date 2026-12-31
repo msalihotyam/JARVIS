@@ -45,6 +45,9 @@ VERDICTS = ("PASS", "CHANGES_REQUIRED")
 REVISION_CAP = 5
 #: A reviewer reads; it never edits, runs commands or fans out.
 REVIEW_TOOLS = frozenset({"Read", "Glob", "Grep"})
+#: A failed reviewer puts this word in its evidence when its program ended before the first event line;
+#: the gate then gives it as the reason. A word of ours, never a text of the program.
+ARGUMENTS_REFUSED = "reviewer_arguments_refused"
 MAX_FINDINGS = 50
 MAX_FINDING_TEXT = 500
 _SEGMENT = r"[A-Za-z0-9_-][A-Za-z0-9._-]*"
@@ -260,6 +263,8 @@ def review_slice(
         return GateDecision("review_failed", revisions, sessions_used, reason="reviewer_error")
     if type(result) is not WorkerResult:
         return GateDecision("review_failed", revisions, sessions_used, reason="reviewer_result_invalid")
+    if result.status == "failed" and type(result.evidence) is tuple and ARGUMENTS_REFUSED in result.evidence:
+        return GateDecision("review_failed", revisions, sessions_used, reason=ARGUMENTS_REFUSED)
     if result.status != "completed" or result.changed_files:
         return GateDecision("review_failed", revisions, sessions_used, reason=f"reviewer_{result.status}")
     try:

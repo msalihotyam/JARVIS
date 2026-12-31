@@ -68,6 +68,8 @@ CODEX_DISABLED_FEATURES = (
     "in_app_local_automation", "browser_annotation_api",
 )
 CODEX_NO_MEMORIES = ("--disable", "memories")
+#: No native web tool, for the chat and the reviewer command. The program refuses a key it does not know.
+CODEX_WEB_SEARCH_OFF = "web_search=disabled"
 #: The catalog tool mode under which EVERY tool goes through the code-mode host.
 CODEX_SAFE_TOOL_MODE = "code_mode_only"
 CODEX_TIMEOUT_SECONDS = 120
@@ -556,7 +558,7 @@ class CodexIntentAdapter:
         workdir = tempfile.mkdtemp(prefix="jarvis-codex-")
         command = [executable, "exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules",
                    "--skip-git-repo-check", "-s", "read-only", "-C", workdir, "-m", self.model,
-                   "-c", "approval_policy=never", "-c", "forced_login_method=chatgpt", "-c", "web_search_mode=disabled"]
+                   "-c", "approval_policy=never", "-c", "forced_login_method=chatgpt", "-c", CODEX_WEB_SEARCH_OFF]
         if self.effort:
             command += ["-c", f"model_reasoning_effort={self.effort}"]
         for feature in CODEX_DISABLED_FEATURES:

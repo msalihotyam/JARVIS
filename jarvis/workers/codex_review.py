@@ -24,8 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from jarvis.codex import CODEX_DISABLED_FEATURES
-from jarvis.work_review import REVIEW_TOOLS
+from jarvis.codex import CODEX_DISABLED_FEATURES, CODEX_WEB_SEARCH_OFF
+from jarvis.work_review import ARGUMENTS_REFUSED, REVIEW_TOOLS
 from jarvis.workers.base import AgentProfile, Worker, WorkerResult
 from jarvis.workers.codex import (
     CODEX_EFFORT_DEFAULT,
@@ -45,7 +45,7 @@ from jarvis.workers.codex import (
 )
 
 SANDBOX = "read-only"
-CONFIGS = ("approval_policy=never", FORCED_LOGIN, "web_search_mode=disabled", WINDOWS_SANDBOX,
+CONFIGS = ("approval_policy=never", FORCED_LOGIN, CODEX_WEB_SEARCH_OFF, WINDOWS_SANDBOX,
            EFFORT_KEY + CODEX_EFFORT_DEFAULT)
 TEMP_KEYS = ("TEMP", "TMP", "TMPDIR")
 FOLDER_PREFIX = "codex-review-"
@@ -169,6 +169,11 @@ def _noise(line: str) -> bool:
         return False
     kinds = [value for key, value in pairs if key == "type"] if type(pairs) is tuple else []
     return len(kinds) == 1 and type(kinds[0]) is str and kinds[0] in NOISE_EVENTS
+
+
+def _has_event(output: str) -> bool:
+    """Whether the program got as far as an event line, a cut or odd one too. It refuses its arguments before."""
+    return any(line.lstrip().startswith("{") for line in output.split("\n"))
 
 
 def _answer(output: str) -> tuple[str, bool]:
@@ -315,6 +320,7 @@ class CodexReviewWorker(Worker):
             raise WorkerRefused("run_still_running")
         shutil.rmtree(run.folder, ignore_errors=True)
         status, summary = "failed", ""
+        evidence = [f"exit_code={code}", UNVERIFIED]
         if run.stopped:
             summary = "worker was stopped before it finished"
         else:
@@ -325,5 +331,7 @@ class CodexReviewWorker(Worker):
                 summary, failed = _answer(output)
                 if code == 0 and not failed:
                     status = "completed"
+                elif code != 0 and not _has_event(output):
+                    evidence.append(ARGUMENTS_REFUSED)
         return WorkerResult(status=status, summary=summary, changed_files=(),
-                            evidence=(f"exit_code={code}", UNVERIFIED))
+                            evidence=tuple(evidence))

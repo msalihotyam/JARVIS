@@ -1,3 +1,5 @@
+import ast
+import importlib
 import json
 import os
 import shutil
@@ -9,18 +11,43 @@ from unittest import mock
 from jarvis.codex import CODEX_DISABLED_FEATURES
 from jarvis.work_checks import CheckResult
 from jarvis.work_regress import RegressionVerdict
-from jarvis.work_review import review_slice
+from jarvis.work_review import ARGUMENTS_REFUSED, review_slice
 from jarvis.workers import codex_review as cr
-from jarvis.workers.base import AgentProfile, Worker
+from jarvis.workers.base import AgentProfile, Worker, WorkerResult
 
 GREEN = CheckResult(("python", "-m", "unittest"), "unittest", 0, 1.0, "OK", "", False, False)
 PASSED = RegressionVerdict(True, frozenset(), ())
 REVIEW = json.dumps({"verdict": "PASS", "findings": []})
+JARVIS = Path(cr.__file__).resolve().parents[1]
+REFUSAL = "Error: unknown configuration field `web_search_mode` for -c/--config"
 
 
 def message(text):
     return json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": text}},
                       ensure_ascii=False)
+
+
+def codex_builders(source):
+    """Functions of ``source`` that build a codex command: a list or tuple with "exec" right before an option."""
+    found = []
+    for function in ast.walk(ast.parse(source)):
+        if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for node in ast.walk(function):
+                if isinstance(node, (ast.List, ast.Tuple)):
+                    words = [e.value if isinstance(e, ast.Constant) else None for e in node.elts]
+                    if any(a == "exec" and type(b) is str and b.startswith("-") for a, b in zip(words, words[1:])):
+                        found.append(function)
+                        break
+    return found
+
+
+def web_search_settings(function, names):
+    """Every ``web_search...`` text the function writes itself or takes from a name of its module."""
+    texts = set()
+    for node in ast.walk(function):
+        value = node.value if isinstance(node, ast.Constant) else names.get(node.id) if isinstance(node, ast.Name) else None
+        texts.update(v for v in (value if isinstance(value, tuple) else (value,)) if type(v) is str)
+    return {text for text in texts if text.startswith("web_search")}
 
 
 def link(target, path):
@@ -541,7 +568,7 @@ class CodexReviewWorkerTests(unittest.TestCase):
         self.assertEqual(argv, [
             self.exe, "exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules",
             "--skip-git-repo-check", "-s", "read-only", "-C", cwd, "-m", "gpt-6.2-sol",
-            "-c", "approval_policy=never", "-c", "forced_login_method=chatgpt", "-c", "web_search_mode=disabled",
+            "-c", "approval_policy=never", "-c", "forced_login_method=chatgpt", "-c", "web_search=disabled",
             "-c", "windows.sandbox=mxc", "-c", "model_reasoning_effort=medium", *features, "-"])
 
     def test_every_shell_feature_is_disabled(self):
@@ -681,6 +708,92 @@ class CodexReviewWorkerTests(unittest.TestCase):
                 self.runner.dying = dying
                 self.assertEqual(self.gate(self.worker()).outcome, "review_failed")
                 self.assertEqual(os.listdir(self.root), [])
+
+    # --- a program that refuses its arguments
+
+    def test_neg_web_search_is_disabled_in_every_codex_command(self):
+        settings = {}
+        for path in sorted(JARVIS.rglob("*.py")):
+            for function in codex_builders(path.read_text(encoding="utf-8")):
+                name = path.relative_to(JARVIS.parent).with_suffix("").as_posix().replace("/", ".")
+                settings[f"{name}.{function.name}"] = web_search_settings(function, vars(importlib.import_module(name)))
+        # The writer sets no web_search key. It is named here so that no other command can join it unseen.
+        self.assertEqual(settings.pop("jarvis.workers.codex.build_argv"), set())
+        self.assertLessEqual({"jarvis.codex._complete", "jarvis.workers.codex_review.build_argv"}, set(settings))
+        for name, found in settings.items():
+            self.assertEqual(found, {"web_search=disabled"}, name)
+
+    def test_the_source_reader_finds_a_command_without_the_setting(self):
+        source = 'def new(exe):\n    return [exe, "exec", "--json", "-c", {}]\n'
+        for text, found in (('"x=1"', set()), ('"web_search=live"', {"web_search=live"}), ("OFF", {"web_search=disabled"})):
+            with self.subTest(text=text):
+                functions = codex_builders(source.format(text))
+                self.assertEqual([f.name for f in functions], ["new"])
+                self.assertEqual(web_search_settings(functions[0], {"OFF": "web_search=disabled"}), found)
+        self.assertEqual(codex_builders('def other():\n    return ("auto", "exec")\n'), [])
+
+    def test_the_old_key_is_nowhere_in_jarvis(self):
+        files = [p for p in JARVIS.rglob("*") if p.is_file() and "__pycache__" not in p.parts]
+        self.assertIn(Path(cr.__file__).resolve(), files)
+        self.assertEqual([str(p) for p in files if b"web_search_mode" in p.read_bytes()], [])
+
+    def test_neg_a_refused_argument_never_counts_as_a_review(self):
+        for output in ("", REFUSAL, REVIEW.replace("{", " [", 1), "[" + message(REVIEW) + "]"):
+            for code in (1, 2, -1):
+                with self.subTest(output=output[:40], code=code):
+                    self.runner.next_code, self.runner.next_out = code, output
+                    decision = self.gate(self.worker())
+                    self.assertEqual((decision.outcome, decision.reason), ("review_failed", ARGUMENTS_REFUSED))
+                    self.assertEqual((decision.blocking, decision.logged, decision.sessions_used), ((), (), 1))
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_neg_no_second_start_with_fewer_switches(self):
+        self.runner.next_code, self.runner.next_out = 1, REFUSAL
+        self.gate(self.worker())
+        self.assertEqual(len(self.runner.starts), 1)
+        argv, folder = self.runner.starts[0][:2]
+        self.assertEqual(argv, cr.build_argv(self.exe, folder))
+        self.assertEqual([b for a, b in zip(argv, argv[1:]) if a == "--disable"], list(CODEX_DISABLED_FEATURES))
+        self.assertIn("web_search=disabled", argv)
+
+    def test_a_program_that_refuses_its_arguments_has_its_own_word(self):
+        self.assertEqual(ARGUMENTS_REFUSED, "reviewer_arguments_refused")
+        result = self.finish(REFUSAL, code=1)
+        self.assertEqual((result.status, result.summary), ("failed", ""))
+        self.assertEqual(result.evidence, ("exit_code=1", cr.UNVERIFIED, ARGUMENTS_REFUSED))
+        decision = self.gate(self.worker())  # the program's own text goes nowhere
+        self.assertEqual(decision.reason, ARGUMENTS_REFUSED)
+        self.assertNotIn("web_search_mode", repr((result, decision)))
+
+    def test_neg_the_word_is_not_given_when_the_program_got_further(self):
+        for code, output in ((0, ""), (0, REFUSAL), (0, '[{"a":1,"a":2}]'), (1, '{"type":"thread.started"}'),
+                             (1, REFUSAL + "\r\n  {\"type"),
+                             (1, '{"type":"error","type":"x"}'), (1, message(REVIEW)), (1, "{}")):
+            with self.subTest(code=code, output=output[:40]):
+                self.assertEqual(self.finish(output, code=code).evidence, (f"exit_code={code}", cr.UNVERIFIED))
+                self.assertNotEqual(self.gate(self.worker()).reason, ARGUMENTS_REFUSED)
+
+    def test_neg_a_stopped_or_too_long_run_does_not_get_the_word(self):
+        self.runner.next_code, self.runner.next_out = None, ""
+        self.assertEqual(self.gate(self.worker()).reason, "reviewer_failed")
+        self.assertEqual(self.runner.kills, [0])
+        with mock.patch.object(cr, "OUTPUT_LIMIT", 10):
+            self.assertNotIn(ARGUMENTS_REFUSED, self.finish(REFUSAL, code=1).evidence)
+
+    def test_neg_the_gate_takes_the_word_only_from_a_failed_result(self):
+        cases = (("completed", REVIEW, (ARGUMENTS_REFUSED,), ("accepted", "")),
+                 ("partial", "", (ARGUMENTS_REFUSED,), ("review_failed", "reviewer_partial")),
+                 ("failed", "", ("exit_code=1",), ("review_failed", "reviewer_failed")),
+                 ("failed", "", None, ("review_failed", "reviewer_failed")),
+                 ("failed", "", ARGUMENTS_REFUSED + " and more", ("review_failed", "reviewer_failed")))
+        for status, summary, evidence, expected in cases:
+            with self.subTest(status=status, evidence=evidence):
+                self.runner.next_code, self.runner.next_out = 0, ""
+                worker = self.worker()
+                result = WorkerResult(status=status, summary=summary, changed_files=(), evidence=evidence)
+                with mock.patch.object(worker, "collect", return_value=result):
+                    decision = self.gate(worker)
+                self.assertEqual((decision.outcome, decision.reason), expected)
 
 
 if __name__ == "__main__":
