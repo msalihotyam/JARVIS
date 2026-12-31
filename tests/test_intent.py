@@ -14,8 +14,10 @@ skipped and no connector is executed by the understanding step itself.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import json
+import re
 import shutil
 import os
 import sqlite3
@@ -27,7 +29,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from jarvis import cli
+from jarvis import clarify, cli
 from jarvis.app import (
     EXIT_AWAITING_APPROVAL,
     EXIT_AWAITING_CLARIFICATION,
@@ -1892,6 +1894,53 @@ class ClarifyProposalTests(unittest.TestCase):
         for kind, content in cases:
             with self.subTest(kind=kind, content=content), self.assertRaises(ProposalError):
                 parse_clarify_proposal(kind, content)
+
+    def test_the_prompt_names_every_key_and_type_that_fill_brief_takes(self) -> None:
+        def takes(**values) -> bool:
+            try:
+                clarify.fill_brief(clarify.ProjectBrief(), values)
+            except ValueError:
+                return False
+            return True
+
+        lines = CLARIFY_SYSTEM_PROMPT.splitlines()
+        shapes = dict(line[2:].split(": ", 1) for line in lines if line.startswith("- "))
+        text_keys, flag, examples = shapes
+        self.assertEqual(("outgoing_or_money", "acceptance_examples"), (flag, examples))
+        self.assertEqual(set(clarify.SLOTS), {*text_keys.split(", "), flag})
+        # The numbers come out of the prompt and go into the check itself.
+        limit = int(re.search(r"a JSON string of at most (\d+) characters", shapes[text_keys])[1])
+        for key in text_keys.split(", "):
+            with self.subTest(key=key):
+                self.assertTrue(takes(**{key: "x" * limit}))
+                self.assertFalse(takes(**{key: "x" * (limit + 1)}))
+                self.assertFalse(takes(**{key: False}))
+        self.assertIn("a JSON boolean, never a string: true when", shapes[flag])
+        self.assertIn("false when", shapes[flag])
+        self.assertTrue(takes(**{flag: True}) and takes(**{flag: False}))
+        self.assertFalse(takes(**{flag: "false"}))
+
+        count = int(re.search(r"a JSON list of 1 to (\d+) objects", shapes[examples])[1])
+        item_limit = int(re.search(r"text and check are at most (\d+) characters", shapes[examples])[1])
+        shape = re.search(r"\{.*?\}", shapes[examples])[0]
+        item = json.loads(shape.replace("<string>", '"x"').replace("<true or false>", "true"))
+        self.assertEqual([field.name for field in dataclasses.fields(clarify.AcceptanceExample)], list(item))
+        self.assertTrue(takes(**{examples: [item] * count}))
+        self.assertFalse(takes(**{examples: [item] * (count + 1)}))
+        self.assertFalse(takes(**{examples: [{**item, "manual": "true"}]}))
+        for key in ("text", "check"):
+            self.assertTrue(takes(**{examples: [{**item, key: "x" * item_limit}]}))
+            self.assertFalse(takes(**{examples: [{**item, key: "x" * (item_limit + 1)}]}))
+        self.assertIn("always given together with definition_of_done", shapes[examples])
+        self.assertIn("Take examples only from what the user stated", shapes[examples])
+        self.assertIn("exactly as the user wrote it", shapes[text_keys])
+        self.assertIn('Kind "answers" or "correction"', CLARIFY_SYSTEM_PROMPT)
+
+    def test_the_prompt_ties_numbered_replies_to_the_open_questions(self) -> None:
+        line = next(line for line in CLARIFY_SYSTEM_PROMPT.splitlines() if "numbered replies" in line)
+        self.assertIn("context.clarify.state.open_questions", line)
+        self.assertIn("in that order", line)
+        self.assertIn('"Hayır" belongs to the question with its number', line)
 
     def test_the_clarify_adapter_is_its_own_cold_call(self) -> None:
         adapter = build_default_app(isolated_settings(self)).clarify_model

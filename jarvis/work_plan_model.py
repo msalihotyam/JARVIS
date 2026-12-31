@@ -1,7 +1,8 @@
 """AC7PLANMODEL1: the real model behind ``plan_model`` and ``propose``.
 
 One fresh subscription CLI call per proposal, through the injected worker
-``ProcessRunner``. The child has no tool, no MCP server and no session; it runs
+``ProcessRunner``; ``propose`` asks once more when the answer has a wrong shape.
+The child has no tool, no MCP server and no session; it runs
 in an empty private directory and sees only the prompt on stdin. Its answer is
 untrusted data: ``work_planner`` and ``clarify`` still validate every field.
 
@@ -21,8 +22,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from jarvis.clarify import ProjectBrief, fill_brief, question_set
 from jarvis.connectors.claude_code import PROHIBITED_BILLING_ENV_VARS, ClaudeCodeConnector
-from jarvis.intent import CLARIFY_KINDS, CLARIFY_SYSTEM_PROMPT, ProposalError, parse_clarify_proposal
+from jarvis.intent import CLARIFY_KINDS, CLARIFY_SYSTEM_PROMPT, parse_clarify_proposal
 from jarvis.work_controls import budget_for
 from jarvis.work_plan import CHECK_ALLOWLIST, CONNECTOR_CLASSES, MAX_CHILDREN_BY_SIZE, OPERATION_CLASSES, SESSIONS_PER_SLICE, Refusal
 from jarvis.work_planner import MAX_PLAN_BYTES
@@ -175,21 +177,55 @@ def plan_model(context: dict[str, Any], *, runner: ProcessRunner, command: str,
         return _refusal(exc)
 
 
+#: The refusals of an answer that came and was wrong -> the closed word the model is
+#: told when it is asked once more. Nothing else is asked again: not a timeout, a
+#: billing refusal, a missing program or a failed call.
+REPEAT_WORDS = {"non_json_answer": "not_a_json_object", "duplicate_key": "wrong_shape",
+                "bad_proposal": "wrong_shape", "bad_value": "wrong_value"}
+
+
+def _checked(kind: str, text: str) -> Any:
+    """The proposal in ``text`` when clarify.py takes it, by its own checks, or WorkerRefused."""
+    json.loads(text, object_pairs_hook=_unique)
+    try:
+        data = parse_clarify_proposal(kind, text)
+        if kind == "questions":
+            question_set(1, data, ProjectBrief())
+    except ValueError:
+        raise WorkerRefused("bad_proposal") from None
+    if kind != "questions":
+        try:
+            fill_brief(ProjectBrief(), data)
+        except ValueError:
+            raise WorkerRefused("bad_value") from None
+    return data
+
+
 def propose(kind: str, context: dict[str, Any], *, runner: ProcessRunner, command: str,
             environ: Mapping[str, str] | None = None, timeout_s: float = TIMEOUT_S,
             clock: Callable[[], float] = time.monotonic,
             sleep: Callable[[float], None] = time.sleep) -> Any:
-    """One clarify proposal (``questions``, ``answers`` or ``correction``), or a Refusal."""
+    """One clarify proposal (``questions``, ``answers`` or ``correction``), or a Refusal.
+
+    An answer clarify.py would refuse is asked for once more, inside the same
+    ``timeout_s``; it is never mended here."""
+    def ask(limit: float) -> Any:
+        return _checked(kind, _ask(CLARIFY_SYSTEM_PROMPT, payload, runner=runner, command=command,
+                                   environ=environ, timeout_s=limit, clock=clock, sleep=sleep))
+
     try:
         if kind not in CLARIFY_KINDS:
             raise WorkerRefused("unknown_kind")
         payload = {"context": {"clarify_kind": kind, "clarify": _plain(context)}}
-        text = _ask(CLARIFY_SYSTEM_PROMPT, payload, runner=runner, command=command, environ=environ,
-                    timeout_s=timeout_s, clock=clock, sleep=sleep)
-        json.loads(text, object_pairs_hook=_unique)
-        return parse_clarify_proposal(kind, text)
-    except ProposalError:
-        return Refusal("bad_proposal", "plan model call refused")
+        started = clock()
+        try:
+            return ask(timeout_s)
+        except WorkerRefused as exc:
+            word = REPEAT_WORDS.get(exc.code)
+            if word is None or (left := timeout_s - (clock() - started)) <= 0:
+                raise
+        payload["context"]["clarify_retry"] = word
+        return ask(left)
     except Exception as exc:
         return _refusal(exc)
 

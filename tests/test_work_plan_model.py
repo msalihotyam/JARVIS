@@ -9,8 +9,9 @@ from functools import partial
 from pathlib import Path
 from unittest import mock
 
-from jarvis import work_plan_model, work_planner
+from jarvis import clarify, work_plan_model, work_planner
 from jarvis.connectors.claude_code import PROHIBITED_BILLING_ENV_VARS
+from jarvis.intent import CLARIFY_SYSTEM_PROMPT
 from jarvis.work_plan import Plan, PlanBudget, PlanCheck, PlanSlice, Refusal
 from tests import test_work_planner as planner_tests
 
@@ -48,6 +49,22 @@ class FakeRunner:
 
     def output(self, handle):
         return self.text
+
+
+class AnswerRunner(FakeRunner):
+    """One written answer per start, in the envelope the CLI prints; the last one stays."""
+
+    def __init__(self, *answers, **changes):
+        super().__init__(**changes)
+        self.answers = list(answers)
+
+    def start(self, argv, cwd, env, stdin, verify_cwd):
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        self.text = reply(answer, duration_ms=812, num_turns=1, session_id="s-1", total_cost_usd=0.01)
+        return super().start(argv, cwd, env, stdin, verify_cwd)
+
+    def sent(self):
+        return [json.loads(start["stdin"].rpartition("\n")[2])["context"] for start in self.starts]
 
 
 class ModelCase(unittest.TestCase):
@@ -99,7 +116,7 @@ class RefusalTests(ModelCase):
         runner = FakeRunner(reply("{}"))
         self.ask(runner)
         self.propose(runner)
-        self.assertEqual(len(runner.starts), 2)
+        self.assertEqual(len(runner.starts), 3)  # the clarify answer "{}" is asked for once more
         for start in runner.starts:
             argv = start["argv"]
             self.assertEqual(argv.count("--tools"), 1)
@@ -227,6 +244,111 @@ class RefusalTests(ModelCase):
                            ("answers", '{"questions": []}'), ("correction", '{"values": {}, "x": 1}')):
             with self.subTest(kind=kind, text=text):
                 self.assertCode(self.propose(FakeRunner(reply(text)), kind), "bad_proposal")
+
+
+SECRET = "kiraz-reçeli"
+QUESTION = {"slot": "users", "text": "Kim kullanacak?"}
+GOOD = {"questions": json.dumps({"questions": [QUESTION]}),
+        "answers": '{"values": {"outgoing_or_money": false}}', "correction": '{"values": {"users": "ben"}}'}
+
+
+def values(**changes):
+    return json.dumps({"values": changes}, ensure_ascii=False)
+
+
+#: (kind, answer) -> the code of the refusal, the word of the repeat
+WRONG = (
+    ("answers", f"Tabii! {SECRET}", "non_json_answer", "not_a_json_object"),
+    ("questions", f'["{SECRET}"]', "non_json_answer", "not_a_json_object"),
+    ("answers", f'{{"values": {{"users": "{SECRET}", "users": "x"}}}}', "duplicate_key", "wrong_shape"),
+    ("answers", f'{{"users": "{SECRET}"}}', "bad_proposal", "wrong_shape"),
+    ("correction", f'{{"values": {{}}, "{SECRET}": 1}}', "bad_proposal", "wrong_shape"),
+    ("questions", json.dumps({"questions": [SECRET]}), "bad_proposal", "wrong_shape"),
+    ("questions", json.dumps({"questions": [{"slot": SECRET, "text": "?"}]}), "bad_proposal", "wrong_shape"),
+    ("answers", values(outgoing_or_money="Hayır", users=SECRET), "bad_value", "wrong_value"),
+    ("answers", values(acceptance_examples=SECRET), "bad_value", "wrong_value"),
+    ("answers", values(**{SECRET: "x"}), "bad_value", "wrong_value"),
+    ("correction", values(users=[SECRET]), "bad_value", "wrong_value"),
+)
+
+
+class RepeatTests(ModelCase):
+    """CLARIFYSHAPE1: an answer clarify.py would refuse is asked for once more, nothing else is."""
+
+    def test_neg_a_second_wrong_shape_is_the_refusal_of_today(self):
+        for kind, text, code, _ in WRONG:
+            with self.subTest(kind=kind, text=text):
+                runner = AnswerRunner(text, text, GOOD[kind])
+                self.assertEqual(self.propose(runner, kind), Refusal(code, "plan model call refused"))
+                self.assertEqual(len(runner.starts), 2)  # the good third answer is never asked for
+
+    def test_neg_no_repeat_after_a_timeout_or_a_billing_refusal(self):
+        bad = "no"
+        cases = {
+            "timeout": (AnswerRunner(bad, codes=[None]), {}, "model_timeout", 1),
+            "billing": (AnswerRunner(bad), {"environ": {"ANTHROPIC_API_KEY": "x"}}, "billing_env_present", 0),
+            "missing program": (AnswerRunner(bad, error=FileNotFoundError("x")), {}, "call_failed", 1),
+            # a ValueError is the class a wrong value has too: the runner's own is no wrong answer
+            "runner ValueError": (AnswerRunner(bad, error=ValueError("x")), {}, "call_failed", 1),
+            "exit code": (AnswerRunner(bad, codes=[1]), {}, "model_failed", 1),
+            "oversized": (AnswerRunner("x" * (work_plan_model.MAX_OUTPUT_CHARS + 1)), {}, "oversized", 1),
+        }
+        for name, (runner, changes, code, starts) in cases.items():
+            with self.subTest(name):
+                self.assertCode(self.propose(runner, "answers", **changes), code)
+                self.assertEqual(len(runner.starts), starts)
+
+    def test_neg_the_repeat_carries_no_user_text_in_its_reason(self):
+        for kind, text, _, word in WRONG:
+            with self.subTest(kind=kind, text=text):
+                runner = AnswerRunner(text)
+                result = self.propose(runner, kind)
+                self.assertNotIn(SECRET, repr(result))
+                first, second = runner.sent()
+                self.assertNotIn("clarify_retry", first)
+                self.assertEqual(second, {**first, "clarify_retry": word})
+                self.assertNotIn(SECRET, runner.starts[1]["stdin"])
+                self.assertEqual(runner.starts[0]["argv"], runner.starts[1]["argv"])
+
+    def test_the_prompt_names_every_word_of_the_repeat(self):
+        self.assertEqual({word for *_, word in WRONG}, set(work_plan_model.REPEAT_WORDS.values()))
+        for word in ("context.clarify_retry", *work_plan_model.REPEAT_WORDS.values()):
+            self.assertIn(word, CLARIFY_SYSTEM_PROMPT)
+
+    def test_a_wrong_first_answer_and_a_right_second_one_fill_the_brief(self):
+        for kind, text, *_ in WRONG:
+            with self.subTest(kind=kind, text=text):
+                runner = AnswerRunner(text, GOOD[kind])
+                result = self.propose(runner, kind)
+                self.assertEqual(result, next(iter(json.loads(GOOD[kind]).values())))
+                self.assertEqual(len(runner.starts), 2)
+                if kind != "questions":
+                    clarify.fill_brief(clarify.ProjectBrief(), result)
+
+    def timed(self, first_s, codes):
+        """Two asks with a limit of 5 s; the first answer takes ``first_s``. -> result, runner, end."""
+        now = [0.0]
+        runner = AnswerRunner("no", GOOD["answers"], codes=codes)
+        start = runner.start
+
+        def slow(*args):
+            now[0] += first_s if not runner.starts else 0
+            return start(*args)
+
+        runner.start = slow
+        result = self.propose(runner, "answers", clock=lambda: now[0],
+                              sleep=lambda s: now.__setitem__(0, now[0] + 0.5))
+        return result, runner, now[0]
+
+    def test_neg_no_repeat_when_the_time_is_used_up(self):
+        result, runner, _ = self.timed(5, [0])
+        self.assertCode(result, "non_json_answer")
+        self.assertEqual(len(runner.starts), 1)
+
+    def test_neg_both_calls_stay_inside_one_time_limit(self):
+        result, runner, end = self.timed(3, [0, None])
+        self.assertCode(result, "model_timeout")
+        self.assertEqual((len(runner.starts), runner.killed, end), (2, ["child"], 5.0))
 
 
 class CallTests(ModelCase):

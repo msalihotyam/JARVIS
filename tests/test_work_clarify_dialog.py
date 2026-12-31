@@ -4,10 +4,11 @@ import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from unittest import mock
 
-from jarvis import clarify
+from jarvis import clarify, work_plan_model
 from jarvis.core import AgentCore
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.registry import ToolRegistry
@@ -293,6 +294,75 @@ class ClarifyDialogTests(unittest.TestCase):
         latest = self.memory.latest_work_run(run_id)
         self.assertIs(latest.state, RunState.INTERRUPTED)
         self.assertIs(latest.resume_state, RunState.CLARIFYING)
+
+    #: The nine questions, and the owner's answers in plain sentences (live, 31 December).
+    QUESTIONS = [{"slot": slot, "text": f"{slot} nedir?"} for slot in clarify.SLOTS]
+    REPLIES = ("1. Yemek tariflerimi saklamak\n2. Sadece ben\n3. Windows\n4. {root}\n5. Tarif ekleyip arayınca bulmalı\n"
+               "6. Yok\n7. Bulut\n8. Düşük\n9. Hayır")
+
+    def real_dialog(self, *answers):
+        """``turn(text)`` of the whole dialog, its model child and the target folder."""
+        # Here, because tests.test_work_planner imports this module.
+        from tests.test_work_plan_model import AnswerRunner
+
+        root = str(self.dir / "tarif")
+        runner = AnswerRunner(json.dumps({"questions": self.QUESTIONS}), *answers)
+        options = {"runner": runner, "command": str(self.dir / "claude.exe"), "environ": {},
+                   "clock": lambda: 0.0, "sleep": lambda s: None}
+
+        def turn(text):
+            self.turn += 1
+            at = T0 + timedelta(minutes=self.turn)
+            return self.core.clarify_turn(
+                CONV, text, turn=self.turn, boot_id="boot-1", at=at,
+                propose=lambda kind, context: work_plan_model.propose(kind, context, **options),
+                plan_model=partial(work_plan_model.plan_model, now=at.timestamp, **options))
+
+        self.assertEqual(turn(IDEA), clarify.CONFIRM_PROMPT)
+        self.assertIn("9. outgoing_or_money nedir?", turn("evet"))
+        return turn, runner, root
+
+    def answer(self, root, **changes):
+        return json.dumps({"values": {
+            "goal": "Yemek tariflerimi saklamak", "users": "Sadece ben", "platform": "Windows",
+            "target_location": root, "definition_of_done": "Tarif ekleyip arayınca bulmalı",
+            "acceptance_examples": [{"text": "Eklenen tarif aramada çıkar", "check": "birim testi", "manual": False}],
+            "constraints": "Yok", "out_of_scope": "Bulut", "data_sensitivity": "Düşük",
+            "outgoing_or_money": False, **changes}}, ensure_ascii=False)
+
+    def test_neg_a_text_in_place_of_a_boolean_is_never_taken(self):
+        for text in ("Hayır", "false", "", 0):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                clarify.fill_brief(clarify.ProjectBrief(), {"outgoing_or_money": text})
+        wrong = self.answer("C:/tarif", outgoing_or_money="Hayır")
+        turn, runner, root = self.real_dialog(wrong, wrong, self.answer("C:/tarif"))
+        self.assertEqual(turn(self.REPLIES.format(root=root)), "Yanıtınızı işleyemedim; lütfen tekrar yazar mısınız?")
+        self.assertEqual(len(runner.starts), 3)  # the questions, the answers and one repeat
+        state = self.core._clarify_active(CONV, "boot-1")[1]
+        self.assertEqual(state.brief, clarify.ProjectBrief())  # nothing of the wrong answer is kept
+        self.assertTrue(turn(self.REPLIES.format(root=root)).startswith("Anladığım kadarıyla:"))
+
+    def test_a_reply_in_the_shape_of_the_prompt_reaches_the_read_back(self):
+        from tests.test_work_plan import example
+        from tests.test_work_planner import covering
+
+        root = str(self.dir / "tarif")
+        plan = {**example(), **covering("unit", "contract-1"), "project_root": root, "connector_classes": [],
+                "operation_classes": []}
+        turn, runner, root = self.real_dialog(self.answer(root), json.dumps(plan))
+        text = self.REPLIES.format(root=root)
+        readback = turn(text)
+        self.assertTrue(readback.startswith("Anladığım kadarıyla:"), readback)
+        for line in (root, "Dışarıya gönderim veya para: Hayır", "Örnek: Eklenen tarif aramada çıkar (birim testi)"):
+            self.assertIn(line, readback)
+        sent = runner.sent()[1]
+        self.assertEqual((sent["clarify_kind"], sent["clarify"]["text"]), ("answers", text))
+        # what the prompt calls context.clarify.state.open_questions, in the order the user saw
+        self.assertEqual(sent["clarify"]["state"]["open_questions"], [q["text"] for q in self.QUESTIONS])
+        self.assertEqual(turn("evet"), "Plan hazır (küçük); onaylanan özete bağlı olarak inşa aşamasına geçti.")
+        self.assertEqual(len(runner.starts), 3)  # questions, answers, plan: no repeat was needed
+        self.assertIs(self.runs()[0].state, RunState.BUILDING)
+        self.assertFalse(Path(root).exists())
 
 
 if __name__ == "__main__":
