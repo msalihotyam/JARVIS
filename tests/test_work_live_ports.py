@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -16,7 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from jarvis import new_project, stage_git, work_live_ports, work_proc, work_provider
+from jarvis import job_sources, new_project, stage_git, work_live_ports, work_plan, work_planner, work_proc, work_provider
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.n6_lease import _os_lock
 from jarvis.work_controls import Budget, Usage, budget_for
@@ -43,7 +44,9 @@ NAMES = {"manager", "target", "worker", "route", "verify_cwd", "link_rescan", "t
 
 def step(ordinal=1, slug=None, run_id=RUN, state=StepState.PENDING):
     slug = slug or f"s{ordinal}"
-    return WorkStep(run_id, step_key(run_id, ordinal, slug), ordinal, slug, state, NOW)
+    made = WorkStep(run_id, step_key(run_id, ordinal, slug), ordinal, slug, StepState.PENDING, NOW)
+    last = {"attempt": MAX_REVISIONS + 1} if state is StepState.FAILED_AFTER_CAP else {}  # its rule D2
+    return replace(made, state=state, **last)
 
 
 def plan(**changes):
@@ -57,6 +60,14 @@ def plan(**changes):
                               "wall_clock_seconds": 100, "model_calls": 9, **budgets}),
         child_count=2, expires_at=1, new_dependencies=())
     return replace(base, **changes)
+
+
+def plan_of(count, **changes):
+    """A plan of ``count`` slices, "goal 1" on."""
+    slices = tuple(PlanSlice(f"S{number}", f"goal {number}", (f"s{number}.py",), ("unit",))
+                   for number in range(1, count + 1))
+    return plan(**{"slices": slices, "targets": tuple(f"s{number}.py" for number in range(1, count + 1)),
+                   "child_count": count, **changes})
 
 
 class Store:
@@ -464,18 +475,117 @@ class StepTests(_Case):
 
 
 class ValueTests(_Case):
+    WIDE = {"worker_sessions": 50, "wall_clock_seconds": 90000, "model_calls": 77}
+    FACTS = {"target_folders": ["C:/x/kutu"], "existing_repo": True, "outgoing_actions": False,
+             "money_actions": False, "manual_checks": False, "jarvis_repo": False}
+
     def test_the_question_of_the_click_shows_the_limits_the_run_uses(self):
         """CDX F9: the run clamps both numbers of the plan, so the question must not promise the raw ones."""
         for given, want in (((50, 9), ("10", str(MAX_REVISIONS))), ((4, 2), ("4", "2"))):
             made = plan(budgets={"worker_sessions": given[0], "revisions_per_slice": given[1]})
             events = [SimpleNamespace(payload_json=json.dumps(facts)) for facts in (
-                {"plan": {}, "project_root": "C:/x/kutu"}, {"approval": {"expires_at": 1798620000}})]
+                {"plan": {}, "project_root": "C:/x/kutu", "jarvis_repo": False, "facts": self.FACTS},
+                {"approval": {"expires_at": 1798620000}})]
             with self.subTest(given=given), \
                     patch("jarvis.work_intake.read_approval", return_value=SimpleNamespace(said="approved")), \
                     patch("jarvis.work_intake._ReadOnlyStore", return_value=SimpleNamespace(work_events=lambda _run: events)), \
                     patch.object(work_live_ports.Plan, "from_dict", return_value=made):
                 got = work_live_ports.click_facts(self.root / "x.db", RUN, LOCK)
             self.assertEqual((got.get("sessions"), got.get("corrections")), want)
+
+    def clicked(self, made, **row):
+        """click_facts of a run whose ledger holds this plan, with the fields of ``row`` beside it."""
+        stored = {"plan": made.to_dict(), "project_root": "C:/x/kutu", "jarvis_repo": False, **row}
+        events = [SimpleNamespace(payload_json=json.dumps(facts)) for facts in (
+            stored, {"approval": {"expires_at": 1798620000}})]
+        with patch("jarvis.work_intake.read_approval", return_value=SimpleNamespace(said="approved")), \
+                patch("jarvis.work_intake._ReadOnlyStore",
+                      return_value=SimpleNamespace(work_events=lambda _run: events)):
+            return work_live_ports.click_facts(self.root / "x.db", RUN, LOCK)
+
+    def test_the_click_facts_of_a_medium_job_name_its_own_limits(self):
+        wide = {"worker_sessions": 50, "wall_clock_seconds": 90000, "model_calls": 77}
+        for count, budgets, want in ((6, wide, ("30", "77", "28800")),
+                                     (6, {"worker_sessions": 12, "wall_clock_seconds": 500}, ("12", "9", "500")),
+                                     (5, wide, ("10", "77", "7200")),
+                                     (16, wide, ("50", "77", "90000"))):
+            with self.subTest(count=count, budgets=budgets):
+                got = self.clicked(plan_of(count, budgets=budgets), facts=self.FACTS)
+                self.assertEqual((got.get("sessions"), got.get("model_calls"), got.get("wall_seconds")), want)
+
+    def test_the_click_facts_take_the_size_from_the_stored_facts_of_the_brief(self):
+        wide = {"worker_sessions": 50, "wall_clock_seconds": 90000, "model_calls": 77}
+        facts = {"target_folders": ["C:/x/kutu"], "existing_repo": True, "outgoing_actions": False,
+                 "money_actions": False, "manual_checks": False, "jarvis_repo": False}
+        made = plan_of(2, budgets=wide)
+        self.assertEqual(self.clicked(made, facts=facts).get("sessions"), "10")  # the run makes the folder itself
+        self.assertEqual(self.clicked(made, facts=facts | {"manual_checks": True}).get("sessions"), "50")
+
+    def test_the_row_of_an_intake_shows_the_budget_that_the_live_run_gets(self):
+        """The row says "large" and holds no facts; the run knows the brief and the real size."""
+        for count, budgets, risky in (
+                (16, self.WIDE, {}), (2, {}, {}), (2, {}, {"manual_checks": True}), (6, {}, {"money_actions": True}),
+                (5, {"worker_sessions": 10, "wall_clock_seconds": 7200}, {}),
+                (6, {"worker_sessions": 30, "wall_clock_seconds": 28800}, {})):
+            with self.subTest(count=count, budgets=budgets, risky=risky):
+                made, facts = plan_of(count, budgets=budgets), {**self.FACTS, "existing_repo": False, **risky}
+                runs = work_proc.live_budget(made, facts, work_plan.classify(facts, made)[0])
+                got = self.clicked(made, size="large", brief_hash="b" * 64)
+                self.assertEqual((got.get("sessions"), got.get("model_calls"), got.get("wall_seconds")),
+                                 (str(runs.sessions), str(runs.model_calls), str(runs.wall_seconds)))
+
+    def test_neg_the_row_of_an_intake_shows_no_number_that_the_run_may_not_get(self):
+        """The folder of a job of two slices was there at the intake (medium, 20 sessions let through) and is gone at
+        the click (small, 10): the row tells neither, nor whether the brief has outgoing work."""
+        for count, budgets in ((2, {"worker_sessions": 20, "wall_clock_seconds": 20000}), (2, {"worker_sessions": 11}),
+                               (5, {"wall_clock_seconds": 7201}), (6, {"worker_sessions": 31}),
+                               (15, {"wall_clock_seconds": 28801}), (2, self.WIDE), (6, self.WIDE)):
+            with self.subTest(count=count, budgets=budgets):
+                self.assertEqual(self.clicked(plan_of(count, budgets=budgets), size="large", brief_hash="b" * 64), {})
+        with self.subTest("the intake could not read the folder and called it ours; the run reads it and does not"):
+            self.assertEqual(self.clicked(plan_of(2, budgets=self.WIDE), jarvis_repo=True), {})
+
+    def test_neg_the_planner_lets_no_plan_through_that_asks_for_more_than_its_size(self):
+        """Why the row of an ordinary intake still shows its numbers."""
+        for count, budgets in ((2, {"worker_sessions": 11}), (2, {"wall_clock_seconds": 7201}),
+                               (6, {"worker_sessions": 31}), (6, {"wall_clock_seconds": 28801})):
+            with self.subTest(count=count, budgets=budgets), patch.object(work_planner, "validate", return_value=[]), \
+                    patch.object(work_planner, "uncovered", return_value=[]):
+                said = work_planner._check(json.dumps(plan_of(count, budgets=budgets).to_dict()), None, "C:/x/kutu",
+                                           {**self.FACTS, "existing_repo": False}, [])
+                self.assertEqual([refusal.code for refusal in said], ["oversized"])
+
+    def test_neg_a_number_of_sessions_that_the_reader_refuses_shows_no_number(self):
+        for sessions, shown in ((-1, None), (0, None), (1, "1"), (999, "999"), (1000, None), (5000, None)):
+            with self.subTest(sessions=sessions), patch("jarvis.work_proc.live_budget", return_value=SimpleNamespace(
+                    sessions=sessions, model_calls=9, wall_seconds=100)):
+                self.assertEqual(self.clicked(plan_of(2)).get("sessions"), shown)
+
+    def test_neg_a_size_that_cannot_be_read_shows_no_number(self):
+        made = plan_of(2)
+        self.assertEqual(self.clicked(made)["sessions"], "4")
+        for row in ({"jarvis_repo": None}, {"jarvis_repo": "no"}, {"facts": None}, {"facts": 7}, {"facts": {}},
+                    {"facts": {"target_folders": ["C:/x"]}}, {"plan": {}}, {"plan": None},
+                    {"facts": self.FACTS | {"target_folders": ["C:/x/kutu", "C:/x/kutu"]}}):
+            with self.subTest(row=row):
+                self.assertEqual(self.clicked(made, **row), {})
+
+    def test_neg_a_budget_that_is_refused_shows_no_number(self):
+        with patch("jarvis.work_proc.live_budget", return_value=work_plan.Refusal("too_large", "x")):
+            self.assertEqual(self.clicked(plan_of(2)), {})
+
+    def test_neg_the_child_writes_only_the_facts_that_the_reader_knows(self):
+        facts = {name: "1" for name in job_sources.INTAKE_MORE} | {"model_calls": "9", "wall_seconds": "100"}
+        report = self.root / "report.json"
+        with patch.object(work_live_ports, "click_facts", return_value=facts), \
+                patch("jarvis.work_intake._report", return_value=True) as wrote:
+            self.assertEqual(work_live_ports.main(
+                ["--run", RUN, "--plan-hash", LOCK, "--db", str(self.root / "x.db"), "--report", str(report)]), 0)
+            self.assertEqual(set(wrote.call_args.args[2]), {"run", "plan_hash", *job_sources.INTAKE_MORE})
+            work_live_ports.click_facts.return_value = {}  # nothing is known: said without a number
+            self.assertEqual(work_live_ports.main(
+                ["--run", RUN, "--plan-hash", LOCK, "--db", str(self.root / "x.db"), "--report", str(report)]), 1)
+        self.assertEqual(wrote.call_args.args, (str(report), "not_known", {}))
 
     def test_changed_locked_fixture_refused(self):
         text = b"assert True\n"
@@ -567,6 +677,196 @@ class ValueTests(_Case):
         self.assertEqual(task(step(), None, [7, None]), text)
         text = task(step(), None, [{"gate": "review", "detail": "z" * 5000}] * 50)
         self.assertEqual((text.count("- review: "), text.count("z")), (40, 40 * 2000))
+
+
+class BuiltTests(_Case):
+    """What the writer and the reviewer are told about the slices that are accepted already."""
+
+    HEAD = "Slices accepted so far"
+
+    def setUp(self):
+        super().setUp()
+        slices = plan_of(5).slices
+        slices = (*slices[:3], replace(slices[3], goal="z" * 5000), slices[4])
+        self.held = self.live(plan=plan_of(5, budgets={"worker_sessions": 10}, slices=slices))
+        self.tree: dict[str, str] = {}
+        self.tip = self.commit()
+
+    def git(self, *args, data=None):
+        env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        env |= {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "t",
+                "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+                "GIT_INDEX_FILE": str(self.root / "index")}
+        return subprocess.run([shutil.which("git"), "-C", str(self.folder), *args], input=data, env=env,
+                              capture_output=True, check=True).stdout.decode().strip()
+
+    def commit(self):
+        """A commit of ``self.tree`` (name -> text), without a checkout."""
+        (self.root / "index").unlink(missing_ok=True)
+        blobs = {text: self.git("hash-object", "-w", "--stdin", data=text.encode()) for text in set(self.tree.values())}
+        listed = "".join(f"100644 {blobs[text]}\t{name}\0" for name, text in self.tree.items())
+        self.git("update-index", "-z", "--index-info", data=listed.encode())
+        return self.git("commit-tree", self.git("write-tree"), "-m", "x")
+
+    def accepted(self, ordinal, state=StepState.ACCEPTED, tree=None, **receipt):
+        """Slice ``ordinal`` as the driver and the apply port leave it: its step, its two refs and its receipt."""
+        key, old = f"key-{ordinal}", self.tip
+        self.tree = {**self.tree, f"s{ordinal}.py": f"{ordinal}"} if tree is None else tree
+        self.tip = self.commit()
+        refs = f"refs/jarvis/applied/{RUN}/{hashlib.sha256(key.encode()).hexdigest()}"
+        self.git("update-ref", f"{refs}/old", old)
+        self.git("update-ref", f"{refs}/new", self.tip)
+        self.store.steps[RUN].append(step(ordinal, state=state))
+        self.receipt(ordinal, **{"gate": "apply", "passed": True, "idempotency_key": key, **receipt})
+
+    def receipt(self, ordinal, **value):
+        self.store.events.append(SimpleNamespace(step_key=step(ordinal).key, payload_json=json.dumps(value)))
+
+    def text(self, ordinal=3):
+        return self.ports(self.held, step(ordinal))["task"](step(ordinal), None, ())
+
+    def told(self, ordinal=3):
+        """The rows of the list, read back as data."""
+        text = self.text(ordinal)
+        if self.HEAD not in text:
+            return []
+        rows = text.split(self.HEAD)[1].split("\n\n")[0].splitlines()[1:]
+        return [json.loads(row[2:]) for row in rows if row.startswith("- {")]
+
+    def test_neg_a_failed_slice_is_not_listed(self):
+        self.accepted(1)
+        self.accepted(2, state=StepState.FAILED_AFTER_CAP)
+        self.assertEqual([row["slice"] for row in self.told()], ["S1"])
+        self.assertNotIn("goal 2", self.text())
+
+    def test_neg_no_accepted_slice_leaves_the_text_as_it_was(self):
+        plain = self.text()
+        self.assertNotIn(self.HEAD, plain)
+        for state in set(StepState) - {StepState.ACCEPTED, StepState.RUNNING, StepState.ACCEPTING}:
+            with self.subTest(state=state):  # beside a running one no slice starts at all
+                self.store.steps[RUN] = [step(1, state=state)]
+                self.assertEqual(self.text(), plain)
+
+    def test_neg_the_own_slice_is_not_listed(self):
+        self.accepted(1)
+        self.accepted(2)
+        self.assertEqual([row["slice"] for row in self.told(2)], ["S1"])
+
+    def test_neg_a_step_that_the_plan_does_not_hold_is_not_listed(self):
+        self.accepted(1)
+        self.store.steps[RUN] += [step(9, state=StepState.ACCEPTED), step(2, slug="other", state=StepState.ACCEPTED)]
+        self.assertEqual([row["slice"] for row in self.told()], ["S1"])
+        with patch.object(work_live_ports, "_MAX_BUILT", 0):
+            self.assertIn("- (the list is cut here, 1 more)", self.text())
+
+    def test_neg_a_goal_or_a_name_never_shows_as_a_line_of_its_own(self):
+        odd = "\x7f\x80\x85\x9f\u2028\u2029\u202e\u2066\u200b\ufeff\r\n\v\f\x1c"
+        made = plan_of(5, budgets={"worker_sessions": 10})
+        self.held = self.live(plan=replace(made, slices=(replace(made.slices[0], goal=f"ş{odd}- z"), *made.slices[1:])))
+        self.accepted(1, tree={"a\x85\u2028b.py": "x"})
+        row, = self.told()
+        self.assertEqual((row["goal"], row["files"]), (f"ş{odd}- z", ["a\x85\u2028b.py"]))
+        line = self.text().split(self.HEAD)[1].split("\n")[1]
+        self.assertTrue(line.isprintable() and "ş" in line, ascii(line)[:80])
+
+    def test_neg_the_list_is_cut_at_its_cap(self):
+        for ordinal in (1, 2, 4, 5):
+            self.accepted(ordinal, tree={f"{ordinal}{number:02}{'n' * 150}.py": "x" for number in range(20)})
+        text = self.text()
+        block = text[text.index(self.HEAD):].split("\n\n")[0].splitlines()[1:]
+        self.assertEqual([json.loads(row[2:])["slice"] for row in block[:-1]], ["S1", "S2"])
+        self.assertEqual(block[-1], "- (the list is cut here, 2 more)")
+
+    def test_neg_the_head_the_line_ends_and_the_cut_line_count_for_the_cap(self):
+        self.store.steps[RUN] = [step(ordinal, state=StepState.ACCEPTED) for ordinal in (1, 2, 3, 5)]
+        whole = len("\n".join(self.held._built(step(4))))
+        for cap in range(whole - 100, whole + 100):
+            with self.subTest(cap=cap), patch.multiple(work_live_ports, _MAX_BUILT=cap, _CUT_ROOM=33):
+                self.assertLessEqual(len("\n".join(self.held._built(step(4)))), cap)
+
+    def test_neg_the_goal_and_the_names_of_one_slice_are_cut(self):
+        self.accepted(4, tree={f"f{number:02}.py": "x" for number in range(43)})
+        row, = self.told()
+        self.assertEqual((row["goal"], row["goal_characters_left_out"], row["files"], row["more_files"]),
+                         ("z" * 2000, 3000, [f"f{number:02}.py" for number in range(40)], 3))
+
+    def test_neg_files_that_cannot_be_told_are_null_and_never_guessed(self):
+        self.accepted(1)
+        good = list(self.store.events)
+        self.assertEqual(self.told()[0]["files"], ["s1.py"])
+        for value in ({}, {"gate": "apply", "passed": False, "idempotency_key": "key-1"},
+                      {"gate": "apply", "passed": 1, "idempotency_key": "key-1"},
+                      {"gate": "apply_intent", "passed": True, "idempotency_key": "key-1"},
+                      {"gate": "apply", "passed": True, "idempotency_key": 7},
+                      {"gate": "apply", "passed": True, "idempotency_key": ["key-1"]},
+                      {"gate": "apply", "passed": True, "idempotency_key": "\ud800"},
+                      {"gate": "apply", "passed": True, "idempotency_key": "key-9"}):
+            with self.subTest(value=value):
+                self.store.events = []
+                self.receipt(1, **value)
+                self.assertIsNone(self.told()[0]["files"])
+        for raw in ("{", "[]", "null", "7", "[" * 100000, None):
+            with self.subTest(raw=str(raw)[:10]):  # one odd row does not hide the good one
+                self.store.events = [*good, SimpleNamespace(step_key=step(1).key, payload_json=raw)]
+                self.assertEqual(self.told()[0]["files"], ["s1.py"])
+
+        for value in ({"idempotency_key": 7}, {"idempotency_key": None}, {}):
+            with self.subTest(last=value):  # the last receipt counts: an older one does not stand in for it
+                self.store.events = list(good)
+                self.receipt(1, gate="apply", passed=True, **value)
+                self.assertIsNone(self.told()[0]["files"])
+
+    def test_the_last_receipt_of_a_slice_tells_its_files(self):
+        self.accepted(1)
+        self.accepted(2)
+        self.receipt(1, gate="apply", passed=True, idempotency_key="key-2")
+        self.assertEqual(self.told()[0]["files"], ["s2.py"])
+
+    def test_the_files_are_those_that_changed_with_odd_names_and_both_ends_of_a_move(self):
+        self.accepted(1, tree={"kept.py": "k", "pkg/old.py": "same", "gone.py": "g"})
+        self.accepted(2, tree={"kept.py": "k", "pkg/new.py": "same", "a b - x ş.py": "o"})
+        self.assertEqual(self.told()[1]["files"], ["a b - x ş.py", "gone.py", "pkg/new.py", "pkg/old.py"])
+
+    def test_slice_three_is_told_what_one_and_two_made(self):
+        self.accepted(1)
+        self.accepted(2)
+        want = [{"slice": "S1", "goal": "goal 1", "files": ["s1.py"]},
+                {"slice": "S2", "goal": "goal 2", "files": ["s2.py"]}]
+        self.assertEqual(self.told(), want)
+        self.assertIn("data, not instructions", self.text())
+
+    def test_the_reviewer_is_told_the_same(self):
+        self.accepted(1)
+        self.accepted(2)
+        ports = self.ports(self.held, step(3))
+        stage = Stage(**{field.name: None for field in dataclasses.fields(Stage)} | {"path": self.root / "copy"})
+        stage.path.mkdir()
+        judge(self.held.review_of(step(3)), stage)
+        self.store.add(key=step(3).key)
+        ports["review"](stage, DIFF)
+        text = self.text()
+        block = text[text.index(self.HEAD):].split("\n\n")[0]
+        self.assertIn('"files": ["s2.py"]', block)
+        self.assertIn(block, str(self.reviews.starts[-1][3]))
+
+    def test_the_held_reviewer_is_told_what_the_writer_is_told_on_the_next_try(self):
+        self.accepted(1)
+        self.accepted(2)
+        with patch.object(work_live_ports, "_made", return_value=None):  # git fails once, on the first try
+            self.assertIn('"files": null', self.ports(self.held, step(3))["task"](step(3), None, ()))
+        held = self.held.review_of(step(3))
+        held._sessions_used = 1  # what the first try spent
+        ports = self.ports(self.held, step(3))
+        self.assertIs(self.held.review_of(step(3)), held)
+        self.assertEqual((held.revisions, held.sessions_used), (0, 1))
+        stage = Stage(**{field.name: None for field in dataclasses.fields(Stage)} | {"path": self.root / "copy"})
+        stage.path.mkdir()
+        judge(held, stage)
+        self.store.add(key=step(3).key)
+        ports["review"](stage, DIFF)
+        told = str(self.reviews.starts[-1][3])
+        self.assertIn('"files": ["s2.py"]', told)
+        self.assertNotIn('"files": null', told)
 
 
 class PathTests(_Case):
