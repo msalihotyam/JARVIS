@@ -202,9 +202,11 @@ class SizedRunTest(SizedCase):
             child_count=1, expires_at=4102444800, new_dependencies=())
         seen, ports = [], mock.Mock(return_value={"worker": None, "run_check": None})
         world = {"writer_command": "x", "reviewer_exe": "y", "writer_runner": NS(), "reviewer_runner": NS()}
+        rows = self.rows = [NS(seq=1, payload_json="{}")]  # the run's own record; what a live start writes is kept here
+        ledger = NS(work_events=lambda asked: list(rows), append_work_event=rows.append)
         for patch in (  # until the end of the test: the step reads the plan again
                 mock.patch.object(work_proc, "_latest", return_value={"plan_hash": HASH}),
-                mock.patch.object(work_proc._Live, "_store", return_value=object()),
+                mock.patch.object(work_proc._Live, "_store", return_value=ledger),
                 mock.patch.object(work_proc._Live, "_load", return_value=(plan, brief, root)),
                 mock.patch.object(work_proc, "_finish_misfit", return_value=None),
                 mock.patch.object(work_proc, "_live_world", return_value=world),
