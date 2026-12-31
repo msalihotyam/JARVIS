@@ -4,6 +4,7 @@ import dataclasses
 import io
 import json
 import os
+import random
 import stat
 import struct
 import subprocess
@@ -1659,8 +1660,43 @@ class DocumentsTest(unittest.TestCase):
         self.assertFalse(talk_tg_wire._keyed(word[:-1]))  # 11 letters, as today
         for cut in range(1, len(word)):  # free, then broken by a line end behind a word
             self.assertTrue(talk_tg_wire._keyed(f"Anahtar\n{word[:cut]}\r\n{word[cut:]}"), cut)
+        for what, parted in {  # SKMID1FIX: free before the line ends go, so the start of the whole joined run
+                "a second sk-": "Anahtar\nsk-abcdef\nsk-ghijklmnop", "5 line ends": "Anahtar\ns\n\n\n\n\nk-abcdefghijklmnop",
+                "5 behind the k": "Anahtar\nsk\n\n\n\n\n-abcdefghijkl", "2000 line ends": "an\ns" + "\r\n" * 999 + "k\n\n-abcdefghijkl",
+                "five sk-": "an\nsk-\nsk-\nsk-\nsk-\nsk-", "a second one, broken": "an\nsk-abcdef\ns\nk\n-ghi",
+                "a glued second one": "an\nsk-abcdef\nxsk-gh", "capitals": "AN\nSK-ABCDEF\nSK-GHIJKL", "tabs": "an\tsk-abcdef\tsk-ghijkl",
+                "line separators": "an\u2028sk-abcdef\u2028sk-ghijkl", "a rounded letter": "\u1c80s\nk-abcdefghijkl",
+                "behind a run that ended": "an\nsk-ab. son\nsk-abcdef\nghijkl"}.items():
+            self.assertTrue(talk_tg_wire._keyed(parted), what)
+            self.held((what, "a.md", parted.encode()))
+        self.assertFalse(talk_tg_wire._keyed("an\nsk-abcd\nsk-efgh"))  # 11 letters, as today
+        self.assertFalse(talk_tg_wire._keyed("an\nsk-abcd sk-efgh.\nrisk-degerlendirme-raporu"))  # two runs and a word
         self.held(("free", "a.csv", word.encode()), ("free", "a.docx", docx(f"<w:p><w:r><w:t>{word}</w:t></w:r></w:p>")),
                   ("free, in tags", "a.html", f"<p>Anahtar</p><p>{word[:6]}<b>{word[6:]}</b></p>".encode()))
+
+    def test_neg_a_free_sk_run_is_judged_as_before_the_loosening(self):  # SKMID1FIX: old and new rule side by side
+        def old(text):
+            folded = talk_redact._fold(text)[1]
+            return any(shape.search(look) for form in (folded, talk_redact._joined(folded))
+                       for look, shapes in zip((talk_redact._lower(form), form), talk_tg_wire._DOC_KEYS) for shape in shapes)
+        dice, ends = random.Random(20261231), ("\n", "\r\n", "\r", "\t", "\u2028", "\n" * 5, "\r\n" * 4)
+
+        def end(odds):
+            return dice.choice(ends) if dice.random() < odds else ""
+        seen = {True: 0, False: 0}
+        for _ in range(24000):
+            text, letters = dice.choice(("", "Anahtar", "an 7", "Bir.")), dice.choice(("abcxyzABC019_-", "abcxyz_-"))
+            for _run in range(dice.randint(1, 2)):  # every run starts with a free "sk-"; a later one in it may be glued
+                text += dice.choice((" ", ".", "\n", "\r\n", "\u2028")) if text else ""
+                for turn in range(dice.randint(1, 3)):
+                    text += end(0.6) if turn else ""
+                    text += dice.choice(("s", "S")) + end(0.3) + dice.choice(("k", "K")) + end(0.3) + "-"
+                    text += "".join(dice.choice(letters) + end(0.15) for _ in range(dice.randint(0, 7)))
+                text += dice.choice(("", ".", " ", ". son"))
+            was = old(text)
+            seen[was] += 1
+            self.assertEqual(talk_tg_wire._keyed(text), was, ascii(text))
+        self.assertGreater(min(seen.values()), 4000, seen)  # both answers were asked for
 
     def test_neg_a_folded_look_stays_strict(self):
         for front in ("Straße ", "STRAẞE "):  # folding makes two letters of one: which letter was upper case is lost

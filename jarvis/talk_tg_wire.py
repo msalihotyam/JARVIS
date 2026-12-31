@@ -172,7 +172,7 @@ _DOC_KEYS = (_bare(shape for _kind, shape in talk_redact._LOWER_SHAPES),
                     *(shape for shape in contracts._CREDENTIAL_VALUE_PATTERNS if shape.pattern.startswith(r"\b"))]))
 _SK_FREE = dict(talk_redact._LOWER_SHAPES)["openai_key"]  # with its edge: no letter or digit in front
 _SK_GLUED, = _bare([_SK_FREE])
-_SK_START = re.compile(r"(?<![a-z0-9])(?=s[^\w-]{0,4}k[^\w-]{0,4}-)", re.IGNORECASE)  # free before the line ends go
+_SK_START = re.compile(r"(?<![a-z0-9])(?=s[^\w-]*+k[^\w-]*+-)", re.IGNORECASE)  # free before the line ends go
 _PIC_NARROW = frozenset("abcdefghijklnopqrstuvxyzçğıöşü0123456789 .,:;'!|()/-")
 _STORE_REASONS = ("not_windows", "read_error", "missing", "malformed")
 
@@ -1412,12 +1412,19 @@ def _sk_key(form):
     return False
 
 
+def _sk_run(folded):
+    """Whether an "sk-" that stands free in folded starts a key once the line ends are gone. The next free "sk-" does not
+    end its run: each part holds 3 characters or more, so five of them hold the 15 that a key needs."""
+    parts = [talk_redact._lower(talk_redact._joined(part)) for part in _SK_START.split(folded)[1:]]
+    return any(_SK_FREE.match("".join(parts[n:n + 5])) for n in range(len(parts)))
+
+
 def _keyed(text):
     """Whether a key stands anywhere in text, whatever is glued to it; also with the line ends gone, as the filter does.
-    The table has the "sk-" pattern twice, from both of its sources: _sk_key answers for both."""
+    The table has the "sk-" pattern twice, from both of its sources: _sk_key and _sk_run answer for both."""
     folded = talk_redact._fold(text)[1]
     joined = talk_redact._joined(folded)
-    if any(map(_sk_key, {folded, joined, talk_redact._joined(_SK_START.sub(" ", folded))})):
+    if any(map(_sk_key, {folded, joined})) or _sk_run(folded):
         return True
     return any(shape.search(look) for form in {folded, joined}
                for look, shapes in zip((talk_redact._lower(form), form), _DOC_KEYS) for shape in shapes
