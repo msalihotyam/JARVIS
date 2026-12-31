@@ -23,6 +23,7 @@ import json
 import os
 import platform
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -39,7 +40,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from jarvis import (  # noqa: E402
-    brain_runtime, clarify, codex, work_checks, work_intake, work_live_ports,
+    app_home, brain_runtime, clarify, codex, work_checks, work_intake, work_live_ports,
     work_plan_model, work_planner, work_proc, work_review,
 )
 from jarvis.connectors.claude_code import PROHIBITED_BILLING_ENV_VARS  # noqa: E402
@@ -52,7 +53,8 @@ OK = "ok"
 MAX_RAW = 20_000  # characters of one raw answer that are kept
 MAX_FILE = 2 * 1024 * 1024  # bytes of a record or a fixture that are read
 MAX_AGE_S = 36 * 3600
-MAX_TIME = 1e11  # seconds; a time beyond it (or not a number) is no time
+MAX_TIME = 4_102_444_800.0  # 1 January 2100: every time below it can be shown as a date (Windows ends at 3000)
+MAX_GIT_FILE = 4096  # bytes of a .git file that are read
 VERSION_LIMIT_S = 30.0
 POLL_S = 0.5
 PAID_KEYS = tuple(PROHIBITED_BILLING_ENV_VARS) + tuple(codex.CODEX_PROHIBITED_ENV_VARS)
@@ -154,6 +156,7 @@ class Trial:
     limit_s: float
     clock: Callable[[], float] = time.monotonic
     sleep: Callable[[float], None] = time.sleep
+    now: Callable[[], float] = lambda: time.time()  # the wall clock, looked up at each call
 
 
 def _propose(trial: Trial, kind: str, context: dict[str, Any]) -> Any:
@@ -201,13 +204,18 @@ def _plan(trial: Trial) -> str:
                 words.append(word(told[0].get("code")))
             return Refusal("asked_once", "")
         got = work_plan_model.plan_model(context, runner=trial.tap, command=cast(str, trial.command),
-                                         timeout_s=trial.limit_s, clock=trial.clock, sleep=trial.sleep)
+                                         timeout_s=trial.limit_s, clock=trial.clock, sleep=trial.sleep,
+                                         now=trial.now)
         words.append(word(got.code) if isinstance(got, Refusal) else OK)
         return got
 
     made = work_planner.plan_project(brief, root, facts, ask)
     if not isinstance(made, work_planner.Planned):
         return words[-1] if words and words[-1] != OK else "plan_refused"
+    # The planner has no clock: the end time is judged by the product's intake, after the answer.
+    late = work_intake._wrong_end(made.plan, datetime.fromtimestamp(trial.now(), timezone.utc))
+    if late is not None:
+        return word(late.code)
     return OK if made.size == "small" else "plan_not_small"
 
 
@@ -442,6 +450,56 @@ def _write_json(path: Path, value: object) -> None:
     os.replace(part, path)
 
 
+# --- an answer without its own run and its own person ------------------------
+_TRIAL_MARK = re.compile(r"<trial:([0-9]{1,2})>")
+_TIME_MARK = re.compile(r"<now([+-][0-9]{1,20})>")
+_END = re.compile(r'(expires_at\\*"\s*:\s*)([0-9]{1,20})(?![0-9.eE])')
+_CLEAN = (
+    # any other spelling of a folder of a person (8.3 name, /c/, another person), and the "C--Users-x" form
+    (re.compile(r"(?:[a-z]:|/(?:mnt/)?[a-z])[\\/]+Users[\\/]+[^\\/\"'\s<>:|*?]+", re.IGNORECASE), "<home>"),
+    (re.compile(r"[a-z]--Users-[a-z0-9]+", re.IGNORECASE), "<home>"),
+    (re.compile(r'((?:session|thread|request|conversation)_?id\\*"\s*:\s*\\*")[^"\\]*', re.IGNORECASE), r"\1<id>"),
+    (re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE), "<id>"),
+    (re.compile(r"(?:msg|req|toolu|resp|sess)_[A-Za-z0-9]{16,}"), "<id>"),
+    # the first group keeps a JSON escape that stands before the address whole
+    (re.compile(r"(\\{1,16}(?:u[0-9a-fA-F]{4}|[bfnrt]))?[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"),
+     r"\1<mail>"),
+)
+
+
+def _folder_form(folder: Path) -> re.Pattern[str]:
+    """This folder in text: either slash, any depth of JSON escapes, any letter case. Group 1: its first slashes."""
+    def part(name: str) -> str:
+        return "".join(re.escape(c) if c.isascii() else "(?:%s|%s)" % (c, json.dumps(c)[1:-1].replace("\\", r"\\+"))
+                       for c in name)
+    first, *rest = (part(name) for name in re.split(r"[\\/]+", str(folder).rstrip("\\/")))
+    slashes = r"(?:\\+|/+)"
+    return re.compile(first + (rf"({slashes})" + slashes.join(rest) if rest else "()") + r"(?![\w-])", re.IGNORECASE)
+
+
+def cleaned(raw: str, folder: Path | None, home: Path, now: float) -> str:
+    """The answer with marks in place of what belongs to one run or one person: the trial folder (its mark keeps
+    the count of backslashes, 0 for "/"), the home folder, ids, a mail address, and the end time, kept as its
+    distance from now. ``replayed`` puts a folder and a time back. A second cleaning changes nothing."""
+    text = raw
+    for path in sorted({folder, Path(os.path.realpath(folder))}, key=str) if folder else ():
+        text = _folder_form(path).sub(lambda m: f"<trial:{min(m[1].count(chr(92)), 99)}>", text)
+    text = _folder_form(home).sub("<home>", text)
+    if len(home.drive) == 2:  # the spelling of Git Bash and WSL: /c/Users/x
+        text = _folder_form(Path(f"/{home.drive[0]}{str(home)[2:]}")).sub("<home>", text)
+    text = re.sub(re.escape(re.sub(r"[^A-Za-z0-9]", "-", str(home))), "<home>", text, flags=re.IGNORECASE)
+    for form, mark in _CLEAN:
+        text = form.sub(mark, text)
+    return _END.sub(lambda m: f"{m[1]}<now{int(m[2]) - int(now):+d}>", text)
+
+
+def replayed(answer: str, folder: Path, now: float) -> str:
+    """A cleaned answer as the program would have written it for this trial folder at this time."""
+    parts = re.split(r"[\\/]+", str(folder))
+    text = _TRIAL_MARK.sub(lambda m: ("\\" * int(m[1]) or "/").join(parts), answer)
+    return _TIME_MARK.sub(lambda m: str(int(now) + int(m[1])), text)
+
+
 def _good_row(row: Any) -> bool:
     if type(row) is not dict or set(row) != {"time", "version", "hash", "result", "seconds", "answer", "cut"}:
         return False
@@ -461,12 +519,37 @@ def read_rows(path: Path) -> dict[str, Any]:
 
 
 # --- the three modes ---------------------------------------------------------
+def _main_checkout() -> Path | None:
+    """The main checkout when this code runs in a linked git worktree, else None. Doubt is a ValueError."""
+    git = ROOT / ".git"
+    try:
+        if stat.S_ISDIR(os.lstat(git).st_mode):  # this is the main checkout
+            return None
+    except FileNotFoundError:  # a copy without git
+        return None
+    with git.open("rb") as handle:
+        raw = handle.read(MAX_GIT_FILE + 1)
+    found = re.fullmatch(rb"gitdir: ([^\0\r\n]+)\r?\n?", raw)
+    if found is None or len(raw) > MAX_GIT_FILE:
+        raise ValueError("the .git file cannot be read")
+    folder = os.path.normpath(os.path.join(ROOT, found[1].decode("utf-8")))  # it may be relative to this folder
+    if not app_home.plain_local(folder):  # before any other look at the path
+        raise ValueError("the .git file names no plain local folder")
+    gitdir = Path(folder)
+    if gitdir.parent.name != "worktrees" or gitdir.parents[1].name != ".git" or not gitdir.is_dir():
+        raise ValueError("the .git file names no worktree of a checkout")
+    return gitdir.parents[2]
+
+
 def _refused_root(given: str, home: Path) -> str:
     """Why the trial folder cannot go below this folder, or ""."""
     if not os.path.isabs(given):
         return "not_absolute"
     try:
         relation = work_planner.checkout_relation(given)[0]  # judged before any other look at the path
+        main = _main_checkout()  # a plain worktree has no home mark, so the line above knows only this folder
+        if relation is None and main is not None:
+            relation = work_planner._relation(given, main)[0]
         real = Path(os.path.realpath(given))
         if not real.is_dir():
             return "not_a_folder"
@@ -485,7 +568,7 @@ def run_seam(seam: Seam, command: str | None, folder: Path, world: World) -> tup
     tap = Tap(world.runner())
     try:
         folder.mkdir()
-        result = seam.act(Trial(folder, tap, command, seam.limit_s, world.clock, world.sleep))
+        result = seam.act(Trial(folder, tap, command, seam.limit_s, world.clock, world.sleep, world.now))
     except Exception as error:  # noqa: BLE001 - one broken seam is a word in the record, the next one still runs
         result = word(getattr(error, "code", None), "unexpected_error")
     return result, tap.raw if type(tap.raw) is str else ""
@@ -524,10 +607,11 @@ def _run(world: World, root: str, only: str | None) -> int:
                            "hash": fingerprint(seam, command) or "", "result": "not_finished",
                            "seconds": 0.0, "answer": "", "cut": False}
         keep()  # the old good row is gone before the program starts
-        began = world.clock()
-        result, raw = run_seam(seam, command, folder / seam.name, world)
-        rows[seam.name].update(result=result, seconds=round(world.clock() - began, 1), answer=raw[:MAX_RAW],
-                               cut=len(raw) > MAX_RAW)
+        began, own = world.clock(), folder / seam.name
+        result, raw = run_seam(seam, command, own, world)
+        answer = cleaned(raw[:MAX_RAW], own, world.home, world.now())
+        rows[seam.name].update(result=result, seconds=round(world.clock() - began, 1), answer=answer[:MAX_RAW],
+                               cut=max(len(raw), len(answer)) > MAX_RAW)
         keep()
         bad += result != OK
         print(f"{seam.name}: {result} ({rows[seam.name]['seconds']} s)")
@@ -611,10 +695,15 @@ def _record(world: World) -> int:
             missed += 1
             print(f"{seam.name}: not copied (no good whole answer)")
             continue
+        answer = cleaned(row["answer"], None, world.home, row["time"])  # the record may be older than the cleaning
+        if seam.name == "plan" and not _TRIAL_MARK.search(answer):
+            missed += 1
+            print(f"{seam.name}: not copied (it names the folder of its own run; run it again)")
+            continue
         when = datetime.fromtimestamp(row["time"], timezone.utc).date().isoformat()
         _write_json(world.fixtures / f"{seam.name}.json", {
             "seam": seam.name, "form": "raw", "expected": OK,
-            "source": f"--run of {when}, {seam.program} {row['version']}", "answer": row["answer"]})
+            "source": f"--run of {when}, {seam.program} {row['version']}", "answer": answer})
         print(f"{seam.name}: copied")
     return 1 if missed else 0
 

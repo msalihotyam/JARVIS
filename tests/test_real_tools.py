@@ -8,6 +8,7 @@ import dataclasses
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -45,12 +46,12 @@ def codex_lines(text: str) -> str:
     return json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": text}}) + "\n"
 
 
-def plan_text(context: dict, classes: tuple[str, ...] = ()) -> str:
+def plan_text(context: dict, classes: tuple[str, ...] = (), ahead: int = 86400) -> str:
     names = ["unit", "contract-1", "contract-2"]
     base = example()
     return json.dumps({
         **base, "goal": "kelime sayan", "project_root": context["project_root"], "targets": list(rt.TARGETS),
-        "connector_classes": [], "operation_classes": list(classes), "expires_at": context["now_epoch"] + 86400,
+        "connector_classes": [], "operation_classes": list(classes), "expires_at": context["now_epoch"] + ahead,
         "child_count": 1, "checks": [{**base["checks"][0], "check_id": name} for name in names],
         "slices": [{"slice_id": "s1", "goal": "yaz", "targets": list(rt.TARGETS), "check_ids": names}]})
 
@@ -60,6 +61,7 @@ class Program:
 
     def __init__(self, **instead: tuple[int | None, str]) -> None:
         self.instead, self.started, self.killed, self.classes, self.files = instead, [], 0, (), dict(rt.FILES)
+        self.ahead, self.dress = 86400, lambda text: text  # the end of the plan; a last change of the plan's text
 
     def start(self, argv, cwd, env, stdin, verify_cwd):
         verify_cwd()
@@ -80,7 +82,8 @@ class Program:
         kind = context["context"].get("clarify_kind")
         if kind:
             return f"clarify_{kind}", envelope(QUESTIONS if kind == "questions" else ANSWERS)
-        return "plan", envelope(plan_text({**context["context"], "now_epoch": context["now_epoch"]}, self.classes))
+        plan = plan_text({**context["context"], "now_epoch": context["now_epoch"]}, self.classes, self.ahead)
+        return "plan", envelope(self.dress(plan))
 
     def poll(self, handle):
         return handle[0]
@@ -182,6 +185,27 @@ class TrialTests(Case):
         self.program.classes = ("stage_write", "check")  # what every real plan said on 31 December
         self.assertEqual(self.result("plan"), "plan_not_small")
         self.assertEqual(self.program.started, ["plan"])
+
+    def test_neg_a_plan_with_an_end_the_product_refuses_is_not_ok(self) -> None:
+        month = rt.work_intake.PLAN_MAX_S
+        for ahead, want in ((1, "ok"), (month, "ok"), (0, "bad_expires_at"), (-86400, "bad_expires_at"),
+                            (month + 1, "bad_expires_at"), (400 * 86400, "bad_expires_at"),
+                            (1 - int(NOW), "bad_expires_at"), (10 ** 17, "bad_expires_at")):
+            with self.subTest(ahead=ahead):
+                self.program = Program()
+                self.program.ahead = ahead
+                self.assertEqual(self.result("plan"), want)
+        self.assertIn("last run failed: bad_expires_at", self.stale()["plan"])
+
+    def test_neg_the_end_is_judged_when_the_answer_is_there(self) -> None:
+        self.program.ahead = 60
+        poll = self.program.poll
+
+        def late(handle):
+            self.time = NOW + 61
+            return poll(handle)
+        self.program.poll = late
+        self.assertEqual(self.result("plan"), "bad_expires_at")
 
     def test_neg_a_refused_plan_is_asked_for_once(self) -> None:
         self.program = Program(plan=(0, envelope(json.dumps({**example(), "project_root": "C:\\Elsewhere"}))))
@@ -305,6 +329,57 @@ class GateTests(Case):
             self.assertEqual(self.run_all()[0], 2)
         self.assertEqual(self.program.started, [])
 
+    def worktree(self, text: str | None = None) -> tuple[Path, Path]:
+        """A made-up main checkout and a linked worktree of it, which is then the place of this code."""
+        main = self.temp / "main"
+        code, gitdir = main / ".claude" / "worktrees" / "one", main / ".git" / "worktrees" / "one"
+        for folder in (code, gitdir, *(main / name for name in ("data", "talk", "build"))):
+            folder.mkdir(parents=True, exist_ok=True)
+        (code / ".git").write_bytes((f"gitdir: {gitdir.as_posix()}\n" if text is None else text).encode())
+        patch = mock.patch.object(rt, "ROOT", code)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return main, code
+
+    def test_neg_a_root_in_the_main_checkout_of_a_worktree_is_refused(self) -> None:
+        main, code = self.worktree()
+        for text in (None, "gitdir: ../../../.git/worktrees/one\r\n"):  # git can write a relative folder
+            self.worktree(text)
+            for root in (main, main / "data", main / "talk", main / "build", main.parent, code.parent,
+                         str(main / "DATA").upper(), f"{main.as_posix()}/talk/"):
+                with self.subTest(root=str(root)[-30:], relative=text is not None):
+                    self.assertEqual(self.main("--run", "--root", str(root)),
+                                     (2, "REFUSED: --root holds_or_is_in_the_jarvis_checkout\n"))
+        self.assertEqual(self.main("--run", "--root", f"{main}\\build\\..\\talk")[0], 2)
+        beside = self.temp / "main-two"
+        beside.mkdir()
+        self.assertEqual([rt._refused_root(str(root), self.world.home) for root in (self.root, beside)], ["", ""])
+        self.assertEqual(self.program.started, [])
+
+    def test_neg_a_worktree_whose_main_checkout_is_not_known_gives_no_root(self) -> None:
+        main, code = self.worktree()
+        good = (main / ".git" / "worktrees" / "one").as_posix()
+        for text in ("", "gitdir: ", "gitdir:\n", good, f"gitdir: {good}\nmore\n", f"gitdir: {good}\0\n",
+                     f"gitdir: {good}{' ' * rt.MAX_GIT_FILE}\n", f"gitdir: {good}-gone\n",
+                     "gitdir: //server/share/.git/worktrees/one\n", f"gitdir: {main.as_posix()}/.git/modules/one\n",
+                     f"gitdir: {main.as_posix()}/data\n"):
+            with self.subTest(text=text[:20] + text[-20:]):
+                self.worktree(text)
+                self.assertEqual(self.run_all(), (2, "REFUSED: --root cannot_be_judged\n"))
+        (code / ".git").write_bytes(b"gitdir: C:/\xff/.git/worktrees/one\n")
+        self.assertEqual(self.run_all()[0], 2)
+        (code / ".git").write_text("gitdir: //server/share/.git/worktrees/one\n", encoding="utf-8")
+        with mock.patch.object(Path, "is_dir", return_value=True) as looked:  # a share that answers is not asked
+            self.assertRaises(ValueError, rt._main_checkout)
+        self.assertEqual(looked.call_count, 0)
+        with mock.patch.object(rt.os, "lstat", side_effect=PermissionError(13, "no")):  # not seen is not absent
+            self.assertRaises(PermissionError, rt._main_checkout)
+        (code / ".git").unlink()  # a copy without git has no main checkout; a main checkout has a folder
+        self.assertIsNone(rt._main_checkout())
+        (code / ".git").mkdir()
+        self.assertIsNone(rt._main_checkout())
+        self.assertEqual(self.program.started, [])
+
     def test_neg_flags_that_do_not_belong_together_are_refused(self) -> None:
         root = str(self.root)
         for argv in ((), ("--run",), ("--run", "--status", "--root", root), ("--status", "--root", root),
@@ -345,7 +420,8 @@ class GateTests(Case):
         self.run_all()
         good = self.rows()["plan"]
         nan = float("nan")
-        for field, values in {"time": (True, "1", -1, nan, float("inf"), 1e300), "seconds": (None, -1, nan),
+        for field, values in {"time": (True, "1", -1, nan, float("inf"), 1e300, 99_999_999_999, rt.MAX_TIME),
+                              "seconds": (None, -1, nan),
                               "version": (1,), "hash": (None,), "result": ("Not a word", "", 1, "a" * 41),
                               "answer": (1, "x" * (rt.MAX_RAW + 1)), "cut": (0,), "extra": (1,)}.items():
             for value in values:
@@ -461,9 +537,11 @@ class FixtureTests(Case):
     def replay(self, path: Path, seam: rt.Seam) -> tuple[dict, str]:
         found = rt.read_fixture(path, seam)
         wrap = {"raw": str, "text": codex_lines if seam.program == "codex" else envelope}[found["form"]]
-        self.program = Program(**{seam.name: (0, wrap(found["answer"]))})
+        folder = Path(tempfile.mkdtemp(dir=self.temp)) / "one"  # another folder and another day than the run
+        self.time = NOW + 200 * 86400
+        self.program = Program(**{seam.name: (0, wrap(rt.replayed(found["answer"], folder, self.time)))})
         return found, rt.run_seam(seam, "C:\\fake\\tool.exe" if seam.program == "claude" else "C:\\fake\\codex.exe",
-                                  Path(tempfile.mkdtemp(dir=self.temp)) / "one", self.world)[0]
+                                  folder, self.world)[0]
 
     def test_each_recorded_real_answer_is_read_by_the_product(self) -> None:
         paths = sorted(FIXTURES.iterdir())
@@ -481,9 +559,88 @@ class FixtureTests(Case):
         names = {seam.name for seam in rt.SEAMS if seam.program != "python"}
         self.assertEqual({path.stem for path in self.world.fixtures.iterdir()}, names)
         self.assertEqual(self.main("--status")[1].count("recorded answer: good"), 5)
-        for name in names - {"plan"}:  # a made-up plan names the folder of its own run
+        for name in names:
             found, result = self.replay(self.world.fixtures / f"{name}.json", rt.BY_NAME[name])
             self.assertEqual((result, found["source"][:18]), ("ok", "--run of 2027-01-1"))
+
+    def recorded_plan(self) -> str:
+        """The plan answer that --record writes; it is read again in a new folder first."""
+        self.time = NOW
+        self.assertEqual(self.result("plan"), "ok")
+        self.main("--record")
+        path = self.world.fixtures / "plan.json"
+        self.assertEqual(self.replay(path, rt.BY_NAME["plan"])[1], "ok")
+        return rt.read_fixture(path, rt.BY_NAME["plan"])["answer"]
+
+    def test_a_recorded_plan_is_read_in_a_new_folder_in_every_spelling_of_its_own(self) -> None:
+        def slashes(text: str) -> str:
+            return re.sub(r'("project_root": )("[^"]*")', lambda m: m[1] + m[2].replace("\\\\", "/"), text)
+        for name, dress in (("as given", str), ("slashes", slashes), ("small letters", lambda text: re.sub(
+                r'"project_root": "[^"]*"', lambda m: m[0].lower(), text)), ("indented", lambda text: json.dumps(
+                json.loads(text), indent=1)), ("tight", lambda text: json.dumps(
+                json.loads(text), separators=(",", ":")))):
+            with self.subTest(name):
+                self.program = Program()
+                self.program.dress = dress
+                answer = self.recorded_plan()
+                self.assertNotIn("real-tools-", answer)
+                self.assertNotIn(str(int(NOW) + 86400), answer)
+                self.assertIn("<now+86400>", answer)
+
+    def test_a_folder_with_other_letters_is_found_in_both_spellings_of_json(self) -> None:
+        folder = Path("C:\\Users\\Çağrı 😀\\t+(1)\\plan")
+        for ascii_only in (True, False):
+            inner = json.dumps({"project_root": f"{folder}\\x"}, ensure_ascii=ascii_only)
+            for text in (inner, json.dumps(inner, ensure_ascii=ascii_only)):
+                marked = rt.cleaned(text, folder, self.world.home, NOW)
+                self.assertRegex(marked, r"<trial:[24]>\\+x")
+                again = json.loads(rt.replayed(marked, folder, NOW))
+                self.assertEqual(json.loads(again) if type(again) is str else again, json.loads(inner))
+        self.assertEqual(rt.cleaned("C:\\a\\plan-two C:\\a\\plan2", Path("C:\\a\\plan"), self.world.home, NOW),
+                         "C:\\a\\plan-two C:\\a\\plan2")  # another folder with the same beginning
+
+    def test_neg_a_plan_of_an_older_run_that_names_its_folder_is_not_recorded(self) -> None:
+        self.run_all()
+        self.change("plan", answer=envelope(plan_text({"project_root": str(self.root / "x"), "now_epoch": int(NOW)})))
+        code, out = self.main("--record")
+        self.assertEqual((code, "plan: not copied (it names the folder of its own run" in out), (1, True))
+        self.assertFalse((self.world.fixtures / "plan.json").exists())
+
+    def test_neg_what_belongs_to_a_person_or_one_session_is_not_recorded(self) -> None:
+        self.world.home = Path("C:\\Users\\some one")
+        ids = "0b8f3c1e-1111-4222-8333-944455556666", "msg_01AbCdEfGhIjKlMnOpQr", "short-9"
+        said = ("in C:\\Users\\some one\\x, c:/users/SOME ONE/y, C:\\Users\\SOMEON~1\\z, /c/Users/someone/z,\n"
+                "/c/Users/some one/q, /mnt/c/Users/Some One/q, "
+                "C--Users-some-one--claude,\tone.two+x@mail.example.org\nxone@mail.example.org " + ids[1])
+        raw = json.dumps({**json.loads(envelope(json.dumps({"note": said}) + said)), "session_id": ids[2],
+                          "uuid": ids[0], "thread_id": ids[2]})
+        self.program = Program(writer=(0, raw))
+        self.run_all()
+        today = self.rows()["writer"]["answer"]
+        self.change("writer", answer=raw)
+        self.assertEqual(self.main("--record")[0], 0)
+        older = rt.read_fixture(self.world.fixtures / "writer.json", rt.BY_NAME["writer"])["answer"]
+        for how, answer in (("a run of today", today), ("a record of an older run", older)):
+            with self.subTest(how):
+                for word in ("some", "SOME", "mail.example", *ids):
+                    self.assertNotIn(word, answer)
+                self.assertEqual(json.loads(answer)["session_id"], "<id>")  # still the JSON the product reads
+                self.assertEqual(json.loads(answer)["result"].count("<mail>"), 4)
+                self.assertEqual(rt.cleaned(answer, self.root, self.world.home, NOW + 5), answer)
+
+    def test_neg_the_record_of_a_run_holds_no_session_and_no_folder_of_the_run(self) -> None:
+        self.run_all()
+        text = self.world.record.read_text(encoding="utf-8")
+        self.assertNotIn("s-1", text)
+        self.assertNotIn("real-tools-", text)
+
+    def test_neg_a_time_that_is_no_date_is_refused_without_a_fault(self) -> None:
+        self.run_all()
+        self.change("writer", time=99_999_999_999)
+        self.change("review", time=rt.MAX_TIME - 1)
+        code, out = self.main("--record")
+        self.assertEqual((code, "writer: not copied" in out), (1, True))
+        self.assertIn("--run of 2099-12-31", (self.world.fixtures / "review.json").read_text(encoding="utf-8"))
 
     def test_neg_a_bad_cut_or_empty_answer_is_not_recorded(self) -> None:
         self.run_all()
