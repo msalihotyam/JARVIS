@@ -13,7 +13,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from jarvis.brain_out import MAX_NAME, MAX_SUFFIX, MAX_TEXT_BYTES, name_refusal
+from jarvis.out_name import MAX_NAME, MAX_SUFFIX, MAX_TEXT_BYTES, name_refusal
 
 MAX_BYTES = MAX_TEXT_BYTES
 

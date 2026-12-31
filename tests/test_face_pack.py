@@ -47,6 +47,9 @@ BASE_FILES = {
 PACKED = sorted(k for k in BASE_FILES if k.startswith("jarvis/face/") and not k.endswith(
     ("__init__.py", "local_service.py")))
 PRESENT_MODULES = {"shell", "port", "geometry", "view", "talk_flow", "status_word"}
+BESIDE = ["jarvis/open_output.py", "jarvis/out_name.py", "jarvis/output_file.py",  # FACEPACK3: not under jarvis/face
+          "jarvis/ui/qml/assets/app.ico"]
+WANT_MISSING = sorted([*(fp._mod_path(n) for n in fp.CLIENT_MODULES if n not in PRESENT_MODULES), *BESIDE])
 
 
 def write(root, rel, data):
@@ -75,8 +78,8 @@ class PlanTests(unittest.TestCase):
     def test_real_repo_plan_is_client_only(self):
         result = fp.plan(REPO, COMMIT)
         self.assertIsInstance(result, fp.Plan, getattr(result, "reason", ""))
+        self.assertEqual([rel for rel, _ in result.files if not rel.startswith("jarvis/face/")], BESIDE)
         for rel, _ in result.files:
-            self.assertTrue(rel.startswith("jarvis/face/"), rel)
             self.assertNotIn(rel, fp.STUBS)
         self.assertIn("jarvis/face/dictate3.py", [rel for rel, _ in result.files])  # DICTATE3APACK
 
@@ -88,15 +91,51 @@ class PlanTests(unittest.TestCase):
             "notice_view", "pair_show", "dict_bind", "draft_insert", "mic_qt", "hotkey_bind", "hotkey_msg",
             "draft_split", "speak_player", "speak_out_qt", "conv_receipts", "shot_attach",  # SHOTWIRE1: the shell imports it
             "dictate3",  # DICTATE3A: view.py imports it
-            "ui_gc"))  # UIGC1: shell.py imports it
+            "ui_gc",  # UIGC1: shell.py imports it
+            "appid", "tray", "svg_check", "svg_paint", "tg_render"))  # FACEPACK3: icon, tray, pictures in the chat
+        self.assertEqual(fp.TOP_MODULES, ("output_file", "open_output", "out_name"))
+        self.assertEqual(fp.ASSETS, ("jarvis/ui/qml/assets/app.ico",))
+
+    def test_the_name_rule_is_the_one_of_brain_out(self):
+        def rule(rel):
+            out = {}
+            for node in ast.parse((REPO / rel).read_text(encoding="utf-8")).body:
+                name = ast.unparse(node.targets[0]) if isinstance(node, ast.Assign) else getattr(node, "name", None)
+                if name:
+                    out[name] = ast.dump(node)
+            return out
+        mine, brain = rule("jarvis/out_name.py"), rule("jarvis/brain_out.py")
+        self.assertEqual(set(mine), {"KINDS", "MAX_NAME", "MAX_TEXT_BYTES", "MAX_SUFFIX", "_NAME", "_RESERVED",
+                                     "Refusal", "name_refusal"})
+        self.assertEqual([n for n in mine if mine[n] != brain.get(n)], [])
+
+    def test_a_module_beside_the_face_follows_the_same_import_rule(self):
+        def planned(source):
+            with tempfile.TemporaryDirectory() as tmp:
+                return fp.plan(make_repo(tmp, **{
+                    "jarvis__open_output.py": "x = 1\n", "jarvis__output_file.py": source}), COMMIT)
+
+        for source in ("import jarvis.open_output\n", "from jarvis import open_output\n", "from . import open_output\n",
+                       "from .open_output import x\n", "from .face import port\n"):
+            with self.subTest(source=source):
+                got = planned(source)
+                self.assertIsInstance(got, fp.Plan, getattr(got, "reason", ""))
+                self.assertIn("jarvis/output_file.py", [rel for rel, _ in got.files])
+        for source, named in (("import jarvis.talk_core\n", "import jarvis.talk_core is"),
+                              ("from . import talk_core\n", "import jarvis.talk_core is"),
+                              ("import jarvis.out_name\n", "import jarvis.out_name is"),  # allowed, but not there
+                              ("from .local_service import x\n", "import jarvis.local_service"),
+                              ("from .. import x\n", "beyond top level")):
+            with self.subTest(source=source):
+                self.assertIn("jarvis/output_file.py: ", getattr(planned(source), "reason", ""))
+                self.assertIn(named, planned(source).reason)
 
     def test_temp_plan_holds_only_the_allow_list(self):
         with tempfile.TemporaryDirectory() as tmp:
             result = fp.plan(make_repo(tmp), COMMIT)
         self.assertIsInstance(result, fp.Plan, getattr(result, "reason", ""))
         self.assertEqual([rel for rel, _ in result.files], PACKED)
-        want_missing = sorted(fp._mod_path(n) for n in fp.CLIENT_MODULES if n not in PRESENT_MODULES)
-        self.assertEqual(list(result.missing), want_missing)
+        self.assertEqual(list(result.missing), WANT_MISSING)
         self.assertEqual(result.optional, ())
 
     def test_missing_trees_are_listed(self):
@@ -271,6 +310,23 @@ class ExclusionTests(unittest.TestCase):
             os.symlink(tmp / "elsewhere/fonts", root / "jarvis/face/fonts", target_is_directory=True)
         self.refused(tree, "link refused: jarvis/face/fonts")
 
+    def test_a_link_or_a_folder_beside_the_face_is_refused(self):
+        def link(rel):
+            def mutate(tmp, root):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(write(tmp, "outside/x", b"x = 1"), root / rel)
+            self.refused(mutate, "link refused: " + rel)
+            self.refused(lambda tmp, root: (root / rel).mkdir(parents=True), "not a regular file: " + rel)
+        each(self, BESIDE, link)
+
+        import _winapi
+
+        def junction(tmp, root):
+            write(tmp, "outside/app.ico", b"x")
+            (root / "jarvis/ui/qml").mkdir(parents=True)
+            _winapi.CreateJunction(str(tmp / "outside"), str(root / "jarvis/ui/qml/assets"))
+        self.refused(junction, "path leaves the repo: jarvis/ui/qml/assets/app.ico")
+
     def test_qml_junction_out_of_repo_refused(self):
         import _winapi
 
@@ -373,8 +429,7 @@ class ZipEntryTests(unittest.TestCase):
         self.assertEqual(manifest["v"], 1)
         self.assertEqual(manifest["commit"], COMMIT)
         self.assertEqual([f["path"] for f in manifest["files"]], sorted([*PACKED, *fp.STUBS]))
-        self.assertEqual(manifest["missing"], sorted(
-            fp._mod_path(n) for n in fp.CLIENT_MODULES if n not in PRESENT_MODULES))
+        self.assertEqual(manifest["missing"], WANT_MISSING)
         self.assertEqual(manifest["optional"], [])
         self.assertNotIn(b"SECRET", data)
         self.assertNotIn(b"TOKEN", data)

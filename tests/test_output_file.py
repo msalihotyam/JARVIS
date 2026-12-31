@@ -420,7 +420,7 @@ class ModuleTests(unittest.TestCase):
         others = {(n.module, a.name) for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
         self.assertEqual(plain, {"os", "re", "stat", "uuid"})
         self.assertEqual({p for p in others if p[0].startswith("jarvis")},
-                         {("jarvis.brain_out", n) for n in
+                         {("jarvis.out_name", n) for n in
                           ("MAX_NAME", "MAX_SUFFIX", "MAX_TEXT_BYTES", "name_refusal")})
         for word in ("DEFAULT_ROOT", "environ", "expanduser", "home(", "getcwd", "print(", "logging"):
             self.assertNotIn(word, SOURCE)

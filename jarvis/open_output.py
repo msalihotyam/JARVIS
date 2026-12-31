@@ -20,10 +20,13 @@ import mmap
 import os
 import re
 import stat
+from dataclasses import dataclass
 
-from jarvis import job_registry as jr
 
-Refused = jr.Refused
+@dataclass(frozen=True)
+class Refused:
+    reason: str
+
 
 # Closed on purpose, and by extension only: the content is never read. Types that commonly carry a script, a macro or
 # a command are left out (html, svg, docm, xls, csv, rtf, ...); a PDF can still hold JavaScript, its reader decides.

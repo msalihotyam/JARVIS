@@ -1,6 +1,6 @@
 """FACEPACK1: build the small package copied to the Nitro.
 
-Only the window's client modules, QML and fonts enter; never the repo, never
+Only the window's client modules, QML, fonts and icon enter; never the repo, never
 data. Deterministic: same inputs give a byte-identical zip. Development tool:
 no product code imports it; no child process, no network, no environment
 reads; git is never called (the commit is taken as text).
@@ -29,8 +29,11 @@ CLIENT_MODULES = (
     "status_word", "board_view", "remaining", "topics_view", "card_view",
     "notice_view", "pair_show", "dict_bind", "draft_insert", "mic_qt", "hotkey_bind", "hotkey_msg",
     "draft_split", "speak_player", "speak_out_qt", "conv_receipts", "shot_attach",
-    "dictate3", "ui_gc",
+    "dictate3", "ui_gc", "appid", "tray", "svg_check", "svg_paint", "tg_render",
 )
+# FACEPACK3: beside the face folder, for the file buttons of the chat: read and save, "Aç", the name rule of both
+TOP_MODULES = ("output_file", "open_output", "out_name")
+ASSETS = ("jarvis/ui/qml/assets/app.ico",)  # the picture of the window, the taskbar and the tray
 TREES = ("jarvis/face/qml", "jarvis/face/fonts")
 STUBS = ("jarvis/__init__.py", "jarvis/face/__init__.py")
 SIZE_CAP = 30 * 1024 * 1024
@@ -59,6 +62,14 @@ class Plan:
 
 def _mod_path(name):
     return f"jarvis/face/{name}.py"
+
+
+def _module_paths():
+    return [*map(_mod_path, CLIENT_MODULES), *(f"jarvis/{name}.py" for name in TOP_MODULES)]
+
+
+def _dotted(rel):
+    return rel.removesuffix(".py").replace("/", ".")
 
 
 def _is_link(path):
@@ -258,10 +269,8 @@ def _imports(tree, package):
 
 
 def _allowed(target, included):
-    if target in ("jarvis", "jarvis.face"):
+    if target in ("jarvis", "jarvis.face") or target in included:
         return True
-    if target.startswith("jarvis.face."):
-        return target[len("jarvis.face."):] in included
     top = target.split(".")[0]
     return top == "PySide6" or (top != "jarvis" and top in sys.stdlib_module_names)
 
@@ -274,7 +283,7 @@ def _closure(sources, included):
             tree = ast.parse(data.decode("utf-8"), filename=rel)
         except (SyntaxError, ValueError, UnicodeDecodeError, RecursionError, MemoryError) as exc:
             return f"{rel}: cannot parse ({type(exc).__name__})"
-        for target, is_optional, problem in _imports(tree, "jarvis.face"):
+        for target, is_optional, problem in _imports(tree, _dotted(rel).rpartition(".")[0]):
             if problem:
                 return f"{rel}: {problem}"
             if _allowed(target, included):
@@ -295,8 +304,7 @@ def _collect(root):
         if _is_link(root / rel) or not (root / rel).is_dir():
             return f"not a plain directory: {rel}"
     rels, missing = [], []
-    for name in CLIENT_MODULES:
-        rel = _mod_path(name)
+    for rel in (*_module_paths(), *ASSETS):
         path = root / rel
         if _is_link(path):
             return f"link refused: {rel}"
@@ -331,7 +339,7 @@ def _plan(repo_root, commit):
     if isinstance(got, str):
         return Refusal(got)
     rels, missing = got
-    modules = {_mod_path(n) for n in CLIENT_MODULES}
+    modules = set(_module_paths())
     for rel in rels:
         if _excluded(rel):
             return Refusal(f"excluded path: {rel}")
@@ -344,7 +352,7 @@ def _plan(repo_root, commit):
     files = tuple((rel, (root / rel).read_bytes()) for rel in rels)
     if sum(len(data) for _, data in files) > SIZE_CAP:
         return Refusal("package over the 30 MB size cap")
-    included = {n for n in CLIENT_MODULES if _mod_path(n) in rels}
+    included = {_dotted(rel) for rel in rels if rel in modules}
     optional = _closure([f for f in files if f[0] in modules], included)
     if isinstance(optional, str):
         return Refusal(optional)

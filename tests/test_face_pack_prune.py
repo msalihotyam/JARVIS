@@ -1,4 +1,4 @@
-"""E7PACK1: cleanup of old face_pack zips (dev/face_pack/prune.py).
+"""E7PACK1: cleanup of old face_pack zips (dev/face_pack/prune.py). FACEPACK3: the window started from a package.
 
 Every test works in its own TemporaryDirectory and sets file times itself.
 """
@@ -6,9 +6,15 @@ Every test works in its own TemporaryDirectory and sets file times itself.
 import _winapi
 import contextlib
 import io
+import json
 import os
+import posixpath
+import re
+import subprocess
+import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -295,6 +301,263 @@ class CliTests(PruneCase):
                 self.assertRegex(out.getvalue(), r"\Arefused: bad arguments: \w+\n\Z")
         self.assertEqual(self.run_main("--root", root, "--out", None)[0], 2)
         self.assertEqual(len(self.names()), 5)
+
+
+REPO = Path(__file__).resolve().parents[1]
+
+# What the window asks for and the package leaves out on purpose. Each stands behind an "except ImportError" in the window.
+LEFT_OUT = {
+    "jarvis.app_home": "a stored copy's marker; the package of the second device is never a copy",
+    "jarvis.dora_shot": "reads this machine's screens through the service side; without it a screenshot always asks",
+    "jarvis.face.launch": "starts the service, which is on the other machine",
+    "jarvis.face.local_service": "the service inside this process",
+    "jarvis.first_answer": "a measuring aid behind --first-log",
+    "jarvis.job_sources": "the service's folders; the receive folder is given without it",
+    "jarvis.run_registry": "the service's process list",
+    "jarvis.table_xlsx": "the Excel export, refused in a remote window",
+}
+# Service side, stores and keys of the service: none may be in the package or be asked for without a way out.
+SERVICE = ("jarvis.face.service_host", "jarvis.face.service_config", "jarvis.face.net_server", "jarvis.face.devices",
+           "jarvis.face.watch", "jarvis.face.outbox", "jarvis.face.proposals", "jarvis.face.file_blobs",
+           "jarvis.face.local_pair", "jarvis.brain_out", "jarvis.job_registry", "jarvis.memory", *LEFT_OUT)
+ASKED = re.compile(r"""["']([\w./-]*\w\.(?:qml|ttf|ico|svg|png))["']""")
+# Where a bare name in a .py file is looked for; every other name counts from the folder of the file that holds it.
+ASSET_HOME = {".qml": "jarvis/face/qml", ".ttf": "jarvis/face/fonts", ".ico": "jarvis/ui/qml/assets"}
+MADE = {("jarvis/face/tg_render.py", "out.png")}  # a picture this file writes in its own temp folder, no asset
+
+# Runs in a fresh interpreter: argv = package folder, work folder. The one line it prints is its answer.
+WALK = """
+import importlib, json, sys, time
+from pathlib import Path
+pkg, work = Path(sys.argv[1]), Path(sys.argv[2])
+sys.path.insert(0, str(pkg))
+said = {}
+for path in sorted((pkg / "jarvis").rglob("*.py")):
+    importlib.import_module(".".join(path.relative_to(pkg).with_suffix("").parts).removesuffix(".__init__"))
+from PySide6.QtCore import QUrl
+from PySide6.QtGui import QFontDatabase
+from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent
+from PySide6.QtQuickControls2 import QQuickStyle
+from PySide6.QtWidgets import QApplication
+from jarvis.face import shell, tokens, tray, view
+port = view.port
+SVG = (b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20">'
+       b'<rect x="0" y="0" width="40" height="20" fill="#ff0000"/></svg>')
+DATA = [b"# bir", b"x,y", SVG]
+chips = tuple(port.Chip(n, len(d), "file") for n, d in zip(("a.md", "b.csv", "c.svg"), DATA))
+row = port.Row("reply:1", "text", "JARVIS", "", "Üç dosya hazır.", "09:24", chips=chips)
+
+class Remote:
+    asked = {}
+    def view(self, device=None):
+        return port.ViewModel((row,), "idle", "Proje", "yazili", "reader", link="ok")
+    def upload(self, *a, **k):
+        raise AssertionError("nothing is uploaded here")
+    def send(self, command):
+        self.asked[command["job"]] = command["index"]
+        return port.Command(**command)
+    def fetch_output(self, job):
+        return DATA[self.asked[job]]
+
+app = QApplication([])
+QQuickStyle.setStyle("Basic")
+engine = QQmlApplicationEngine()
+warned = []
+engine.warnings.connect(lambda found: warned.extend(w.toString() for w in found))
+opened = []
+(work / "downloads").mkdir()
+keep = work / "downloads" / "JARVIS"
+outputs = shell.Outputs(None, str(keep), lambda p: opened.append(Path(p).name) or True, home=work / "user")
+win, face = shell.build(engine, Remote(), lambda: 0.0, shell.MemoryStore(), [(0, 0, 1920, 1040)], 1.0,
+                        outputs=outputs)
+face.setConnection("remote", "10.0.0.2")
+face.refresh()
+said["buttons"] = face.outputAvailable
+
+def until(ready):
+    for _ in range(6000):  # a hang guard only
+        if ready():
+            return True
+        app.processEvents()
+        time.sleep(0.01)
+    return False
+
+def click(ask, index):
+    asked = ask("reply:1", index)
+    if asked is not None:
+        return asked.reason
+    until(lambda: face.outputNotice)
+    return face.outputNotice.get("text", "no answer")
+
+if said["buttons"]:
+    said["save"] = click(face.outputSave, 1)
+    said["open"] = click(face.outputOpen, 0)
+    face.outputPictureAsk("reply:1", 2)
+    until(lambda: "reply:1#2" in face.outputPictures)
+    said["picture"] = face.outputPictures.get("reply:1#2")
+said["opened"] = opened
+said["kept"] = {p.name: p.read_text("utf-8") for p in keep.iterdir()} if keep.is_dir() else {}
+said["icon"] = tray.picture(app, shell.ICON)[1]
+said["fonts"] = [name for family in tokens.FONT_FAMILIES.values() for name in family["files"]
+                 if QFontDatabase.addApplicationFont(str(tokens.FONT_DIR / name)) < 0]
+shell.stow(app, win, tray)
+broken = []
+for path in sorted((pkg / "jarvis/face/qml").rglob("*.qml")):
+    part = QQmlComponent(engine, QUrl.fromLocalFile(str(path)))
+    if part.isError():
+        broken.append(part.errorString())
+said["qml"], said["warned"] = broken, warned
+said["outside"] = sorted(n for n, m in sys.modules.items() if n.split(".")[0] in ("jarvis", "dev", "tests")
+                         and not Path(m.__file__).resolve().is_relative_to(pkg.resolve()))
+print("WALK " + json.dumps(said), flush=True)
+"""
+
+# Runs in the package folder. A window that asks where its data lives must answer with the package itself.
+HOMELESS = """
+import importlib.util
+from jarvis.face import shell
+print("absent" if importlib.util.find_spec("jarvis.app_home") is None else "present")
+print("root" if getattr(shell, "data_root", lambda: shell.ROOT)() == shell.ROOT else "elsewhere")
+"""
+
+
+def lacking(plan):
+    """What the packaged window asks for and the package does not hold, except LEFT_OUT: modules and named files."""
+    names = {entry.split(": ", 1)[1] for entry in plan.optional} - set(LEFT_OUT)
+    held = {rel for rel, _ in plan.files}
+    for rel, data in plan.files:
+        if rel.endswith((".py", ".qml")):
+            for name in ASKED.findall(data.decode("utf-8")):
+                folder = posixpath.dirname(rel)
+                if rel.endswith(".py") and "/" not in name:
+                    folder = ASSET_HOME.get(posixpath.splitext(name)[1], folder)
+                if posixpath.normpath(f"{folder}/{name}") not in held and (rel, name) not in MADE:
+                    names.add(name)
+    return sorted(names | set(plan.missing))
+
+
+class PackageTests(unittest.TestCase):
+    """FACEPACK3: a package of today's tree, unpacked in a temp folder. The window of the Nitro has nothing else."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.plan = fp.plan(REPO, "a" * 40)
+        if isinstance(cls.plan, fp.Refusal):
+            raise AssertionError(cls.plan.reason)
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.work = Path(tmp.name).resolve()
+        cls.package, cls.copy = cls.work / "package", cls.work / "copy"
+        with zipfile.ZipFile(io.BytesIO(fp._zip_bytes(cls.plan))) as packed:
+            packed.extractall(cls.package)
+            packed.extractall(cls.copy)  # the one that edited() changes
+        cls.said = None
+
+    def child(self, *args):
+        """One interpreter that knows the package only: no repo path, and a home and TEMP of its own."""
+        home = self.work / "home"
+        home.mkdir(exist_ok=True)
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PYTHON")}
+        env |= {"QT_QPA_PLATFORM": "offscreen", **dict.fromkeys(
+            ("TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA"), str(home))}
+        return subprocess.run([sys.executable, "-B", "-X", "utf8", *args], cwd=self.package, env=env,  # nosec B603
+                              capture_output=True, encoding="utf-8", errors="replace", timeout=300, check=False)
+
+    def walk(self):
+        if self.said is None:
+            done = self.child("-c", WALK, str(self.package), str(self.work))
+            lines = [line[5:] for line in done.stdout.splitlines() if line.startswith("WALK ")]
+            self.assertEqual((done.returncode, len(lines)), (0, 1), done.stderr[-800:])
+            type(self).said = json.loads(lines[0])
+        return self.said
+
+    def edited(self, rel, more):
+        """The plan of a tree that is today's package with more text at the end of rel."""
+        path = self.copy / rel
+        was = path.read_bytes()
+        try:
+            path.write_bytes(was + more.encode())
+            return fp.plan(self.copy, "a" * 40)
+        finally:
+            path.write_bytes(was)
+
+    @staticmethod
+    def named(rel, names):
+        """One line per asset name: a comment in QML, a value in Python."""
+        line = "\nNEW = '{0}'\n" if rel.endswith(".py") else '\n// source: "{0}"\n'
+        return "".join(line.format(name) for name in names)
+
+    def test_neg_no_service_module_is_in_the_package(self):
+        names = {rel.removesuffix(".py").replace("/", ".") for rel, _ in self.plan.files}
+        for name in SERVICE:
+            with self.subTest(name=name):
+                self.assertTrue((REPO / (name.replace(".", "/") + ".py")).is_file(), "a stale name")
+                self.assertNotIn(name, names)
+                got = self.edited("jarvis/output_file.py", f"\nimport {name}\n")
+                self.assertIn(name, getattr(got, "reason", "packed"))
+        beside = {rel for rel, _ in self.plan.files if not rel.startswith("jarvis/face/")}
+        self.assertEqual(beside, {"jarvis/output_file.py", "jarvis/open_output.py", "jarvis/out_name.py",
+                                  "jarvis/ui/qml/assets/app.ico"})
+        kinds = {Path(rel).suffix for rel, _ in self.plan.files}
+        self.assertEqual(kinds, {".py", ".qml", ".ttf", ".txt", ".ico"})
+
+    def test_neg_a_module_the_window_needs_and_the_package_lacks_is_named(self):
+        self.assertEqual(lacking(self.plan), [])
+        asked = {entry.split(": ", 1)[1] for entry in self.plan.optional}
+        self.assertEqual(asked | {"jarvis.app_home"}, set(LEFT_OUT))  # asked for from E7HOME3RL on; the row may wait
+        lazy = "\ndef later():\n    try:\n        import jarvis.{0}\n    except ImportError:\n        pass\n"
+        for rel, more, name in (
+                ("jarvis/face/shell.py", lazy.format("face.new_part"), "jarvis.face.new_part"),
+                ("jarvis/face/view.py", lazy.format("new_part"), "jarvis.new_part"),
+                ("jarvis/open_output.py", lazy.format("new_part"), "jarvis.new_part"),
+                ("jarvis/face/shell.py", "\nNEW = 'New.ttf'\n", "New.ttf"),
+                ("jarvis/face/qml/Theme.qml", "\n// source: \"icons/new.svg\"\n", "icons/new.svg")):
+            with self.subTest(rel=rel, name=name):
+                self.assertEqual(lacking(self.edited(rel, more)), [name])
+
+    def test_neg_an_asset_with_a_packed_name_in_another_folder_is_named(self):
+        qml, py = "jarvis/face/qml/Theme.qml", "jarvis/face/view.py"
+        for rel, names in ((qml, ["Inter-Regular.ttf", "app.ico", "icons/app.ico"]),
+                           (py, ["fonts/Theme.qml", "icons/app.ico"])):
+            with self.subTest(rel=rel, names=names):
+                self.assertEqual(lacking(self.edited(rel, self.named(rel, names))), names)
+        for rel, names in ((qml, ["../fonts/Inter-Regular.ttf", "../../ui/qml/assets/app.ico"]),
+                           (py, ["app.ico", "Theme.qml", "Inter-Regular.ttf", "fonts/Inter-Regular.ttf"])):
+            with self.subTest(rel=rel, held=names):
+                self.assertEqual(lacking(self.edited(rel, self.named(rel, names))), [])
+
+    def test_neg_a_font_named_in_qml_is_checked(self):
+        kinds = ("ttf", "svg", "png", "ico", "qml")
+        names = sorted([f"New.{kind}" for kind in kinds] + [f"../fonts/New.{kind}" for kind in kinds])
+        for rel in ("jarvis/face/qml/Theme.qml", "jarvis/face/view.py"):
+            with self.subTest(rel=rel):
+                self.assertEqual(lacking(self.edited(rel, self.named(rel, names))), names)
+        # The picture that tg_render makes is let through there only.
+        self.assertEqual(lacking(self.edited("jarvis/face/view.py", "\nNEW = 'out.png'\n")), ["out.png"])
+
+    def test_the_window_starts_from_the_package_without_app_home(self):
+        self.assertNotIn("jarvis/app_home.py", {rel for rel, _ in self.plan.files})
+        done = self.child("-c", HOMELESS)
+        self.assertEqual((done.returncode, done.stdout.split()), (0, ["absent", "root"]), done.stderr[-800:])
+        done = self.child("-m", "jarvis.face.shell", "--check")
+        self.assertEqual(0, done.returncode, done.stderr[-800:])
+
+    def test_the_window_starts_from_the_package_alone(self):
+        done = self.child("-m", "jarvis.face.shell", "--check")
+        self.assertEqual(0, done.returncode, done.stderr[-800:])
+        self.assertNotRegex(done.stderr, r"\.qml:\d|QML|Binding loop")
+        said = self.walk()
+        self.assertEqual((said["qml"], said["warned"], said["outside"], said["fonts"]), ([], [], [], []))
+        self.assertIs(said["icon"], True)
+
+    def test_the_file_buttons_work_from_the_package(self):
+        said = self.walk()
+        self.assertIs(said["buttons"], True)
+        self.assertEqual((said["save"], said["open"]),
+                         ("İndirilenler içindeki JARVIS klasörüne kaydedildi", "Açıldı"))
+        self.assertEqual(said["opened"], ["a.md"])
+        self.assertEqual(said["kept"], {"a.md": "# bir", "b.csv": "x,y"})
+        self.assertTrue(said["picture"]["source"], said["picture"])
 
 
 if __name__ == "__main__":
