@@ -224,7 +224,8 @@ SHELL_PY_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "sys": {"sy
                     "jarvis.first_answer": {"jarvis.first_answer"},  # FIRSTANSWIRE1: the first-answer clock (lazy)
                     "jarvis.face.appid": {"jarvis.face.appid"},  # APPID1: the taskbar identity (lazy)
                     "jarvis.dora_shot": {"jarvis.dora_shot"},  # DORASHOT2: ask before a screenshot with a Dora window
-                    "jarvis.run_registry": {"jarvis.run_registry"}}  # WINCLOSE2: the shell identity record (lazy)
+                    "jarvis.run_registry": {"jarvis.run_registry"},  # WINCLOSE2: the shell identity record (lazy)
+                    "jarvis.face.checked_open": {"local_path", "read_checked"}}  # PPSHELL2: the checked read, not os/stat
 # FACESHELL2FIX2: local_service only lazily in main() under try/ImportError (placement: test_face_shell2, face_pack)
 SHELL_PY_LAZY = ("jarvis.face", {"local_service"})
 # FACEHOTKEYBIND1 talk key binding: exactly what hotkey_bind.py imports (the native filter, two hotkey siblings, a log).
@@ -275,6 +276,12 @@ TG_RENDER_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "os": {"os
 TG_RENDER_PROCESS_ROW = ("tg_render.py", "subprocess")  # TGRENDER1RLFIX: this file, the plain import, nothing else
 # APPID1 taskbar identity: exactly what appid.py imports (one shell32 call via a lazy ctypes).
 APPID_IMPORTS = {"__future__": {"annotations"}, "sys": {"sys"}, "dataclasses": {"dataclass"}, "ctypes": {"ctypes"}}
+# PPSHELL2FIX checked read: exactly the import lines of checked_open.py (stdlib only).
+# PPSHELL2FIX2: ctypes and msvcrt are lazy, for the drive type and the path of the open handle.
+CHECKED_OPEN_IMPORTS = (("__future__", {"annotations"}), ("ntpath", {"ntpath"}), ("os", {"os"}),
+                        ("posixpath", {"posixpath"}), ("re", {"re"}), ("stat", {"stat"}),
+                        ("dataclasses", {"dataclass"}), ("pathlib", {"Path", "PurePath"}),
+                        ("ctypes", {"ctypes"}), ("ctypes", {"wintypes"}), ("msvcrt", {"msvcrt"}))
 
 
 def _import_ok(file_name: str, module, names: set) -> bool:
@@ -288,6 +295,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return SVG_CHECK_IMPORTS.get(module) == names
     if file_name == "svg_paint.py":  # CHATPIC1: the exact import lines, nothing else
         return SVG_PAINT_IMPORTS.get(module) == names
+    if file_name == "checked_open.py":  # PPSHELL2FIX: the exact import lines, nothing else
+        return (module, names) in CHECKED_OPEN_IMPORTS
     if file_name == "view.py":  # FACEVIEW1 gap-only
         return module in VIEW_IMPORTS or (module == "jarvis.face" and names <= VIEW_FACE_NAMES)
     if file_name == "service_host.py":  # FACEHOST1 gap-only: the exact import lines, nothing else
@@ -677,11 +686,11 @@ class StaticTests(unittest.TestCase):
         used = {m for m, _ in _imports((FACE / "mic.py").read_text(encoding="utf-8"))}
         self.assertEqual(used, MIC_IMPORTS)
         # Files whose own exact allowance already names the module (DEVICES_IMPORTS, KEYSTORE_IMPORTS, BOARD_IMPORTS,
-        # LOCAL_SERVICE_IMPORTS, FILE_BLOBS_IMPORTS, OUTBOX_IMPORTS).
+        # LOCAL_SERVICE_IMPORTS, FILE_BLOBS_IMPORTS, OUTBOX_IMPORTS, CHECKED_OPEN_IMPORTS).
         own = {"tempfile": {"mic.py", "devices.py", "keystore.py"},
                "threading": {"mic.py", "devices.py", "local_service.py", "cached_source.py", "net_client.py", "service_host.py",
                              "file_blobs.py", "outbox.py", "proposals.py"},
-               "stat": {"mic.py", "board.py", "proposals.py"}}
+               "stat": {"mic.py", "board.py", "proposals.py", "checked_open.py"}}
         for path in FACE.glob("*.py"):
             if path.name == "net_server.py":  # net_server.py holds its own exact allowance
                 continue
@@ -932,8 +941,8 @@ class StaticTests(unittest.TestCase):
         self.assertTrue(ctypes_imports <= set(ast.walk(default_os)))
         for path in FACE.rglob("*.py"):
             # keystore keeps its existing DPAPI allowance; APPID1: appid.py makes the one shell32 call that gives the
-            # window its own taskbar id (its imports stay exact, see APPID_IMPORTS)
-            if path.relative_to(FACE).as_posix() not in {"hotkey.py", "keystore.py", "appid.py"}:
+            # window its own taskbar id (its imports stay exact, see APPID_IMPORTS); PPSHELL2FIX: checked_open.py asks the drive type
+            if path.relative_to(FACE).as_posix() not in {"hotkey.py", "keystore.py", "appid.py", "checked_open.py"}:
                 self.assertFalse(_import_ok(path.name, "ctypes", {"ctypes"}), path)
         for module in ("socket", "http", "http.client", "urllib", "urllib.request", "urllib.parse", "ssl",
                        "subprocess", "ctypes.wintypes", "os", "math", "pathlib", "jarvis.face.port"):
@@ -1166,7 +1175,7 @@ class StaticTests(unittest.TestCase):
         def allowed(face: Path) -> set[str]:   # by path, not by name: a nested file must not hide behind a named one
             return {path.relative_to(face).as_posix() for path in face.rglob("*.py")
                     if _import_ok(path.name, "ctypes", {"ctypes"})}
-        self.assertEqual(allowed(FACE), {"appid.py", "hotkey.py", "keystore.py"})
+        self.assertEqual(allowed(FACE), {"appid.py", "checked_open.py", "hotkey.py", "keystore.py"})  # PPSHELL2FIX: the fourth
         with tempfile.TemporaryDirectory() as base:
             (Path(base) / "sub").mkdir()
             for name in ("appid.py", "sub/appid.py", "sub/shell.py"):
@@ -1195,6 +1204,30 @@ class StaticTests(unittest.TestCase):
             if path.name != "svg_check.py":
                 self.assertFalse(_import_ok(path.name, "xml.parsers", {"expat"}), path.name)
 
+    def test_checked_open_imports_are_exact_and_only_for_that_file(self) -> None:
+        source = (FACE / "checked_open.py").read_text(encoding="utf-8")
+        found = [(module, frozenset(names)) for module, names in _imports(source)]
+        self.assertCountEqual(found, [(module, frozenset(names)) for module, names in CHECKED_OPEN_IMPORTS])
+        for module, names in CHECKED_OPEN_IMPORTS:
+            self.assertTrue(_import_ok("checked_open.py", module, set(names)), (module, names))
+        for module, names in (("ctypes", {"WinDLL"}), ("ctypes", {"ctypes", "wintypes"}), ("ctypes.wintypes", {"DWORD"}),
+                              ("os", {"system"}), ("pathlib", {"Path"}), ("subprocess", {"subprocess"}),
+                              ("socket", {"socket"}), ("shutil", {"shutil"}), ("jarvis.face.port", {"Refused"}),
+                              ("jarvis.face", {"port"}), ("PySide6.QtCore", {"QObject"})):
+            self.assertFalse(_import_ok("checked_open.py", module, names), (module, names))
+        for module, names in (("ntpath", {"ntpath"}), ("stat", {"stat"}), ("ctypes", {"wintypes"}),
+                              ("msvcrt", {"msvcrt"})):
+            self.assertFalse(_import_ok("other.py", module, names), (module, names))
+
+    def test_shell_py_has_no_os_stat_or_ctypes(self) -> None:
+        tree = ast.parse((ROOT / "jarvis" / "face" / "shell.py").read_text(encoding="utf-8"))
+        names = {alias.name for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
+                 for alias in node.names}
+        names |= {node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
+        names |= {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+        self.assertIn("read_checked", names)
+        self.assertEqual(set(), {name.partition(".")[0] for name in names} & {"os", "stat", "ctypes", "nt"})
+
     def test_shell_py_import_allowance_is_exact_and_only_for_shell_py(self) -> None:
         for module, names in SHELL_PY_IMPORTS.items():
             self.assertTrue(_import_ok("shell.py", module, set(names)), module)
@@ -1212,6 +1245,13 @@ class StaticTests(unittest.TestCase):
                               # WINCLOSE2: only the whole-module run_registry import, never a from-import
                               ("jarvis.run_registry", {"register"}), ("jarvis", {"run_registry"}),
                               ("jarvis.run_registry", {"jarvis.run_registry", "register"}),
+                              # PPSHELL2: the two checked readers only; os, stat and ctypes stay in that module
+                              ("stat", {"stat"}), ("ctypes", {"ctypes"}), ("jarvis.face.checked_open", {"read_checked"}),
+                              ("jarvis.face.checked_open", {"jarvis.face.checked_open"}),
+                              ("jarvis.face", {"checked_open"}), ("jarvis", {"checked_open"}),
+                              # PPSHELL2FIX: the old place outside the face pack stays refused
+                              ("jarvis.checked_open", {"local_path", "read_checked"}),
+                              ("jarvis.face.checked_open", {"local_path", "read_checked", "os"}),
                               # WINTRAY2: QApplication only; no other widget, no QtGui app, no QtNetwork
                               ("PySide6.QtWidgets", {"QApplication", "QWidget"}),
                               ("PySide6.QtGui", {"QGuiApplication"}), ("PySide6.QtWidgets", {"QSystemTrayIcon"}),

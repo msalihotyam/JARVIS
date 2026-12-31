@@ -3,13 +3,15 @@
 TEMP files and a fake client only; no dialog, no network, no live DB."""
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest import mock
 
+from jarvis.face import checked_open
 from jarvis.face import shell, shot_attach
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
 
@@ -132,6 +134,63 @@ class FileAttachReaderTests(unittest.TestCase):
         for want, client in cases.items():
             with self.subTest(want=want):
                 self.assertEqual(want, self.attach(path, client))
+
+    def swap_at_open(self, path, data):
+        """Another file of the same size takes the path between the check and the open."""
+        other, real = self.tmp / "other", checked_open._open
+        other.write_bytes(data)
+
+        def late(text):
+            if Path(text) == path and other.exists():
+                os.replace(other, path)
+            return real(text)
+        return mock.patch.object(checked_open, "_open", late)
+
+    def test_file_swapped_after_check_refused(self):
+        path, client = Path(self.put("a.txt", b"secilen")).resolve(), FakeClient()
+        with self.swap_at_open(path, b"baskasi"):
+            self.assertEqual("file_read_failed", self.attach(str(path), client))
+        self.assertEqual(b"baskasi", path.read_bytes())         # the swap did happen
+        self.assertEqual([], client.calls)
+
+    def test_card_swapped_after_check_refused(self):
+        store = shell.FileStore(self.tmp.resolve() / "ring.json")
+        card = store.path.with_name("card.json")
+        store.save_card({"slot": "right", "panel": "full"})
+        self.assertNotEqual(shell._card(None), store.load_card())
+        with self.swap_at_open(card, card.read_bytes()):
+            self.assertEqual(shell._card(None), store.load_card())
+        self.assertFalse((self.tmp / "other").exists())         # the swap did happen
+        self.assertNotEqual(shell._card(None), store.load_card())
+
+    def test_remote_drive_is_refused_before_any_probe(self):
+        client, boom = FakeClient(), mock.Mock(side_effect=AssertionError)
+        store = shell.FileStore(self.tmp / "ring.json")
+        store.path = PureWindowsPath("Z:\\s\\ring.json")       # a drive path on every system
+        with mock.patch.object(checked_open, "_drive_type", return_value=4) as drive, \
+                mock.patch.multiple(Path, lstat=boom, is_symlink=boom, resolve=boom, open=boom), \
+                mock.patch.object(checked_open.os, "lstat", boom), mock.patch.object(checked_open, "_open", boom):
+            self.assertEqual("file_bad_path", self.attach("Z:\\docs\\a.txt", client))
+            self.assertEqual("export_bad_path", shell.export_file("Z:\\a.md", "x", root=self.root, home=self.home))
+            self.assertEqual(shell._card(None), store.load_card())
+        self.assertEqual([], client.calls)
+        boom.assert_not_called()
+        self.assertEqual([mock.call("Z:\\")] * drive.call_count, drive.call_args_list)
+        self.assertGreaterEqual(drive.call_count, 3)            # each of the three asked the drive
+
+    def test_an_empty_file_that_cannot_be_opened_is_still_empty(self):
+        with mock.patch.object(checked_open, "_open", side_effect=PermissionError):
+            self.assertEqual("file_empty", self.attach(self.put("empty.txt", b"")))
+            self.assertEqual("file_read_failed", self.attach(self.put("full.txt")))
+
+    def test_a_card_store_on_a_relative_path_reads_back_what_it_saved(self):
+        with contextlib.chdir(self.tmp):
+            store = shell.FileStore("state/ring.json")
+            store.save_card({"slot": "right", "panel": "full"})
+            saved = store.load_card()
+        self.assertNotEqual(shell._card(None), saved)
+        self.assertEqual(saved, store.load_card())              # the folder is fixed when the store is made
+        self.assertTrue((self.tmp / "state" / "card.json").is_file())
 
     def test_it_never_raises(self):
         with mock.patch.object(shell, "_pick", side_effect=RuntimeError):

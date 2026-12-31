@@ -66,6 +66,10 @@ class NoticeTextTests(unittest.TestCase):
         for module in (shell, view):
             source = Path(module.__file__).read_text(encoding="utf-8")
             found.update(re.findall(r'return "((?:export|file)_[a-z_]+)"', source))
+        reads = re.findall(r'return _READ_WORDS\.get\(data\.reason, "(file_[a-z_]+)"\)',   # PPSHELL2: the checked read's words
+                           Path(shell.__file__).read_text(encoding="utf-8"))
+        self.assertEqual(["file_read_failed"], reads)
+        found.update(reads, shell._READ_WORDS.values())
         self.assertGreaterEqual(len(found), 11, found)
         for stem in ("bad_path", "protected"):                      # shell builds these two from its path check
             found.update(("export_" + stem, "file_" + stem))

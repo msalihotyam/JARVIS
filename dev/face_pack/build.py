@@ -29,7 +29,7 @@ CLIENT_MODULES = (
     "status_word", "board_view", "remaining", "topics_view", "card_view",
     "notice_view", "pair_show", "dict_bind", "draft_insert", "mic_qt", "hotkey_bind", "hotkey_msg",
     "draft_split", "speak_player", "speak_out_qt", "conv_receipts", "shot_attach",
-    "dictate3", "ui_gc", "appid", "tray", "svg_check", "svg_paint", "tg_render",
+    "dictate3", "ui_gc", "appid", "tray", "svg_check", "svg_paint", "tg_render", "checked_open",
 )
 # FACEPACK3: beside the face folder, for the file buttons of the chat: read and save, "Aç", the name rule of both
 TOP_MODULES = ("output_file", "open_output", "out_name")

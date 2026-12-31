@@ -82,6 +82,7 @@ class PlanTests(unittest.TestCase):
         for rel, _ in result.files:
             self.assertNotIn(rel, fp.STUBS)
         self.assertIn("jarvis/face/dictate3.py", [rel for rel, _ in result.files])  # DICTATE3APACK
+        self.assertIn("jarvis/face/checked_open.py", [rel for rel, _ in result.files])  # PPSHELL2FIX
 
     def test_client_modules_is_the_exact_tuple(self):
         self.assertEqual(fp.CLIENT_MODULES, (
@@ -92,7 +93,8 @@ class PlanTests(unittest.TestCase):
             "draft_split", "speak_player", "speak_out_qt", "conv_receipts", "shot_attach",  # SHOTWIRE1: the shell imports it
             "dictate3",  # DICTATE3A: view.py imports it
             "ui_gc",  # UIGC1: shell.py imports it
-            "appid", "tray", "svg_check", "svg_paint", "tg_render"))  # FACEPACK3: icon, tray, pictures in the chat
+            "appid", "tray", "svg_check", "svg_paint", "tg_render",  # FACEPACK3: icon, tray, pictures in the chat
+            "checked_open"))  # PPSHELL2FIX: shell.py imports it
         self.assertEqual(fp.TOP_MODULES, ("output_file", "open_output", "out_name"))
         self.assertEqual(fp.ASSETS, ("jarvis/ui/qml/assets/app.ico",))
 

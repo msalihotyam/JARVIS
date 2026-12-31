@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_checked_open.PathTests": 0.1,
+  "tests.test_checked_open.ReadTests": 0.1
+ }
+}

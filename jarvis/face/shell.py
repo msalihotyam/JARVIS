@@ -20,6 +20,7 @@ from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
 from PySide6.QtQuickControls2 import QQuickStyle
 
+from jarvis.face.checked_open import local_path, read_checked   # PPSHELL2: the drive and the checked read
 from jarvis.face import geometry, view
 import jarvis.face.connect as connect                # module level: the import guards walk the whole file
 import jarvis.face.net_client as net_client
@@ -100,7 +101,7 @@ class FileStore:
     """Independent ring position and card preferences under <root>/talk/state."""
 
     def __init__(self, path):
-        self.path = Path(path)
+        self.path = Path(path).absolute()               # read_checked takes no relative path
 
     def load(self):
         try:
@@ -118,13 +119,8 @@ class FileStore:
 
     def load_card(self):
         try:
-            path = self.path.with_name("card.json")
-            st = path.lstat()
-            if not _plain(st) or st.st_size > CARD_MAX_BYTES:
-                return _card(None)
-            with path.open("rb") as f:
-                raw = f.read(CARD_MAX_BYTES + 1)   # the cap holds even if the file grew after lstat
-            if len(raw) > CARD_MAX_BYTES:
+            raw = read_checked(self.path.with_name("card.json"), CARD_MAX_BYTES)
+            if type(raw) is not bytes:
                 return _card(None)
             # Preserve pairs until the field count is checked, including duplicate keys.
             pairs = json.loads(raw.decode("utf-8"), object_pairs_hook=tuple)
@@ -429,10 +425,13 @@ def _pick(path, root, home):
     if (not drive or "\x00" in raw or raw.replace("/", "\\").startswith(("\\\\", "\\??\\"))
             or ":" in raw[drive:]):
         return "bad_path"
-    link = Path(raw)
-    # shortcut: the link check, resolve() and the open/replace are separate steps, so a same-user process that swaps in
-    # a link or junction between them can redirect the save or read (it can already reach those files; no privilege
-    # is crossed); upgrade to a handle-level open (CreateFile without reparse follow) if the window ever matters
+    local = local_path(raw)                             # the drive and every linked parent, before any probe below
+    if type(local) is not str:
+        return "bad_path"
+    link = Path(local)
+    # shortcut: the walk, the link check, resolve() and the replace are separate steps, so a same-user process that
+    # swaps in a link or junction between them can redirect the save (it can already reach those files; no privilege
+    # is crossed); the read is checked again on its own handle (jarvis/face/checked_open.py)
     if link.is_symlink() or getattr(link, "is_junction", lambda: False)():
         return "bad_path"                               # the last component is a link: never followed
     target = link.resolve()
@@ -451,6 +450,11 @@ def _pick(path, root, home):
 FILE_LIMIT = 8 * 1024 * 1024   # FILEATT1: net_server.BLOB_LIMIT; the server refuses a bigger blob anyway
 
 
+# PPSHELL2: read_checked's refusals in the words the window already has; anything else is file_read_failed
+_READ_WORDS = {"bad_path": "file_bad_path", "missing": "file_not_a_file", "not_plain": "file_not_a_file",
+               "linked": "file_linked", "too_big": "file_too_big", "empty": "file_empty"}
+
+
 def attach_file(path, client, root=ROOT, home=None):
     """FILEATT1: read the file the open dialog picked and upload it as a draft chip through client.
 
@@ -462,25 +466,9 @@ def attach_file(path, client, root=ROOT, home=None):
             return "file_" + target
         if target.suffix.lower().lstrip(".") not in view.port.CHIP_KINDS:
             return "file_kind"
-        try:
-            st = target.lstat()
-        except (OSError, ValueError):                   # ValueError: path too long for Windows
-            return "file_not_a_file"
-        if not _plain(st):
-            return "file_not_a_file"
-        if st.st_nlink > 1:                         # FILEATT1FIX: a hard link may name a protected file
-            return "file_linked"
-        if st.st_size > FILE_LIMIT:
-            return "file_too_big"
-        if st.st_size == 0:
-            return "file_empty"
-        try:
-            with open(target, "rb") as handle:
-                data = handle.read(FILE_LIMIT + 1)
-        except OSError:
-            return "file_read_failed"
-        if len(data) > FILE_LIMIT:                      # it grew after the size check
-            return "file_too_big"
+        data = read_checked(target, FILE_LIMIT, one_name=True)   # FILEATT1FIX: a hard link may name a protected file
+        if type(data) is not bytes:
+            return _READ_WORDS.get(data.reason, "file_read_failed")
         if not data:
             return "file_empty"
         done = shot_attach.send_blob(client, target.name, data)

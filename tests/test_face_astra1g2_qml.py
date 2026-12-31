@@ -287,8 +287,9 @@ class CardTests(unittest.TestCase):
         store.save_card(FULL)
         self.assertEqual(FULL, store.load_card())
         self.assertFalse(self.ring.exists())
-        with patch.object(Path, "open", side_effect=OSError):
+        with patch("jarvis.face.checked_open._open", side_effect=OSError) as opened:
             self.assertEqual(DEFAULT, store.load_card())
+        opened.assert_called_once()
         with patch.object(Path, "open", side_effect=OSError):
             store.save_card(DEFAULT)
         self.assertEqual(FULL, store.load_card())
