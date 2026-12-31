@@ -24,6 +24,7 @@ import logging
 import os
 import re
 import secrets
+import stat
 import sys
 import threading
 import time
@@ -1221,7 +1222,8 @@ def answers_path(state, run_id):
 
 
 def read_waiting_report(path):
-    """What the ledger child says of each run that waits, by run id, checked at byte level; None for any other report."""
+    """What the ledger child says of each run that waits, by run id, checked at byte level; None for any other report.
+    An entry that is not well formed is left out: it hides no other run."""
     got = _report_json(path, WAITING_BYTES)
     if type(got) is not dict or set(got) != {"end", "runs"} or got["end"] != "done" \
             or type(got["runs"]) is not list or len(got["runs"]) > WAITING_CAP:
@@ -1231,7 +1233,7 @@ def read_waiting_report(path):
         if type(run) is not dict or set(run) != {*_WAITING_FACTS, "numbers"} or not _numbers_ok(run["numbers"]) \
                 or any(type(run[k]) is not str or not rule.fullmatch(run[k]) for k, rule in _WAITING_FACTS.items()) \
                 or run["state"] == "accepting" and not run["numbers"] or run["run"] in known:
-            return None
+            continue
         known[run["run"]] = run
     return known
 
@@ -1326,14 +1328,25 @@ def keep_page(delivery_root, name, run_id, out_root):
         if any(_linked(place) for place in (folder, page)) or not page.is_file():
             return None
         with open(page, "rb") as f:
+            info = os.fstat(f.fileno())  # of the open file: what is checked is what is read
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or _linked(folder) \
+                    or not os.path.samestat(info, os.lstat(page)):
+                return None  # another name of the file: its text can be that of any file
             raw = f.read(PAGE_CAP + 1)
         if not raw.strip() or len(raw) > PAGE_CAP:
             return None
         raw.decode("utf-8")
         kept = Path(out_root) / f"teslim-{run_id}.md"
+        if not _straight(kept.parent):  # out_root() judged it once, at the start of the service
+            return None
         kept.parent.mkdir(parents=True, exist_ok=True)
-        part = kept.with_name(f"{kept.name}.{secrets.token_hex(4)}.part")
-        part.write_bytes(raw)
+        new = kept.with_name(f"{kept.name}.{secrets.token_hex(4)}.part")
+        with open(new, "xb") as f:
+            part = new
+            # Again, with the file open: Windows renames no folder with an open file in it.
+            if not _straight(kept.parent) or not os.path.samestat(os.fstat(f.fileno()), os.lstat(part)):
+                return None
+            f.write(raw)
         os.replace(part, kept)
     except (OSError, TypeError, ValueError):
         return None
@@ -1346,6 +1359,18 @@ def keep_page(delivery_root, name, run_id, out_root):
 
 def _linked(path):
     return path.is_symlink() or path.is_junction()
+
+
+def _straight(folder):
+    """No part of the path to folder, as far as it is there, is a link; an OSError when nobody can say."""
+    for place in (*reversed(folder.parents), folder):
+        try:
+            os.lstat(place)
+        except FileNotFoundError:
+            return True  # nothing below it either
+        if _linked(place):
+            return False
+    return True
 
 
 def start_mark(item_id, work, brief_hash):
@@ -1437,6 +1462,7 @@ class WorkRuns:
         self._watchers = []  # (run id, thread) of each watcher that may still write its job's end
         self._starting = None  # the run id whose start() holds _lock
         self._ended = None  # AC7ACCEPT2: who is told of each end
+        self._first = ()  # the runs whose child ended last, latest first: a waiting report tells of them first
         self._marked = set()  # run ids whose ended job left a trial mark that could not be removed
         # The run id whose resume_trial() is on its way, (run id,) for a plain resume(): that one has no mark of its
         # own, so it keeps no mark from its end. No other job starts meanwhile.
@@ -1518,8 +1544,9 @@ class WorkRuns:
 
     def waiting_args(self):
         """The arguments of the child that reads from the ledger which runs wait for his yes or their delivery."""
+        first = self._first  # its cap must not leave out the run that is asked about
         return ("--mode", "waiting", "--db", str(self._db), "--state", str(self._state),
-                "--lease-dir", str(self._leases), "--boot", self._boot)
+                "--lease-dir", str(self._leases), "--boot", self._boot, *(("--first", ",".join(first)) if first else ()))
 
     def on_end(self, call):
         """call(run id, report or None) after each child of a run, once the run may be started again."""
@@ -1617,6 +1644,7 @@ class WorkRuns:
                                   **({} if where is None else {"where": where}))
             finally:
                 self._live.pop(run_id, None)
+                self._first = (run_id, *(run for run in self._first if run != run_id))[:WAITING_CAP]
         if self._ended is not None:
             try:
                 self._ended(run_id, got)

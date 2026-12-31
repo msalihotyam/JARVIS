@@ -1272,6 +1272,45 @@ class FinishRestartTest(twf.HaltTests.__base__):  # its FinishCase: that module 
                 self.assertIs(self.state(), RunState.DONE)
                 self.assertEqual(self.deliveries, [("r", self.commit)])
 
+    def test_a_run_swept_during_its_checks_goes_on_to_its_end(self):
+        """AC7ACCEPT4FIX: all its examples are automatic. The report tells the host to go on with it, and it ends."""
+        self.ready()
+        self.interrupt()
+        self.box.state.mkdir(parents=True)  # he stopped another run
+        self.assertIsNone(jr.FileStopMarkStore(self.box.state).append(job_sources.run_job_prefix("other") + "0" * 16))
+        with mock.patch.object(work_proc._Live, "_load", lambda _live, _run: (self.bound, self.brief, self.repo)):
+            self.assertEqual(work_proc.main(self.box.argv(mode="waiting", db=self.scratch / "finish.sqlite")), 0)
+        told, = json.loads(self.box.report.read_text("utf-8"))["runs"]
+        self.assertEqual((told["run"], told["state"], told["numbers"], told["commit"]), ("r", "integrating", [], self.commit))
+        with mock.patch.object(work_proc, "datetime", NS(now=lambda _tz: twf.NOW + 3 * twf.HOUR)):  # still approved
+            self.assertEqual(self.child(lambda: None), {"end": "done", "runs": []})
+        self.assertIs(self.state(), RunState.DONE)
+        self.assertEqual(self.deliveries, [("r", self.commit)])
+
+    def test_neg_a_run_he_stopped_just_before_the_restart_does_not_go_on(self):
+        """AC7ACCEPT4FIX: the start took the run before its child saw his stop. A file that cannot be read stops too."""
+        def stop():
+            self.assertIsNone(jr.FileStopMarkStore(self.box.state).append(job_sources.run_job_prefix("r") + "0" * 16))
+
+        def torn():  # a folder where the file belongs
+            (self.box.state / jr.STOPS_FILE).mkdir()
+            self.assertIsInstance(jr.FileStopMarkStore(self.box.state).load(), jr.Refused)
+
+        for name, marks, end in (("stopped", stop, "interrupted"), ("unreadable", torn, "failed")):
+            with self.subTest(name):
+                self.setUp()
+                self.ready()
+                self.interrupt()
+                self.box.state.mkdir(parents=True)
+                marks()
+                with mock.patch.object(work_proc._Live, "_load", lambda _live, _run: (self.bound, self.brief, self.repo)):
+                    self.assertEqual(work_proc.main(self.box.argv(mode="waiting", db=self.scratch / "finish.sqlite")), 0)
+                self.assertEqual(json.loads(self.box.report.read_text("utf-8"))["runs"], [])
+                with mock.patch.object(work_proc, "datetime", NS(now=lambda _tz: twf.NOW + 3 * twf.HOUR)):
+                    self.assertEqual(self.child(lambda: None), {"end": end, "runs": []})
+                self.assertIs(self.state(), RunState.INTERRUPTED)
+                self.assertEqual(self.deliveries, [])
+
     def test_a_restart_while_accepting_asks_again(self):
         for name, acts in (("slices accepted", [lambda: None]), ("last slice not saved", [self.not_accepted])):
             with self.subTest(name):
@@ -5240,9 +5279,13 @@ class WaitingRunsTest(Tmp):
                     core.advance_project_run(run, state, boot_id=BOOT, at=NOW)
         return runs
 
-    def ask(self):
+    def end(self, run):
+        AgentCore(ToolRegistry(), SQLiteMemoryStore(self.db)).advance_project_run(
+            run, RunState.CANCELLED, boot_id=BOOT, at=NOW)
+
+    def ask(self, *more):
         """(exit code, the runs in the report as the host reads them)"""
-        code = work_proc.main(self.argv(mode="waiting"))
+        code = work_proc.main([*self.argv(mode="waiting"), *more])
         got = job_sources.read_waiting_report(self.report)
         return code, None if got is None else sorted(got)
 
@@ -5250,8 +5293,50 @@ class WaitingRunsTest(Tmp):
         runs = self.waiting(work_proc.WAITING_CAP + 1)
         with mock.patch.object(work_proc, "_waiting_facts", lambda _pairs, _store, run: {"run": run.run_id, **self.FACTS}):
             code, told = self.ask()
-        self.assertEqual((code, len(told or ())), (0, work_proc.WAITING_CAP))
-        self.assertLess(set(told), set(runs))
+            self.assertEqual((code, len(told or ())), (0, work_proc.WAITING_CAP))
+            self.assertLess(set(told), set(runs))
+            left, = set(runs) - set(told)
+            self.end(told[0])  # his answer brought this one to its end
+            code, told = self.ask()
+            self.assertEqual((code, len(told)), (0, work_proc.WAITING_CAP))
+            self.assertIn(left, told)
+
+    def test_neg_the_run_that_is_asked_about_is_told_while_the_cap_is_full_of_others(self):
+        """The host keeps one run of the report: the cap must not take it away before."""
+        runs, built = self.waiting(work_proc.WAITING_CAP + 2), []
+
+        def facts(_pairs, _store, run):
+            built.append(run.run_id)
+            return {"run": run.run_id, **self.FACTS}
+        with mock.patch.object(work_proc, "_waiting_facts", facts):
+            for run in runs:
+                with self.subTest(run):
+                    built.clear()
+                    code, told = self.ask("--first", run)
+                    self.assertEqual((code, len(told)), (0, work_proc.WAITING_CAP))
+                    self.assertIn(run, told)
+                    self.assertEqual(sorted(built), told)  # no facts beyond the cap: they are costly
+            some = runs[-3:]
+            self.assertLess(set(some), set(self.ask("--first", ",".join(some))[1]))
+            gone = "item-" + "f" * 16  # has ended since: it takes no place
+            self.assertEqual(len(self.ask("--first", gone)[1]), work_proc.WAITING_CAP)
+
+    def test_neg_a_first_list_of_another_form_starts_nothing(self):
+        run, = self.waiting(1)
+        most = [f"item-{n:016x}" for n in range(1, work_proc.WAITING_CAP + 1)]
+        good = self.argv(mode="waiting")
+        def taken(value):
+            pairs = work_proc._pairs([*good, "--first", value])
+            return pairs is not None and work_proc._values_ok(pairs)
+        self.assertTrue(taken(",".join(most)))
+        for bad in ("", ",", run + ",", "," + run, f"{run}, {run}", "item/1", "../x", run + "\n",
+                    ",".join([*most, "item-" + "e" * 16])):
+            with self.subTest(bad):
+                self.assertFalse(taken(bad))
+        self.assertIsNone(work_proc._pairs([*good, "--first", run, "--first", run]))
+        for mode in ("recover", "cut", "run", "resume", "stop", "again"):
+            with self.subTest(mode):
+                self.assertIsNone(work_proc._pairs([*self.argv(mode=mode), "--first", run]))
 
     def test_neg_a_torn_run_hides_no_other(self):
         torn, *others = self.waiting(3)
@@ -5276,6 +5361,29 @@ class WaitingRunsTest(Tmp):
             self.assertEqual(job_sources.read_waiting_report(self.report)[good], {"run": good, **self.FACTS})
             found[good] = None
             self.assertEqual(self.ask(), (0, []))
+
+    def test_neg_a_run_whose_examples_are_all_automatic_does_not_wait_for_him(self):
+        """Its checks are running: it is not told of, and the one that waits shows its card."""
+        auto, hand = self.waiting(2)
+        examples = {auto: (NS(number=1, manual=False),), hand: (NS(number=1, manual=True), NS(number=2, manual=False))}
+
+        def told():
+            code = work_proc.main(self.argv(mode="waiting"))
+            raw = json.loads(self.report.read_text("utf-8"))["runs"]
+            self.assertEqual(code, 0)
+            read = job_sources.read_waiting_report(self.report)
+            self.assertEqual(read, {run["run"]: run for run in raw})  # nothing is left to the reader to leave out
+            return {run["run"]: (run["state"], run["numbers"]) for run in raw}
+        with mock.patch.object(work_proc._Live, "_load",
+                               lambda _live, run: (NS(plan_hash="b" * 64), examples[run], self.root)), \
+                mock.patch("jarvis.work_contract.contract", lambda items: NS(digest="c" * 64, items=items)), \
+                mock.patch.object(work_intake, "_stored_size", return_value="small"), \
+                mock.patch.object(work_proc, "_result_commit", return_value="a" * 40):
+            self.assertEqual(told(), {hand: ("accepting", [1])})
+            core = AgentCore(ToolRegistry(), SQLiteMemoryStore(self.db))
+            self.assertEqual(sorted(core.recover_project_runs("next", now=NOW)), [auto, hand])
+            # Swept by a start of the service: the host lets the first go on by itself, the second waits for him.
+            self.assertEqual(told(), {auto: ("integrating", []), hand: ("accepting", [1])})
 
 
 class AnswersPathTest(Tmp):

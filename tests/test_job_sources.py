@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 import pathlib
+import queue
 import sqlite3
 import tempfile
 import threading
@@ -1256,6 +1257,22 @@ class TrialMarkTest(Base):
         self.assertIs(self.runs(live=7).live, False)
         runs.close_all()
         self.assertEqual(runs.open_trial(self.RUN, self.HASH, "small"), src.Refused("closed"))
+
+    def test_the_runs_that_ended_last_are_asked_about_first(self):
+        """AC7ACCEPT4FIX: the cap of the waiting report must not leave out the run whose child just ended."""
+        runs, many = self.live_runs(), [f"item-{n:016x}" for n in range(1, src.WAITING_CAP + 2)]
+        plain = runs.waiting_args()
+        self.assertNotIn("--first", plain)
+        told = queue.Queue()
+        runs.on_end(lambda run, _report: told.put((run, runs.waiting_args())))
+        for n, run in enumerate([*many, many[1]]):
+            with self.subTest(n):
+                self.assertIs(type(runs.start(run)), str)
+                self.children[-1].live = False
+                want = (many[1], *reversed(many[2:])) if n == len(many) else tuple(reversed(many[:n + 1]))[:src.WAITING_CAP]
+                self.assertEqual(told.get(timeout=30), (run, (*plain, "--first", ",".join(want))))
+        argv = [*map(str, runs.waiting_args()), "--report", str(self.dir / "waiting.json")]
+        self.assertIsNotNone(work_proc._pairs(argv))  # the child takes them
 
     def test_the_mark_takes_the_moment_it_is_given(self):
         """CDX F2: the moment of the click, not of the writing."""
@@ -3168,6 +3185,22 @@ class WaitingReportTest(unittest.TestCase):
         self.assertEqual(self.read(runs[:-1]), {run["run"]: run for run in runs[:-1]})
         self.assertIsNone(self.read(runs))
 
+    def test_neg_an_entry_that_is_not_well_formed_hides_no_other(self):
+        bad = {"run": "item-" + "0b" * 8}
+        for name, entry in (("no example for him", {**WAITS, **bad, "numbers": []}), ("no dict", [WAITS]),
+                            ("nothing", None), ("a key less", bad), ("a key more", {**WAITS, **bad, "x": 1}),
+                            ("a run id of another form", {**WAITS, "run": "r"}),
+                            ("a run id that is a list", {**WAITS, "run": [ACCEPT_RUN]}),
+                            ("a state of another run", {**WAITS, **bad, "state": "done"}),
+                            ("yes as a number", {**WAITS, **bad, "numbers": [True]}),
+                            ("the same run again", {**WAITS, "commit": "d" * 40})):
+            with self.subTest(name):
+                self.assertEqual(self.read([WAITS, entry]), {ACCEPT_RUN: WAITS})
+                if name != "the same run again":
+                    self.assertEqual(self.read([entry, WAITS]), {ACCEPT_RUN: WAITS})
+        going_on = {**WAITS, **bad, "state": "integrating", "numbers": []}
+        self.assertEqual(self.read([going_on, WAITS]), {bad["run"]: going_on, ACCEPT_RUN: WAITS})
+
     def test_neg_a_report_over_the_byte_cap_is_refused(self):
         self.assertEqual(self.read([WAITS]), {ACCEPT_RUN: WAITS})
         pad = src.WAITING_BYTES - self.path.stat().st_size
@@ -3206,14 +3239,75 @@ class KeepPageTest(unittest.TestCase):
         self.assertEqual([p.name for p in self.out.iterdir()], [self.KEPT])
         self.assertEqual((self.out / self.KEPT).stat().st_size, src.PAGE_CAP)
 
-    def test_neg_a_linked_delivery_folder_is_not_followed(self):
-        other, link = self.root / "baska", self.deliveries / self.NAME
-        self.page(other)
+    def link(self, other, link):
         if os.name == "nt":
             import _winapi
             _winapi.CreateJunction(str(other), str(link))
         else:
             link.symlink_to(other, target_is_directory=True)
+
+    def test_neg_a_page_with_a_second_name_is_not_kept(self):
+        """A hard link shows no link: the text could be that of any file on the disk."""
+        self.page(self.deliveries / self.NAME)
+        page, other = self.deliveries / self.NAME / src.PAGE, self.root / "baska.txt"
+        page.unlink()
+        other.write_bytes(b"not a page")
+        os.link(other, page)
+        self.refused()
+        other.unlink()  # one name again
+        self.assertEqual(self.keep(), self.KEPT)
+
+    def test_neg_a_page_changed_for_another_file_while_it_is_opened_is_not_kept(self):
+        self.page(self.deliveries / self.NAME)
+        other, real = self.root / "baska.txt", open
+        other.write_bytes(b"not a page")
+
+        def opened(path, *args):
+            return real(other if pathlib.Path(path).name == src.PAGE else path, *args)
+        with mock.patch.object(src, "open", opened, create=True):
+            self.refused()
+
+    def test_neg_a_linked_output_folder_is_not_written_to(self):
+        self.page(self.deliveries / self.NAME)
+        other = self.root / "baska"
+        (other / "alt").mkdir(parents=True)
+        self.link(other, self.root / "bag")
+        for name, out in (("the folder", self.root / "bag"), ("the folder above it", self.root / "bag" / "alt"),
+                          ("one that is to be made", self.root / "bag" / "yeni" / "cikti")):
+            with self.subTest(name):
+                self.out = out
+                self.assertIsNone(self.keep())
+                self.assertEqual([p.name for p in other.rglob("*")], ["alt"])
+
+    def test_neg_an_output_folder_changed_for_a_link_just_before_the_write_gets_no_text(self):
+        self.page(self.deliveries / self.NAME)
+        other, real, written = self.root / "baska", pathlib.Path.mkdir, []
+        other.mkdir()
+
+        def made(path, *args, **more):
+            real(path, *args, **more)
+            if path == self.out:  # after the first look at the folder
+                path.rmdir()
+                self.link(other, path)
+
+        def opened(path, mode):
+            f = open(path, mode)
+            if mode == "xb":
+                write = mock.Mock(wraps=f)
+                write.__enter__ = lambda _f: write
+                write.__exit__ = lambda _f, *_a: f.close()
+                write.write = written.append
+                return write
+            return f
+        with mock.patch.object(pathlib.Path, "mkdir", made), mock.patch.object(src, "open", opened, create=True):
+            self.assertIsNone(self.keep())
+        self.assertTrue(src._linked(self.out))
+        self.assertEqual((written, list(other.iterdir())), ([], []))
+
+    def test_neg_a_linked_delivery_folder_is_not_followed(self):
+        other, link = self.root / "baska", self.deliveries / self.NAME
+        self.page(other)
+        self.link(other, link)
         self.assertTrue((link / src.PAGE).is_file())  # only the rule keeps it out
         self.refused()
 
