@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from pathlib import Path
@@ -444,6 +445,12 @@ class InsertOnlyTest(_DbCase):
         self.assertEqual(ps.EVENTS, {"approved_ok", "approved_failed", "rejected", "promoted", "revoked"})
 
 
+# FLAKE7: 40 rows one after the other, so 180 s leaves 4.5 s for each; a store call gives up on a lock after 5 s
+WRITERS_S = 180
+# one wait at the meeting point; longer than WRITERS_S, so a stuck writer is always told by write_both
+MEET_S = 240
+
+
 class _LateWakeBarrier(threading.Barrier):
     """Holds the released waiter of the last row until the other writer has ended (FLAKE2FIX F1).
 
@@ -460,7 +467,7 @@ class _LateWakeBarrier(threading.Barrier):
         index = super().wait(timeout)
         if index == 0 and self.met[me] == self.rows:  # 0: came first, so it was the one waiting
             for other in [t for t in self.met if t is not me]:
-                other.join(30)
+                other.join(WRITERS_S)
                 self.held.append(not other.is_alive())
             if self.broken:
                 raise threading.BrokenBarrierError
@@ -478,15 +485,18 @@ class _AbortSpyBarrier(threading.Barrier):
 
 
 class ConcurrencyTest(_DbCase):
-    def write_both(self, keys, turn):
-        """One thread per key writes 20 rows; returns what ps.record gave."""
+    def write_both(self, keys, turn, limit=WRITERS_S):
+        """One thread per key writes 20 rows; returns what ps.record gave, only after both writers ended.
+
+        A writer that still runs after limit seconds fails the test, and both are woken first.
+        """
         results = []
 
         def work(key):
             conn = ps.connect(self.path)
             try:
                 for _ in range(20):
-                    turn.wait(30)
+                    turn.wait(MEET_S)
                     results.append(ps.record(conn, key, "approved_ok", TS))
             except BaseException:
                 # only a writer that stops early wakes the other; after a normal end the other may still
@@ -496,11 +506,19 @@ class ConcurrencyTest(_DbCase):
             finally:
                 conn.close()
 
-        threads = [threading.Thread(target=work, args=(k,)) for k in keys]
+        threads = [threading.Thread(target=work, args=(k,), daemon=True) for k in keys]
+        end = time.monotonic() + limit
         for t in threads:
             t.start()
         for t in threads:
-            t.join(30)
+            t.join(max(0, end - time.monotonic()))
+        stuck = [t for t in threads if t.is_alive()]
+        if stuck:
+            turn.abort()
+            for t in stuck:
+                t.join(30)  # a woken writer only closes its connection; one in a store call ends within its busy wait
+            self.fail(f"a writer is stuck: {len(stuck)} of {len(threads)} still ran after {limit} s; "
+                      f"both were woken and {sum(t.is_alive() for t in stuck)} did not end")
         return results
 
     def test_two_writers_keep_every_row(self):
@@ -540,10 +558,46 @@ class ConcurrencyTest(_DbCase):
         with mock.patch.object(ps, "record", record), \
                 mock.patch.object(threading, "excepthook", lambda args: errors.append(args.exc_type)):
             results = self.write_both(keys, turn)
-        self.assertEqual(turn.aborted_by[:1], stopped)  # woken by the abort, not by the 30 s bound
+        self.assertEqual(turn.aborted_by[:1], stopped)  # woken by the abort, not by the bound of the wait
         self.assertCountEqual(errors, [RuntimeError, threading.BrokenBarrierError])
         self.assertLessEqual(len(results), 1)
         self.assertIs(turn.broken, True)
+
+    def test_slow_commits_lose_no_row(self):
+        """FLAKE7: three rows of 1.6 s; a join bound of 30 s or less runs out 60 times faster, as if all were slow."""
+        keys = [typed_ops.shape_key(typed_ops.ListDir(), wd, TRUSTED) for wd in ("C:\\a", "C:\\b")]
+        real_record, real_join, slow = ps.record, threading.Thread.join, [1.6] * 3
+
+        def record(conn, key, event, ts):
+            if key == keys[0] and slow:
+                time.sleep(slow.pop())
+            return real_record(conn, key, event, ts)
+
+        def join(thread, timeout=None):
+            real_join(thread, timeout / 60 if timeout is not None and timeout <= 30 else timeout)
+
+        before = set(threading.enumerate())
+        with mock.patch.object(ps, "record", record), mock.patch.object(threading.Thread, "join", join):
+            results = self.write_both(keys, threading.Barrier(2))
+            left = set(threading.enumerate()) - before
+        for t in left:
+            t.join(WRITERS_S)  # a red run must not leave a writer on the database file
+        self.assertEqual(left, set())
+        self.assertEqual(len(set(results)), 40)
+        for key in keys:
+            self.assertEqual(ps.count_since_revoke(self.conn, key), 20)
+
+    def test_neg_a_stuck_writer_fails_with_its_own_sentence(self):
+        keys = [typed_ops.shape_key(typed_ops.ListDir(), wd, TRUSTED) for wd in ("C:\\a", "C:\\b")]
+        turn = threading.Barrier(3)  # the third never comes: both writers wait at the meeting point
+        ended = []
+        with mock.patch.object(threading, "excepthook", lambda args: ended.append((args.thread, args.exc_type))):
+            with self.assertRaisesRegex(self.failureException,
+                                        "a writer is stuck: 2 of 2 still ran after 0.2 s; both were woken and 0 did"):
+                self.write_both(keys, turn, limit=0.2)
+        self.assertEqual([kind for _, kind in ended], [threading.BrokenBarrierError] * 2)
+        self.assertEqual([t for t, _ in ended if t.is_alive()], [])
+        self.assertEqual(self.rows(), [])
 
 
 class LivePathTest(unittest.TestCase):
