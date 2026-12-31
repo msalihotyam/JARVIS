@@ -188,7 +188,7 @@ class HostTest(unittest.TestCase):
         host, state = self.host()
         self.assertIsNone(host.start())
         self.assertEqual(self.log, ["lock", "service", "loopback", "remote"])
-        self.assertEqual(state["serves"], [("127.0.0.1", DEVICE.device_id), (REMOTE, None)])
+        self.assertEqual(state["serves"], [("127.0.0.1", DEVICE.device_id), (REMOTE, DEVICE.device_id)])
         self.assertEqual(host.start(), service_host.StartFailure("lock", "already_running"))
         status = host.status()
         self.assertEqual((status["loopback"], status["remote"], status["telegram"], status["devices"]),

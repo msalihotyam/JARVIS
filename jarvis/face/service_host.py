@@ -3,7 +3,7 @@
 One process holds the conversation core (LocalService), the merged inbox, the phone-copy
 step and the port's network end. Start order: LocalService's single-instance lock -> device
 registry -> local_pair.ensure -> LocalService -> loopback server (127.0.0.1, local device set)
--> the remote server when net.remote_bind is set (never a local device). A failed step stops
+-> the remote server when net.remote_bind is set (the own key is refused there). A failed step stops
 what started, in reverse order, and returns StartFailure(step, reason).
 SVCCTL4: the identity record belongs to the lock: main's on_lock callback writes it right after the lock is
 won, before the slow steps, so a stop during the start finds this process; a failed start takes it away again.
@@ -1495,7 +1495,7 @@ class Host:
             return StartFailure("loopback", "bind")
         if cfg.remote_bind:
             self._begin("remote", say)
-            server = self._serve(cfg.remote_bind, cfg.port, None)  # an absent address retries, it never blocks
+            server = self._serve(cfg.remote_bind, cfg.port, device.device_id)  # own key: 401; no address: retry
             if _refused(server):
                 return StartFailure("remote", server.reason)
             self._servers["remote"] = server

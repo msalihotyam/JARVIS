@@ -475,12 +475,13 @@ class EchoBrain(Brain):
 class LocalWindowPinTests(unittest.TestCase):
     """FACEEMPTY1-PIN: the local window keeps its device id and its rows across a host restart."""
 
-    def boot(self, root, saved, ticks, wrap=keystore.DeviceKey, **more):
-        """The real host over root; the store fake keeps the paired key in saved, load answers wrap(key)."""
+    def boot(self, root, saved, ticks, wrap=keystore.DeviceKey, remote_bind="", **more):
+        """The real host over root; the store fake keeps the paired key in saved, load answers wrap(key).
+        servers: the loopback listener, then the one of remote_bind when it is set."""
         servers, seen = [], {}
 
         def serve(svc, registry, bind, port_number, interfaces, sink, local_device=None, **options):
-            seen["device"] = local_device
+            seen.setdefault("device", local_device)
             servers.append(net_server.Server(
                 svc, registry, bind, port_number, interfaces, sink, local_device, view_wait=0, poll=0,
                 clock=lambda: NOW, monotonic=lambda: 0.0, sleep=lambda _s: None, log=lambda _l: None,
@@ -495,14 +496,14 @@ class LocalWindowPinTests(unittest.TestCase):
                    save_address=lambda ip, p: saved.__setitem__("addr", (ip, p)))
         parts = {"store": lambda: store, "brain": EchoBrain, "clock": lambda: float(next(ticks)), "wall": lambda: NOW,
                  "dictation": lambda _talk: None, "tts": _speaking_tts, "serve": serve, **more}
-        settings = service_config.ServiceConfig(port=47123, telegram_enabled="telegram" in more)
+        settings = service_config.ServiceConfig(port=47123, remote_bind=remote_bind, telegram_enabled="telegram" in more)
         host = service_host.build(root, settings, parts)
         self.addCleanup(host.stop, 5.0)  # registered before start: a failed start still stops its workers
         self.assertIsNone(host.start(say=lambda _l: None))
 
-        def ask(raw, peer=net_server.LOOPBACK):
+        def ask(raw, peer=net_server.LOOPBACK, at=0):
             conn = FakeConn(raw)
-            servers[0].handle_connection(conn, peer)
+            servers[at].handle_connection(conn, peer)
             head, _, body = conn.sent.partition(b"\r\n\r\n")
             return int(head.split(b" ")[1]), body
 
@@ -817,8 +818,8 @@ class OwnWindowSetupTests(unittest.TestCase):
 
     boot = LocalWindowPinTests.boot
 
-    def said(self, run, key, peer=net_server.LOOPBACK, extra="X-Face-Starts: 1\r\n"):
-        status, body = run.ask(req("GET", "/view?since=0", key=key, extra=extra), peer)
+    def said(self, run, key, peer=net_server.LOOPBACK, extra="X-Face-Starts: 1\r\n", at=0):
+        status, body = run.ask(req("GET", "/view?since=0", key=key, extra=extra), peer, at)
         return wire.decode_view(body)[2].can_start if status == 200 else status
 
     def test_only_this_pc_is_told_that_it_may_start(self):
@@ -835,6 +836,23 @@ class OwnWindowSetupTests(unittest.TestCase):
                 self.assertIs(self.said(run, own, extra=""), False)  # a window of before OWNWIN1 gets the view it knows
                 self.assertEqual([self.said(run, nitro.key, peer) for peer in (TAIL, net_server.LOOPBACK)], [False, False])
                 self.assertEqual(self.said(run, own, TAIL), 401)
+
+    def test_neg_the_remote_listener_refuses_the_own_key(self):
+        """OWNWIN1FIX: the same rows at the listener of net.remote_bind; the loopback one works on beside it."""
+        saved = {}
+        run = self.boot(make_root(self), saved, itertools.count(1000, 10), remote_bind="100.64.0.1")
+        own, nitro = saved["key"], run.host._registry.pair(run.host._registry.issue_code(NOW), "Nitro", NOW)
+        service = run.host._service
+        for layer in (service, getattr(service, "_inner", service)):
+            layer.can_start = True
+        self.assertIs(self.said(run, nitro.key, TAIL, at=1), False)
+        self.assertEqual(self.said(run, own, TAIL, at=1), 401)
+        for command in (Command("send_text", text="evet"), Command("work_go", job_id="item-x")):
+            with self.subTest(name=command.name):
+                raw = req("POST", "/command", wire.encode_command(command), own)
+                self.assertEqual(run.ask(raw, TAIL, 1)[0], 401)
+        self.assertEqual(service.view(port.LOCAL_DEVICE).rows, ())
+        self.assertIs(self.said(run, own), True)
 
 
 if __name__ == "__main__":

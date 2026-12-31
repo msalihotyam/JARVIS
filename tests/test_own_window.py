@@ -5,6 +5,7 @@ a RemoteService. Fake are only the model answers, the child programs and the sto
 """
 import json
 import os
+import socket
 import threading
 import time
 from types import SimpleNamespace as NS
@@ -34,11 +35,12 @@ QUESTION = ("Claude bu işi kelime-sayaci klasöründe yazacak ve testlerini bu 
             "En çok 10 oturum, parça başına en çok 5 düzeltme. Başlasın mı?")
 
 
-def far_opener():
-    """The client's own opener, but its connections leave from FAR."""
+def far_opener(to=None):
+    """The client's own opener, but its connections leave from FAR (and go to the address to, when it is given)."""
     class Conn(net_client._Conn):
         def connect(self):
             self.source_address = (FAR, 0)
+            self.host = to or self.host
             super().connect()
 
     class Handler(net_client._Handler):
@@ -46,6 +48,13 @@ def far_opener():
             return self.do_open(Conn, req)
     with mock.patch.object(net_client, "_Handler", Handler):
         return net_client.build_opener()
+
+
+class TailnetTcp(socket.socket):
+    """A real socket; the tailnet address, which a test machine does not have, is FAR for it."""
+
+    def bind(self, address):
+        super().bind((FAR if address[0] == tsh.REMOTE else address[0], address[1]))
 
 
 class Kids:
@@ -100,8 +109,8 @@ class WindowCase(test_live_mark.LiveCase):
         self.port = port
         return service_config.ServiceConfig(port=port, **self.folders)
 
-    def serve(self):
-        self.boot(intake=Kids(str(self.temp / "projeler" / "kelime-sayaci")), names=(), store=lambda: self.store)
+    def serve(self, **more):
+        self.boot(intake=Kids(str(self.temp / "projeler" / "kelime-sayaci")), names=(), store=lambda: self.store, **more)
         SQLiteMemoryStore(self.root / "data" / "jarvis.db")  # the temp root's own
         self.own = self.connect(self.remote(self.keep["key"]))
 
@@ -355,3 +364,92 @@ class OtherWindowTests(WindowCase):
             self.assertIs(self.own.startAvailable, False)
             self.assertEqual(self.own._link, "ok")
         self.still_waits()
+
+
+class RemoteListenerTests(WindowCase):
+    """OWNWIN1FIX: the listener that service_host opens for net.remote_bind, while the loopback one runs beside it."""
+
+    def config(self, port):
+        self.port = port
+        return service_config.ServiceConfig(port=port, remote_bind=tsh.REMOTE, **self.folders)
+
+    def serve(self):
+        super().serve(server_options={"auth_delay": 0, "socket_factory": TailnetTcp})
+        self.assertTrue(tsh.until(lambda: self.host.status()["remote"] == "on"))
+        server, self.sent = self.host._servers["remote"], []
+        send = server._send
+        server._send = lambda conn, status, body: self.sent.append(status) or send(conn, status, body)
+
+    def remote(self, key, far=False):
+        """far: a client of the remote listener, as on the other PC, but one that sends every command: the
+        real client keeps a local-only one back, and then the server would not be asked."""
+        if not far:
+            return super().remote(key)
+        service = net_client.RemoteService(tsh.REMOTE, self.port, key, opener=far_opener(to=FAR))
+        service._origin = "local"
+        self.addCleanup(service.close)
+        return service
+
+    def refused(self, command):
+        """The own key at the remote listener: this one command is a 401 of that listener, read where it is sent.
+        The 401 goes out before the body is read, so the close may cut the client off before it sees the answer."""
+        before = self.sent.count(401)
+        try:
+            answer = self.remote(self.keep["key"], far=True).submit(command)
+        except net_client.ServiceUnavailable:
+            answer = port.Refusal("unpaired")
+        self.assertEqual((answer, self.sent.count(401)), (port.Refusal("unpaired"), before + 1))
+
+    def test_neg_the_own_key_gets_no_view_and_no_click_there(self):
+        self.serve()
+        self.to_the_real_button(self.own)
+        go = {"name": "work_go", "job_id": self.run_id}
+        nitro, paired = self.nitro()  # another PC's key is good there and gets what it got before
+        self.need(nitro, lambda: self.shown(nitro, self.run_id), "the waiting row")
+        self.assertIsNone(self.shown(nitro, self.run_id).get("go"))
+        self.assertIs(nitro.startAvailable, False)
+        self.assertEqual(self.remote(paired.key, far=True).submit(go), port.Refusal("local_only"))
+        self.refused(go)
+        looks = self.remote(self.keep["key"], far=True)
+        seen = []
+        self.assertTrue(tsh.until(lambda: seen.append(looks.view()) or seen[-1] == port.Refusal("unpaired")))
+        self.assertEqual([got for got in seen if getattr(got, "jobs", None)], [])
+        self.assertEqual((self.runs(), self.mark()), ([], None))
+        self.own.goJob(self.run_id)  # the same key over loopback is still this PC's window
+        self.need(self.own, self.runs, "the run")
+        self.need(self.own, lambda: self.live(self.own, "running"), "the running row")
+        self.assertEqual((len(self.runs()), self.mark()["run"]), (1, self.run_id))
+
+    def test_neg_the_own_key_gives_no_typed_yes_there(self):
+        self.serve()
+        self.write_row(self.own)
+        self.press_start(self.own)
+        nitro, _paired = self.nitro()
+        self.type(nitro, "evet")
+        self.settle(nitro)
+        self.assertEqual(self.stage, "ask")
+        self.refused({"name": "send_text", "text": "evet"})
+        self.settle(self.own)
+        self.assertEqual((self.stage, self.runs(), self.mark()), ("ask", [], None))
+        self.assertEqual(self.to_the_real_button(self.own, started=True), QUESTION)  # its yes over loopback counts
+
+    def test_neg_both_listeners_get_the_own_key_at_once(self):
+        self.serve()
+        self.to_the_real_button(self.own)
+        self.quiet()
+        gate, got = threading.Barrier(2), {}
+        go = {"name": "work_go", "job_id": self.run_id}
+        clicks = {"near": self.own._service.submit, "far": self.refused}
+
+        def click(name):
+            gate.wait(10)
+            got[name] = clicks[name](go)
+        threads = [threading.Thread(target=click, args=(name,)) for name in clicks]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertIn("far", got)  # refused() came to its end: a 401
+        self.assertNotIsInstance(got["near"], port.Refusal)
+        self.assertTrue(tsh.until(self.runs))
+        self.assertEqual((len(self.runs()), self.mark()["run"]), (1, self.run_id))
