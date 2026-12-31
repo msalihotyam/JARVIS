@@ -298,6 +298,26 @@ class GateTests(Case):
                     self.assertNotIn("made-up-value", out)
         self.assertEqual((self.program.started, list(self.root.iterdir()), self.world.record.exists()), ([], [], False))
 
+    def his(self, touched: list[str]) -> list[str]:
+        """Those of the touched paths that are his: data and talk of this and of the main checkout, and .jarvis."""
+        main = rt._main_checkout() or rt.ROOT  # git names it; the depth of this folder says nothing
+        folders = [os.path.normcase(str(path)) for path in (
+            rt.ROOT / "data", rt.ROOT / "talk", main / "data", main / "talk",
+            Path.home() / ".jarvis", self.world.home / ".jarvis")]
+        return [path for path in touched if any(path == one or path.startswith(one + os.sep) for one in folders)]
+
+    def test_neg_his_folders_are_watched_in_a_checkout_of_any_depth(self) -> None:
+        main, code = self.worktree()
+        one_deep = Path(self.temp.anchor) / "no-such-folder-of-real-tools"
+        two_deep, far_down = one_deep / "JARVIS", self.temp / "a" / "b" / "c" / "d"  # C:/dev/JARVIS is two deep
+        for root, checkouts in ((code, (code, main)), (main, (main,)), (one_deep, (one_deep,)),
+                                (two_deep, (two_deep,)), (far_down, (far_down,))):
+            with self.subTest(root=str(root)[-40:]), mock.patch.object(rt, "ROOT", root):
+                want = [os.path.normcase(str(one / name)) for one in checkouts
+                        for name in ("data", "talk", os.path.join("data", "jarvis.db"))]
+                free = [os.path.normcase(str(one / name)) for one in checkouts for name in ("database", "build")]
+                self.assertEqual(self.his([*want, *free]), want)
+
     def test_neg_no_path_of_his_data_is_opened(self) -> None:
         touched: list[str] = []
         _WATCH.append(touched)
@@ -308,10 +328,7 @@ class GateTests(Case):
         finally:
             _WATCH.pop()
         self.assertTrue(any(os.path.normcase(str(self.temp)) in path for path in touched))  # the watch works
-        his = [os.path.normcase(str(path)) for path in (
-            rt.ROOT / "data", rt.ROOT / "talk", rt.ROOT.parents[2] / "data", rt.ROOT.parents[2] / "talk",
-            Path.home() / ".jarvis", self.world.home / ".jarvis")]
-        self.assertEqual([path[-80:] for path in touched for one in his if path == one or path.startswith(one + os.sep)], [])
+        self.assertEqual([path[-80:] for path in self.his(touched)], [])
 
     def test_neg_a_root_that_is_not_his_to_give_is_refused(self) -> None:
         private = self.world.home / ".jarvis" / "deep"

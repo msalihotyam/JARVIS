@@ -2,7 +2,7 @@
   "version": 1,
   "classes": {
     "tests.test_real_tools.FixtureTests": 2.1,
-    "tests.test_real_tools.GateTests": 1.3,
+    "tests.test_real_tools.GateTests": 1.2,
     "tests.test_real_tools.PlaceTests": 2.8,
     "tests.test_real_tools.StatusTests": 2.6,
     "tests.test_real_tools.TrialTests": 2.4
