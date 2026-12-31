@@ -4,6 +4,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import tempfile
 import unittest
 from dataclasses import fields
@@ -173,12 +174,13 @@ class RefusalTests(ModelCase):
 
     def test_propose_refuses_duplicate_keys(self):
         good = '{"slot": "goal", "text": "Amaç?"}'
-        self.assertIsNot(type(self.propose(FakeRunner(reply('{"questions": [%s]}' % good)))), Refusal)
+        context = {"text": "bir uygulama", "empty": ["goal", "users"]}
+        self.assertIsNot(type(self.propose(FakeRunner(reply('{"questions": [%s]}' % good)), context=context)), Refusal)
         for text in ('{"questions": [], "questions": [%s]}' % good,
                      '{"questions": [{"slot": "users", "slot": "goal", "text": "Amaç?"}]}',
                      '{"questions": [{"slot": "goal", "text": "a", "te\\u0078t": "Amaç?"}]}'):
             with self.subTest(text=text):
-                self.assertCode(self.propose(FakeRunner(reply(text))), "duplicate_key")
+                self.assertCode(self.propose(FakeRunner(reply(text)), context=context), "duplicate_key")
 
     def test_command_must_be_an_absolute_path(self):
         for value in ("claude", "bin/claude.exe", "", None, Path(self.command)):
@@ -201,6 +203,16 @@ class RefusalTests(ModelCase):
                 runner = FakeRunner(reply("{}"))
                 self.assertCode(self.ask(runner, value), "bad_context")
                 self.assertEqual(runner.starts, [])
+
+    def test_neg_questions_without_a_list_of_empty_slots_never_start_a_child(self):
+        for context in ({"text": "x"}, *({"text": "x", "empty": value}
+                                         for value in (None, "users", {"users": 1}, 1, True))):
+            with self.subTest(context=context):
+                runner = FakeRunner(reply(GOOD["questions"]))
+                self.assertCode(self.propose(runner, context=context), "bad_context")
+                self.assertEqual(runner.starts, [])
+        self.assertEqual(self.propose(FakeRunner(reply(GOOD["answers"])), "answers", {"text": "x"}),
+                         {"outgoing_or_money": False})  # the other kinds ask for no slot
 
     def test_unknown_clarify_kind_never_starts_a_child(self):
         for kind in ("plan", "", None, ["questions"]):
@@ -279,8 +291,12 @@ class RepeatTests(ModelCase):
 
     def test_neg_a_second_wrong_shape_is_the_refusal_of_today(self):
         for kind, text, code, _ in WRONG:
+            # another failure comes first: the refusal is that of the second answer
+            first = "{}" if code == "non_json_answer" else "no"
             with self.subTest(kind=kind, text=text):
-                runner = AnswerRunner(text, text, GOOD[kind])
+                self.assertCode(self.propose(AnswerRunner(first), kind),
+                                "bad_proposal" if first == "{}" else "non_json_answer")
+                runner = AnswerRunner(first, text, GOOD[kind])
                 self.assertEqual(self.propose(runner, kind), Refusal(code, "plan model call refused"))
                 self.assertEqual(len(runner.starts), 2)  # the good third answer is never asked for
 
@@ -327,14 +343,57 @@ class RepeatTests(ModelCase):
                 if kind != "questions":
                     clarify.fill_brief(clarify.ProjectBrief(), result)
 
-    def timed(self, first_s, codes):
-        """Two asks with a limit of 5 s; the first answer takes ``first_s``. -> result, runner, end."""
+    def asked_again(self, kind, text, code, word, context=None):
+        """The wrong ``text`` is asked for once more, with ``word``; twice wrong is ``code``."""
+        runner = AnswerRunner(text, GOOD[kind])
+        self.assertEqual(self.propose(runner, kind, context), next(iter(json.loads(GOOD[kind]).values())))
+        self.assertEqual([sent.get("clarify_retry") for sent in runner.sent()], [None, word])
+        runner = AnswerRunner(text)
+        self.assertEqual(self.propose(runner, kind, context), Refusal(code, "plan model call refused"))
+        self.assertEqual(len(runner.starts), 2)
+
+    def test_neg_two_questions_for_one_slot_are_asked_again_once(self):
+        for second in (QUESTION, {**QUESTION, "text": "Kaç kişi?"}):
+            with self.subTest(second=second):
+                self.asked_again("questions", json.dumps({"questions": [QUESTION, second]}),
+                                 "bad_proposal", "wrong_shape")
+
+    def test_neg_a_question_for_a_slot_that_is_not_empty_is_asked_again_once(self):
+        text = json.dumps({"questions": [QUESTION, {"slot": "goal", "text": "Amaç?"}]})
+        self.asked_again("questions", text, "bad_proposal", "wrong_shape")
+        taken = self.propose(AnswerRunner(text), context={"text": "x", "empty": ["goal", "users"]})
+        self.assertEqual([item["slot"] for item in taken], ["users", "goal"])
+
+    def test_neg_a_lone_surrogate_is_refused(self):
+        example = {"text": "x", "check": "\ud83d", "manual": False}
+        for kind, data in (("answers", {"values": {"users": "a\ud800"}}),
+                           ("correction", {"values": {"users": "\udc00\ud800"}}),  # the halves in the wrong order
+                           ("answers", {"values": {"definition_of_done": "x", "acceptance_examples": [example]}}),
+                           ("questions", {"questions": [{"slot": "users", "text": "Kim\udfff?"}]})):
+            for escaped in (True, False):
+                with self.subTest(kind=kind, data=ascii(data), escaped=escaped):
+                    self.asked_again(kind, json.dumps(data, ensure_ascii=escaped), "bad_value", "wrong_value")
+        whole = self.propose(AnswerRunner('{"values": {"users": "\\ud83d\\ude00"}}'), "answers")
+        self.assertEqual(whole, {"users": "\U0001f600"})  # a whole pair is one character
+
+    def test_neg_both_calls_share_one_deadline_from_before_the_start(self):
+        # the start itself takes the time: 3 s of 5 for the first one, then 2 s are left for the second
+        result, runner, end = self.timed(3, [0, None], second_s=1)
+        self.assertCode(result, "model_timeout")
+        self.assertEqual((len(runner.starts), end), (2, 5.0))
+        # one call alone: the time of its start counts too
+        result, runner, end = self.timed(3, [None])
+        self.assertCode(result, "model_timeout")
+        self.assertEqual((len(runner.starts), end), (1, 5.0))
+
+    def timed(self, first_s, codes, second_s=0):
+        """Two asks with a limit of 5 s; the first start takes ``first_s``. -> result, runner, end."""
         now = [0.0]
         runner = AnswerRunner("no", GOOD["answers"], codes=codes)
         start = runner.start
 
         def slow(*args):
-            now[0] += first_s if not runner.starts else 0
+            now[0] += first_s if not runner.starts else second_s
             return start(*args)
 
         runner.start = slow
@@ -525,6 +584,26 @@ class PlanSizeTests(ModelCase):
                       "at least worker_sessions", "7200 is safe for a small project"):
             with self.subTest(words=words):
                 self.assertIn(words, text)
+
+    def test_the_prompt_asks_a_small_project_for_two_revisions(self):
+        text = " ".join(work_plan_model.PLAN_PROMPT.split())
+        found = re.search(r"A small project uses revisions_per_slice (\d+): with one slice (\d+) worker_sessions and "
+                          r"(\d+) model_calls, with more slices (\d+) worker_sessions and (\d+) model_calls\.", text)
+        self.assertIsNotNone(found)
+        revisions, *numbers = map(int, found.groups())
+        self.assertEqual((revisions, numbers), (2, [6, 6, 10, 10]))
+        one = json.loads(self.answer())
+        most = work_plan.MAX_CHILDREN_BY_SIZE["small"]
+        for count in range(1, most + 1):
+            sessions, calls = numbers[:2] if count == 1 else numbers[2:]
+            with self.subTest(slices=count):
+                slices = [{**one["slices"][0], "slice_id": f"s{n}"} for n in range(count)]
+                budgets = {**one["budgets"], "revisions_per_slice": revisions,
+                           "worker_sessions": sessions, "model_calls": calls}
+                plan = Plan.from_json(self.answer(slices=slices, child_count=count, budgets=budgets))
+                self.assertEqual([], list(work_plan.validate(plan, self.root, jarvis_repo=False, size="small")))
+                work_live_ports._plan(plan, self.root, "small")
+                self.assertGreaterEqual(min(sessions, calls), 2 * count)
 
     def test_a_plan_in_the_words_of_the_prompt_for_one_module_and_one_test_is_small(self):
         runner = AnswerRunner(self.answer())

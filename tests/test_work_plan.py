@@ -247,7 +247,8 @@ class PlanTests(unittest.TestCase):
   how often a refused slice is written and reviewed again: 2 gives a second and a third try. So ask for
   2 x (1 + revisions_per_slice) worker_sessions for each slice, 6 for one slice with 2 revisions, but
   never more than the project may use. model_calls counts each writer and each review session too: at
-  least worker_sessions. wall_clock_seconds is the time of the whole run: 7200 is safe for a small
+  least worker_sessions. A small project uses revisions_per_slice 2: with one slice 6 worker_sessions and
+  6 model_calls, with more slices 10 worker_sessions and 10 model_calls. wall_clock_seconds is the time of the whole run: 7200 is safe for a small
   project. failed_slices is how many slices may fail: 0 to 3.
 - child_count: number of slices: at most 5 in a small project, at most
   15 in a medium one and 15 in a large one.

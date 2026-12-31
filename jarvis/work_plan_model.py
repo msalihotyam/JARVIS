@@ -90,7 +90,8 @@ required and no other field is allowed. Every text is non-empty, every number a 
   how often a refused slice is written and reviewed again: 2 gives a second and a third try. So ask for
   {SESSIONS_PER_SLICE} x (1 + revisions_per_slice) worker_sessions for each slice, {SESSIONS_PER_SLICE * 3} for one slice with 2 revisions, but
   never more than the project may use. model_calls counts each writer and each review session too: at
-  least worker_sessions. wall_clock_seconds is the time of the whole run: {_SMALL.wall_seconds} is safe for a small
+  least worker_sessions. A small project uses revisions_per_slice 2: with one slice {SESSIONS_PER_SLICE * 3} worker_sessions and
+  {SESSIONS_PER_SLICE * 3} model_calls, with more slices {_SMALL.sessions} worker_sessions and {_SMALL.sessions} model_calls. wall_clock_seconds is the time of the whole run: {_SMALL.wall_seconds} is safe for a small
   project. failed_slices is how many slices may fail: 0 to {FAILED_SLICE_CAP}.
 - child_count: number of slices: at most {MAX_CHILDREN_BY_SIZE["small"]} in a small project, at most
   {MAX_CHILDREN_BY_SIZE["medium"]} in a medium one and {MAX_CHILDREN_BY_SIZE["large"]} in a large one.
@@ -99,13 +100,20 @@ required and no other field is allowed. Every text is non-empty, every number a 
 """
 
 
-def _ask(instructions: str, payload: dict[str, Any], *, runner: ProcessRunner, command: str,
-         environ: Mapping[str, str] | None, timeout_s: float,
-         clock: Callable[[], float], sleep: Callable[[float], None]) -> str:
-    """The model's answer text, or WorkerRefused; exactly one child start."""
-    # NaN and infinity make the deadline unreachable; a huge int overflows only after the start
+def _deadline(timeout_s: Any, clock: Callable[[], float]) -> float:
+    """The time of ``clock`` at which the whole call ends, taken before the first start; or WorkerRefused."""
+    # NaN and infinity make the deadline unreachable; a huge int cannot be added to a float
     if type(timeout_s) not in (int, float) or not 0 < timeout_s <= MAX_TIMEOUT_S:
         raise WorkerRefused("bad_timeout")
+    return clock() + timeout_s
+
+
+def _ask(instructions: str, payload: dict[str, Any], *, runner: ProcessRunner, command: str,
+         environ: Mapping[str, str] | None, deadline: float,
+         clock: Callable[[], float], sleep: Callable[[float], None]) -> str:
+    """The model's answer text, or WorkerRefused; exactly one child start.
+
+    ``deadline`` is a time of ``clock``, from ``_deadline``."""
     if type(command) is not str or not Path(command).is_absolute():
         raise WorkerRefused("command_not_absolute")
     source = os.environ if environ is None else environ
@@ -127,7 +135,6 @@ def _ask(instructions: str, payload: dict[str, Any], *, runner: ProcessRunner, c
     try:
         handle = runner.start(argv, run_dir, scrubbed_env(source), stdin, lambda: stage_directory(run_dir))
         try:
-            deadline = clock() + timeout_s
             while (code := runner.poll(handle)) is None:
                 if clock() >= deadline:
                     raise WorkerRefused("model_timeout")
@@ -189,7 +196,7 @@ def plan_model(context: dict[str, Any], *, runner: ProcessRunner, command: str,
     try:
         payload = {"now_epoch": int(now()), "context": _plain(context)}
         return _ask(PLAN_PROMPT, payload, runner=runner, command=command, environ=environ,
-                    timeout_s=timeout_s, clock=clock, sleep=sleep)
+                    deadline=_deadline(timeout_s, clock), clock=clock, sleep=sleep)
     except Exception as exc:
         return _refusal(exc)
 
@@ -201,13 +208,18 @@ REPEAT_WORDS = {"non_json_answer": "not_a_json_object", "duplicate_key": "wrong_
                 "bad_proposal": "wrong_shape", "bad_value": "wrong_value"}
 
 
-def _checked(kind: str, text: str) -> Any:
-    """The proposal in ``text`` when clarify.py takes it, by its own checks, or WorkerRefused."""
+def _checked(kind: str, text: str, empty: Any) -> Any:
+    """The proposal in ``text`` when clarify.py takes it, by its own checks, or WorkerRefused.
+
+    ``empty`` holds the slots a question may ask for, each of them once."""
     json.loads(text, object_pairs_hook=_unique)
     try:
         data = parse_clarify_proposal(kind, text)
         if kind == "questions":
             question_set(1, data, ProjectBrief())
+            slots = [item["slot"] for item in data]
+            if len(set(slots)) != len(slots) or any(slot not in empty for slot in slots):
+                raise WorkerRefused("bad_proposal")
     except ValueError:
         raise WorkerRefused("bad_proposal") from None
     if kind != "questions":
@@ -215,6 +227,10 @@ def _checked(kind: str, text: str) -> Any:
             fill_brief(ProjectBrief(), data)
         except ValueError:
             raise WorkerRefused("bad_value") from None
+    try:  # JSON can spell half a surrogate pair; no store and no hash takes it
+        json.dumps(data, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        raise WorkerRefused("bad_value") from None
     return data
 
 
@@ -225,24 +241,29 @@ def propose(kind: str, context: dict[str, Any], *, runner: ProcessRunner, comman
     """One clarify proposal (``questions``, ``answers`` or ``correction``), or a Refusal.
 
     An answer clarify.py would refuse is asked for once more, inside the same
-    ``timeout_s``; it is never mended here."""
-    def ask(limit: float) -> Any:
+    ``timeout_s``; it is never mended here. For ``questions`` the context must
+    list the ``empty`` slots."""
+    def ask() -> Any:
         return _checked(kind, _ask(CLARIFY_SYSTEM_PROMPT, payload, runner=runner, command=command,
-                                   environ=environ, timeout_s=limit, clock=clock, sleep=sleep))
+                                   environ=environ, deadline=deadline, clock=clock, sleep=sleep), empty)
 
     try:
         if kind not in CLARIFY_KINDS:
             raise WorkerRefused("unknown_kind")
-        payload = {"context": {"clarify_kind": kind, "clarify": _plain(context)}}
-        started = clock()
+        plain = _plain(context)
+        empty = plain.get("empty")
+        if kind == "questions" and type(empty) is not list:
+            raise WorkerRefused("bad_context")
+        payload = {"context": {"clarify_kind": kind, "clarify": plain}}
+        deadline = _deadline(timeout_s, clock)
         try:
-            return ask(timeout_s)
+            return ask()
         except WorkerRefused as exc:
             word = REPEAT_WORDS.get(exc.code)
-            if word is None or (left := timeout_s - (clock() - started)) <= 0:
+            if word is None or clock() >= deadline:
                 raise
         payload["context"]["clarify_retry"] = word
-        return ask(left)
+        return ask()
     except Exception as exc:
         return _refusal(exc)
 

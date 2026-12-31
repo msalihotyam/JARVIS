@@ -1915,8 +1915,8 @@ class ClarifyProposalTests(unittest.TestCase):
                 self.assertTrue(takes(**{key: "x" * limit}))
                 self.assertFalse(takes(**{key: "x" * (limit + 1)}))
                 self.assertFalse(takes(**{key: False}))
-        self.assertIn("a JSON boolean, never a string: true when", shapes[flag])
-        self.assertIn("false when", shapes[flag])
+        self.assertEqual("a JSON boolean, never a string: true when the user says that something is sent out or "
+                         "money is spent, false when the user says neither happens.", shapes[flag])
         self.assertTrue(takes(**{flag: True}) and takes(**{flag: False}))
         self.assertFalse(takes(**{flag: "false"}))
 
@@ -1932,9 +1932,21 @@ class ClarifyProposalTests(unittest.TestCase):
             self.assertTrue(takes(**{examples: [{**item, key: "x" * item_limit}]}))
             self.assertFalse(takes(**{examples: [{**item, key: "x" * (item_limit + 1)}]}))
         self.assertIn("always given together with definition_of_done", shapes[examples])
+        self.assertIn("is blank only when manual is true; manual is true only when the user says that a person "
+                      "looks at it.", shapes[examples])
         self.assertIn("Take examples only from what the user stated", shapes[examples])
         self.assertIn("exactly as the user wrote it", shapes[text_keys])
         self.assertIn('Kind "answers" or "correction"', CLARIFY_SYSTEM_PROMPT)
+
+    def test_the_empty_answer_is_named_as_values(self) -> None:
+        text = " ".join(CLARIFY_SYSTEM_PROMPT.split())
+        named = re.search(r"exactly (\S+) when the text states none\.", text)[1]
+        self.assertEqual('{"values":{}}', named)
+        self.assertNotIn("empty object", text)
+        for kind in ("answers", "correction"):
+            self.assertEqual({}, parse_clarify_proposal(kind, named))
+            with self.assertRaises(ProposalError):  # the reading the old words allowed
+                parse_clarify_proposal(kind, "{}")
 
     def test_the_prompt_ties_numbered_replies_to_the_open_questions(self) -> None:
         line = next(line for line in CLARIFY_SYSTEM_PROMPT.splitlines() if "numbered replies" in line)

@@ -2285,9 +2285,9 @@ CLARIFY_SYSTEM_PROMPT = (
     "question per slot, only for slots in context.clarify.empty, asked in the "
     "SAME language as the user's text. Kind \"answers\" or \"correction\": reply "
     '{"values":{<key>:<value>}} with only the keys the user\'s text states '
-    "or changes; leave every other key out; an empty object when the text "
-    "states none. The keys and the exact JSON type of each value, the same for "
-    "both kinds:\n"
+    "or changes; leave every other key out; exactly "
+    '{"values":{}} when the text states none. '
+    "The keys and the exact JSON type of each value, the same for both kinds:\n"
     "- " + ", ".join(_CLARIFY_TEXT_SLOTS) + ": a JSON string of at most "
     f"{MAX_TEXT} characters, the user's own meaning as plain text, never blank. "
     "target_location is the folder path exactly as the user wrote it, with "
