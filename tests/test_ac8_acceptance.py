@@ -147,6 +147,8 @@ class BuiltHost:
         self.press_start()
         self.assertTrue(until(lambda: self.view().open_cards), "no plan card")
         card, = self.view().open_cards
+        # the window shows the card a moment before the service keeps the row the phone reads
+        self.assertTrue(until(lambda: card in [row["card_id"] for row in self.host._card_rows()]), "no row for the phone")
         return card
 
     # -- on the phone
@@ -325,7 +327,8 @@ class Ac8AcceptanceTest(BuiltHost, unittest.TestCase):
         (yes, no), = body["reply_markup"]["inline_keyboard"]
         self.assertEqual([(yes["text"], yes["callback_data"]), (no["text"], no["callback_data"])],
                          [("Onayla", card + ":a"), ("Reddet", card + ":r")])
-        # the row card_flow wrote, as the window holds it, carries what phone_card_source needs
+        # the window's copy of the row carries both fields phone_card_source needs; the row the phone reads carries
+        # only secret, and talk_tg_wire adds its own reply_to
         row, = [dict(r) for r in self.inner()._cards if r["card_id"] == card]
         self.assertEqual((row["reply_to"], row["secret"]), ("card-line:" + card, False))
         self.assertEqual(phone_card_source.card_for_reply([row], row["reply_to"], talk_redact.redact),
