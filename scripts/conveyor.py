@@ -283,6 +283,71 @@ def night_pid(x):
 
 def night_born(x):  # a FILETIME creation stamp (pid_created)
     return type(x) is int and 0 < x < 2 ** 63
+
+
+REAL_SCRIPT = Path("scripts", "real_tools.py")  # REALSEAM2: says which real tools are proven, and proves them
+REAL_ASK_S = 1800  # --status on main at most this often
+REAL_LIMIT_S = 900  # a child still running after this is ended, by its own handle or by its own wrapper
+REAL_GONE_S = REAL_LIMIT_S + 60  # after a conveyor restart: no child of a claim this old can still run
+REAL_DAY_S, REAL_DAY_MAX = 86400, 4  # at most this many --run starts in any 24 hours
+REAL_RETRY_S = 8 * 3600  # a cause a run did not clear is tried again this long after the last start
+REAL_NIGHT = ("03:30", "05:30")  # Salih's clock: one run per date starts here, stale or not
+REAL_TEXT_MAX, REAL_ROWS_MAX, REAL_SHAS = 64 * 1024, 2 * 1024 * 1024, 200
+REAL_NAME = r"[a-z][a-z0-9_]{0,39}"  # a seam or a closed result word, as real_tools writes them
+REAL_ROW_RE = re.compile(  # one line of --status
+    rf"(?:fresh  ({REAL_NAME})|stale  ({REAL_NAME}): (never run|record unreadable|last run failed: {REAL_NAME}"
+    r"|command cannot be built|prompt or command changed|version of (?:claude|codex|python) (?:unreadable|changed)"
+    r"|time of the last run is in the future|older than 36 hours))")
+REAL_LASTING_RE = re.compile(r"last run failed: .+|command cannot be built|version of \w+ unreadable")
+REAL_PRINT_RE = re.compile(rf"({REAL_NAME}) ([0-9a-f]{{64}}|-)")
+REAL_PRINTS_PY = """import sys
+sys.path.insert(0, sys.argv[1])
+import real_tools as r
+programs = r._programs()
+for seam in r.SEAMS:
+    print(seam.name, r.fingerprint(seam, programs.get(seam.program)) or "-")
+"""  # starts no program: the hash of each seam's command and prompt in a candidate's own files
+
+
+def real_record(d):
+    """REALSEAM2: the conveyor's own record of the real-tool runs, only in its exact form; else None."""
+    def words(x):
+        return type(x) is list and len(x) <= 50 and all(type(w) is str and re.fullmatch(REAL_NAME, w) for w in x)
+    if type(d) is not dict or set(d) != {"asked", "starts", "night", "shas", "told", "run"}:
+        return None
+    run = d["run"]
+    good = (night_ts(d["asked"]) and type(d["starts"]) is list and all(map(night_ts, d["starts"]))
+            and type(d["night"]) is str and re.fullmatch(r"(?:\d{4}-\d\d-\d\d)?", d["night"])
+            and type(d["shas"]) is list and all(type(s) is str and SHA_RE.fullmatch(s) for s in d["shas"])
+            and type(d["told"]) is dict and all(re.fullmatch(REAL_NAME, k) and words(v) for k, v in d["told"].items()))
+    if good and run is not None:
+        good = (type(run) is dict and set(run) == {"kind", "at", "sha", "lane"} and night_ts(run["at"])
+                and run["kind"] in ("status", "prints", "main", "candidate")
+                and type(run["sha"]) is str and type(run["lane"]) is str
+                and (bool(SHA_RE.fullmatch(run["sha"]) and TRAIN_RE.fullmatch(run["lane"]))
+                     if run["kind"] in ("prints", "candidate") else run["sha"] == run["lane"] == ""))
+    return d if good else None
+
+
+def real_bytes(path):
+    """The small file a child wrote, as text; None = not there, False = unreadable, too long or not UTF-8."""
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(REAL_TEXT_MAX + 1)
+        return raw.decode("utf-8").replace("\r\n", "\n") if len(raw) <= REAL_TEXT_MAX else False
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return False
+
+
+def real_lines(text, form):
+    """The match of every line of a child's answer, or None when one line has another form or none is there."""
+    rows = [form.fullmatch(line) for line in text.split("\n")
+            if line and not line.startswith("       recorded answer: ")] if type(text) is str else []
+    return rows if rows and all(rows) else None
+
+
 N6_LIMITED_S = 300  # N6-LIMIT1: the LIMITED tick runs at most this often  # an N6 shadow runner (scripts/n6_shadow_run.py) still running after this is killed
 N6_CLAIM_MAX_BYTES = 64 * 1024  # N6CLAIMTICK1 (CK09): claim.json, claim_result.json, n6_early.json (each < 1 KiB)
 N6_LANES_MAX_BYTES = 64 * 1024 * 1024  # N6CLAIMTICK1: lanes.json was 10 MB on 22 Dec
@@ -1039,6 +1104,9 @@ with open(sys.argv[1] + ".tmp", "x") as f:  # x: never through a file or link th
     f.write(str(rc))
 os.replace(sys.argv[1] + ".tmp", sys.argv[1])
 """
+# REALSEAM2: the same wrapper with a time limit of its own: it ends (and its job with it) without a conveyor too
+REAL_RUN_PY = REBASE_RUN_PY.replace("subprocess.call(sys.argv[2:], ",
+                                    f"subprocess.call(sys.argv[2:], timeout={REAL_LIMIT_S}, ")
 REBASE_AUTO_SKIP_RE = re.compile(r"(?i)^(int|clrev|cdx)(?![a-z])")  # review/integration rows never replay
 REBASE_TPL = """@jarvis lane={ID} model={MODEL} effort={EFFORT} base={OM}
 LANE RULES: build/conveyor/notes/LANE_RULES.md (CORE + FIX). SMALL (C0).
@@ -2739,6 +2807,8 @@ class Conveyor:
         self.pace = {}
         self.backlog_view = []
         self.codex_quota = None  # CODEXQUOTA1: () -> codex_state(); set only on the real loop, None = off
+        self.real_tools = False  # REALSEAM2: True only on the real loop: the one switch that lets real calls start
+        self.real_proc, self.real_bad = None, False  # the child this process started; "unreadable" was said
         self.quota_run = None  # the reading under way: {"at", "box", "thread"}; its answer is taken by a later pass
         self.quota_asked = None  # when the last reading began
         self.quota_state, self.quota_why = None, "not read yet"  # the newest reading, or None and the reason
@@ -8367,6 +8437,246 @@ class Conveyor:
         except Exception as e:
             self.event("n6_limited", error=repr(e))
 
+    def real_tick(self):
+        """REALSEAM2 (Salih, 31 December): scripts/real_tools.py by itself, one child at a time and never waited
+        on. Every REAL_ASK_S --status on main; --run when something is stale, once a night, and from the folder of a
+        train with a green CI whose own files change a command or a prompt. A red result is only told: it stops no
+        lane and no push."""
+        if self.real_tools is not True or not (self.root / REAL_SCRIPT).is_file():
+            return
+        st, want = self.real_load(), None
+        if st is None:
+            return
+        if st["run"] is not None:
+            want = self.real_poll(st["run"])
+            if want is None:
+                return
+        elif not self.minute or self.real_proc is not None and self.real_proc.poll() is None:
+            return
+        st = self.real_load()
+        lanes = self.real_open(st) if st else None
+        if st is None or lanes is None:
+            return
+        want = want or self.real_want(st, lanes)
+        if want:
+            self.real_start(**want)
+
+    def real_load(self):
+        """The record as a fresh copy; None (told once) when it is not in its exact form: then nothing starts."""
+        data = n6_json(self.base / "real_tools.json", REAL_TEXT_MAX)
+        st = {"asked": 0, "starts": [], "night": "", "shas": [], "told": {}, "run": None} if data is None \
+            else real_record(data)
+        if st is None and not self.real_bad:
+            self.event("real_tools", state="error", error="record_unreadable")
+        self.real_bad = st is None
+        return st
+
+    def real_write(self, change):
+        """One step on the record under an OS lock: read again, change(st), write. True only when the file then
+        holds exactly that; change says False to refuse."""
+        try:
+            with file_lock(self.base / "real_tools.lock"):
+                st = self.real_load()
+                if st is None or change(st) is False:
+                    return False
+                with contextlib.suppress(OSError):
+                    self.write_atomic(self.base / "real_tools.json", json.dumps(st))
+                return self.real_load() == st
+        except OSError:
+            return False
+
+    def real_open(self, st):
+        """The lanes when a real run may start now, else None: what holds a new Opus lane holds it too (PAUSE, quota
+        line, pace, breaker, lease), and chain_off, and the runs of the last 24 hours."""
+        now = self.now()
+        if (self.hold() or (self.root / "build" / "orch" / "chain_off").exists() or self.breaker or self.lease_hold
+                or self.pager_flag("n6_lease_held") or not self.pace or not self.max_lanes
+                or sum(abs(now - t) < REAL_DAY_S for t in st["starts"]) >= REAL_DAY_MAX):
+            return None
+        lanes = self.lanes_unsaved if self.lanes_unsaved is not None else self.load_lanes()
+        return None if self.lanes_bad or self.pace_gate(lanes, "opus") is not None else lanes
+
+    def real_want(self, st, lanes):
+        """What is next: the newest green train not looked at yet, the run of the night, or the question."""
+        now, trains = self.now(), []
+        for name, ln in lanes.items() if self.real_rows(self.root) is not None else ():
+            ci = ln.get("ci") if type(ln) is dict and TRAIN_RE.fullmatch(name) else None
+            if (type(ci) is dict and ci.get("state") == "success" and not ci.get("on_origin")
+                    and type(ci.get("sha")) is str and SHA_RE.fullmatch(ci["sha"]) and ci["sha"] not in st["shas"]
+                    and night_ts(ci.get("since")) and abs(now - ci["since"]) < REAL_DAY_S):
+                trains.append((ci["since"], name, ci["sha"]))
+        if trains:
+            return {"kind": "prints", "lane": max(trains)[1], "sha": max(trains)[2]}
+        clock = datetime.fromtimestamp(now, IST)
+        if REAL_NIGHT[0] <= f"{clock:%H:%M}" < REAL_NIGHT[1] and st["night"] != f"{clock:%Y-%m-%d}":
+            return {"kind": "main", "night": f"{clock:%Y-%m-%d}"}
+        return None if 0 <= now - st["asked"] < REAL_ASK_S else {"kind": "status"}
+
+    def real_paths(self, run):
+        """(the folder whose files run, the log, the folder of the trial) of a claim."""
+        folder = self.root / ".claude" / "worktrees" / run["lane"] if run["sha"] else self.root
+        return (folder, self.base / "real-tools" / f"{run['kind']}-{int(run['at'])}.log",
+                Path(tempfile.gettempdir()) / f"jarvis-real-{int(run['at'])}")
+
+    def real_rows(self, folder):
+        """{seam: row} of the last run whose code lies in folder, or None while there is no readable one."""
+        data = n6_json(folder / "build" / "real_tools" / "last.json", REAL_ROWS_MAX)
+        rows = data.get("seams") if data else None
+        return {k: v for k, v in rows.items() if re.fullmatch(REAL_NAME, k) and type(v) is dict} \
+            if type(rows) is dict and len(rows) <= 50 else None
+
+    def real_same(self, folder, sha):
+        """True when folder is a real folder of its own whose files are exactly those of the candidate sha."""
+        if os.path.normcase(os.path.realpath(folder)) != os.path.normcase(
+                os.path.join(os.path.realpath(self.root), ".claude", "worktrees", folder.name)):
+            return False
+        rc, out = self.cmd(["git", "-C", str(folder), "rev-parse", "HEAD"])
+        if rc != 0 or out.strip() != sha:
+            return False
+        rc, out = self.cmd(["git", "-C", str(folder), "status", "--porcelain", "--", "jarvis", "scripts"])
+        return rc == 0 and not out.strip()
+
+    @staticmethod
+    def real_take(st, run, night):
+        """Puts the claim of a start into st; False when the slot, the day, the night or the sha is used up."""
+        real = run["kind"] in ("main", "candidate")
+        st["starts"] = [t for t in st["starts"] if abs(run["at"] - t) < REAL_DAY_S]
+        if (st["run"] is not None or run["sha"] in st["shas"] or real and len(st["starts"]) >= REAL_DAY_MAX
+                or night and st["night"] == night):
+            return False
+        st.update(run=run, asked=run["at"] if run["kind"] == "status" else st["asked"], night=night or st["night"],
+                  starts=st["starts"] + [run["at"]] * real,
+                  shas=(st["shas"] + [run["sha"]] * (run["kind"] == "candidate"))[-REAL_SHAS:])
+        return True
+
+    @staticmethod
+    def real_undo(st, run, night):
+        """Takes the claim of a child that did not start back out of st. The start stays counted, so this ends; a
+        sha whose question did not start is settled."""
+        if st["run"] != run:
+            return False
+        shas = [s for s in st["shas"] if s != run["sha"]] + [run["sha"]] * (run["kind"] == "prints")
+        st.update(run=None, night="" if night else st["night"], shas=shas[-REAL_SHAS:])
+        return True
+
+    def real_start(self, kind, sha="", lane="", night=""):
+        """Claims first (real_take, on the record as it is then), then starts the child without waiting."""
+        run = {"kind": kind, "at": self.now(), "sha": sha, "lane": lane}
+        folder, log, trial = self.real_paths(run)
+        if sha and not self.real_same(folder, sha):
+            if self.real_write(lambda st: st.update(shas=(st["shas"] + [sha])[-REAL_SHAS:])):
+                self.event("real_tools", state="candidate_skipped", lane=lane, sha=sha)
+            return
+        if not self.real_write(lambda st: self.real_take(st, run, night)):
+            return
+        python, script = console_python(), str(folder / REAL_SCRIPT)
+        args = ([script, "--status"] if kind == "status" else ["-c", REAL_PRINTS_PY, str(folder / "scripts")]
+                if kind == "prints" else [script, "--run", "--root", str(trial)])
+        try:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            trial.mkdir()
+            self.real_proc = self.popen(
+                [python, "-I", "-c", REAL_RUN_PY, f"{log}.rc", python, *args], cwd=str(folder),
+                env=lane_env(PYTHONUNBUFFERED="1"), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError as e:  # nothing started; any other error keeps the claim, because nobody knows
+            self.real_write(lambda st: self.real_undo(st, run, night))
+            self.event("real_tools", state="error", error=type(e).__name__, on=kind)
+
+    def real_poll(self, run):
+        """None while the claimed child may still run. One over its limit is ended by the handle it was started
+        with; without a handle (conveyor restart) nothing is ended and its own wrapper's limit is waited out."""
+        age = abs(self.now() - run["at"])
+        if self.real_proc is not None:
+            if self.real_proc.poll() is None:
+                if age >= REAL_LIMIT_S:
+                    with contextlib.suppress(OSError):
+                        self.real_proc.kill()
+                return None
+        elif age <= REAL_GONE_S and real_bytes(f"{self.real_paths(run)[1]}.rc") is None:
+            return None
+        return self.real_finish(run)
+
+    def real_finish(self, run):
+        """Reads what an ended child left, frees the slot, tells it. The start that follows from it ({} = none);
+        None when the record could not be saved: then nothing is told and the next pass does it again."""
+        folder, log, trial = self.real_paths(run)
+        kind, sha, now = run["kind"], run["sha"], self.now()
+        code = real_bytes(f"{log}.rc")
+        code = int(code) if type(code) is str and re.fullmatch(r"-?[0-9]{1,10}", code) else None
+        want, told, bad, clear, settle, keep = {}, None, {}, [], False, False
+        if kind == "status":
+            rows = real_lines(real_bytes(log), REAL_ROW_RE)
+            stale = {m[2]: m[3] for m in rows or () if m[2]}
+            keep = not rows or code != (1 if stale else 0)
+            if keep:
+                bad["status"] = "unreadable"
+            else:
+                clear = ["status"]
+                want = {"kind": "main"} if stale else {}
+        elif kind == "prints":
+            rows, main = real_lines(real_bytes(log), REAL_PRINT_RE), self.real_rows(self.root)
+            keep = not rows or code != 0
+            if not keep and any(m[2].strip("-") != (main or {}).get(m[1], {}).get("hash") for m in rows):
+                want = {"kind": "candidate", "lane": run["lane"], "sha": sha}
+            else:
+                settle, told = True, {"state": "candidate_unreadable" if keep else "unchanged"}
+        else:
+            seams = {}
+            for name, row in (self.real_rows(folder) or {}).items():
+                when, word = row.get("time"), row.get("result")
+                if not night_ts(when) or type(word) is not str or not re.fullmatch(REAL_NAME, word):
+                    seams[name] = "row_unreadable"
+                elif when >= run["at"]:  # an older row is not of this run
+                    seams[name] = word
+            bad = {name: word for name, word in seams.items() if word != "ok"}
+            ended = ("ok" if code == 0 and seams and not bad else "failed" if code == 1 and bad else "refused"
+                     if code == 2 else "timeout" if code is None and abs(now - run["at"]) >= REAL_LIMIT_S
+                     else "no_result")
+            keep = ended not in ("ok", "failed")
+            if kind == "main":  # a green candidate does not say that main is well
+                clear = [name for name in seams if name not in bad] + ["run"] * (not keep)
+            if keep:
+                bad["run"] = ended
+            told = {"state": "result", "ended": ended, "seams": seams}
+        fresh = []
+
+        def change(st):
+            if st["run"] != run:
+                return False
+            for name in clear:
+                st["told"].pop(name, None)
+            for name, word in bad.items():
+                if word not in st["told"].get(name, []):
+                    fresh.append((name, word))
+                    st["told"][name] = (st["told"].get(name, []) + [word])[-50:]
+            st.update(run=None, shas=(st["shas"] + [sha] * settle)[-REAL_SHAS:])
+
+        if not self.real_write(change):
+            return None
+        self.real_proc = None
+        if told:
+            self.event("real_tools", on=kind, lane=run["lane"], sha=sha, **told)
+        for name, word in fresh:
+            self.event("real_tools_failed", seam=name, word=word, on=kind, sha=sha)
+        for path in () if keep else (log, f"{log}.rc"):
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+        shutil.rmtree(trial, onexc=self.real_unlock)
+        if want.get("kind") == "main":  # a cause that a run did not clear must not eat the four starts of the day
+            st = self.real_load()
+            lasting = all(map(REAL_LASTING_RE.fullmatch, stale.values())) or st is not None and "run" in st["told"]
+            if st is None or lasting and now - max(st["starts"], default=0) < REAL_RETRY_S:
+                return {}
+        return want
+
+    @staticmethod
+    def real_unlock(remove, path, _error):
+        """rmtree's second try on a read-only file of the trial; what stays is left in the temp folder."""
+        with contextlib.suppress(OSError):
+            os.chmod(path, stat.S_IWRITE)
+            remove(path)
+
     def night_tick(self):
         """NIGHTRUN2: the night lessons runner (scripts/night_lessons_run.py) as a subprocess, never
         waited on. At most one alive (the handle lives in memory; across a restart the runner's own
@@ -12843,6 +13153,11 @@ class Conveyor:
                 except Exception as e:  # never the text
                     with contextlib.suppress(Exception):
                         self.event("night_run", state="error", error=type(e).__name__)
+                try:
+                    self.real_tick()  # REALSEAM2: spawns or polls only, never waits
+                except Exception as e:  # never the text
+                    with contextlib.suppress(Exception):
+                        self.event("real_tools", state="error", error=type(e).__name__)
                 with contextlib.suppress(Exception):
                     self.ctl_tick()  # CONVCTLAPPLY1: window control requests, never raises
             try:
@@ -12982,4 +13297,5 @@ if __name__ == "__main__":
                       fetch=ntfy_poll, spawn=restart_task)
     main_conveyor.codex_quota = _codex_state  # CODEXQUOTA1: only the production loop reads the limits
     main_conveyor.lease = n6_manager  # N6LEASECONV1: the production loop takes the N6 manager lease
+    main_conveyor.real_tools = True  # REALSEAM2: only the production loop starts real calls (Salih, 31 December)
     sys.exit(main_conveyor.loop(once="--once" in sys.argv))

@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_conveyor_realtools.RealToolsNegativeTests": 0.6,
+    "tests.test_conveyor_realtools.RealToolsTests": 0.8,
+    "tests.test_conveyor_realtools.RealToolsRecordTests": 2.8,
+    "tests.test_conveyor_realtools.RealToolsLoopTests": 0.1,
+    "tests.test_conveyor_realtools.RealToolsProducerTests": 1.4
+  }
+}
