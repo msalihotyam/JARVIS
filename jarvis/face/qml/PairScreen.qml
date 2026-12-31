@@ -18,11 +18,14 @@ Item {
     function str(v) { return typeof v === "string" ? v : "" }
     function err(key) { var e = p.errors; return e && typeof e === "object" ? str(e[key]) : "" }
     function submit() { if (can && visible && !done) face.pairSubmit() }
-    // PK5QML1: hiding an item does not take its keyboard, so the form gives it up when it goes
+    // PK5QML1: hiding an item does not take its keyboard, so the form gives it up when it goes. Each item's own
+    // focus is cleared, not the active one: an inactive window names none and gives it back later
     function letGo() {
-        for (let at = screen.Window.activeFocusItem; at; at = at.parent)
-            if (at === col)
-                return screen.forceActiveFocus(Qt.OtherFocusReason)
+        for (const item of col.children) {
+            if (item.input)
+                item.input.focus = false
+            item.focus = false
+        }
     }
     onDoneChanged: letGo()
 
@@ -31,7 +34,7 @@ Item {
         arrive.settle()
         if (visible) arrive.play()
     }
-    onVisibleChanged: appear()
+    onVisibleChanged: { letGo(); appear() }
     Component.onCompleted: appear()
     Arrive { id: arrive; objectName: "pairArrive"; target: col; dy: screen.t.space_8 }
 

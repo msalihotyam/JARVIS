@@ -489,6 +489,7 @@ class MenuTests(WindowCase):
                 self.settle()
                 self.assertTrue(self.menu.property("visible"))
                 self.assertTrue(self.shown("blockMenuCopy")[0].property("activeFocus"))
+                self.assertTrue(self.shown("blockMenuCopy")[0].property("visualFocus"))  # and its border shows it
                 self.key(Qt.Key_Return)                                      # and it works there
                 self.until(lambda: self.menu.property("copied"))
                 self.assertFalse(self.win.findChild(QObject, "exportDialog").property("visible"))

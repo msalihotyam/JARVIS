@@ -41,7 +41,7 @@ Popup {
         if (visible && face.shownBlock(entryId, blockIndex).t !== block.t)
             close()
     }
-    onCanPictureChanged: copyEntry.forceActiveFocus()   // PK5QML1: the other entries go or come together; this one always works
+    onCanPictureChanged: copyEntry.forceActiveFocus(Qt.TabFocusReason)   // PK5QML1: the other entries go or come together; this one always works
     function pickCopy() {                               // the second press on "Kopyalandı" closes
         if (copied)
             close()

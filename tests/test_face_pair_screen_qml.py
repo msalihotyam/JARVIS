@@ -16,7 +16,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
 from PySide6.QtCore import QEvent, QObject, QPointF, Property, Qt, QtMsgType, QUrl, Signal, Slot, qInstallMessageHandler  # noqa: E402
-from PySide6.QtGui import QGuiApplication, QKeyEvent  # noqa: E402
+from PySide6.QtGui import QGuiApplication, QKeyEvent, QWindow  # noqa: E402
 from PySide6.QtQuick import QQuickView  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 
@@ -448,6 +448,54 @@ class PairScreenTests(unittest.TestCase):
         self.root.setVisible(False)
         self.root.metaObject().invokeMethod(self.root, "submit")
         self.assertEqual(len(self.face.submits), 1)
+
+    def assertFormLetGo(self, name):
+        held = self.view.activeFocusItem()
+        self.assertNotEqual(held.objectName() if held is not None else "", name)
+        self.assertFalse(self.one(name).property("focus"))
+        self.type("7")
+        for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            QTest.keyClick(self.view, key)
+        pump()
+        self.assertEqual((self.face.submits, self.face.edits), ([], []))
+
+    def test_a_form_hidden_without_done_lets_go(self):
+        """CDX-PK5QML1 F1: a late success leaves the status at "failed"; the window only hides the screen."""
+        for name in INPUTS + ("pairSubmit",):
+            with self.subTest(focus=name):
+                self.load(dict(READY, status="failed", message="Zaman aşımı"))
+                self.focus(name)
+                self.root.setVisible(False)
+                pump()
+                self.assertFormLetGo(name)
+
+    def test_a_form_that_goes_in_an_inactive_window_lets_go(self):
+        """CDX-PK5QML1 F2: Qt names no focus item while another window is active, but the field gets the keyboard back."""
+        def paired():
+            self.set(dict(READY, status="done", message="Eşleşti"))
+
+        def hidden():
+            self.root.setVisible(False)
+        for name in INPUTS + ("pairSubmit",):
+            for go in (paired, hidden, None):
+                with self.subTest(focus=name, go=go.__name__ if go else "stays"):
+                    self.load(dict(READY))
+                    self.focus(name)
+                    other = QWindow()
+                    self.addCleanup(other.deleteLater)
+                    other.show()
+                    other.requestActivate()
+                    pump()
+                    self.assertIsNone(self.view.activeFocusItem())
+                    if go:
+                        go()
+                    self.view.requestActivate()
+                    pump()
+                    self.assertTrue(self.view.isActive())
+                    if go:
+                        self.assertFormLetGo(name)
+                    else:                                                    # a form still shown keeps its place
+                        self.assertEqual(self.view.activeFocusItem().objectName(), name)
 
     def test_errors_name_their_field(self):                         # acceptance 7 (runtime part)
         self.load(ERRORS)

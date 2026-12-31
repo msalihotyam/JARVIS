@@ -13,7 +13,7 @@ from unittest import mock
 from tests import test_wintray2 as T  # first: it makes the QApplication; module aliases, no test runs twice
 
 from PySide6.QtCore import QCoreApplication, QEvent, QPointF, Qt, QThreadPool, SIGNAL
-from PySide6.QtGui import QAccessible, QKeyEvent
+from PySide6.QtGui import QAccessible, QKeyEvent, QWindow
 from PySide6.QtQml import QQmlExpression, qmlContext
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QSystemTrayIcon
@@ -128,6 +128,27 @@ class _Window(unittest.TestCase):
                                                            "\r", True, 1))
         else:
             QTest.keyClick(self.win, key)
+
+    def leave(self):
+        """Another window becomes the active one."""
+        other = QWindow()
+        self.addCleanup(other.deleteLater)
+        other.show()
+        other.requestActivate()
+        self.settle()
+        self.assertIsNone(self.win.activeFocusItem())
+
+    def back(self):
+        self.win.requestActivate()
+        self.settle()
+        self.assertTrue(self.win.isActive())
+
+    def run_out(self):
+        self.face._now = lambda: 100_000.0
+        self.face._tick_code()
+        self.settle()
+        self.assertFalse(self.face.pairCode["visible"])
+        self.face._now = lambda: 1.0
 
     def focus(self):
         at = self.win.activeFocusItem()
@@ -360,6 +381,132 @@ class SettingsPageTests(_Window):
                 self.face._tick_code()
                 self.settle()
                 self.assertEqual("settingsPage", self.focus())
+
+    def test_a_code_that_runs_out_in_an_inactive_window_hands_nothing_on(self):
+        """CDX-PK5QML1 F3, CLREV-PK5QML1 F1: he comes back, types 7 and Return - no new code."""
+        for held in ("pairCodeCard", "pairCodeClose"):
+            with self.subTest(focus=held):
+                self.own()
+                self.ask()
+                self.win.requestActivate()
+                self.item("settingsShowCode").forceActiveFocus()
+                self.key()
+                self.settle()
+                if held == "pairCodeClose":
+                    self.key(Qt.Key.Key_Tab)
+                self.assertEqual(held, self.focus())
+                self.leave()
+                self.run_out()
+                self.back()
+                self.assertNotIn(self.focus(), ("settingsShowCode", "pairCodeLoader"))
+                for key in (Qt.Key.Key_7, Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+                    self.key(key)
+                self.settle()
+                self.assertEqual(1, len(self.service.codes()))
+                self.assertTrue(self.page())
+                self.item("settingsShowCode").forceActiveFocus()  # a wish of its own still gets one
+                self.key()
+                self.settle()
+                self.assertEqual(2, len(self.service.codes()))
+                self.assertEqual("pairCodeCard", self.focus())
+
+    def test_a_shown_code_keeps_the_keyboard_over_a_window_change(self):
+        self.own()
+        self.ask()
+        self.win.requestActivate()
+        self.item("settingsShowCode").forceActiveFocus()
+        self.key()
+        self.settle()
+        self.leave()
+        self.back()
+        self.assertEqual("pairCodeCard", self.focus())
+
+    def test_neg_a_code_that_runs_out_takes_no_keyboard_from_the_field(self):
+        """The button hid with the keyboard, but he went on to write: only the card hands a keyboard on."""
+        for away in (False, True):
+            with self.subTest(away=away):
+                self.own()
+                self.ask()
+                self.win.requestActivate()
+                self.item("settingsShowCode").forceActiveFocus()
+                self.key()
+                self.settle()
+                self.field().forceActiveFocus()
+                if away:
+                    self.leave()
+                self.run_out()
+                if away:
+                    self.back()
+                self.assertTrue(self.field().hasActiveFocus())
+                self.assertEqual(1, len(self.service.codes()))
+
+    def test_a_code_asked_by_mouse_runs_out_under_the_keyboard(self):
+        """CDX-PK5QML1 F5: the button never had the keyboard, he went to the card with Tab; an earlier Kapat does not count."""
+        self.own()
+        self.ask()
+        self.win.requestActivate()
+        self.show_code()
+        self.item("pairCodeClose").forceActiveFocus()
+        self.key()
+        self.settle()
+        self.assertFalse(self.face.pairCode["visible"])
+        self.field().forceActiveFocus()
+        self.show_code()
+        self.item("pairCodeClose").forceActiveFocus()
+        self.run_out()
+        self.assertEqual("settingsPage", self.focus())
+        self.key()
+        self.settle()
+        self.assertEqual(2, len(self.service.codes()))
+
+    def test_the_button_gets_the_keyboard_back_when_the_link_returns(self):
+        self.own()
+        self.ask()
+        self.win.requestActivate()
+        self.item("settingsShowCode").forceActiveFocus()
+        self.face.setConnection("remote", "192.168.1.20")
+        self.settle()
+        self.assertEqual("settingsPage", self.focus())
+        self.face.setConnection("remote", view.LOCAL_ADDRESS)
+        self.settle()
+        self.assertEqual("settingsShowCode", self.focus())
+
+    def test_neg_a_returned_link_takes_no_keyboard_from_the_field(self):
+        self.own()
+        self.ask()
+        self.win.requestActivate()
+        self.item("settingsShowCode").forceActiveFocus()
+        self.face.setConnection("remote", "192.168.1.20")
+        self.settle()
+        self.field().forceActiveFocus()
+        at = self.focus()
+        self.assertNotIn(at, ("settingsPage", "settingsShowCode"))
+        self.face.setConnection("remote", view.LOCAL_ADDRESS)
+        self.settle()
+        self.assertEqual(at, self.focus())
+
+    def test_neg_a_code_that_runs_out_beside_the_page_gives_the_button_nothing(self):
+        """The page itself has the keyboard, not the card: Return after the run-out asks no new code."""
+        for by_key in (False, True):
+            with self.subTest(by_key=by_key):
+                self.own()
+                self.ask()
+                self.win.requestActivate()
+                if by_key:
+                    self.item("settingsShowCode").forceActiveFocus()
+                    self.key()
+                else:
+                    self.face.pairCodeRequest()
+                self.settle()
+                self.item("settingsPage").forceActiveFocus()
+                self.settle()
+                codes = len(self.service.codes())
+                self.assertTrue(self.face.pairCode["visible"])
+                self.run_out()
+                self.assertEqual("settingsPage", self.focus())
+                self.key()
+                self.settle()
+                self.assertEqual(codes, len(self.service.codes()))
 
     def test_neg_the_keyboard_never_leaves_the_page_with_the_button(self):
         """The link goes while the button has the keyboard: the next press must not reach the bar or a window button."""
@@ -690,6 +837,33 @@ class PairingTests(_Window):
         gate.set()
         self.drain()
         self.assertTalk()
+
+    def test_a_late_ok_leaves_no_keyboard_in_the_hidden_form(self):
+        """CDX-PK5QML1 F1, F2: after a timeout the status stays "failed", and the window may be inactive when it pairs."""
+        for late in (True, False):
+            for away in (False, True):
+                with self.subTest(late=late, away=away):
+                    gate = threading.Event()
+                    self.addCleanup(gate.set)
+                    self.unpaired(Service(gate=gate))
+                    self.submit()
+                    self.win.requestActivate()
+                    self.item("pairCode").forceActiveFocus()
+                    self.assertEqual("pairCode", self.focus())
+                    if late:
+                        self.face._pair_timeout()
+                    if away:
+                        self.leave()
+                    gate.set()
+                    self.drain()
+                    self.assertTalk()
+                    self.back()
+                    self.assertNotEqual("pairCode", self.focus())
+                    before = dict(self.face.pair)
+                    self.key(Qt.Key.Key_7)
+                    self.key()
+                    self.settle()
+                    self.assertEqual(before, dict(self.face.pair))
 
     def test_neg_a_taker_that_cannot_be_made_still_pairs(self):
         """CDX-SETTINGS1 F4: the maker raises, on time and on the late answer; the talk opens, pictures need a restart."""

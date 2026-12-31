@@ -143,6 +143,11 @@ Item {
                 id: codeCard
                 property bool byHim: false      // PK5QML1: his Kapat, not a code that ran out
                 function closeCard() { byHim = true; face.pairCodeHide() }
+                function letGo() {              // a used-up card keeps no focus for the moment the window comes back
+                    for (const item of children)
+                        item.focus = false
+                }
+                onShownChanged: if (shown) byHim = false
             }
         }
     }
@@ -162,14 +167,14 @@ Item {
             if (!page.visible) {
                 handed = false
             } else if (visible) {
-                if (handed && codeCard.held && !codeCard.byHim)   // it ran out under his hand: Return must not ask a new one
+                if (codeCard.held && !codeCard.byHim)   // it ran out under his hand: Return must not ask a new one
                     page.forceActiveFocus(Qt.OtherFocusReason)
-                else if (handed && (free || at === page))
+                else if (codeCard.held || handed && page.focus)   // his Kapat, or the link came back
                     forceActiveFocus(Qt.TabFocusReason)
+                codeCard.letGo()
                 handed = false
             } else if (activeFocus || focus && free) {
-                handed = true
-                codeCard.byHim = false
+                handed = !codeCard.shown
                 if (codeCard.shown)
                     codeCard.takeFocus()
                 else
