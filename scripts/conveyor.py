@@ -1866,10 +1866,14 @@ def glob_prefix(g):
 
 
 def lock_files(x):
-    """A test grant is not a lock: the files of a backlog row or lane record without its `impact` paths; a record
-    without an impact list locks all its files."""
-    files, impact = x.get("files", []), x.get("impact")
-    return [f for f in files if f not in impact] if isinstance(impact, list) else files
+    """A test grant is not a lock, and neither is a file that only the commits of the stack change (STACKLOCK1): the
+    files of a backlog row or lane record without its `impact` and `stack_files` paths; a record without these lists
+    locks all its files."""
+    files = x.get("files", [])
+    for k in ("impact", "stack_files"):
+        if isinstance(x.get(k), list):
+            files = [f for f in files if f not in x[k]]
+    return files
 
 
 def files_overlap(a, b):
@@ -1975,6 +1979,19 @@ def validate_slice(s):
             return f"bad impact: {x} is not in files"
         if not re.fullmatch(r"tests/[\w./-]+", x) or ".." in x:
             return f"bad impact: {x} is not a test path"
+    if "stack_files" in s:  # STACKLOCK1: read only for this lane (chain_verify), so lock_files() leaves them out
+        held = s["stack_files"]
+        if type(held) is not list or not all(type(x) is str for x in held):
+            return "bad stack_files: not a list of paths"
+        if len(set(held)) != len(held):
+            return "bad stack_files: a path twice"
+        for x in held:
+            if x not in s.get("files", []):
+                return f"bad stack_files: {x} is not in files"
+        if type(s.get("stack")) is not list or not s["stack"]:
+            return "bad stack_files: the row has no stack"
+        if not lock_files(s):
+            return "bad stack_files: no file is left that the lane edits itself"
     if s.get("worker", "claude") not in (*WORKERS, "auto"):  # absent = claude; "auto" = Conveyor.route
         return "bad worker"
     if "class" in s and s["class"] not in ("A", "B", "C"):  # absent = unmarked = never codex
@@ -5437,6 +5454,8 @@ class Conveyor:
                 return f"not a repo file path: {p[:80]}", paths  # a folder would cover the R1 files in it
             if any(d in p.lower() for d in GRANT_DENY):
                 return f"security list (R1): {p}", paths
+            if files_overlap([p], lanes.get(name, {}).get("stack_files", [])):  # STACKLOCK1: it would stay unlocked
+                return f"{p} is a stack file of this lane (read only)", paths
             other = next((n for n in self.running(lanes) if n != name
                           and files_overlap([p], lanes[n].get("files", []))), None)
             if other:
@@ -5960,7 +5979,7 @@ class Conveyor:
             self.event("finish", lane=name, id=ln["id"], state=st, status="MISSING")
 
     def record(self, lanes, name, sid, model, effort, base, prompt, files=None, slice_=False,
-               worker=None, rules=None, impact=None, **trial):
+               worker=None, rules=None, impact=None, stack_files=None, **trial):
         old = lanes.get(name)  # a same-name earlier lane: its sessions stay known for cleanup
         prev = [*old.get("prev_ids", []), old["id"]] if old and "cleanup" not in old and "preserved" not in old else []
         # CONVSTOPSLICE1FIX2 (CLREV F1): a window-stopped session and its worktree are kept, never in prev_ids
@@ -5990,6 +6009,8 @@ class Conveyor:
             lanes[name]["rules"] = rules
         if impact:  # GRANT IS NOT A LOCK: lock_files() leaves these out of the overlap test
             lanes[name]["impact"] = impact
+        if stack_files:  # STACKLOCK1: the same for the files that only the stack changes
+            lanes[name]["stack_files"] = stack_files
         lanes[name].update(trial)  # advisor, subagent_model: nudge and re-dispatch launch with them too
         self.save_lanes(lanes)  # a started session is never lost to a later crash
 
@@ -7770,7 +7791,7 @@ class Conveyor:
                 dest.write_text(text, encoding="utf-8")
                 rewritten = old not in ("main", base) and self.rewrite_prompt(s, old, base)  # CONVBASE1
             self.record(lanes, name, sid, s["model"], s["effort"], base, dest, impact=s.get("impact"),
-                        files=s.get("files", []), slice_=True, rules=s.get("rules"),
+                        stack_files=s.get("stack_files"), files=s.get("files", []), slice_=True, rules=s.get("rules"),
                         worker=worker if worker in ("codex", "jules") else None, **trial)
             if worker in ("codex", "jules"):  # H4: pid / session + base survive a conveyor restart
                 lanes[name][worker] = getattr(getattr(self, worker), "info", {}).get(sid)
@@ -9487,7 +9508,8 @@ class Conveyor:
         """(origin/main, files sha^..sha changes outside build/reports) or (None, why refused);
         RuntimeError when git cannot answer now (chain_walk retries next pass).
         CONVCHAIN2: a stacked slice checks review_base -> stack[0] -> .. -> sha, one parent each,
-        and returns the union of their files (the grant must cover all of them)."""
+        and returns the union of their files (the grant must cover all of them).
+        STACKLOCK1: the lane's own commit may not change a `stack_files` path: no lock was held on it."""
         stack = s.get("stack") or []
         commits, parents = [*stack, sha], [s.get("review_base"), *stack] if stack else [ln.get("base") or ""]
         main, union = None, set()
@@ -9520,8 +9542,11 @@ class Conveyor:
             if any(not CHAIN_NAME_RE.fullmatch(p) or ".." in p for p in names):  # checked before the exclusion
                 return None, f"{c[:7]} changes an unsafe file name"
             files = sorted(p for p in names if not chain_report_file(p))
-            outside = [p for p in files if not any(
-                p == g or (p.count("/") == g.count("/") and fnmatch.fnmatchcase(p, g)) for g in s.get("files", []))]
+            def covered(p, globs):
+                return any(p == g or (p.count("/") == g.count("/") and fnmatch.fnmatchcase(p, g)) for g in globs)
+            # the row can change after the start: what the record left unlocked counts too
+            held = [*s.get("stack_files", []), *ln.get("stack_files", [])] if c == sha else []
+            outside = [p for p in files if not covered(p, s.get("files", [])) or covered(p, held)]
             if outside:
                 return None, "files outside the grant: " + ", ".join(map(repr, outside[:3]))
             if not files:
