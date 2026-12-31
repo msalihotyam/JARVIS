@@ -248,34 +248,18 @@ def _plain(text):
     return text.translate(_ASCII)
 
 
-_END = "--- end of output ---"
-# A line that may tell of a label and shows no value: words of letters, one blank between them.
-_WORDS = re.compile(r"[^\W\d_]+(?: [^\W\d_]+)*\.?")
-
-
-def _headed(plain, words=False):
+def _headed(plain):
     """True when a label stands in the head of a table: the line above one that starts with --- or holds only dash groups
-    of any length. Above such dash groups a wrapped head may have three lines. _END is no rule when no text follows it,
-    but a label in the line above it still counts unless the output is only plain words: "Password for bob: x" is none."""
-    lines = [line.strip() for line in plain.split("\n")]
-    ended = False
-    while lines and lines[-1] in ("", _END):
-        ended = lines.pop() == _END or ended
-    if ended and lines and not words and _HEAD.search(lines[-1]):
-        return True
-    head, blank, last = [], False, ""
-    for line in lines:
+    of any length. Above such dash groups a wrapped head may have three lines."""
+    head, blank = [], False
+    for line in map(str.strip, plain.split("\n")):
         if not line:
             blank = True
             continue
-        if line == last == _END:
-            continue  # the line above it was searched already: many of them stay cheap
-        last = line
         groups = not line.replace("-", "").strip()
         if (groups or line.startswith("---")) and any(map(_HEAD.search, head if groups else head[-1:])):
             return True
-        if line != _END:  # it is no head: a label above it still heads a rule below it
-            head, blank = ([] if blank else head[-2:]) + [line], False
+        head, blank = ([] if blank else head[-2:]) + [line], False
     return False
 
 
@@ -284,10 +268,8 @@ def _labelled(text):
     plain = _plain(text)
     if any(label in "".join(plain.casefold().split()) for label in _LABELS):
         return True
-    # Asked before the endings go: "hunter.zip" may be the value itself.
-    words = all(line in ("", _END) or _WORDS.fullmatch(line) for line in map(str.strip, plain.split("\n")))
     plain = _FILE.sub("", plain)
-    return _SECRET.search(plain) is not None or _headed(plain, words)
+    return _SECRET.search(plain) is not None or _headed(plain)
 
 
 def _readings(said, marked):
