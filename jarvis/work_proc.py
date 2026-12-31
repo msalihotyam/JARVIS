@@ -127,6 +127,7 @@ LIVE_CLICK = "live_click"  # payload key of the row with the click of a live run
 ONE_MORE = "one_more"  # payload key of the marker of one more round: {"step", "attempt", "cause"}
 STUCK_TWICE = "stuck_twice"  # payload key of the row that ends a run whose one more round stuck too
 OPEN_AT_PAUSE = "open_at_pause"  # the ids of his sentences nobody had read when the run paused
+BACK_TO_PAUSE = "back_to_pause"  # payload key of the two moves that put a paused run back after a restart
 HIS_WORD = "Kullanıcı bir daha denenmesine karar verdi. Son bulgu: "  # the cause without a sentence of his
 
 
@@ -406,21 +407,27 @@ def _time_is_up(memory, run_id, size, bound, now):
 
 
 def _cut(core, pairs, notes):
-    """The builds mode "resume" would take now, newest last, with what a trial mark names. Writes nothing but
-    the report. A run that cannot be read is left out; it does not hide the others."""
+    """The builds mode "resume" would take now, newest last, with what a trial mark names, and those whose pause or
+    end it still owes: these stay in the list past their approval and time, as only from here he can end them. Writes
+    nothing but the report. A run that cannot be read is left out; it does not hide the others."""
     from jarvis.job_sources import CUT_CAP, cut_ok
 
     marks = jr.FileStopMarkStore(Path(pairs["--state"])).load()
     found = []
     for run in core.memory.work_runs_open():
         try:
-            if _why_not_cut(core.memory, run, marks) is not None:
+            pause = _cut_pause(core.memory, run, marks)
+            if not pause and _why_not_cut(core.memory, run, marks) is not None:
                 continue
-            if core.project_approval_refusal(run.run_id, at=_now_after(run)) is not None:
+            events, steps = core.memory.work_events(run.run_id), core.memory.work_steps(run.run_id)
+            now = max([_now_after(run)] + [s.updated_at for s in steps])
+            steps = [(_owed_rows(s, events, now) or [s])[-1] for s in steps]
+            ends = pause or _spent(steps, events)  # only its end or its pause is owed: that never lapses
+            if not ends and core.project_approval_refusal(run.run_id, at=_now_after(run)) is not None:
                 continue
             bound, approval = _latest(core, run.run_id, "plan"), _latest(core, run.run_id, "approval")["approval"]
             size, ready = _size_and_brief(pairs["--state"], run.run_id, bound)
-            if not ready or _time_is_up(core.memory, run.run_id, size, bound, _now_after(run)):
+            if not ends and (not ready or _time_is_up(core.memory, run.run_id, size, bound, _now_after(run))):
                 continue
             one = {"run": run.run_id, "plan_hash": bound["plan_hash"], "size": size}
             if approval["approver"] == "operator" and cut_ok(one):  # run_grant would refuse any other yes
@@ -433,10 +440,11 @@ def _cut(core, pairs, notes):
 
 def _gone(pid, born):
     """True only when the process ``pid`` that was born at ``born`` is provably dead: no process has the
-    number, the one that has it ended, or it was born at another time. Anything untellable is False."""
+    number, the one that has it ended, or it was born at another time. Anything untellable is False, also a birth
+    that is no Windows file time of the years 1917 to 2234."""
     try:
         if not (type(pid) is str and type(born) is str and re.fullmatch("[1-9][0-9]{0,9}", pid)
-                and re.fullmatch("[1-9][0-9]{0,19}", born) and int(pid) <= 0xFFFFFFFF):
+                and re.fullmatch("1[0-9]{17}", born) and int(pid) <= 0xFFFFFFFF):
             return False
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.OpenProcess.argtypes, k32.OpenProcess.restype = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32], \
@@ -526,17 +534,38 @@ def _resume(core, pairs, notes):
         return "busy", []  # a driver holds the run, or one of which nobody can say that it is dead
     try:
         _own(path, lease)
-        run = memory.latest_work_run(run_id)
-        why = _why_not_cut(memory, run, jr.FileStopMarkStore(Path(pairs["--state"])).load())
+        run, marks = memory.latest_work_run(run_id), jr.FileStopMarkStore(Path(pairs["--state"])).load()
+        if _half_back(run, memory.work_events(run_id), marks):
+            try:  # the second move of an earlier resume, on any boot; a pause needs no approval
+                core.advance_project_run(run_id, RunState.PAUSED, boot_id=boot, at=_now_after(run),
+                                         extra={BACK_TO_PAUSE: True})
+                notes["reason"] = "it waits at a stuck slice"
+            except WorkLedgerError:
+                notes["reason"] = "the ledger refused the move"
+            return "failed", []
+        why = _why_not_cut(memory, run, marks)
         if why is not None:
             notes["reason"] = why
             return "failed", []
         steps = memory.work_steps(run_id)
         now = max([_now_after(run)] + [s.updated_at for s in steps])
+
+        def owed(ended):
+            for step in steps:
+                for row in _owed_rows(step, memory.work_events(run_id), now, ended):
+                    memory.append_work_step(row)
+            return memory.work_steps(run_id)
+
+        try:  # an acceptance that is on record stands, also when the child died before its row
+            steps = owed(False)
+        except WorkLedgerError:
+            notes["reason"] = "the ledger refused the move"
+            return "failed", []
         # Before every other question: a slice whose one more round began and was cut has none left, and core drives
         # no begun slice again. Without this end the run would go on for ever with nothing to do.
         if _spent(steps, memory.work_events(run_id)):
             try:
+                owed(True)
                 core.advance_project_run(run_id, RunState.FAILED, boot_id=boot, at=now, extra={STUCK_TWICE: True})
                 notes["reason"] = "it is stuck for the second time"
             except WorkLedgerError:
@@ -545,6 +574,17 @@ def _resume(core, pairs, notes):
         refusal = core.project_approval_refusal(run_id, at=now)
         if refusal is not None:
             notes["reason"] = f"approval refused: {refusal}"
+            return "failed", []
+        # Before the time and the brief: a paused run needs neither to stand, and only there can he end it.
+        if _waits_for_him(steps, memory.work_events(run_id)):
+            try:
+                # It was paused, not at work: back to the pause, where his tap or his stop finds it. The ledger knows
+                # no direct move; what stops between the two is finished by the next resume (``_half_back``).
+                for state in (RunState.BUILDING, RunState.PAUSED):
+                    core.advance_project_run(run_id, state, boot_id=boot, at=now, extra={BACK_TO_PAUSE: True})
+                notes["reason"] = "it waits at a stuck slice"
+            except WorkLedgerError:
+                notes["reason"] = "the ledger refused the move"
             return "failed", []
         # The size of the trial mark is not read here: the live child is the one gate for it (``_Live._prepare``).
         bound = _latest(core, run_id, "plan")
@@ -556,13 +596,6 @@ def _resume(core, pairs, notes):
             notes["reason"] = "the brief is not ready"
             return "failed", []
         try:
-            if _waits_for_him(steps, memory.work_events(run_id)):
-                # It was paused, not at work: back to the pause, where his tap or his stop finds it. The ledger knows
-                # no direct move, and a kill between the two is one more cut that the next resume repairs.
-                for state in (RunState.BUILDING, RunState.PAUSED):
-                    core.advance_project_run(run_id, state, boot_id=boot, at=now)
-                notes["reason"] = "it waits at a stuck slice"
-                return "failed", []
             for step in steps:
                 events = memory.work_events(run_id)
                 # One cut, one mark: an earlier resume that stopped after the mark has written it already.
@@ -703,7 +736,8 @@ def _stuck(run, steps, events):
 
 
 def _stop(core, pairs, notes):
-    """PROJPAUSE1, "durdur": end a run that waits paused. Any other state is refused and stays as it is."""
+    """PROJPAUSE1, "durdur": end a run that waits paused, also one whose pause a restart cut (its approval may be over, and
+    then nothing puts it back to PAUSED). Any other state is refused and stays as it is."""
     from jarvis.work_ledger import RunState, WorkLedgerError
 
     run_id, boot, memory = pairs["--run"], pairs["--boot"], core.memory
@@ -716,7 +750,8 @@ def _stop(core, pairs, notes):
     try:
         _own(path, lease)
         run = memory.latest_work_run(run_id)  # under the lease: nobody moves it now
-        if run.state is not RunState.PAUSED:
+        if run.state is not RunState.PAUSED and not _cut_pause(
+                memory, run, jr.FileStopMarkStore(Path(pairs["--state"])).load()):
             notes["reason"] = "the run is not paused"
             return "failed", []
         core.advance_project_run(run_id, RunState.CANCELLED, boot_id=boot, at=_now_after(run),
@@ -729,16 +764,44 @@ def _stop(core, pairs, notes):
         n6_lease.release(path, lease, time.time())
 
 
-def _round(events, key):
-    """(marker, live) of his one more round for this slice; it is live until the slice's next state row."""
+def _cut_pause(memory, run, marks):
+    """True for a run that a restart, or a resume that did not get to its end, took out of its pause."""
+    events = memory.work_events(run.run_id)
+    return _half_back(run, events, marks) or (_why_not_cut(memory, run, marks) is None
+                                              and _waits_for_him(memory.work_steps(run.run_id), events))
+
+
+def _worked(events):
+    """(event, its mapping, the slice this row proves a writer worked on or None). The state "running" alone is no
+    proof: the driver writes it before it asks for the writer. The row of the writer's call, a gate row of the begun
+    slice or a state row that follows a try is one."""
     from jarvis.work_ledger import EventKind
 
-    marker, live = None, False
+    begun = None
     for event, payload in _payloads(events):
+        proved, gate = None, payload.get("gate")
+        if "to" in payload:
+            begun = None  # the run moved: whatever had begun was cut
+        elif event.kind == EventKind.STEP_STATE:
+            if payload.get("state") == "running":
+                begun = event.step_key
+            elif payload.get("state") != "pending":  # a resume writes that one, whether or not a writer had begun
+                proved = event.step_key
+        elif event.kind == EventKind.PROGRESS and gate == "model_call":
+            proved = begun if payload.get("who") == "writer" else None
+        elif event.kind == EventKind.PROGRESS and gate not in (None, "stage") and event.step_key == begun:
+            proved = begun
+        yield event, payload, proved
+
+
+def _round(events, key):
+    """(marker, live) of his one more round for this slice; it is live until a writer worked on the slice again."""
+    marker, live = None, False
+    for _, payload, proved in _worked(events):
         got = payload.get(ONE_MORE)
         if isinstance(got, dict) and got.get("step") == key:
             marker, live = got, True
-        elif event.step_key == key and event.kind == EventKind.STEP_STATE:
+        elif proved == key:
             live = False
     return marker, live
 
@@ -749,6 +812,54 @@ def _spent(steps, events):
     return any(marker is not None and not live for marker, live in rounds)
 
 
+def _owed_rows(step, events, now, ended=False):
+    """The step rows that a killed child still owed for this slice, oldest first; the driver writes the event of a
+    state before core writes its row. Only an acceptance is owed while the run goes on: any other cut state is done
+    again. With ``ended`` (the run is over) every state is owed, and a cut try is INTERRUPTED, so that it counts as a
+    session. No legal way from the row to that state: nothing is owed."""
+    from jarvis.work_ledger import EventKind, StepState, WorkLedgerError, advance_step
+
+    said = next((payload for event, payload in reversed(list(_payloads(events)))
+                 if event.kind == EventKind.STEP_STATE and event.step_key == step.key), {})
+    try:
+        to, attempt = StepState(said.get("state")), said.get("attempt")
+    except ValueError:
+        return []
+    if type(attempt) is not int or not (to is StepState.ACCEPTED or ended):
+        return []
+    to, rows = StepState.INTERRUPTED if to is StepState.RUNNING else to, []
+    try:
+        while (step.state, step.attempt) != (to, attempt):
+            last = step.attempt == attempt
+            if step.attempt > attempt or step.state is StepState.ACCEPTED:
+                return []
+            if step.state is StepState.RUNNING:
+                leaves = (StepState.BLOCKED_BY_GATE, StepState.TIMEOUT, StepState.INTERRUPTED)
+                state = to if last and to in leaves else StepState.ACCEPTING
+            elif step.state is StepState.ACCEPTING and last and to is StepState.ACCEPTED:
+                state = to
+            else:
+                state = StepState.PENDING if step.state is StepState.INTERRUPTED else StepState.RUNNING
+            step = advance_step(step, state, at=now)
+            rows.append(step)
+    except WorkLedgerError:
+        return []
+    return rows
+
+
+def _half_back(run, events, marks):
+    """True for a run that a resume was putting back to its pause when it was killed or refused between the two moves:
+    it stands in BUILDING and nothing is at work. Asked under the lease of the run, or only to list it."""
+    from jarvis.job_sources import run_job_prefix
+    from jarvis.work_ledger import RunState
+
+    if run is None or run.state is not RunState.BUILDING or type(marks) is not set \
+            or any(mark.startswith(run_job_prefix(run.run_id)) for mark in marks):
+        return False
+    last = next((payload for _, payload in reversed(list(_payloads(events))) if "to" in payload), {})
+    return last.get("to") == RunState.BUILDING.value and last.get(BACK_TO_PAUSE) is True
+
+
 def _waits_for_him(steps, events):
     """True when a slice that failed its gates waits for his word and no slice was cut at work: core has nothing to
     drive, so a run put back to BUILDING would stay there for ever."""
@@ -757,21 +868,24 @@ def _waits_for_him(steps, events):
 
     if any(step.state in (StepState.RUNNING, StepState.INTERRUPTED) for step in steps):
         return False
-    return any(step.state in work_driver._REVISABLE and _round(events, step.key)[0] is None
-               and any(r.get("passed") is False for r in _gate_rows(events, step.key)) for step in steps)
+    # A slice that ended without its work (a gate that broke, the last try) waits too: only a stop is left for it.
+    ended = (StepState.CANCELLED, StepState.FAILED_AFTER_CAP)
+    return any(_round(events, step.key)[0] is None and (step.state in ended or step.state in work_driver._REVISABLE
+               and any(r.get("passed") is False for r in _gate_rows(events, step.key))) for step in steps)
 
 
-def _gate_rows(events, key):
-    """The gate rows of the slice's current try, for the port ``gate_findings`` of work_driver."""
+def _gate_rows(events, key, worked=False):
+    """The gate rows of the slice's current try, for the port ``gate_findings`` of work_driver. With ``worked`` a try
+    counts only once a writer worked in it: a try cut before that leaves the findings of the one before."""
     from jarvis.work_ledger import EventKind
 
-    rows = []
-    for event, payload in _payloads(events):
-        if event.step_key != key:
-            continue
-        if event.kind == EventKind.STEP_STATE and payload.get("state") == "running":
-            rows = []
-        elif event.kind == EventKind.PROGRESS and "gate" in payload:
+    rows, fresh = [], False
+    for event, payload, proved in _worked(events):
+        if event.step_key == key and event.kind == EventKind.STEP_STATE and payload.get("state") == "running":
+            fresh = True
+        if fresh and (not worked or proved == key):
+            rows, fresh = [], False
+        if event.step_key == key and event.kind == EventKind.PROGRESS and "gate" in payload:
             rows.append(payload)
     return rows
 
@@ -786,7 +900,7 @@ def _with_round(core, drive, run_id):
         marker, live = _round(events, step.key)
         if not live or marker.get("attempt") != step.attempt:
             return provided
-        rows, asked = _gate_rows(events, step.key), (step.key, step.attempt)
+        rows, asked = _gate_rows(events, step.key, worked=True), (step.key, step.attempt)
         return {**provided, "gate_findings": lambda s: rows,
                 "root_cause": lambda s: marker.get("cause") if (s.key, s.attempt) == asked else None}
     return again
@@ -810,9 +924,10 @@ def _slice_task(memory, run_id, ordinal):
     return found[0]
 
 
-def _reopen(memory, run_id, ordinal):
+def _reopen(memory, run_id, ordinal, path, lease):
     """Put the one failed task of the slice back to pending: core never drives a task that ended. Only the run child
-    asks it, for a round that is written and not begun, so a kill between the two leaves it to the next child."""
+    asks it, for a round that is written and not begun, so a kill between the two leaves it to the next child. The
+    save is fenced: a child that lost its lease must not open a task another one finished."""
     from jarvis.core import TaskStatus
 
     found = _slice_task(memory, run_id, ordinal)
@@ -820,7 +935,8 @@ def _reopen(memory, run_id, ordinal):
         return False
     session_id, task = found
     if task.status is TaskStatus.FAILED:
-        memory.save_task(session_id, replace(task, status=TaskStatus.PENDING, result_snapshot=None))
+        return n6_lease.fenced(path, lease, time.time(), lambda: memory.save_task(
+            session_id, replace(task, status=TaskStatus.PENDING, result_snapshot=None)))
     return True
 
 
@@ -828,8 +944,8 @@ def _open_at_pause(events):
     """The ids of his sentences that were open when the run paused, or None when nothing says so."""
     noted = None
     for _, payload in _payloads(events):
-        if "to" in payload:
-            noted = None  # the run moved: that was of an earlier pause
+        if payload.get("to") == "building" and payload.get(BACK_TO_PAUSE) is not True:
+            noted = None  # the run was at work again: that was of an earlier pause
         elif OPEN_AT_PAUSE in payload:
             ids = payload[OPEN_AT_PAUSE]
             noted = ids if type(ids) is list and all(type(i) is str for i in ids) else None
@@ -921,8 +1037,10 @@ def _again(core, pairs, notes):
         _own(path, lease)
         why, marker, now = _why_not_again(core, pairs, memory.latest_work_run(run_id))
         if why in ("it was tried again already", "it is stuck for the second time"):
-            _stuck_twice(core, run_id, boot)  # owed when the ledger refused the end of that round
-            if memory.latest_work_run(run_id).state is RunState.FAILED:
+            refused = _stuck_twice(core, run_id, boot)  # owed when the ledger refused the end of that round
+            if refused:
+                why = "the ledger refused the move"
+            elif memory.latest_work_run(run_id).state is RunState.FAILED:
                 why = "it is stuck for the second time"
         if why is not None:
             notes["reason"] = why
@@ -938,13 +1056,14 @@ def _again(core, pairs, notes):
 
 
 def _stuck_twice(core, run_id, boot):
-    """End a paused run whose one more round was used and whose slice failed a gate again. Nobody asks him twice."""
+    """End a paused run whose one more round was used and whose slice failed a gate again. Nobody asks him twice.
+    True only when the ledger refused that end: the run stays paused and the next tap asks for it again."""
     from jarvis.work_ledger import RunState, WorkLedgerError
 
     memory = core.memory
     run, events = memory.latest_work_run(run_id), memory.work_events(run_id)
     if run is None or run.state is not RunState.PAUSED or run.resume_state is not RunState.BUILDING:
-        return
+        return False
     for step, _ in _failed(memory.work_steps(run_id), events):
         marker, live = _round(events, step.key)
         if marker is None or live or not any(r.get("passed") is False for r in _gate_rows(events, step.key)):
@@ -953,8 +1072,9 @@ def _stuck_twice(core, run_id, boot):
             core.advance_project_run(run_id, RunState.FAILED, boot_id=boot, at=_now_after(run),
                                      extra={STUCK_TWICE: True})
         except WorkLedgerError:
-            pass  # it stays paused; the next tap asks for this end again
-        return
+            return True
+        return False
+    return False
 
 
 def _paused(core, pairs):
@@ -1169,7 +1289,7 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
             for slice_ in core.memory.work_steps(run_id):
                 marker, live_round = _round(events, slice_.key)
                 if live_round and marker.get("attempt") == slice_.attempt:
-                    _reopen(core.memory, run_id, slice_.ordinal)  # a task in any other state is left to core
+                    _reopen(core.memory, run_id, slice_.ordinal, path, lease)  # a task in any other state is left to core
             drive = _with_round(core, drive, run_id)  # a begun slice has a marker; under the lease none is written now
         core.project_drive = drive if inbox is None else _with_corrections(drive, inbox, run_id)
         # Past the slices: core refuses each of them, also one whose child died before its task was saved.

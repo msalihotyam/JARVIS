@@ -3,6 +3,7 @@ import ast
 import builtins
 import contextlib
 import dataclasses
+import inspect
 import io
 import itertools
 import json
@@ -51,6 +52,7 @@ REPO = Path(__file__).resolve().parent.parent
 NOW = datetime(2026, 10, 1, 9, tzinfo=timezone.utc)
 REFUSED = "the ledger refused the move"
 BOOT, BOOT_B, BOOT_C = "0123456789abcdef", "fedcba9876543210", "00112233445566ff"
+OTHER_BIRTH = "1" + "0" * 17  # a birth time of the form Windows gives, of no process here
 CHILD = (f"import sys;sys.path.insert(0,{str(REPO)!r});"
          "from tests.test_work_proc import child_main;sys.exit(child_main(sys.argv[1:]))")
 OWNED = owned_process.ownership_is_available()
@@ -2764,7 +2766,7 @@ class CutLiveJobTest(LiveChildTest):
 
     def test_neg_an_owner_that_cannot_be_judged_is_not_taken_over(self):
         self.cut(wait=5)
-        whole, path = self.owner(born="1"), self.root / "leases" / f"{tlc.RUN}.owner"  # by itself: provably dead
+        whole, path = self.owner(born=OTHER_BIRTH), self.root / "leases" / f"{tlc.RUN}.owner"  # by itself: provably dead
         with mock.patch.object(work_proc, "_gone", return_value=True):
             for change in ({"boot": BOOT_B}, {"epoch": whole["epoch"] + 1}):
                 self.owner(**change)
@@ -2776,7 +2778,7 @@ class CutLiveJobTest(LiveChildTest):
             path.unlink()
             self.assert_waits("no note")
         path.write_text(json.dumps(whole), encoding="ascii")
-        for change in ({"born": ""}, {"born": 1}, {"pid": 7}, {"pid": "0"}, {"pid": "4294967296"}, {"pid": "x"}):
+        for change in ({"born": ""}, {"born": 1}, {"born": "1"}, {"pid": 7}, {"pid": "0"}, {"pid": "4294967296"}, {"pid": "x"}):
             self.owner(**change)
             self.assert_waits(str(change))
             self.owner(**whole)
@@ -2788,7 +2790,7 @@ class CutLiveJobTest(LiveChildTest):
 
     def test_neg_the_lease_of_another_slice_is_not_taken_over(self):
         self.cut(wait=5)
-        self.owner(born="1")
+        self.owner(born=OTHER_BIRTH)
         path = self.root / "leases" / f"{tlc.RUN}.json"
         path.write_text(json.dumps({**self.lease(), "slice_id": "other"}), encoding="utf-8")
         self.assert_waits("another slice")
@@ -2796,7 +2798,7 @@ class CutLiveJobTest(LiveChildTest):
     def test_a_dead_driver_gives_its_lease_to_the_resume(self):
         self.cut(wait=5)
         epoch = self.lease()["epoch"]
-        self.owner(born="1")  # the number is in use again, by a process that was born at another time
+        self.owner(born=OTHER_BIRTH)  # the number is in use again, by a process that was born at another time
         self.goes_on()
         self.assertEqual((BOOT_B, epoch + 1), (self.lease()["owner"], self.lease()["epoch"]))
         self.assertEqual("done", self.second()[0]["end"])  # the resume has ended its own lease
@@ -2807,12 +2809,12 @@ class CutLiveJobTest(LiveChildTest):
 
         gone, me = work_proc._gone, str(os.getpid())
         self.assertIs(False, gone(me, born_of(os.getpid())))
-        self.assertIs(True, gone(me, "1"))
-        self.assertIs(True, gone("4294967292", "1"))  # no process has it
+        self.assertIs(True, gone(me, OTHER_BIRTH))
+        self.assertIs(True, gone("4294967292", OTHER_BIRTH))  # no process has it
         with mock.patch.object(work_proc.ctypes, "get_last_error", return_value=5):
-            self.assertIs(False, gone("4294967292", "1"))  # access denied proves nothing
+            self.assertIs(False, gone("4294967292", OTHER_BIRTH))  # access denied proves nothing
         with mock.patch.object(work_proc.ctypes, "WinDLL", side_effect=OSError):
-            self.assertIs(False, gone(me, "1"))
+            self.assertIs(False, gone(me, OTHER_BIRTH))
         child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
         try:
             born = born_of(child.pid)
@@ -2820,9 +2822,11 @@ class CutLiveJobTest(LiveChildTest):
         finally:
             child.communicate(b"\n", timeout=30)
         self.assertIs(True, gone(str(child.pid), born))  # its handle is still open here: the number is kept
-        for pid, birth in ((None, "1"), (7, "1"), (me, None), (me, ""), (me, "x"), ("0", "1"), ("-1", "1"),
-                           (me + " ", "1"), ("99999999999", "1"), ("4294967296", "1"), (me, "9" * 21), ([], {})):
-            self.assertIs(False, gone(pid, birth), (pid, birth))
+        for pid in (None, 7, "0", "-1", me + " ", "99999999999", "4294967296", [], ""):
+            self.assertIs(False, gone(pid, OTHER_BIRTH), pid)
+        for birth in (None, "", "x", "1", "0", "9" * 18, "9" * 21, OTHER_BIRTH + "0", OTHER_BIRTH + "\n", " " + OTHER_BIRTH,
+                      int(OTHER_BIRTH), "\u0661" * 18, {}):
+            self.assertIs(False, gone(me, birth), birth)  # no time that Windows gives: it proves nothing
 
     def test_neg_an_owner_note_that_cannot_be_written_stops_no_run(self):
         (self.root / "leases").mkdir(exist_ok=True)
@@ -3345,7 +3349,7 @@ class OneMoreRoundTest(LiveChildTest):
             "two failed": ("not one stuck slice", own(work_proc, "_failed", return_value=found * 2)),
             "cap": ("it is stuck for the second time", mock.patch("jarvis.work_regress.RETRY_CAP", 1)),
             "other marker": ("it is stuck for the second time",
-                             mock.patch.multiple(work_proc, _stuck_twice=mock.Mock(), _round=mock.Mock(
+                             mock.patch.multiple(work_proc, _stuck_twice=mock.Mock(return_value=False), _round=mock.Mock(
                                  return_value=({"step": step.key, "attempt": 7}, False)))),
             "findings": ("the finding cannot be read", mock.patch(driver + "_ledger_findings", return_value=[])),
             "held": (gone, mock.patch(driver + "_ledger_findings", return_value=[
@@ -3400,7 +3404,8 @@ class OneMoreRoundTest(LiveChildTest):
         with self.memory._connection() as connection:
             [(task_id, session_id)] = connection.execute(
                 "SELECT id, session_id FROM tasks WHERE id = ?", (self.slice_task().id,)).fetchall()
-        task = self.memory.load_task(task_id)
+        task, path = self.memory.load_task(task_id), self.root / "leases" / f"{tlc.RUN}.json"
+        lease = n6_lease.acquire(path, BOOT, tlc.RUN, 60.0, work_proc.time.time.return_value)
         for name, change in {"running": {"status": TaskStatus.RUNNING}, "completed": {"status": TaskStatus.COMPLETED},
                              "other": {"capability": "chat"},
                              "a flag": {"preferences": {**task.preferences, "project_step": True}},
@@ -3408,14 +3413,19 @@ class OneMoreRoundTest(LiveChildTest):
             with self.subTest(name=name):
                 self.memory.save_task(session_id, dataclasses.replace(task, **change))
                 before = self.memory.load_task(task_id)
-                self.assertFalse(work_proc._reopen(self.memory, tlc.RUN, 1))
+                self.assertFalse(work_proc._reopen(self.memory, tlc.RUN, 1, path, lease))
                 self.assertEqual(before, self.memory.load_task(task_id))
         self.memory.save_task(session_id, task)
-        self.assertFalse(work_proc._reopen(self.memory, tlc.RUN, 2))  # no task of that slice
-        self.assertTrue(work_proc._reopen(self.memory, tlc.RUN, 1))
+        self.assertFalse(work_proc._reopen(self.memory, tlc.RUN, 2, path, lease))  # no task of that slice
+        with mock.patch.object(work_proc.time, "time", return_value=work_proc.time.time.return_value + 61):
+            self.assertFalse(work_proc._reopen(self.memory, tlc.RUN, 1, path, lease))  # its lease ran out meanwhile
+            taken = n6_lease.acquire(path, BOOT_B, "next", 60.0, work_proc.time.time.return_value)
+            self.assertFalse(work_proc._reopen(self.memory, tlc.RUN, 1, path, lease))  # and another one has it
+            self.assertIs(TaskStatus.FAILED, self.memory.load_task(task_id).status)
+            self.assertTrue(work_proc._reopen(self.memory, tlc.RUN, 1, path, taken))
         self.assertIs(TaskStatus.PENDING, self.memory.load_task(task_id).status)
         self.memory.save_task(session_id, dataclasses.replace(task, id="twin"))
-        self.assertFalse(work_proc._reopen(self.memory, tlc.RUN, 1))
+        self.assertFalse(work_proc._reopen(self.memory, tlc.RUN, 1, path, taken))
 
     def test_neg_only_a_used_round_that_failed_a_gate_ends_the_run(self):
         self.paused()
@@ -3448,9 +3458,11 @@ class OneMoreRoundTest(LiveChildTest):
     def test_neg_a_kill_after_the_marker_leaves_the_one_round(self):
         self.paused()
         self.assertEqual("done", self.tap()["end"])
-        self.open(BOOT_B)  # killed before the run child began
-        self.core.recover_project_runs(BOOT_B, now=work_proc.datetime.now.return_value)
+        self.open(BOOT_C)  # killed before the run child began; the tap wrote BOOT_B, so only a third boot sweeps it
+        self.core.recover_project_runs(BOOT_C, now=work_proc.datetime.now.return_value)
+        self.assertIs(RunState.INTERRUPTED, self.states()[0])
         self.assertEqual("failed", self.tap()["end"])
+        self.assertEqual("done", self.resume()["end"])
         self.assertEqual(1, len(self.markers()))
         self.assertEqual("failed", self.round(review=tlc.BLOCKER)["end"])
         self.assertEqual(2, len(self.starts("claude")))
@@ -3533,8 +3545,9 @@ class OneMoreRoundTest(LiveChildTest):
         self.assertIs(RunState.FAILED, self.states()[0])
         job_sources.end_trial(self.state, tlc.RUN, BOOT_B)
         for _ in range(2):  # nothing brings it back: not the run child, not another resume
-            self.mark(boot=BOOT_C, at=work_proc.datetime.now.return_value)
-            self.assertNotIn(self.child(boot=BOOT_C)["end"], ("done", "bad_args"))
+            self.assertIsNone(self.mark(boot=BOOT_C, at=work_proc.datetime.now.return_value))
+            got = self.child(boot=BOOT_C)
+            self.assertEqual(("failed", "live: stuck_twice"), (got["end"], got.get("reason")))
             self.assertEqual("failed", self.resume()["end"])
             job_sources.end_trial(self.state, tlc.RUN, BOOT_C)
         self.assertEqual((1, 2), (len(self.markers()), len(self.starts("claude"))))
@@ -3542,6 +3555,233 @@ class OneMoreRoundTest(LiveChildTest):
         memory = self.core.memory
         self.assertIsNotNone(work_proc._stuck(memory.latest_work_run(tlc.RUN), memory.work_steps(tlc.RUN),
                                               memory.work_events(tlc.RUN)))
+
+    def killed_at(self, method, row, boot, after, then):
+        """``then`` runs until this ledger write is in the file; the process dies there and the next boot recovers."""
+        whole, seen = getattr(SQLiteMemoryStore, method), []
+        dead = mock.patch.object(SQLiteMemoryStore, "_connection", side_effect=tlc.Died)
+
+        def write(memory, value, **more):
+            got = whole(memory, value, **more)
+            if row(value) and not seen:
+                seen.append(value)
+                dead.start()
+                raise tlc.Died
+            return got
+
+        try:
+            with mock.patch.object(SQLiteMemoryStore, method, write), self.assertRaises(tlc.Died):
+                then()
+        finally:
+            if seen:
+                dead.stop()
+        self.assertEqual(1, len(seen))
+        self.end_programs()
+        self.pass_time(1801)
+        job_sources.end_trial(self.state, tlc.RUN, boot)
+        self.open(after)
+        self.core.recover_project_runs(after, now=work_proc.datetime.now.return_value)
+        self.assertIs(RunState.INTERRUPTED, self.states()[0])
+
+    @staticmethod
+    def says(state):
+        """The ledger event of a slice that went to this state."""
+        return lambda e: e.kind == EventKind.STEP_STATE and json.loads(e.payload_json).get("state") == state
+
+    @staticmethod
+    def gate(name):
+        """The ledger row of this gate."""
+        return lambda e: e.kind == EventKind.PROGRESS and json.loads(e.payload_json).get("gate") == name
+
+    def last(self, boot, review=tlc.PASS):
+        """The run child after a resume of this boot."""
+        self.usage = write_usage(self.root, work_proc.time.time.return_value)  # the conveyor keeps the two files fresh
+        self.assertIsNone(self.mark(boot=boot, at=work_proc.datetime.now.return_value))
+        self.scenario(review=review)
+        got = self.child(boot=boot)
+        job_sources.end_trial(self.state, tlc.RUN, boot)
+        return got
+
+    def tapped(self):
+        self.paused()
+        self.assertEqual("done", self.tap()["end"])
+
+    def test_neg_a_recorded_acceptance_survives_a_kill_before_its_row(self):
+        self.tapped()
+        self.killed_at("append_work_event", self.says("accepted"), BOOT_B, BOOT_C, self.round)
+        self.assertNotIn(StepState.ACCEPTED, self.states()[1])
+        self.assertEqual("done", self.resume()["end"])
+        self.assertEqual([StepState.ACCEPTED], self.states()[1])
+        self.assertEqual("done", self.last(BOOT_C)["end"])
+        self.assertEqual((1, 2), (len(self.markers()), len(self.starts("claude"))))  # no third writer
+
+    def test_neg_a_recorded_acceptance_of_a_first_try_survives_too(self):
+        self.ready()
+        self.scenario()
+        self.killed_at("append_work_event", self.says("accepted"), BOOT, BOOT_B, self.child)
+        self.assertEqual("done", self.resume(BOOT_B)["end"])
+        self.assertEqual([StepState.ACCEPTED], self.states()[1])
+        self.assertEqual("done", self.last(BOOT_B)["end"])
+        self.assertEqual(1, len(self.starts("claude")))
+
+    def cut_before_the_writer(self, method, row):
+        self.tapped()
+        self.killed_at(method, row, BOOT_B, BOOT_C, self.round)
+        self.assertEqual(1, len(self.starts("claude")))
+        self.assertEqual("done", self.resume()["end"])
+        with mock.patch.object(work_proc, "_with_round", wraps=work_proc._with_round) as ports:
+            got = self.last(BOOT_C, review=tlc.BLOCKER)
+        self.assertGreaterEqual(ports.call_count, 1)
+        self.assertEqual(("failed", "live: stuck_twice"), (got["end"], got["reason"]))
+        self.assertEqual((1, 2), (len(self.markers()), len(self.starts("claude"))))  # one round, and only one
+        self.assertIs(RunState.FAILED, self.states()[0])
+
+    def test_neg_the_word_running_alone_does_not_spend_the_round(self):
+        self.cut_before_the_writer("append_work_event", self.says("running"))
+
+    def test_neg_the_end_of_a_cut_round_brings_its_row_and_its_session(self):
+        self.tapped()
+        self.killed_at("append_work_event", self.gate("retry_cap"), BOOT_B, BOOT_C,
+                       lambda: self.round(review=tlc.BLOCKER))
+        self.assertEqual(1, work_proc.run_usage(self.db, tlc.RUN).sessions)  # core never wrote the row of the round
+        self.assertEqual("it is stuck for the second time", self.resume()["reason"])
+        self.assertEqual((RunState.FAILED, [StepState.ACCEPTING]), self.states())
+        self.assertEqual(2, work_proc.run_usage(self.db, tlc.RUN).sessions)
+
+    def lists(self):
+        """What the desktop lists as cut."""
+        work_proc.main(["--mode", "cut", "--db", str(self.db), "--state", str(self.state), "--lease-dir",
+                        str(self.root / "leases"), "--boot", BOOT_B, "--report", str(self.report)])
+        return [row["run"] if type(row) is dict else row[0]
+                for row in job_sources.read_work_report(self.report)["cut"]]
+
+    def stopped(self):
+        work_proc.main(["--mode", "stop", "--db", str(self.db), "--state", str(self.state), "--lease-dir",
+                        str(self.root / "leases"), "--boot", BOOT_B, "--run", tlc.RUN, "--report", str(self.report)])
+        return job_sources.read_work_report(self.report)["end"]
+
+    def rebooted_at_the_pause(self):
+        self.paused()
+        self.open(BOOT_B)
+        self.core.recover_project_runs(BOOT_B, now=work_proc.datetime.now.return_value)
+        self.assertIs(RunState.INTERRUPTED, self.states()[0])
+
+    def test_neg_a_restarted_pause_whose_time_is_over_can_be_ended(self):
+        self.rebooted_at_the_pause()
+        with mock.patch.object(work_proc, "_time_is_up", return_value=True):
+            self.assertEqual([tlc.RUN], self.lists())
+            self.assertEqual("it waits at a stuck slice", self.resume(BOOT_B)["reason"])
+            self.assertIs(RunState.PAUSED, self.states()[0])
+            self.assertEqual("done", self.stopped())
+        self.assertIs(RunState.CANCELLED, self.states()[0])
+
+    def test_neg_a_restarted_pause_whose_approval_is_over_can_be_ended(self):
+        self.rebooted_at_the_pause()
+        with mock.patch.object(AgentCore, "project_approval_refusal", return_value="expired"):
+            self.assertEqual([tlc.RUN], self.lists())
+            self.assertEqual("approval refused: expired", self.resume(BOOT_B)["reason"])
+            self.assertEqual("done", self.stopped())
+        self.assertIs(RunState.CANCELLED, self.states()[0])
+
+    def test_neg_a_restarted_pause_whose_gate_broke_can_be_ended(self):
+        """The error of a gate that no try can mend ends the slice; no round is left, but the run is still his."""
+        real = work_ports.build_ports
+
+        def build(**deps):
+            ports = real(**deps)
+            ports.review = mock.Mock(side_effect=OSError("disk"))
+            return ports
+
+        build.__signature__ = inspect.signature(real)
+        self.ready()
+        self.scenario()
+        with mock.patch.object(work_ports, "build_ports", build):
+            self.child()
+        self.assertEqual((RunState.PAUSED, [StepState.CANCELLED]), self.states())
+        self.open(BOOT_B)
+        self.core.recover_project_runs(BOOT_B, now=work_proc.datetime.now.return_value)
+        job_sources.end_trial(self.state, tlc.RUN, BOOT)
+        self.assertEqual([tlc.RUN], self.lists())
+        self.assertEqual("it waits at a stuck slice", self.resume(BOOT_B)["reason"])
+        self.assertIs(RunState.PAUSED, self.states()[0])
+        self.assertEqual("done", self.stopped())
+        self.assertIs(RunState.CANCELLED, self.states()[0])
+
+    def test_neg_a_cut_run_that_is_owed_nothing_stays_off_the_list_past_its_time(self):
+        self.tapped()
+        self.killed_at("append_work_event", self.says("running"), BOOT_B, BOOT_C, self.round)
+        self.assertEqual([tlc.RUN], self.lists())
+        with mock.patch.object(work_proc, "_time_is_up", return_value=True):
+            self.assertEqual([], self.lists())
+
+    def half_back(self, error):
+        """The way back to the pause breaks at its second move: the run stands in BUILDING."""
+        self.rebooted_at_the_pause()
+        whole, moves = AgentCore.advance_project_run, []
+
+        def move(core, run_id, to, **more):
+            moves.append(to)
+            if len(moves) == 2:
+                raise error
+            return whole(core, run_id, to, **more)
+
+        with mock.patch.object(AgentCore, "advance_project_run", move):
+            if isinstance(error, WorkLedgerError):
+                self.assertEqual("the ledger refused the move", self.resume(BOOT_B)["reason"])
+            else:
+                with self.assertRaises(type(error)):
+                    self.resume(BOOT_B)
+                self.pass_time(1801)
+        self.assertEqual([RunState.BUILDING, RunState.PAUSED], moves)
+        self.assertIs(RunState.BUILDING, self.states()[0])
+
+    def test_neg_a_refused_way_back_to_the_pause_is_finished_by_the_same_boot(self):
+        self.half_back(WorkLedgerError("no such move"))
+        self.assertEqual("it waits at a stuck slice", self.resume(BOOT_B)["reason"])
+        self.assertIs(RunState.PAUSED, self.states()[0])
+        self.assertEqual("done", self.tap()["end"])
+
+    def test_neg_a_killed_way_back_to_the_pause_is_finished_by_the_same_boot(self):
+        self.half_back(tlc.Died())
+        self.assertEqual("it waits at a stuck slice", self.resume(BOOT_B)["reason"])
+        self.assertIs(RunState.PAUSED, self.states()[0])
+
+    def test_neg_a_half_way_back_can_be_stopped(self):
+        self.half_back(WorkLedgerError("no such move"))
+        self.assertEqual("done", self.stopped())
+        self.assertIs(RunState.CANCELLED, self.states()[0])
+
+    def test_neg_a_run_at_work_is_no_half_way_back(self):
+        self.tapped()
+        self.assertEqual("failed", self.resume(BOOT_B)["end"])
+        self.assertNotEqual("done", self.stopped())
+        self.assertIs(RunState.BUILDING, self.states()[0])
+
+    def test_neg_the_note_of_the_pause_survives_a_restart(self):
+        self.say_in_the_run("use the short name in the title")
+        self.open(BOOT_B)
+        self.core.recover_project_runs(BOOT_B, now=work_proc.datetime.now.return_value)
+        self.assertEqual("it waits at a stuck slice", self.resume(BOOT_B)["reason"])
+        self.say("the import points at the wrong module", "c2")  # without the note it would not be the cause
+        self.assertEqual("done", self.tap()["end"])
+        cause = self.markers()[0]["cause"]
+        self.assertTrue(cause.endswith(": the import points at the wrong module"), cause[:80])
+
+    def test_neg_a_tap_says_when_the_ledger_refused_the_second_end(self):
+        self.tapped()
+        whole = AgentCore.advance_project_run
+
+        def move(core, run_id, to, **more):
+            if to is RunState.FAILED:
+                raise WorkLedgerError("no such move")
+            return whole(core, run_id, to, **more)
+
+        with mock.patch.object(AgentCore, "advance_project_run", move):
+            self.round(review=tlc.BLOCKER)
+            self.assertIs(RunState.PAUSED, self.states()[0])
+            self.refused("the ledger refused the move")
+        self.assertEqual("it is stuck for the second time", self.tap()["reason"])
+        self.assertIs(RunState.FAILED, self.states()[0])
 
     def test_neg_a_ledger_that_refuses_the_end_of_a_cut_round_is_asked_again(self):
         self.killed_in_the_round()
@@ -3571,10 +3811,21 @@ class OneMoreRoundTest(LiveChildTest):
         marker = row(EventKind.RUN_STATE, one_more={"step": "a", "attempt": 1})
         began, other = row(EventKind.STEP_STATE, "a", state="running"), row(EventKind.STEP_STATE, "b", state="running")
         a, b = step("a", StepState.ACCEPTING), step("b", StepState.RUNNING)
+        wrote, codex = (row(EventKind.PROGRESS, gate="model_call", who=who) for who in ("writer", "reviewer"))
+        gate, stage = (row(EventKind.PROGRESS, "a", gate=name) for name in ("scope", "stage"))
+        moved, again = row(EventKind.RUN_STATE, to="building"), row(EventKind.STEP_STATE, "a", state="pending")
+        ends = [row(EventKind.STEP_STATE, "a", state=s) for s in ("accepting", "timeout", "blocked_by_gate", "accepted")]
         for want, steps, events in (
-                (True, [a, b], [marker, began]), (True, [b, a], [marker, began, other]),
-                (False, [a], [marker]), (False, [a], [marker, other]), (False, [a], [began]), (False, [], [marker, began]),
-                (False, [step("a", StepState.ACCEPTED), b], [marker, began, other])):
+                (True, [a, b], [marker, began, wrote]), (True, [b, a], [marker, began, wrote, other]),
+                (True, [a], [marker, began, gate]), *((True, [a], [marker, began, end]) for end in ends),
+                (True, [a], [marker, began, wrote, moved, again]), (True, [a], [marker, began, moved, began, wrote]),
+                # the state alone, or the call of another one: no writer worked in the round
+                (False, [a], [marker, began]), (False, [a], [marker, began, stage]), (False, [a], [marker, began, codex]),
+                (False, [a], [marker, began, moved, again]), (False, [a], [marker, began, other, wrote]),
+                (False, [a], [marker, wrote]), (False, [a], [marker, began, moved, wrote]),
+                (False, [a], [marker]), (False, [a], [marker, other, wrote]), (False, [a], [began, wrote]),
+                (False, [a], [began, wrote, marker]), (False, [], [marker, began, wrote]),
+                (False, [step("a", StepState.ACCEPTED), b], [marker, began, wrote, other])):
             with self.subTest(steps=[s.state.value for s in steps], events=len(events), want=want):
                 self.assertIs(want, work_proc._spent(steps, events))
 
@@ -3721,7 +3972,8 @@ class OneMoreRoundTest(LiveChildTest):
         with mock.patch.object(AgentCore, "advance_project_run", refuse):
             got = self.round(review=tlc.BLOCKER)
             before = len(asked)
-            work_proc._stuck_twice(self.core, tlc.RUN, BOOT_B)  # raises nothing: it runs while a cause is on its way up
+            self.assertGreaterEqual(before, 1)  # the child itself asked for the end
+            self.assertIs(True, work_proc._stuck_twice(self.core, tlc.RUN, BOOT_B))  # raises nothing, and says so
             self.assertEqual(before + 1, len(asked))
         self.assertEqual(("live: paused", True), (got.get("reason"), bool(asked)), got)
         self.assertIs(RunState.PAUSED, self.states()[0])
