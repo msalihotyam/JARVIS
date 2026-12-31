@@ -254,6 +254,7 @@ PHONE_SWITCH_FLAG = "--phone-switch"  # the child's flag for that file
 PHONE_OFF_REPORT = b'{"end": "phone_off"}\n'  # all a child writes that found the switch off: it wrote nothing else
 PHONE_POLL_S = 0.02  # how often the switch is copied into that file while the child of a phone decision runs
 CARD_TTL_S = 86400.0
+RESULT_TRIES = 3  # AC7ACCEPT2: so often the end of one run is started again without a new "Başlat"
 PUMP_S = 5.0
 COMMAND_POLL_S = 1.0  # how often the brain's command box is read
 _SIZE = {"small": "küçük", "medium": "orta", "large": "büyük"}
@@ -277,6 +278,7 @@ _WHY = {word: text for text, words in {  # every reason word a start or its plan
     "metin tek satıra sığmıyor; amacı, sınırları ya da teslimi kısaltıp yeniden başlat": ("too_long",),
     "özette görünmeyen ya da özel bir karakter var; onu çıkarıp yeniden başlat": ("hidden_char",),
     "satırın metni bu arada değişti; yeniden başlat": ("row_changed",),
+    "kaydedilen özet onayladığın özet değil": ("brief_changed",), "yanıt dosyası okunamadı ya da yazılamadı": ("io",),
     "onaylanan özet kaydedilemedi (hedef klasör bu bilgisayarda bulunan tam bir yol olmalı)": ("not_saved",),
     # the queue and the runner
     "onayın süresi doldu": ("expired",), "iş bulunamadı": ("unknown_run", "bad run id"), "işlem başlatılamadı": ("spawn_failed", "start_failed", "start_error", "failed"),
@@ -406,7 +408,7 @@ class WorkStarts:
 
     def __init__(self, runs, folder, db, boot, usage, *, wall, clock, cards, redact, spawn=local_service.start_owned,
                  sense=n6_sensors.sense, every=PUMP_S, commands=None, command_every=COMMAND_POLL_S,
-                 roots=None, programs=_live_programs, trial_passed=False):
+                 roots=None, programs=_live_programs, trial_passed=False, out_root=None):
         self._folder, self._db, self._boot, self._usage = Path(folder), str(db), boot, usage  # usage: (status_path, ledger_path)
         self._wall, self._clock, self._redact, self._sense, self._every = wall, clock, redact, sense, every
         self._spawn_child = spawn
@@ -430,11 +432,16 @@ class WorkStarts:
         self._ui = None  # (say, show_card, changed, row_text) of the service
         self._commands, self._command_every = commands, command_every  # CARDSHELL1: None = no command card at all
         self._command_row = None  # the open command card as it was shown
+        # AC7ACCEPT2: a finished run waits for his yes; the page of its delivery is kept in out_root, where "Aç" reads
+        self._out_root, self._accepts = out_root, job_sources.Accepts(self._folder)
+        self._results = {}  # run -> what the ledger says of a result that waits for his answer or its delivery
+        self._answers = {}  # accept card id -> (run, ref hash, wall time its card ends)
+        self._resumed, self._later = {}, set()  # run -> how often its end was started again; runs that wait for another run's end
         store, card_api, check_tap = cards
         self._store = store  # asked to take a decision back when its ledger write did not happen
         self._flow = card_flow.CardFlow(store=store, card_api=card_api, check_tap=check_tap, write_row=self._show,
-                                        actions={"plan": self._approve} if commands is None else
-                                        {"plan": self._approve, card_command.KIND: self._command}, clock=wall,
+                                        actions={"plan": self._approve, job_sources.accept_card.KIND: self._accepts.approve,
+                                                 **({} if commands is None else {card_command.KIND: self._command})}, clock=wall,
                                         random_bytes=_random_bytes, ttl=CARD_TTL_S)
         # VXMARK1: with folders for real runs an approved plan waits here for his click; None = it is queued at once, as ever
         self._runs, self._roots, self._programs = runs, roots, programs
@@ -449,6 +456,8 @@ class WorkStarts:
         self._began = {}  # run -> its job id, written by the start under the queue's lock
         self._queue = one_queue(runs, self._gate, self._memory, self._titles, self._began, self._may)  # no callback touches the queue
         self.can_start = type(self._queue) is work_queue.WorkQueue
+        if type(self._live) is tuple:
+            runs.on_end(self._run_ended)
 
     def bind(self, say, show_card, changed, row_text):
         self._ui = (say, show_card, changed, row_text)
@@ -456,6 +465,8 @@ class WorkStarts:
             self.can_start = False  # without the pump a queued run would wait for ever
         if self._commands is not None:
             self._spawn(self._commands_loop)
+        if type(self._live) is tuple:
+            self._spawn(self._results_read)  # the cards that were open before the restart
 
     # -- called by the service; none of these waits for a child ------------------------------------------------
 
@@ -476,6 +487,10 @@ class WorkStarts:
         with self._lock:
             if self._closed:
                 return job_sources.Refused("closed")
+            ended = next((run for run in self._results if run[5:21] == item_id), None)  # its result waits: no new plan
+            ask = ask and ended is None
+            if ended is not None and self._result_asked(ended):
+                return job_sources.Refused("busy")
             if ask and self._talk is not None:
                 return job_sources.Refused("dialog")  # two open questions: nobody could say which one "evet" answers
             if item_id in self._busy or self._still_asked(f"item-{item_id}"):
@@ -491,7 +506,9 @@ class WorkStarts:
             talk = self._talk = _Talk() if ask else self._talk
             lapsed = self._lapsed
             self._lapsed = self._lapsed and not ask  # a new dialog is open: the old one is no longer what a text could mean
-        if ask:
+        if ended is not None:
+            no = self._spawn(self._result_again, item_id, ended)
+        elif ask:
             no = self._spawn(self._dialog, item_id, brief, talk, title)
         elif kept is not None:
             no = self._spawn(self._again, item_id, kept)
@@ -990,12 +1007,15 @@ class WorkStarts:
 
     def _tap(self, card_id, choice, seq, source="pc"):
         self._press.undone = self._press.unsaved = False  # this thread's press: stopped by the switch / not in the ledger
+        result = self._answers.get(card_id)  # AC7ACCEPT2: (run, hash, until) of an accept card
         try:
             got = self._flow.tap({"card_id": card_id, "choice": choice, "source": source, "sequence": seq})
             if got.verdict == "refused":
                 self._tell(0, f"Kart işlenemedi: {_why(got.reason)}.")
             elif got.verdict == "rejected" and card_id in self._asked and self._reject(*self._asked[card_id][:2]) is not True:
                 self._press.unsaved = True
+            elif got.verdict == "failed" and result is not None:
+                self._tell(0, f"“{self._name(result[0])}” için yanıtın kaydedilemedi; “Başlat” kartı yeniden açar.")
             if self._press.undone:  # the store holds an answer the ledger never got: taken back, so the card store is true
                 self._press.unsaved = True
                 try:
@@ -1005,12 +1025,17 @@ class WorkStarts:
                     kept = "write_failed"
                 if kept is not None:  # the card store still holds the answer: said, never silent
                     self._tell(0, f"Kart işlenemedi: {_why(kept)}.")
-            return got
         finally:
             with self._lock:
                 self._tapping.discard(card_id)
                 if card_id not in self._open:
                     self._asked.pop(card_id, None)
+                    self._answers.pop(card_id, None)
+        if result is not None and got.verdict == "approved":
+            self._next(result[0])
+        elif result is not None and got.verdict == "rejected":
+            self._result_refused(*result[:2])
+        return got
 
     def _show(self, row):
         """CardFlow's write_row: True only when the service shows the row. The phone needs "secret" (and "reply_to", which the
@@ -1023,25 +1048,32 @@ class WorkStarts:
         pending = row["state"] == "PENDING"
         head = row["text"].split("\n", 2)  # "plan <run>", the plan hash, then the text (card_flow writes it so)
         command = card_command.ref_of(row["text"])
+        accept = head[0].partition(" ")[0] == job_sources.accept_card.KIND
+        if accept:
+            secret = True  # a result is accepted at the PC only
         if command is not None:
             secret = True
             if self._commands is not None:
                 self._commands.seen(command, row["card_id"], row["state"])  # before it is shown, like _open
         with self._lock:
-            if pending and command is None:
+            if pending and accept:
+                self._answers[row["card_id"]] = (head[0].partition(" ")[2], head[1], self._wall() + CARD_TTL_S)
+            elif pending and command is None:
                 self._asked[row["card_id"]] = (head[0].partition(" ")[2], head[1], self._wall() + CARD_TTL_S)
             elif pending:
                 self._command_row = row
             else:
                 self._rows.pop(row["card_id"], None)
             (self._open.add if pending else self._open.discard)(row["card_id"])  # before it is shown: a tap may follow at once
-        shown = self._tell(1, {**row, "secret": secret}) is True
+        own = {"own_only": True} if accept else {}  # AC7ACCEPT4: another paired window never sees the card of a result
+        shown = self._tell(1, {**row, "secret": secret, **own}) is True
         if pending:
             with self._lock:
                 if not shown:
                     self._open.discard(row["card_id"])
                     self._asked.pop(row["card_id"], None)
-                elif row["card_id"] in self._open:  # not answered while it was being shown
+                    self._answers.pop(row["card_id"], None)
+                elif row["card_id"] in self._open and not accept:  # not answered while it was being shown
                     self._rows[row["card_id"]] = {**row, "secret": secret}
         return shown
 
@@ -1052,6 +1084,123 @@ class WorkStarts:
             return [dict(row) for card_id, row in self._rows.items()
                     if card_id in self._asked and now < self._asked[card_id][2]
                     and self._asked[card_id][0] not in self._pc_only]
+
+    # -- AC7ACCEPT2: the end of a run that waits for his yes ----------------------------------------------------
+
+    def _name(self, run):
+        return self._titles.get(run, "İş")
+
+    def _result_asked(self, run):
+        """Under _lock: an accept card of this run is open and has not ended, or its answer is being recorded."""
+        now = self._wall()
+        return any(asked == run and (card in self._tapping or card in self._open and now < until)
+                   for card, (asked, _hash, until) in self._answers.items())
+
+    def _run_ended(self, run, got):
+        """Told by the runner after each child; its thread is not kept."""
+        self._spawn(self._after_run, run, got)
+
+    def _after_run(self, run, got):
+        try:
+            if type(got) is dict:
+                self._ended(run, got)
+        finally:
+            with self._lock:
+                later, self._later = sorted(self._later), set()
+            for other in later:
+                self._next(other)
+
+    def _ended(self, run, got):
+        why = str(got.get("reason") or "")
+        if got["end"] == "done":
+            page = None if self._out_root is None else self._runs.delivered_page(run, got, self._out_root)
+            if page is not None:
+                self._tell(0, f"“{self._name(run)}” teslim edildi.", None, None, page)
+            else:  # no page: a row with nothing to open
+                self._tell(0, f"“{self._name(run)}” bitti; gösterilecek bir teslim özeti yok.")
+        elif why.startswith(job_sources.LIVE + "needs_input: rejected"):
+            return  # his no: the row of the job names the example
+        elif "waiting" in got:
+            self._results_read(run, got["waiting"])
+        elif why.startswith(job_sources.LIVE + "not_delivered"):
+            self._results_read(run)
+
+    def _results_read(self, only=None, numbers=()):
+        """Ask the ledger, with a child, which results wait, and go on with each (only: with this one)."""
+        got = self._report("waiting", job_sources.read_waiting_report, job_sources.WORK_CODE, *self._runs.waiting_args())
+        found = got if type(got) is dict else {}
+        if only is not None:
+            facts = found.get(only)
+            if facts is None or not set(numbers) <= set(facts["numbers"]):
+                self._tell(0, f"“{self._name(only)}” sonucu sorulamadı: {_why(got if type(got) is str else 'no_report')}.")
+                return
+            found = {only: facts}
+        for run, facts in found.items():
+            with self._lock:
+                self._results[run] = facts
+            self._next(run)
+
+    def _next(self, run):
+        """Show the next card of this result, or, when nothing is missing, let its child go on."""
+        with self._lock:
+            facts = self._results.get(run)
+            if facts is None or self._result_asked(run):
+                return
+        card = None if facts["state"] == "integrating" else self._accepts.next_card(facts)
+        if card is None:
+            self._resume(run)
+        elif type(card) is job_sources.Refused:
+            self._tell(0, f"“{self._name(run)}” sonucu sorulamadı: {_why(_reason(card))}. “Başlat” yeniden dener.")
+        elif (made := self._flow.create(card.kind, card.text, card.ref, card.ref_hash)).verdict != "created":
+            self._tell(0, f"“{self._name(run)}” sonuç kartı gösterilemedi: {_why(made.reason)}. “Başlat” yeniden dener.")
+
+    def _resume(self, run):
+        """Start the child of this run again for its end only: his answers are on disk, or only the delivery is open."""
+        with self._lock:
+            facts, tried = self._results.get(run), self._resumed.get(run, 0)
+            if facts is None:
+                return
+            if tried < RESULT_TRIES:
+                self._resumed[run] = tried + 1
+                self._results.pop(run)  # before the start: the end of this child may bring newer facts
+        if tried >= RESULT_TRIES:
+            self._tell(0, f"“{self._name(run)}” bitirilemedi; “Başlat” yeniden dener.")
+            return
+        no = self._runs.open_trial(run, facts["plan_hash"], facts["plan_size"], datetime.fromtimestamp(self._wall(), timezone.utc))
+        if no is None:
+            no = self._runs.start(run, self._name(run), answered=facts["state"] == "accepting")
+            if type(no) is str:
+                self._tell(2)
+                return
+            self._runs.drop_trial(run)
+        word = _reason(no)
+        with self._lock:
+            self._results.setdefault(run, facts)
+            if word in ("busy", "trial_taken"):
+                self._resumed[run] = tried
+                self._later.add(run)
+        self._tell(0, f"“{self._name(run)}” başka bir işin bitmesini bekliyor." if word in ("busy", "trial_taken") else
+                   f"“{self._name(run)}” bitirilemedi: {_why(word)}. “Başlat” yeniden dener.")
+
+    def _result_refused(self, run, ref_hash):
+        """His no goes to the store first; then the child ends the run with it and delivers nothing."""
+        said = self._accepts.reject(run, ref_hash)
+        if said is None:
+            self._tell(0, f"“{self._name(run)}” için yanıtın kaydedilemedi; “Başlat” kartı yeniden açar.")
+            return
+        self._tell(0, f"“{self._name(run)}” teslim edilmeyecek. {said}.")
+        self._resume(run)
+
+    def _result_again(self, item_id, run):
+        """The "Başlat" of a row whose result waits: its card again, or its end again."""
+        try:
+            with self._lock:
+                self._titles[run] = self._titles[f"item-{item_id}"]
+                self._resumed.pop(run, None)
+            self._next(run)
+        finally:
+            with self._lock:
+                self._busy.discard(item_id)
 
     def _still_asked(self, run):
         """Under _lock: a card of this row is open and has not ended, or its answer is being recorded."""
@@ -1842,7 +1991,7 @@ class Host:
                     say("work_run kurtarma: atlandi")
                 if self._work is not None and p.get("starts") is not None:  # AC2WIRE1: the one queue over this runner
                     self._starts = p["starts"](self._work, Path(root), talk / "state", self._boot, p["wall"], p["clock"], p.get("cards"),
-                                                **({} if live is None else {"roots": lambda: p["live_roots"](self._config),
+                                                **({} if live is None else {"out_root": out_root, "roots": lambda: p["live_roots"](self._config),
                                                                             "programs": p["live_programs"],
                                                                             "trial_passed": getattr(self._config, "trial_passed", False)}))
             said = []  # SPEAKPORT1U / K41-b: the list the service fills and the one Speaker reads
