@@ -25,8 +25,8 @@ from typing import Any, Callable, Mapping
 from jarvis.clarify import ProjectBrief, fill_brief, question_set
 from jarvis.connectors.claude_code import PROHIBITED_BILLING_ENV_VARS, ClaudeCodeConnector
 from jarvis.intent import CLARIFY_KINDS, CLARIFY_SYSTEM_PROMPT, parse_clarify_proposal
-from jarvis.work_controls import budget_for
-from jarvis.work_plan import CHECK_ALLOWLIST, CONNECTOR_CLASSES, MAX_CHILDREN_BY_SIZE, OPERATION_CLASSES, SESSIONS_PER_SLICE, Refusal
+from jarvis.work_controls import FAILED_SLICE_CAP, budget_for
+from jarvis.work_plan import CHECK_ALLOWLIST, MAX_CHILDREN_BY_SIZE, SESSIONS_PER_SLICE, Refusal
 from jarvis.work_planner import MAX_PLAN_BYTES
 from jarvis.workers.claude import (
     EMPTY_MCP_CONFIG,
@@ -64,17 +64,34 @@ required and no other field is allowed. Every text is non-empty, every number a 
   "targets": files this slice writes, "check_ids": ids from checks}}.
 - targets: every file any slice writes. Each target, here and in slices, is one literal path
   relative to project_root with "/" separators: no wildcard, no "..", never the root itself.
-- connector_classes: list each class the plan uses, from {json.dumps(CONNECTOR_CLASSES)}; [] if none.
-- operation_classes: list each class the plan uses, from {json.dumps(OPERATION_CLASSES)}; [] if none.
+- connector_classes and operation_classes: only what the plan needs BEYOND writing its own listed
+  targets inside project_root and running its own listed checks. Every plan does those two things and
+  they are not listed, so an ordinary plan has two empty lists:
+  "connector_classes": [], "operation_classes": [].
+  A plan that needs more must say so here, in one short word for each need: an outside service or the
+  network in connector_classes; installing something, another program or a file elsewhere in
+  operation_classes. Never leave such a need out to get a smaller size, and never write in the plan
+  which size you wish for: the size is not yours to choose. If a need you named here was refused, plan
+  the goal in a way that does not have the need; never keep the need and stop naming it.
 - checks: objects {{"check_id": unique short id, "argv": list of texts, "timeout_seconds": number,
   "output_cap_bytes": number, "fixture_hashes": []}}. argv starts with one of
   {json.dumps(CHECK_ALLOWLIST)}, followed only by dotted test module names that start with "tests.".
+  Every check is used by a slice. Two examples may be proved by one test module, each through its own
+  check_id. timeout_seconds is how many seconds the check may run: 60 to 600. output_cap_bytes is how
+  many bytes it may print: at least 65536.
 - budgets: {{"worker_sessions": number, "revisions_per_slice": number, "failed_slices": number,
   "wall_clock_seconds": number, "model_calls": number}}. A small project may use at most
   {_SMALL.sessions} worker_sessions and {_SMALL.wall_seconds} wall_clock_seconds, a medium one
   {_MEDIUM.sessions} and {_MEDIUM.wall_seconds}. Every slice needs one writer and one review session:
   worker_sessions is at least {SESSIONS_PER_SLICE} times the number of slices. If that is more than the project
   may use, make fewer slices.
+  Every budget except revisions_per_slice and failed_slices is at least 1. What they mean:
+  worker_sessions counts every writer and every review session of the whole run. revisions_per_slice is
+  how often a refused slice is written and reviewed again: 2 gives a second and a third try. So ask for
+  {SESSIONS_PER_SLICE} x (1 + revisions_per_slice) worker_sessions for each slice, {SESSIONS_PER_SLICE * 3} for one slice with 2 revisions, but
+  never more than the project may use. model_calls counts each writer and each review session too: at
+  least worker_sessions. wall_clock_seconds is the time of the whole run: {_SMALL.wall_seconds} is safe for a small
+  project. failed_slices is how many slices may fail: 0 to {FAILED_SLICE_CAP}.
 - child_count: number of slices: at most {MAX_CHILDREN_BY_SIZE["small"]} in a small project, at most
   {MAX_CHILDREN_BY_SIZE["medium"]} in a medium one and {MAX_CHILDREN_BY_SIZE["large"]} in a large one.
 - expires_at: now_epoch + 86400.

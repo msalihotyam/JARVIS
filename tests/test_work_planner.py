@@ -567,6 +567,53 @@ class PlannerTests(unittest.TestCase):
             self.assertIn(work_planner.Refusal("unknown_class", "network"), result.refusals)
             self.assertEqual(len(planner.calls), 3)
 
+    def assertLiveStop(self, text, code):
+        """The live run ends the same plan with ``code``: the planner refuses what it would refuse."""
+        with self.assertRaises(work_live_ports._Stop) as stop:
+            work_live_ports._plan(Plan.from_json(text), self.root, "small")
+        self.assertEqual(str(stop.exception), code)
+
+    def ask_twice(self, bad, good):
+        root, facts = work_planner.brief_facts(self.brief(), large_forced=False)
+        planner = FakePlanner(bad, good)
+        result = work_planner.plan_project(self.brief(), root, facts, planner)
+        self.assertIsInstance(result, work_planner.Planned)
+        self.assertEqual((result.attempts, len(planner.calls)), (2, 2))  # asked again, never shown to him
+        return planner.calls[1]["refusals"]
+
+    def test_neg_a_zero_budget_that_the_live_run_refuses_is_refused_at_plan_time(self):
+        plan = json.loads(self.plan())
+        for name in ("worker_sessions", "wall_clock_seconds", "model_calls"):
+            with self.subTest(budget=name):
+                bad = self.plan(budgets={**plan["budgets"], name: 0})
+                self.assertLiveStop(bad, "plan_invalid")
+                self.assertIn({"code": "schema", "detail": f"budgets.{name} must be at least 1"},
+                              self.ask_twice(bad, self.plan()))
+        for name in ("timeout_seconds", "output_cap_bytes"):
+            with self.subTest(check=name):
+                first, last = plan["checks"]
+                bad = self.plan(checks=[first, {**last, name: 0}])
+                self.assertLiveStop(bad, "plan_invalid")
+                self.assertEqual(self.ask_twice(bad, self.plan()),
+                                 [{"code": "schema", "detail": f"check contract-1: {name} must be at least 1"}])
+
+    def test_the_smallest_limits_the_live_run_takes_are_a_plan(self):
+        plan = json.loads(self.plan())
+        text = self.plan(
+            checks=[{**check, "timeout_seconds": 1, "output_cap_bytes": 1} for check in plan["checks"]],
+            budgets={"worker_sessions": 2, "revisions_per_slice": 0, "failed_slices": 0,
+                     "wall_clock_seconds": 1, "model_calls": 1})
+        work_live_ports._plan(Plan.from_json(text), self.root, "small")
+        root, facts = work_planner.brief_facts(self.brief(), large_forced=False)
+        self.assertIsInstance(
+            work_planner.plan_project(self.brief(), root, facts, FakePlanner(text)), work_planner.Planned)
+
+    def test_neg_an_unused_check_is_refused_at_plan_time(self):
+        bad = self.plan(checks=covering("unit", "contract-1", "spare")["checks"])
+        self.assertLiveStop(bad, "check_unused")
+        self.assertEqual(self.ask_twice(bad, self.plan()), [
+            {"code": "unknown_check", "detail": "check spare: no slice uses it; add it to a slice or drop it"}])
+
     def test_model_errors_are_reasked_until_the_third_attempt(self):  # F3
         root, facts = work_planner.brief_facts(self.brief(), large_forced=False)
         planner = FakePlanner(RuntimeError("down"), TimeoutError("slow"), self.plan())

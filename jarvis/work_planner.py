@@ -168,6 +168,19 @@ def _check(text: str, brief, root: str, facts: dict[str, Any],
             "uncovered_example",
             f"example {gap.number}: no slice uses a check with id {gap.check_id}: "
             f"{gap.text[:MAX_EXAMPLE_CHARS]}") for gap in gaps)
+    # PLANSIZE1: work_live_ports._plan ends a run on these two only after his click, so they are asked again here.
+    budgets = plan.budgets
+    limits = [("budgets.worker_sessions", budgets.worker_sessions),
+              ("budgets.wall_clock_seconds", budgets.wall_clock_seconds), ("budgets.model_calls", budgets.model_calls)]
+    for check in plan.checks:
+        limits += [(f"check {check.check_id[:40]}: timeout_seconds", check.timeout_seconds),
+                   (f"check {check.check_id[:40]}: output_cap_bytes", check.output_cap_bytes)]
+    refusals.extend(Refusal("schema", f"{name} must be at least 1") for name, limit in limits if limit < 1)
+    told = set() if isinstance(gaps, Refusal) else {gap.check_id for gap in gaps}  # an example's gap says it already
+    used = {name for piece in plan.slices for name in piece.check_ids}
+    if plan.slices:  # without a slice no check can be used: no_slices says that
+        refusals.extend(Refusal("unknown_check", f"check {name[:40]}: no slice uses it; add it to a slice or drop it")
+                        for name in dict.fromkeys(check.check_id for check in plan.checks) if name not in used | told)
     # The ledger keys every slice by its id; a plan it cannot store is asked again here, not dropped later.
     if not plan.slices:
         refusals.append(Refusal("no_slices", "the plan needs at least one slice"))

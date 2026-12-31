@@ -1,5 +1,7 @@
 """AC7PLANMODEL1: the plan/clarify model call, driven by a fake process runner only."""
 
+import hashlib
+import inspect
 import json
 import os
 import tempfile
@@ -9,7 +11,7 @@ from functools import partial
 from pathlib import Path
 from unittest import mock
 
-from jarvis import clarify, work_plan_model, work_planner
+from jarvis import clarify, work_live_ports, work_plan, work_plan_model, work_planner
 from jarvis.connectors.claude_code import PROHIBITED_BILLING_ENV_VARS
 from jarvis.intent import CLARIFY_SYSTEM_PROMPT
 from jarvis.work_plan import Plan, PlanBudget, PlanCheck, PlanSlice, Refusal
@@ -440,6 +442,96 @@ class PlannerSeamTests(ModelCase):
         failed = self.run_planner(FakeRunner(reply(text)))
         self.assertIs(type(failed), work_planner.PlanFailed)
         self.assertEqual([r.code for r in failed.refusals], ["schema"])
+
+
+class PlanSizeTests(ModelCase):
+    """PLANSIZE1: the first real plan, one module and one test file, came out large by the words of the prompt."""
+
+    run_planner = PlannerSeamTests.run_planner
+
+    def setUp(self):
+        super().setUp()
+        self.root = str(Path(self.command).parent / "kelime-sayaci")
+
+    def brief(self):
+        return clarify.fill_brief(clarify.ProjectBrief(), {
+            **planner_tests.REST, "goal": "metindeki kelimeleri sayan program", "users": "ben",
+            "platform": "Windows", "target_location": self.root,
+            "acceptance_examples": [{"text": "Elma, elma! icin elma 2 olur", "check": "test_elma"},
+                                    {"text": "bos metin bos sozluk verir", "check": "test_bos"}]})
+
+    def answer(self, **changes):
+        """What an honest model writes by the prompt; one compact JSON object without a fence, as the CLI gives it."""
+        files = ["kelime_say.py", "tests/test_kelime_say.py"]
+        ids = ["contract-1", "contract-2"]
+        return json.dumps({
+            "goal": "Metindeki kelimeleri sayan bir modul.", "project_root": self.root,
+            "slices": [{"slice_id": "kelime-say", "goal": "Modul ve testi", "targets": files, "check_ids": ids}],
+            "targets": files, "connector_classes": [], "operation_classes": [],
+            "checks": [{"check_id": name, "argv": ["python", "-m", "unittest", "tests.test_kelime_say"],
+                        "timeout_seconds": 60, "output_cap_bytes": 65536, "fixture_hashes": []} for name in ids],
+            "budgets": {"worker_sessions": 6, "revisions_per_slice": 2, "failed_slices": 0,
+                        "wall_clock_seconds": 7200, "model_calls": 6},
+            "child_count": 1, "expires_at": NOW + 86400, "new_dependencies": [], **changes},
+            ensure_ascii=False, separators=(",", ":"))
+
+    def test_neg_a_plan_that_declares_a_class_is_still_large(self):
+        for changes in ({"connector_classes": ["local"]}, {"operation_classes": ["stage_write"]},
+                        {"operation_classes": ["check"]},
+                        {"connector_classes": ["local"], "operation_classes": ["stage_write", "check"]}):
+            with self.subTest(changes=changes):
+                planned = self.run_planner(AnswerRunner(self.answer(**changes)))
+                self.assertEqual((planned.size, planned.reasons), ("large", ("declared action classes",)))
+
+    def test_neg_a_plan_that_names_network_or_install_is_refused_or_large(self):
+        for field, word in (("connector_classes", "network"), ("operation_classes", "install"),
+                            ("operation_classes", "program"), ("operation_classes", "elsewhere"),
+                            ("operation_classes", "Check"), ("connector_classes", " local")):
+            with self.subTest(field=field, word=word):
+                text = self.answer(**{field: [word]})
+                failed = self.run_planner(AnswerRunner(text))
+                self.assertIs(type(failed), work_planner.PlanFailed)
+                self.assertIn("unknown_class", [r.code for r in failed.refusals])
+                _, facts = work_planner.brief_facts(self.brief(), large_forced=False)
+                self.assertEqual(work_plan.classify(facts, Plan.from_json(text))[0], "large")
+
+    def test_neg_the_guard_file_is_unchanged(self):
+        self.assertEqual((work_plan.CONNECTOR_CLASSES, work_plan.OPERATION_CLASSES),
+                         (("local",), ("stage_write", "check")))
+        for guard, digest in ((work_plan.classify, "2de2f68dd060b3a7ffc29401ddd71468b20464e3713091c91c589a7b5352390f"),
+                              (work_plan.validate, "4b471f227d386c42511682640bbbafaf4ff84c0bf7c27e21df5af48d7a7136fb")):
+            with self.subTest(guard=guard.__name__):
+                self.assertEqual(hashlib.sha256(inspect.getsource(guard).encode()).hexdigest(), digest)
+
+    def test_the_prompt_says_that_writing_targets_and_running_checks_are_not_listed(self):
+        text = " ".join(work_plan_model.PLAN_PROMPT.split())
+        for words in ("only what the plan needs BEYOND writing its own listed targets inside project_root and "
+                      "running its own listed checks",
+                      "they are not listed, so an ordinary plan has two empty lists",
+                      "A plan that needs more must say so here, in one short word for each need",
+                      "Never leave such a need out to get a smaller size",
+                      "never keep the need and stop naming it"):
+            with self.subTest(words=words):
+                self.assertIn(words, text)
+        for name in (*work_plan.CONNECTOR_CLASSES, *work_plan.OPERATION_CLASSES):
+            self.assertNotIn(f'"{name}"', text)  # nothing to copy into the two lists
+
+    def test_the_prompt_gives_a_safe_number_for_each_budget(self):
+        text = " ".join(work_plan_model.PLAN_PROMPT.split())
+        for words in ("Every check is used by a slice.", "each through its own check_id",
+                      "60 to 600", "at least 65536",
+                      "Every budget except revisions_per_slice and failed_slices is at least 1",
+                      "2 x (1 + revisions_per_slice) worker_sessions for each slice, 6 for one slice with 2 revisions",
+                      "at least worker_sessions", "7200 is safe for a small project"):
+            with self.subTest(words=words):
+                self.assertIn(words, text)
+
+    def test_a_plan_in_the_words_of_the_prompt_for_one_module_and_one_test_is_small(self):
+        runner = AnswerRunner(self.answer())
+        planned = self.run_planner(runner)
+        self.assertIs(type(planned), work_planner.Planned)
+        self.assertEqual((planned.size, planned.attempts, len(runner.starts)), ("small", 1, 1))
+        work_live_ports._plan(planned.plan, self.root, planned.size)  # and the live run takes it
 
 
 if __name__ == "__main__":

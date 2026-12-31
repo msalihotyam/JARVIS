@@ -242,6 +242,13 @@ class PlanTests(unittest.TestCase):
   30 and 28800. Every slice needs one writer and one review session:
   worker_sessions is at least 2 times the number of slices. If that is more than the project
   may use, make fewer slices.
+  Every budget except revisions_per_slice and failed_slices is at least 1. What they mean:
+  worker_sessions counts every writer and every review session of the whole run. revisions_per_slice is
+  how often a refused slice is written and reviewed again: 2 gives a second and a third try. So ask for
+  2 x (1 + revisions_per_slice) worker_sessions for each slice, 6 for one slice with 2 revisions, but
+  never more than the project may use. model_calls counts each writer and each review session too: at
+  least worker_sessions. wall_clock_seconds is the time of the whole run: 7200 is safe for a small
+  project. failed_slices is how many slices may fail: 0 to 3.
 - child_count: number of slices: at most 5 in a small project, at most
   15 in a medium one and 15 in a large one.
 """, block)
