@@ -1,26 +1,31 @@
 """AC7WIRE1: "Başlat" on a Kalanlar row without a brief, from the click to the plan card, on the service that
 service_host.build builds. The children run their real code in this process, only the model's answers are given;
-no test here writes a brief file."""
+no test of it writes a brief file.
+AC7ACCEPT2: from a run that waits for his word on its result to the delivered row."""
 import json
 import subprocess
 import sys
 import threading
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from jarvis import card_flow, clarify, contract_dialog, job_sources, start_dialog, work_intake
+from jarvis import accept_card, accept_store, card_flow, clarify, contract_dialog, job_sources, start_dialog, work_contract
+from jarvis import work_brief_store, work_deliver, work_intake
 from jarvis.core import AgentCore
 from jarvis.face import net_server, port, wire
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.registry import ToolRegistry
+from tests import test_live_chain as chain  # the module, never its test class by name
+from tests import test_live_mark as live  # the same rule
 from tests import test_face_service_host as host  # not the name of its test class: the loader would run it here
 from tests.test_face_net_server import TAIL
 from tests.test_face_service_host import START_NOW, FakeConn, OwnedChild, WorkLaunch, known_usage, req, until
 from tests.test_work_clarify_dialog import REST, ROUND1
 from tests.test_work_plan import example
 from tests.test_work_planner import FakePlanner, covering
+from tests.test_work_proc import write_usage
 
 NOW = datetime.fromtimestamp(START_NOW, timezone.utc)
 PART1, PART2, CHANGE = "tarif saklamak, ben, Windows", "geri kalanlar", "platform yanlış"
@@ -454,6 +459,439 @@ class StartChainTest(ChainCase):
         for argv in ([], turn[:8], [*turn, "x"], ["--row", *turn[1:]], ["--text-of", "x"]):
             with self.subTest(argv=argv):
                 self.assertEqual(start_dialog.main(argv, propose=self.kids.propose, now=lambda: NOW), 2)
+
+
+class ResultIntake(live.LiveIntake):
+    """AC7ACCEPT2: the children of the start chain, and the one that lists the waiting runs from the ledger."""
+
+    def __init__(self):
+        super().__init__()
+        self.waits, self.reads = {}, 0
+
+    def __call__(self, argv, *a, **k):
+        if argv[3] != job_sources.WORK_CODE:
+            return super().__call__(argv, *a, **k)
+        self.reads += 1
+        Path(argv[argv.index("--report") + 1]).write_text(
+            json.dumps({"end": "done", "runs": list(self.waits.values())}), encoding="utf-8")
+        return OwnedChild()
+
+
+class ResultLaunch(WorkLaunch):
+    """The run's child: it asks until the store holds an answer for every number, and delivers once it does."""
+
+    def __init__(self, test):
+        super().__init__()
+        self.test, self.unsettled, self.page = test, 0, True
+
+    def __call__(self, argv, *a, **k):
+        if "run" not in argv:
+            return super().__call__(argv, *a, **k)
+        self.calls.append(argv)
+        got = self.turn(argv)
+        Path(argv[argv.index("--report") + 1]).write_text(json.dumps(got), encoding="utf-8")
+        return OwnedChild()
+
+    def turn(self, argv):
+        test, answer = self.test, None
+        facts = test.facts
+        if "--answers" in argv:
+            path = Path(argv[argv.index("--answers") + 1])
+            answer = accept_store.collected(path.parent, facts["run"], facts["plan_hash"], facts["brief_hash"], facts["commit"])
+        if answer is not None and answer.rejected:
+            test.kids.waits.clear()
+            return {"end": "failed", "runs": [], "reason": f"live: needs_input: rejected: example {answer.rejected[0]} 'x'"}
+        if facts["state"] == "accepting" and (answer is None or set(answer.accepted) != set(facts["numbers"])):
+            test.kids.waits[facts["run"]] = facts
+            return {"end": "failed", "runs": [], "reason": "live: needs_input", "waiting": facts["numbers"]}
+        if self.unsettled:
+            self.unsettled -= 1
+            facts["state"], facts["numbers"] = "integrating", []
+            test.kids.waits[facts["run"]] = facts
+            return {"end": "failed", "runs": [], "reason": "live: not_delivered"}
+        test.kids.waits.clear()
+        if not self.page:
+            return {"end": "done", "runs": []}
+        name = f"tarif-teslim-{facts['run']}"
+        folder = Path(test.folders["live_delivery_root"]) / name
+        folder.mkdir()
+        (folder / "OZET.txt").write_text("Teslim özeti: her şey yerinde.", encoding="utf-8")
+        return {"end": "done", "runs": [], "delivery": name}
+
+
+class ResultTest(live.LiveCase):
+    """AC7ACCEPT2: a run that waits for his word on its result, on the service that service_host.build builds."""
+
+    LONG = 1200  # characters of one example: two of them do not fit one card
+
+    def setUp(self):
+        super().setUp()
+        self.kids, self.work, self.facts = ResultIntake(), ResultLaunch(self), None
+        self.own, self.out = {}, self.temp / "outputs"
+        self.out.mkdir()
+
+    def up(self, **more):
+        self.boot(**{"intake": self.kids, "work": self.work, "own": self.own, "output_folder": self.out, **more})
+
+    def brief(self, manual):
+        auto = {"text": "tarif ekle", "check": "test_add"}
+        return {"goal": "tarif saklamak", "users": "ben", "platform": "Windows", **REST,
+                "target_location": str(self.temp / "tarif"),
+                "acceptance_examples": [auto, *({"text": text, "check": "aç ve bak", "manual": True} for text in manual)]}
+
+    def begun(self, *manual, **more):
+        """Approved, "Gerçekten çalıştır" pressed: the child works and ends."""
+        self.up(**more)
+        self.assertTrue(until(lambda: self.view().remaining_ids))
+        item = self.view().remaining_ids[0]
+        brief = self.brief(manual)
+        host.put_brief(self.root, item, json.dumps(brief))
+        run = self.offered()
+        digest = work_contract.contract(clarify.fill_brief(clarify.ProjectBrief(), brief)).digest
+        self.facts = {"run": run, "state": "accepting", "plan_hash": live.HASH, "brief_hash": digest, "commit": "a" * 40,
+                      "plan_size": "small", "numbers": list(range(2, 2 + len(manual)))}
+        self.assertNotIsInstance(self.press("work_go", job_id=run), port.Refusal)
+        return run
+
+    def card(self, not_this=None):
+        """The open result card."""
+        def found():
+            return [c for c in self.view().open_cards if c != not_this and c in self.starts._answers]  # not the start card
+        self.assertTrue(until(found), self.texts())
+        return found()[0]
+
+    def texts(self):
+        return [r.text[:80] for r in self.view().rows]
+
+    def said_row(self, part):
+        self.assertTrue(until(lambda: any(part in r.text for r in self.view().rows)), (part, self.texts()))
+        return next(r for r in self.view().rows if part in r.text)
+
+    def tap(self, card, choice="approve"):
+        self.assertNotIsInstance(self.press("card_tap", card_id=card, choice=choice), port.Refusal)
+
+    def store(self, run):
+        return job_sources.answers_path(self.state, run)
+
+    def answered(self):
+        return ["--answers" in call for call in self.runs()]
+
+    def ended_as(self):
+        return "\n".join(r["title"] for r in self.view().jobs.get("done", ()))
+
+    def quiet(self):
+        for _ in range(3):
+            self.starts._pump()
+
+    def test_phone_cannot_accept_a_result(self):
+        run = self.begun("ekran okunaklı")
+        card = self.card()
+        registry = self.host._registry
+        other = registry.pair(registry.issue_code(START_NOW), "phone", START_NOW)
+        rows = self.host._starts._ui[1].__self__._cards  # what the phone's side reads: the card has no title there
+        row = next(r for r in rows if r["card_id"] == card)
+        got = host.phone_card_source.card_for_reply([row], row.get("reply_to"), host.talk_redact.redact)
+        self.assertEqual((row["secret"], got), (True, None))  # the phone is given no card at all
+        plan = {**row, "text": row["text"].replace(accept_card.KIND, "plan", 1)}  # control: only the class word keeps it back
+        self.assertIsNotNone(host.phone_card_source.card_for_reply([plan], row.get("reply_to"), host.talk_redact.redact))
+        for peer in (net_server.LOOPBACK, TAIL):
+            self.assertEqual(self.ask(other.key, peer, "card_tap", card_id=card, choice="approve"),
+                             (200, port.Refusal("local_only")))
+        with mock.patch.object(net_server, "REMOTE_COMMANDS", net_server.REMOTE_COMMANDS | net_server._OWN_COMMANDS):
+            for peer in (net_server.LOOPBACK, TAIL):  # the service itself refuses it too
+                self.assertIsInstance(self.ask(other.key, peer, "card_tap", card_id=card, choice="approve")[1], port.Refusal)
+        self.quiet()
+        self.assertEqual((self.store(run).exists(), self.answered(), self.view().open_cards), (False, [False], frozenset({card})))
+        self.assertEqual(self.ask(self.own["key"], net_server.LOOPBACK, "card_tap", card_id=card, choice="approve"), (200, None))
+        self.said_row("teslim edildi")  # his own window: the same card accepts
+
+    def test_neg_a_rejection_never_delivers(self):
+        self.begun("ekran okunaklı")
+        self.tap(self.card(), "reject")
+        said = self.said_row("teslim edilmeyecek").text
+        self.assertIn("Sonucu kabul etmedin: 2. örnek", said)
+        self.assertIn("ekran okunaklı", said)
+        self.assertTrue(until(lambda: self.answered() == [False, True]), self.answered())
+        self.assertTrue(until(lambda: "kabul etmedin: 2. örnek" in self.ended_as()), self.ended_as())
+        self.quiet()
+        self.assertEqual((self.view().open_cards, list(Path(self.folders["live_delivery_root"]).iterdir()), list(self.out.iterdir())),
+                         (frozenset(), [], []))
+        self.assertFalse([t for t in self.texts() if "teslim edildi" in t])
+        self.assertEqual(len(self.runs()), 2)
+
+    def test_done_row_without_delivery_has_no_open_action(self):
+        self.work.page = False
+        self.begun("ekran okunaklı")
+        self.tap(self.card())
+        row = self.said_row("gösterilecek bir teslim özeti yok")
+        self.assertEqual((row.chips, list(self.out.iterdir())), ((), []))
+        self.assertIsInstance(self.press("view_open", entry_id=row.entry_id, index=0), port.Refusal)
+
+    def test_done_row_opens_the_summary(self):
+        run = self.begun("ekran okunaklı")
+        self.tap(self.card())
+        row = self.said_row("teslim edildi")
+        self.assertEqual([(c.kind, c.name) for c in row.chips], [("file", f"teslim-{run}.md")])
+        got = self.press("output_get", entry_id=row.entry_id, index=0, job=host.OUTPUT_JOB)
+        self.assertNotIsInstance(got, port.Refusal)  # the way a paired window's "Aç" takes it
+        self.assertEqual((self.out / f"teslim-{run}.md").read_text(encoding="utf-8"), "Teslim özeti: her şey yerinde.")
+
+    def test_a_result_with_two_cards_ends_done_after_both(self):
+        run = self.begun("a" * self.LONG, "b" * self.LONG)
+        first = self.card()
+        self.tap(first)
+        second = self.card(not_this=first)
+        self.quiet()
+        self.assertEqual(self.answered(), [False])  # one answer is missing: no child yet
+        self.tap(second)
+        self.said_row("teslim edildi")
+        self.assertEqual(self.answered(), [False, True])
+        kept = accept_store.collected(self.store(run).parent, run, *(self.facts[k] for k in ("plan_hash", "brief_hash", "commit")))
+        self.assertEqual((kept.accepted, kept.rejected), ((2, 3), ()))
+
+    def test_an_open_card_is_shown_again_after_a_restart(self):
+        run = self.begun("a" * self.LONG, "b" * self.LONG)
+        first = self.card()
+        self.tap(first)
+        second = self.card(not_this=first)
+        self.host.stop(5.0)
+        self.up(root=self.root)
+        again = self.card()
+        row = next(r for r in self.view().rows if r.card_id == again)
+        self.assertIn("b" * 100, row.text)
+        self.assertNotIn("a" * 100, row.text)  # the first card's word was kept
+        self.assertNotEqual(again, second)
+        self.assertEqual(len(self.runs()), 1)
+        self.tap(again)
+        self.said_row("teslim edildi")
+        self.assertIn(run, self.runs()[-1])
+
+    def test_an_unsettled_delivery_is_finished_again_without_an_answer(self):
+        self.work.unsettled = 1
+        self.begun("ekran okunaklı")
+        self.tap(self.card())
+        self.said_row("teslim edildi")
+        self.assertEqual(self.answered(), [False, True, False])
+
+    def test_neg_a_delivery_that_never_settles_is_tried_three_times(self):
+        self.work.unsettled = 99
+        self.begun("ekran okunaklı")
+        self.tap(self.card())
+        self.said_row("bitirilemedi")
+        self.quiet()
+        self.assertEqual(len(self.runs()), 1 + host.service_host.RESULT_TRIES)
+
+    def test_an_unknown_delivery_is_shown_as_such(self):
+        with mock.patch.object(self.work, "turn", lambda argv: {
+                "end": "failed", "runs": [], "reason": f"live: delivery_unknown: tarif-teslim-{self.facts['run']}"}):
+            run = self.begun("ekran okunaklı")
+            want = f"Teslim belirsiz: tarif-teslim-{run}"
+            self.assertTrue(until(lambda: want in self.ended_as()), self.ended_as())
+            self.quiet()
+        self.assertEqual((len(self.runs()), self.view().open_cards), (1, frozenset()))  # never tried again by itself
+        self.assertFalse([t for t in self.texts() if "teslim edildi" in t])
+
+    def test_neg_a_changed_brief_shows_no_card(self):
+        real = ResultLaunch.turn
+
+        def changed(argv):
+            item = self.facts["run"][5:21]
+            host.put_brief(self.root, item, json.dumps({**self.brief(["ekran okunaklı"]), "goal": "başka"}))
+            return real(self.work, argv)
+        with mock.patch.object(self.work, "turn", changed):
+            self.begun("ekran okunaklı")
+            self.said_row("onayladığın özet değil")
+        self.assertEqual((self.view().open_cards, len(self.runs())), (frozenset(), 1))
+
+    def test_neg_an_answer_that_is_not_kept_starts_nothing(self):
+        run = self.begun("ekran okunaklı")
+        card = self.card()
+        self.store(run).parent.mkdir(exist_ok=True)
+        self.store(run).mkdir()  # no file can be written in its place
+        self.tap(card)
+        self.said_row("yanıtın kaydedilemedi")
+        self.quiet()
+        self.assertEqual(self.answered(), [False])
+
+    def test_two_windows_tap_one_card_at_the_same_time_and_one_child_starts(self):
+        """CK10: his window here and his other window over loopback."""
+        self.begun("ekran okunaklı")
+        card, gate, got = self.card(), threading.Barrier(2), []
+
+        def here():
+            gate.wait(5)
+            got.append(self.press("card_tap", card_id=card, choice="approve"))
+
+        def there():
+            gate.wait(5)
+            got.append(self.ask(self.own["key"], net_server.LOOPBACK, "card_tap", card_id=card, choice="approve"))
+        both = [threading.Thread(target=f) for f in (here, there)]
+        for t in both:
+            t.start()
+        for t in both:
+            t.join(10)
+        self.said_row("teslim edildi")
+        self.quiet()
+        self.assertEqual((len(got), self.answered()), (2, [False, True]))
+
+
+class RealRun:
+    """The runner's and the start chain's launch for the work module: its real code in a real process. Given are only
+    the two programs (tests.test_live_chain has them), their folder of settings and the time."""
+
+    AHEAD = """import sys, tempfile, time
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+root, now = Path(sys.argv.pop(1)), float(sys.argv.pop(1))
+sys.path.insert(0, sys.argv.pop(1))
+tempfile.tempdir = str(root / "scratch")
+from jarvis import work_proc
+from tests import test_live_chain as chain
+if __name__ == "__main__":
+    work_proc._live_world = lambda: {
+        "writer_runner": chain.Programs(root / "fakes" / "claude.py"), "writer_environ": {"PATH": ""},
+        "writer_command": str(root / "claude-not-run.exe"),
+        "reviewer_runner": chain.Programs(root / "fakes" / "codex.py"), "reviewer_environ": {"PATH": ""},
+        "reviewer_exe": str(root / "codex-not-run.exe"), "home": root / "home", "jarvis_repo": root / "jarvis",
+        "clock": time.monotonic, "sleep": time.sleep}
+    work_proc.datetime = mock.Mock(wraps=datetime, **{"now.return_value": datetime.fromtimestamp(now, timezone.utc)})
+    work_proc.time = mock.Mock(wraps=time, **{"time.return_value": now})
+    sys.exit(work_proc.main(sys.argv[1:], **work_proc._production(sys.argv[1:])))
+"""
+
+    def __init__(self, temp):
+        self.temp, self.calls, self.reports, self.procs = temp, [], [], []
+
+    def __call__(self, argv, *_a, **_k):
+        assert argv[:4] == [sys.executable, "-I", "-c", job_sources.WORK_CODE], argv[:4]
+        proc = subprocess.Popen([*argv[:3], self.AHEAD, str(self.temp), str(START_NOW), job_sources._TRUSTED_ROOT, *argv[4:]],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.calls.append(argv)
+        self.procs.append(proc)
+        return RealChild(proc)
+
+
+class RealChild:
+    def __init__(self, proc):
+        self.proc = proc
+
+    def alive(self):
+        return self.proc.poll() is None
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait(20)
+        return True
+
+
+class RealIntake(live.LiveIntake):
+    """The plan children answer as ever, but with the hash of a real plan, whose approved run is in the real ledger;
+    the child that lists the waiting runs is the real one."""
+
+    def __init__(self, test):
+        super().__init__(test.planned)
+        self.test = test
+
+    def __call__(self, argv, *a, **k):
+        if argv[3] == job_sources.WORK_CODE:
+            return self.test.real(argv)
+        return super().__call__(argv, *a, **k)
+
+
+class RealChildTest(live.LiveCase):
+    """AC7ACCEPT4, the two halves together: the service of service_host.build and the real child of jarvis.work_proc."""
+
+    card, texts, said_row, tap, store, answered, ended_as = (getattr(ResultTest, name) for name in (
+        "card", "texts", "said_row", "tap", "store", "answered", "ended_as"))
+    TURNS = 20  # of until()'s five seconds, for real processes on a busy machine; used up only when a test fails
+
+    def setUp(self):
+        super().setUp()
+        self.folders["trial_passed"] = True  # VYSIZE1: only then a plan that is not small may run
+        self.own, self.out = {}, self.temp / "outputs"
+        for name in ("outputs", "projects", "jarvis", "scratch", "fakes"):
+            (self.temp / name).mkdir()
+        fakes = self.temp / "fakes"
+        (fakes / "claude.py").write_text(chain.FAKE_CLAUDE, encoding="utf-8")
+        (fakes / "codex.py").write_text(chain.FAKE_CODEX, encoding="utf-8")
+        (fakes / "scenario.json").write_text(json.dumps({
+            "files": {"adder.py": chain.GOOD, "tests/test_adder.py": chain.TEST}, "review": chain.PASS, "hang": False}), encoding="utf-8")
+        self.usage = write_usage(self.temp, START_NOW)
+        status = json.loads(self.usage[0].read_text(encoding="utf-8"))  # the quota week began on Thursday 22:00, 13 hours ago
+        status["pace"]["window_start"] = "2027-01-14T19:00:00+00:00"
+        self.usage[0].write_text(json.dumps(status), encoding="utf-8")
+        self.real = self.work = RealRun(self.temp)
+        self.addCleanup(self.end_children)
+        self.patch(sys.modules[__name__], "until", lambda check: any(host.until(check) for _ in range(self.TURNS)))
+        folder = self.temp / "projects" / "adder"
+        self.brief = clarify.ProjectBrief(
+            goal="add two numbers", users="me", platform="Windows", target_location=str(folder), definition_of_done="the sum is right",
+            acceptance_examples=(clarify.AcceptanceExample("2 and 3 give 5", check="unit test"),
+                                 clarify.AcceptanceExample("ekran okunaklı", check="aç ve bak", manual=True)),
+            constraints="none", out_of_scope="a window", data_sensitivity="private", outgoing_or_money=False)
+        self.plan = chain.Plan(
+            goal=self.brief.goal, project_root=str(folder), slices=(chain.PlanSlice("S1", "the sum", chain.TARGETS, ("contract-1",)),),
+            targets=chain.TARGETS, connector_classes=(), operation_classes=(),
+            checks=(chain.PlanCheck("contract-1", ("python", "-m", "unittest", "tests.test_adder"), 60, 4096, ()),),
+            budgets=chain.PlanBudget(worker_sessions=4, revisions_per_slice=2, failed_slices=1, wall_clock_seconds=7200, model_calls=9),
+            child_count=1, expires_at=4102444800, new_dependencies=())
+
+    def end_children(self):
+        for proc in self.real.procs:
+            RealChild(proc).close()
+
+    def parts(self, intake, work):
+        """LiveCase's, and the usage files as service_host's own runner is given them."""
+        got = live.LiveCase.parts(intake, work)
+        made = got["work"]
+        return {**got, "work": lambda *a, **kw: made(*a, **{**kw, "usage": self.usage})}
+
+    def planned(self, mode, facts):
+        facts = {**facts, "plan_hash": self.plan.plan_hash}
+        if mode in ("intake", "show"):
+            facts["plan_size"] = "large"  # as the real intake says of every brief with an example he checks by hand
+        if mode == "approve":
+            self.approved(facts["run"])
+        return facts
+
+    def approved(self, run):
+        """What the plan child leaves in the ledger once he has said yes to the plan."""
+        db = Path(self.work.calls[0][self.work.calls[0].index("--db") + 1])
+        db.parent.mkdir(parents=True, exist_ok=True)
+        memory = SQLiteMemoryStore(db)
+        core, plan, boot = AgentCore(ToolRegistry(), memory), self.plan, "boot-plan"
+        core.create_project_run(run, plan, project_root=plan.project_root, jarvis_repo=False, size=chain.RunSize.LARGE,
+                                boot_id=boot, at=NOW, brief_hash=clarify.brief_hash(self.brief))
+        core.advance_project_run(run, chain.RunState.AWAITING_APPROVAL, boot_id=boot, at=NOW)
+        core.approve_project_plan(run, plan.plan_hash, approver="operator", boot_id=boot, at=NOW, expires_at=NOW + timedelta(days=1))
+        core.create_project_slice_tasks(core.start_session(plan.goal).id, run, at=NOW)
+
+    def begun(self):
+        self.boot(intake=RealIntake(self), work=self.work, own=self.own, output_folder=self.out)
+        self.assertTrue(until(lambda: self.view().remaining_ids))
+        item = self.view().remaining_ids[0]
+        work_brief_store.write_brief(self.state, item, self.brief, clarify.brief_hash(self.brief))
+        run = self.offered()
+        self.assertNotIsInstance(self.press("work_go", job_id=run), port.Refusal)
+        return run
+
+    def test_the_real_child_waits_takes_the_answers_and_delivers(self):
+        run = self.begun()
+        card, delivered = self.card(), Path(self.folders["live_delivery_root"])
+        row = next(r for r in self.view().rows if r.card_id == card)
+        self.assertIn("ekran okunaklı", row.text)
+        self.assertNotIn("2 and 3 give 5", row.text)  # the tests answered that one
+        self.assertEqual((list(delivered.iterdir()), list(self.out.iterdir()), self.answered()), ([], [], [False]))
+        self.tap(card)
+        done = self.said_row("teslim edildi")
+        self.assertEqual(self.answered(), [False, True])
+        folder, = delivered.iterdir()
+        self.assertEqual((folder / work_deliver.RESULT / "adder.py").read_text(encoding="utf-8"), chain.GOOD)
+        self.assertEqual([(c.kind, c.name) for c in done.chips], [("file", f"teslim-{run}.md")])
+        self.assertEqual((self.out / f"teslim-{run}.md").read_bytes(), (folder / work_deliver.PAGE).read_bytes())
+        self.assertNotIsInstance(self.press("output_get", entry_id=done.entry_id, index=0, job=host.OUTPUT_JOB), port.Refusal)
 
 
 if __name__ == "__main__":

@@ -31,10 +31,10 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-from jarvis import app_home, brain_out, brain_port, clarify, contract_dialog, job_day, owned_process
+from jarvis import accept_card, accept_store, app_home, brain_out, brain_port, clarify, contract_dialog, job_day
 from jarvis import job_registry as jr
 from jarvis import job_stop as js
-from jarvis import telegram_out, turn_jobs, work_card, work_inbox
+from jarvis import owned_process, telegram_out, turn_jobs, work_card, work_contract, work_inbox
 
 ELLIPSIS = "…"
 TELL_CAP = 60  # characters of Sources.tell: the title of the job stays readable
@@ -882,10 +882,17 @@ def cut_ok(one):
 
 
 
+def _numbers_ok(got):
+    """Example numbers in a closed form: whole numbers that only rise, within what a brief can hold."""
+    return type(got) is list and all(type(n) is int and 1 <= n <= clarify.MAX_EXAMPLES for n in got) \
+        and all(a < b for a, b in itertools.pairwise(got))
+
 
 def _checked_report(got):
     if type(got) is not dict or not {"end", "runs"} <= set(got) <= {"end", "runs", "reason", "lost_notices", "cut",
-                                                                    "delivery", "stuck"}:
+                                                                    "delivery", "stuck", "waiting"}:
+        return None
+    if "waiting" in got and not (got["waiting"] and _numbers_ok(got["waiting"])):
         return None
     folder, stuck = got.get("delivery", "-"), got.get("stuck", [1, 1, "-"])  # of a live job: its end, its stand
     if type(folder) is not str or not 0 < len(folder) <= REASON_CAP or not folder.isprintable():
@@ -1130,6 +1137,24 @@ def reviewer_present():
     return trusted_exec.resolve_trusted_executable("codex") is not None
 
 
+REJECTED = "Sonucu kabul etmedin"
+_REJECTED = re.compile(r"""rejected: example ([1-9][0-9]?)\b(?: '((?:[^'\\]|\\.)*)| "((?:[^"\\]|\\.)*))?""")
+SAID_CAP = 80  # characters of the example in his row
+
+
+def _said_no(said):
+    """The row of a rejection: the number of the example and its words, cut to one line. The child writes the words
+    the way Python shows a text, and its report may end in the middle of them."""
+    words = said[2] or said[3] or ""
+    words = " ".join(re.sub(r"\\(.)", lambda c: " " if c[1] in "nrt" else c[1], words).split())
+    if not words:
+        return f"{REJECTED}: {said[1]}. örnek"
+    whole = said.string[said.end():said.end() + 1] in ("'", '"')  # the last sign of a whole one is its closing quote
+    if len(words) > SAID_CAP or not whole:
+        words = words[:SAID_CAP - 1].rstrip(" \\") + ELLIPSIS
+    return f"{REJECTED}: {said[1]}. örnek “{words}”"
+
+
 def live_why(reason, step=None):
     """The short Turkish sentence for a reason of the live chain; None for every other reason (the row stays plain).
     step: the word of LIVE_STEPS that was at work; the sentence then begins with it."""
@@ -1142,6 +1167,8 @@ def live_why(reason, step=None):
         return f"{LIVE_UNKNOWN}: {_folder_words(more)}"
     if word == "root_invalid" and (which := next((n for w, n in _ROOT_NAMES if more.startswith(w)), None)):
         return f"Klasör uygun değil: {which}"
+    if word == "needs_input" and (said := _REJECTED.match(more)):
+        return _said_no(said)
     why, known = LIVE_WHY.get(word, LIVE_OTHER), LIVE_STEPS.get(_STEP_OF.get(word))
     if known is None and (word in _IN_STEP or word not in LIVE_WHY) and type(step) is str:
         known = LIVE_STEPS.get(step)
@@ -1176,6 +1203,149 @@ def saved_brief_hash(path):
         return clarify.brief_hash(clarify.fill_brief(clarify.ProjectBrief(), got)) if type(got) is dict else None
     except (TypeError, ValueError):
         return None
+
+
+# AC7ACCEPT2: a finished run that waits for his yes, or only for its delivery.
+ACCEPT_DIR = "work_accept"
+_ITEM_OF = re.compile("item-([0-9a-f]{16})")
+WAITING_CAP, WAITING_BYTES = 8, 16 * 1024  # runs in one report, bytes of it
+PAGE, PAGE_CAP = "OZET.txt", 64 * 1024  # the summary page of a delivery, as work_deliver writes it
+_WAITING_FACTS = {"run": _INTAKE_FACTS["run"], "state": re.compile("accepting|integrating"),
+                  "plan_hash": _INTAKE_FACTS["plan_hash"], "brief_hash": _INTAKE_FACTS["plan_hash"],
+                  "commit": re.compile("[0-9a-f]{40}|[0-9a-f]{64}"), "plan_size": _INTAKE_FACTS["plan_size"]}
+
+
+def answers_path(state, run_id):
+    """The one file his answers for this run are kept in: the name accept_store gives it."""
+    return Path(state) / ACCEPT_DIR / f"{hashlib.sha256(run_id.encode('ascii')).hexdigest()}.json"
+
+
+def read_waiting_report(path):
+    """What the ledger child says of each run that waits, by run id, checked at byte level; None for any other report."""
+    got = _report_json(path, WAITING_BYTES)
+    if type(got) is not dict or set(got) != {"end", "runs"} or got["end"] != "done" \
+            or type(got["runs"]) is not list or len(got["runs"]) > WAITING_CAP:
+        return None
+    known = {}
+    for run in got["runs"]:
+        if type(run) is not dict or set(run) != {*_WAITING_FACTS, "numbers"} or not _numbers_ok(run["numbers"]) \
+                or any(type(run[k]) is not str or not rule.fullmatch(run[k]) for k, rule in _WAITING_FACTS.items()) \
+                or run["state"] == "accepting" and not run["numbers"] or run["run"] in known:
+            return None
+        known[run["run"]] = run
+    return known
+
+
+def accept_pending(facts, path):
+    """The result of one run as the accept card asks for it: the words are those of his own saved brief, and only
+    when that is the brief the ledger holds. None for every other file."""
+    got = _report_json(path, BRIEF_CAP)
+    try:
+        brief = clarify.fill_brief(clarify.ProjectBrief(), got)
+        if type(got) is not dict or not app_home.plain_local(brief.target_location):
+            return None
+        brief = dataclasses.replace(brief, target_location=os.path.realpath(brief.target_location))
+        read = work_contract.contract(brief)
+        if type(read) is not work_contract.Contract or read.digest != facts["brief_hash"] \
+                or [item.number for item in read.items if item.manual] != facts["numbers"]:
+            return None
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+    return accept_card.Pending(facts["run"], facts["plan_hash"], facts["brief_hash"], facts["commit"], brief,
+                               tuple(facts["numbers"]))
+
+
+class Accepts:
+    """The results that wait for his acceptance: the next card of each, and his taps on disk before anything goes on.
+    It holds no approval: the card flow has checked the tap, and the child reads the store again by itself."""
+
+    def __init__(self, state):
+        self._state, self._folder = Path(state), Path(state) / ACCEPT_DIR
+        self._lock, self._waits = threading.Lock(), {}  # run id -> (Pending with every number, numbers on its card)
+        self._approve = accept_card.accept_action(self._asked, self._record)
+
+    def next_card(self, facts):
+        """The next card of this result, None when he has answered everything, or a typed refusal."""
+        run = facts["run"]
+        whole = accept_pending(facts, self._state / "work_briefs" / f"{_ITEM_OF.match(run)[1]}.json")
+        if whole is None:
+            return Refused("brief_changed")
+        with self._lock:
+            try:
+                self._folder.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                return Refused("io")
+            said = accept_store.collected(self._folder, run, whole.plan_hash, whole.brief_hash, whole.commit)
+            rest = accept_store.missing(whole, said)
+            if type(rest) is not accept_store.Missing:
+                return Refused(rest.code)
+            if said is not None and said.rejected:  # one no is enough: nothing more is asked
+                self._waits.pop(run, None)
+                return None
+            if rest.too_long:
+                return Refused("too_long")
+            if not rest.cards:
+                self._waits.pop(run, None)
+                return None
+            asked = dataclasses.replace(whole, numbers=rest.cards[0])
+            card = accept_card.ask_card(asked)
+            if type(card) is not accept_card.AskCard:
+                return Refused(card.code)
+            self._waits[run] = asked
+            return card
+
+    def _asked(self, run):
+        with self._lock:
+            return self._waits.get(run)
+
+    def _record(self, answer):
+        return accept_store.record(self._folder, answer)
+
+    def approve(self, run, ref_hash):
+        """The action of the card flow: True only when his yes is on disk."""
+        return self._approve(run, ref_hash) is True
+
+    def reject(self, run, ref_hash):
+        """His no: the sentence that names the example, once it is on disk; else None."""
+        asked, answer = self._asked(run), accept_card.rejection(self._asked, run, ref_hash)
+        if type(answer) is not accept_card.Answer or self._record(answer) is not True:
+            return None
+        texts = {item.number: item.text for item in work_contract.contract(asked.brief).items}
+        names = ", ".join(f"{n}. örnek “{' '.join(texts[n].split())[:200]}”" for n in answer.rejected)
+        return f"{REJECTED}: {names}"
+
+
+def keep_page(delivery_root, name, run_id, out_root):
+    """Copy the summary page of a finished delivery to the folder "Aç" reads; the file name there, else None."""
+    if type(name) is not str or not _DELIVERY.fullmatch(name) or not name.endswith(DELIVERY + run_id):
+        return None
+    part = None
+    try:
+        folder = Path(delivery_root) / name
+        page = folder / PAGE
+        if any(_linked(place) for place in (folder, page)) or not page.is_file():
+            return None
+        with open(page, "rb") as f:
+            raw = f.read(PAGE_CAP + 1)
+        if not raw.strip() or len(raw) > PAGE_CAP:
+            return None
+        raw.decode("utf-8")
+        kept = Path(out_root) / f"teslim-{run_id}.md"
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        part = kept.with_name(f"{kept.name}.{secrets.token_hex(4)}.part")
+        part.write_bytes(raw)
+        os.replace(part, kept)
+    except (OSError, TypeError, ValueError):
+        return None
+    finally:
+        if part is not None:
+            with contextlib.suppress(OSError):
+                part.unlink(missing_ok=True)
+    return kept.name
+
+
+def _linked(path):
+    return path.is_symlink() or path.is_junction()
 
 
 def start_mark(item_id, work, brief_hash):
@@ -1266,6 +1436,7 @@ class WorkRuns:
         self._lock, self._halt, self._live, self._closed, self._bad = threading.Lock(), threading.Event(), {}, False, None
         self._watchers = []  # (run id, thread) of each watcher that may still write its job's end
         self._starting = None  # the run id whose start() holds _lock
+        self._ended = None  # AC7ACCEPT2: who is told of each end
         self._marked = set()  # run ids whose ended job left a trial mark that could not be removed
         # The run id whose resume_trial() is on its way, (run id,) for a plain resume(): that one has no mark of its
         # own, so it keeps no mark from its end. No other job starts meanwhile.
@@ -1345,11 +1516,27 @@ class WorkRuns:
         if run_id not in self._live and run_id != self._resuming:
             self._end_mark(run_id)
 
-    def start(self, run_id, shown=None):
-        """Start run_id in its own child: the job id, or a typed refusal (one live child per run id). shown: the row's title."""
-        return self._start(run_id, shown, None)
+    def waiting_args(self):
+        """The arguments of the child that reads from the ledger which runs wait for his yes or their delivery."""
+        return ("--mode", "waiting", "--db", str(self._db), "--state", str(self._state),
+                "--lease-dir", str(self._leases), "--boot", self._boot)
 
-    def _start(self, run_id, shown, resuming):
+    def on_end(self, call):
+        """call(run id, report or None) after each child of a run, once the run may be started again."""
+        self._ended = call
+
+    def delivered_page(self, run_id, got, out_root):
+        """The file name of the summary page in out_root when this end delivered the run, else None."""
+        if not self.live or got is None or got["end"] != "done" or "delivery" not in got:
+            return None
+        return keep_page(self._roots[self._roots.index("--delivery-root") + 1], got["delivery"], run_id, out_root)
+
+    def start(self, run_id, shown=None, answered=False):
+        """Start run_id in its own child: the job id, or a typed refusal (one live child per run id). shown: the row's title.
+        answered: he has said on the accept cards all that this run asked; the child reads it from the store."""
+        return self._start(run_id, shown, None, answered)
+
+    def _start(self, run_id, shown, resuming, answered=False):
         """start(), or with ``resuming`` the last step of the resume_trial() of that run, which alone may pass it."""
         if type(run_id) is not str or not _RUN_ID.fullmatch(run_id):
             return Refused("bad run id")
@@ -1385,6 +1572,7 @@ class WorkRuns:
             # the folder correct() writes to and the file detail() reads; work_proc refuses any other pair
             proc = self._spawn("run", report, ("--run", run_id, "--job", job_id, "--inbox", str(self._reports),
                                                "--snapshot", str(snapshot_path(self._reports, job_id)), *self._usage,
+                                               *(("--answers", str(answers_path(self._state, run_id))) if answered else ()),
                                                *self._roots))
             if type(proc) is Refused:
                 self._end_mark(run_id)
@@ -1429,6 +1617,11 @@ class WorkRuns:
                                   **({} if where is None else {"where": where}))
             finally:
                 self._live.pop(run_id, None)
+        if self._ended is not None:
+            try:
+                self._ended(run_id, got)
+            except Exception:  # noqa: BLE001 - the end is recorded; only its card or row is missing
+                _log.warning("the end of a run was not shown")
 
     def _why(self, run_id, got):
         """What the row says about an end; a live job that did not finish never ends without a sentence."""

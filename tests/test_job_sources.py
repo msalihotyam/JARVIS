@@ -1320,6 +1320,18 @@ class TrialMarkTest(Base):
             with self.subTest(reason=reason, step=step):
                 self.assertEqual(src.live_why(reason, step), want)
 
+    def test_a_rejection_names_the_example_in_its_words_on_one_line(self):
+        no, long = "live: needs_input: rejected: example 2", "kahve " * 40
+        for more, want in (
+                (" 'pencere düzgün'", "2. örnek “pencere düzgün”"), ("", "2. örnek"), (" ''", "2. örnek"),
+                (" 'bir\\niki   üç'", "2. örnek “bir iki üç”"), (""" "Ali'nin sayfası" """, "2. örnek “Ali'nin sayfası”"),
+                (r""" 'Ali\'nin "sayfası"'""", "2. örnek “Ali'nin \"sayfası\"”"),
+                (" 'bir', example 3 'iki'", "2. örnek “bir”"),
+                (" 'yarım kal", "2. örnek “yarım kal…”"), (" 'yarım kal\\", "2. örnek “yarım kal…”"),
+                (f" {long!r}", f"2. örnek “{long[:src.SAID_CAP - 1].strip()}…”")):
+            with self.subTest(more=more[:20]):
+                self.assertEqual(src.live_why(no + more), f"{src.REJECTED}: {want}")
+
     def test_neg_the_facts_of_the_click_come_all_four_or_none_and_only_with_a_yes(self):
         path = self.dir / "r.json"
         more = {"sessions": "6", "corrections": "0", "until": "1798620000", "folder": "Tarif defteri"}

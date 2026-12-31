@@ -3907,6 +3907,7 @@ class CommandHostTest(test_shell_card.Base):
         self.press("card_tap", card_id=card_id, choice="approve")  # a second tap, after the end
         self.assertTrue(until(lambda: not self.starts()._tapping))
         self.assertEqual(len(self.spawn.calls), 1)
+        until(lambda: not os.listdir(self.box))  # card_command._answer drops the ask and then the mark just after the answer
         self.assertEqual(os.listdir(self.box), [])
 
     def test_a_remote_window_and_the_phone_key_cannot_approve(self):

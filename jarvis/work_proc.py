@@ -120,8 +120,10 @@ _COMMON = ("--mode", "--db", "--state", "--lease-dir", "--boot", "--report")
 _PARTS = frozenset(("--inbox", "--snapshot"))
 _USAGE = frozenset(("--usage-status", "--usage-ledger"))  # optional: without them the quota is unknown
 _LIVE = ("--stage-root", "--work-root", "--delivery-root")  # == job_sources.LIVE_FLAGS; one missing: live is off
-_FLAGS = {"recover": frozenset(_COMMON), "run": frozenset(_COMMON + ("--run", "--job")) | _PARTS | _USAGE
-          | frozenset(_LIVE), "resume": frozenset(_COMMON + ("--run",)), "cut": frozenset(_COMMON),
+_ANSWERS = frozenset(("--answers",))  # only after a tap on an accept card: the file that keeps what he said
+_FLAGS = {"recover": frozenset(_COMMON), "waiting": frozenset(_COMMON),
+          "run": frozenset(_COMMON + ("--run", "--job")) | _PARTS | _USAGE | frozenset(_LIVE) | _ANSWERS,
+          "resume": frozenset(_COMMON + ("--run",)), "cut": frozenset(_COMMON),
           "stop": frozenset(_COMMON + ("--run",)), "again": frozenset(_COMMON + ("--run",))}
 RESUMED_CUT = "resumed_cut"  # payload key of the marker a resumed slice leaves; run_usage counts it
 LIVE_CLICK = "live_click"  # payload key of the row with the click of a live run's first start; its clock counts on
@@ -130,6 +132,7 @@ STUCK_TWICE = "stuck_twice"  # payload key of the row that ends a run whose one 
 OPEN_AT_PAUSE = "open_at_pause"  # the ids of his sentences nobody had read when the run paused
 BACK_TO_PAUSE = "back_to_pause"  # payload key of the two moves that put a paused run back after a restart
 HIS_WORD = "Kullanıcı bir daha denenmesine karar verdi. Son bulgu: "  # the cause without a sentence of his
+WAITING_CAP = 8  # runs in one report of the mode "waiting"; job_sources.REPORT_CAP holds them
 
 
 def _pairs(argv):
@@ -141,7 +144,7 @@ def _pairs(argv):
         return None
     pairs = dict(zip(argv[0::2], argv[1::2]))
     flags = _FLAGS.get(pairs.get("--mode"))
-    if flags is None or len(pairs) * 2 != len(argv) or set(pairs) | (flags & (_PARTS | _USAGE | set(_LIVE))) != flags:
+    if flags is None or len(pairs) * 2 != len(argv) or set(pairs) | (flags & (_PARTS | _USAGE | set(_LIVE) | _ANSWERS)) != flags:
         return None
     if any(not v or "\x00" in v for v in pairs.values()) or not pairs["--report"].endswith(".json"):
         return None
@@ -153,11 +156,19 @@ def _values_ok(pairs):
         return False
     if any(flag in pairs and not Path(pairs[flag]).is_absolute() for flag in _LIVE):
         return False  # the child has no working folder that means anything
-    if pairs["--mode"] in ("recover", "cut"):
+    if pairs["--mode"] in ("recover", "cut", "waiting"):
         return True
     if _RUN_ID.fullmatch(pairs["--run"]) is None:
         return False
-    return pairs["--mode"] in ("resume", "stop", "again") or (jr._id_ok(pairs["--job"]) and _parts_ok(pairs))
+    return pairs["--mode"] in ("resume", "stop", "again") or (
+        jr._id_ok(pairs["--job"]) and _parts_ok(pairs) and _answers_ok(pairs))
+
+
+def _answers_ok(pairs):
+    """Without the flag, or with exactly the file that the store keeps for this run."""
+    from jarvis.job_sources import answers_path
+
+    return "--answers" not in pairs or pairs["--answers"] == str(answers_path(pairs["--state"], pairs["--run"]))
 
 
 def _parts_ok(pairs):
@@ -199,7 +210,8 @@ def _extras(notes):
     reason = "".join(c if c.isprintable() else " " for c in said)[:REASON_CAP]
     lost = min(notes.get("lost_notices", 0), LOST_CAP)
     return {**({"reason": reason} if reason else {}), **({"lost_notices": lost} if lost else {}),
-            **{key: notes[key] for key in ("cut", "delivery", "stuck") if key in notes}}
+            **{key: notes[key] for key in ("cut", "delivery", "stuck") if key in notes},
+            **({"waiting": notes["waiting"]} if notes.get("waiting") else {})}
 
 
 def _redact(text):
@@ -305,6 +317,8 @@ def main(argv, *, drive=None, steps=None, inbox=None, snapshot=None, redact=None
     if pairs is None:
         return 2
     notes = {}
+    if pairs["--mode"] == "waiting" and _values_ok(pairs):
+        return _waiting(pairs)
     try:
         extras = (inbox, snapshot, redact, git, held, finish, answer, notes, live)
         end, runs = _work(pairs, drive, steps, *extras) if _values_ok(pairs) else ("bad_args", [])
@@ -1250,6 +1264,9 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
             for last in (False, True):  # bounded: a delivery that is refused again waits for the next child
                 try:
                     told = {"answer": answer()} if answer is not None and now is RunState.ACCEPTING else {}
+                    if type(told.get("answer")) is Refusal:
+                        got = told["answer"]  # what he said cannot be read: that is not "nobody answered"
+                        break
                     got = finish(core, run_id, halt=halt, **told)
                 except Exception as exc:  # noqa: BLE001 - the stored state still decides
                     got = Refusal("unavailable", f"the finish step stopped: {type(exc).__name__}")
@@ -1276,11 +1293,22 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
                     notes["reason"] = "the stop marks cannot be read"
                 return end
             if type(got) is Finished and now is RunState.ACCEPTING:
+                notes["waiting"] = sorted(item.number for item in got.waiting)  # numbers only, never a text
                 return "done"  # it waits for the operator's acceptance
         notes["reason"] = reason or f"the run is {now.value}"
         return "failed"
 
+    def resumed():
+        """A start of the service took a run that only waited for his acceptance, or for its delivery: it goes
+        back to there. A run that he stopped himself has no old boot in its last event and stays stopped."""
+        run = core.memory.latest_work_run(run_id)
+        if finish is None or not _swept(core.memory, run):
+            return
+        n6_lease.fenced(path, lease, time.time(), lambda: core.advance_project_run(
+            run_id, run.resume_state, boot_id=boot, at=_now_after(run)))
+
     try:
+        resumed()
         end = stopped()  # also before the first step: an empty steps list never ends "done" unchecked
         if end not in (None, WAITS):
             return end, []
@@ -1639,6 +1667,19 @@ class _Live:
             self._pinned = bound["plan_hash"]
         return self._job
 
+    def answer(self):
+        """What he said on the accept cards of exactly this result, read from the store; None before a tap."""
+        from jarvis import accept_store
+        from jarvis.work_contract import contract
+
+        run_id = self._pairs["--run"]
+        plan, brief, root = self._load(run_id)
+        commit = _result_commit(root, run_id)
+        if commit is None:
+            return None
+        return accept_store.collected(Path(self._pairs["--answers"]).parent, run_id, plan.plan_hash,
+                                      contract(brief).digest, commit)
+
     def prepare(self, run_id):
         """Builds the ports of the run, once. A misfit leaves its word and no ports, so core refuses the slice."""
         if self._tried:
@@ -1885,6 +1926,66 @@ class _Live:
             return ""
 
 
+def _result_commit(root, run_id):
+    """The commit of the run's own branch, read as the finish step reads it."""
+    from jarvis import work_finish
+
+    asked: Any = SimpleNamespace(root=root, run_id=run_id)
+    return work_finish._Call._branch_commit(asked)
+
+
+def _swept(memory, run):
+    """Was this run waiting for his acceptance, or for its delivery, when a start of the service took it?"""
+    from jarvis.work_ledger import RunState
+
+    if run is None or run.state is not RunState.INTERRUPTED \
+            or run.resume_state not in (RunState.ACCEPTING, RunState.INTEGRATING):
+        return False
+    return "old_boot_id" in json.loads(memory.work_events(run.run_id)[-1].payload_json)
+
+
+def _waiting(pairs):
+    """The mode "waiting": what an accept card needs of each run that waits for one, or for its delivery.
+    Everything is from the ledger, the kept brief and the run's branch; nothing is written but the report."""
+    from jarvis import work_intake
+
+    try:
+        store = work_intake._ReadOnlyStore(pairs["--db"])
+        runs = list(store.work_runs_open())
+        end = "done"
+    except Exception:  # noqa: BLE001 - as main: the report says how it ended
+        runs, end = [], "failed"
+    known = []
+    for run in runs:
+        try:
+            if run.state.value in _LAST or _swept(store, run):
+                known.append(_waiting_facts(pairs, store, run))
+        except Exception:  # noqa: BLE001 - one torn run hides no other
+            continue
+    wrote = work_intake._report(pairs["--report"], end, {"runs": known[:WAITING_CAP]})
+    return 0 if wrote and end == "done" else 1
+
+
+_LAST = ("accepting", "integrating")
+
+
+def _waiting_facts(pairs, store, run):
+    from jarvis import work_intake
+    from jarvis.work_contract import contract
+
+    live = _Live({**pairs, "--run": run.run_id}, {})
+    live._kept = store  # read only: this mode writes nothing to the ledger
+    plan, brief, root = live._load(run.run_id)
+    read, commit = contract(brief), _result_commit(root, run.run_id)
+    if commit is None:
+        raise ValueError("the run has no result")
+    stored = _latest(SimpleNamespace(memory=store), run.run_id, "plan")
+    state = run.state.value if run.state.value in _LAST else run.resume_state.value
+    return {"run": run.run_id, "state": state, "plan_hash": plan.plan_hash, "brief_hash": read.digest,
+            "commit": commit, "plan_size": work_intake._stored_size(stored, brief),
+            "numbers": sorted(item.number for item in read.items if item.manual)}
+
+
 def _finish_misfit(pairs, run_id, root):
     """The folder that the finish step would refuse, by its own rules, else None: told before a program starts."""
     from jarvis import work_deliver, work_live_finish
@@ -1941,6 +2042,8 @@ def _production(argv):
             "inbox": pairs.get("--inbox"), "snapshot": pairs.get("--snapshot")}
     if live.on:
         made["finish"] = live.finish  # together with the ports, never alone
+        if "--answers" in pairs:
+            made["answer"] = live.answer
     return made
 
 

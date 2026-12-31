@@ -1280,7 +1280,7 @@ class FinishRestartTest(twf.HaltTests.__base__):  # its FinishCase: that module 
                 asked = []
                 self.notify = lambda *a: asked.append(a[0]) or type(self).notify(self, *a)
                 for n in (1, 2):
-                    self.assertEqual(self.child(*acts), {"end": "done", "runs": []})
+                    self.assertEqual(self.child(*acts), {"end": "done", "runs": [], "waiting": [2]})
                     self.assertEqual((self.state(), len(asked)), (RunState.ACCEPTING, n))
                 self.assertEqual(self.deliveries, [])
                 self.assertEqual(self.child(*acts, answer=lambda: self.answer(accepted=(2,))), {"end": "done", "runs": []})

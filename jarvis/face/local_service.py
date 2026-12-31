@@ -668,11 +668,13 @@ class LocalService:
         self._notes = _notes(log)  # RECOVERWIRE1R: written before the service exists, so read once
         self._fail_codes = {}  # FAILCODE1: entry ("in:pc:<id>") -> brain failure code, memory only
         self._voice_pending, self._voice_rows, self._voice_n = {}, [], 0  # VOICECMD3: device -> pending confirm; reply rows
+        self._work_pages = {}  # AC7ACCEPT2: done row of a job -> (its summary page,); only rows _voice_rows still holds
         # lock order: _voice_lock first, then _send_lock -> _speak_lock, or _vlock; never the other way round
         self._voice_lock = threading.Lock()  # VOICECMD3RBFIX: one voice command at a time; it also guards _voice_pending
         # AC3WIRE1: runs is the host's work-run source (detail(), correct()); None: no detail, and a correction is plain text
         self._runs, self._detail, self._fixer = _run_source(runs), (), None
         self._starts, self._cards = _start_source(starts), []  # AC2WIRE1: Başlat, the plan cards (memory only) and the waiting jobs
+        self._own_cards = frozenset()  # AC7ACCEPT4: ids of the cards that only this PC's own window sees
         self.can_start = self._starts is not None  # the view shows Başlat only for exactly True
         # OWNWIN1: the id that the host paired for this PC; net_server takes its key from 127.0.0.1 only, so the id is this PC
         self._own = own_device if is_device(own_device) else LOCAL_DEVICE
@@ -758,7 +760,7 @@ class LocalService:
         if device is not None and not is_device(device):
             return Refusal("bad_device")
         if device is None:
-            return _without_go(common_view(self._with_turn_chips(self._view)))  # FACECILA4C: never paged, folded/newer stay 0
+            return _without_go(_without_cards(common_view(self._with_turn_chips(self._view)), self._own_cards))  # FACECILA4C: never paged, folded/newer stay 0
         with self._vlock:  # F6: _ends/_model/_notes read as one consistent set
             paged, folded, newer = self._paged(device)
         shown = self._with_turn_chips(paged)
@@ -768,7 +770,7 @@ class LocalService:
         vm = device_view(shown, layer)
         own = self._is_own(device)
         if not own:  # VXMARK1: the real run is offered in this PC's own window only
-            vm = _without_go(vm)
+            vm = _without_go(_without_cards(vm, self._own_cards))  # AC7ACCEPT4: and a result is accepted there only
         with self._claim_lock:  # NITROONCE1FIX: the receipt a window clears its draft by: this device's accepted ids
             sent = tuple(i for i, c in self._claims.get(device, {}).items()
                          if c.done.is_set() and c.answer is not None and type(c.answer) is not Refusal)[-SENT_IDS:]
@@ -784,7 +786,7 @@ class LocalService:
         record, else "pc"); never a path."""
         names = getattr(self._brain, "outputs_for", None)  # BRAINOUTCHIP1: a reply row chips its written files
         states = getattr(self._brain, "output_states", None)  # XLSXLABEL1
-        if self._attach is None and not callable(names):
+        if self._attach is None and not callable(names) and not self._work_pages:
             return vm
         rows, changed = [], False
         for row in vm.rows:
@@ -793,9 +795,10 @@ class LocalService:
             if bound:
                 row, changed = Row(**{**{s: getattr(row, s) for s in Row.__slots__},
                                       "chips": tuple(_chip(r) for r in bound)}), True
-            files = names(entry) if callable(names) and entry.startswith("reply:") else ()
+            files = self._files_of(entry, names)
             if files:
-                known = (states(entry, files) if callable(states) else ()) or ("",) * len(files)
+                known = (states(entry, files) if callable(states) and entry not in self._work_pages else ()) or \
+                    ("",) * len(files)
                 # brain-output chip: origin "" = no attachment behind it (port.CHIP_ORIGINS; BRAINOUTCHIP1R-PSFIX)
                 row, changed = Row(**{**{s: getattr(row, s) for s in Row.__slots__},
                                       "chips": tuple(row.chips) + tuple(
@@ -805,6 +808,13 @@ class LocalService:
         if not changed:
             return vm
         return ViewModel(**{**{s: getattr(vm, s) for s in ViewModel.__slots__}, "rows": tuple(rows)})
+
+    def _files_of(self, entry, names):
+        """The written files of one row: a job's own page, else what the brain wrote with that reply."""
+        page = self._work_pages.get(entry)
+        if page is not None:
+            return page
+        return names(entry) if callable(names) and entry.startswith("reply:") else ()
 
     def put_file(self, name, data):
         """ATTINTAKE1R local intake: the local window's file, in process, into the same store and caps as an
@@ -959,7 +969,7 @@ class LocalService:
             if not is_device(device):
                 return self._refuse(Refusal("bad_device"))
             row = next(r for r in shown.rows if r.entry_id == command.entry_id)  # validate found exactly one
-            names = self._brain.outputs_for(command.entry_id)
+            names = self._files_of(command.entry_id, getattr(self._brain, "outputs_for", None))
             at = command.index - (len(row.chips) - len(names))  # the files stand after the row's own chips
             if at < 0 or row.chips[command.index].name != names[at]:
                 return self._refuse(Refusal("unknown_output"))
@@ -977,7 +987,7 @@ class LocalService:
             return self._refuse(Refusal("no_engine"))
         row = next((r for r in shown.rows if type(r.entry_id) is type(command.entry_id)
                     and r.entry_id == command.entry_id), None)
-        if row is None or type(row.text) is not str:
+        if row is None or type(row.text) is not str or command.entry_id in self._work_pages:  # AC7ACCEPT4: no answer of his
             return self._refuse(Refusal("unknown_entry"))
         with self._speak_lock:
             self._said[:] = [{"id": 0, "who": "jarvis", "kind": "text", "text": row.text}]
@@ -1691,6 +1701,9 @@ class LocalService:
                 self._cards.remove(done)
                 self._card_lines.pop(done["card_id"], None)
             self._card_lines[row["card_id"]] = line
+            row = dict(row)
+            if row.pop("own_only", False) is not False:  # before the view is built: no window sees it in between
+                self._own_cards |= {row["card_id"]}  # never dropped: an older view may still hold the card
             new = {**row, "id": f"card:{row['card_id']}", "after": line["id"], "reply_to": line["id"]}
             self._cards = [r for r in self._cards if r is not old] + [new]
             vm = self._rebuild()
@@ -1713,16 +1726,21 @@ class LocalService:
             return None
         return {"id": key, "kind": "text", "after": self._newest(), "who": "system", "text": _CARD_LINE}
 
-    def _say_row(self, text, pending=None, key=None):
-        """AC7WIRE1: True only when the view this window draws now holds the new row with its whole text."""
+    def _say_row(self, text, pending=None, key=None, page=None):
+        """page (AC7ACCEPT2): the file name in the output folder that this row's "Aç" opens; None: no open action.
+        AC7WIRE1: True only when the view this window draws now holds the new row with its whole text."""
         with self._vlock:
             if pending is not None:
                 self._voice_pending[key] = pending
             self._voice_n += 1
-            row_id = f"voice:{self._voice_n}"
+            row_id = f"voice:{self._voice_n}" if page is None else f"reply:work-{self._voice_n}"  # port: only a reply has files
             self._voice_rows = (self._voice_rows + [{"id": row_id, "kind": "text",
                                                       "after": self._newest(),
-                                                      "who": "system", "text": text}])[-_VOICE_ROWS:]
+                                                      "who": "system" if page is None else "jarvis",  # port: and only his
+                                                      "text": text}])[-_VOICE_ROWS:]
+            if page is not None:
+                held = {row["id"] for row in self._voice_rows}
+                self._work_pages = {**{k: v for k, v in self._work_pages.items() if k in held}, row_id: (page,)}
             vm = self._rebuild()
         if not self._draw(vm) or self._stop.is_set():
             return False
@@ -2366,6 +2384,16 @@ _VOICE_ASKS = {voice_cmd.ASK_TOPIC: ("topic",), voice_cmd.ASK_CHANGE: ("change",
 _ASK_TEXT = {kind[0]: ask.text for ask, kind in _VOICE_ASKS.items()}  # the question of a pending kind, to ask it again
 _VOICE_STATE = {label: state for state, label in jobs_view._STATE_TEXT.items()}  # pane label -> registry state
 _RUNNING_LABEL = voice_cmd._STATE_TEXT["running"]
+
+
+def _without_cards(vm, cards):
+    """AC7ACCEPT4: the same view without these cards: their rows, their lines and their open ids."""
+    gone = cards | {f"card-line:{card}" for card in cards}
+    rows = tuple(r for r in vm.rows if r.card_id not in cards and r.entry_id not in gone)
+    if len(rows) == len(vm.rows) and not vm.open_cards & cards:
+        return vm
+    return ViewModel(**{**{s: getattr(vm, s) for s in ViewModel.__slots__}, "rows": rows,
+                        "open_cards": vm.open_cards - cards})
 
 
 def _without_go(vm):
