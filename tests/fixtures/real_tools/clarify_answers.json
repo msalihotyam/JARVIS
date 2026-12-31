@@ -1,0 +1,7 @@
+{
+  "seam": "clarify_answers",
+  "form": "text",
+  "expected": "bad_value",
+  "source": "build/orch/deneme/tani.json yanit, 31 December 2026",
+  "answer": "{\"values\":{\"goal\":\"Deneme için; bir metinde hangi kelimenin kaç kez geçtiğini görmek.\",\"users\":\"Yalnız kullanıcının kendisi.\",\"platform\":\"Windows, bilgisayardaki Python sürümü.\",\"target_location\":\"C:\\\\JDeneme\\\\kelime-sayaci\",\"definition_of_done\":\"Büyük küçük harf ayrılmasın, noktalama sayılmasın. \\\"Elma, elma!\\\" için {\\\"elma\\\": 2} dönmeli. Boş metin için boş sözlük dönmeli.\",\"constraints\":\"Yalnız standart kütüphane. Tek modül (kelime_say.py) ve tek test dosyası (tests/test_kelime_say.py), test unittest ile. Tek parçada yapılsın.\",\"out_of_scope\":\"Komut satırı, dosyadan okuma, internet ve pencere olmasın.\",\"data_sensitivity\":\"Hayır; sayılacak metinlerde kişisel veya gizli veri olmayacak.\",\"outgoing_or_money\":\"Hayır; proje dışarıya veri göndermeyecek ve para harcamayacak.\"}}"
+}

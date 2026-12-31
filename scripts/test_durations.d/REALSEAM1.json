@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_real_tools.FixtureTests": 0.8,
+    "tests.test_real_tools.GateTests": 1.0,
+    "tests.test_real_tools.PlaceTests": 2.6,
+    "tests.test_real_tools.StatusTests": 2.4,
+    "tests.test_real_tools.TrialTests": 1.8
+  }
+}

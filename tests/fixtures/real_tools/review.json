@@ -1,0 +1,7 @@
+{
+  "seam": "review",
+  "form": "text",
+  "expected": "ok",
+  "source": "build/orch/deneme/inceleyen.json denemeler[0].yanit, 31 December 2026",
+  "answer": "{\"verdict\":\"PASS\",\"findings\":[]}"
+}
