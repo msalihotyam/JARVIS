@@ -6,6 +6,7 @@ reads no environment. No public function raises; any fault is Refused / Skipped,
 
 import fnmatch
 import json
+import re
 import threading
 from collections import Counter
 from dataclasses import dataclass
@@ -20,9 +21,10 @@ PRICES = {MODEL: (PRICE_IN, PRICE_OUT), MODEL_T2: (2.0, 10.0)}  # the matching r
 TIMEOUT_S = 30
 CUT = "[kırpıldı]"
 CAPS = {"spec": 24_000, "report": 16_000, "diff_stat": 8_000, "precheck": 8_000}
-REPLY_MAX = 16_000  # a maximal valid verdict is ~5 KB; anything longer is refused unparsed
+REPLY_MAX = 16_000  # a maximal valid verdict is ~7 KB; anything longer is refused unparsed
 MAX_ITEMS = 12
-CHECK_MAX, DETAIL_MAX = 40, 300
+CHECK_MAX, DETAIL_MAX, FILE_MAX = 40, 300, 200
+FILE_RE = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")  # PRESREPORT2: relative; no drive letter, backslash, blank or brace
 COUNTERS = Counter()  # the only thing this module records: calls, skipped:<reason>, tokens_in/out, usd
 
 SYSTEM = """You are a mechanical pre-review of one software slice. You get four texts: the slice spec, the lane's report, the git diff --stat and the deterministic precheck output.
@@ -35,7 +37,7 @@ Check only these five things:
 Do not judge design, style, naming, readability or code quality. Do not suggest improvements.
 Reply with JSON only: exactly one JSON object, no prose before or after it, no code fences, no comments.
 Shape: {"status": "pass", "items": []} when all five checks hold, otherwise {"status": "fix", "items": [{"check": "...", "detail": "..."}]}.
-"fix" needs at least one item and at most 12 items. Each item has exactly the keys "check" (at most 40 characters) and "detail" (at most 300 characters)."""
+"fix" needs at least one item and at most 12 items. Each item has exactly the keys "check" (at most 40 characters) and "detail" (at most 300 characters), plus optionally the key "file": the repo-relative path, with forward slashes, of the one file the item is about. Leave "file" out when the item is about no single file."""
 
 # for a slice whose owned files owned_check() decides: SYSTEM without check 3; the other checks keep their numbers
 SYSTEM_NO_OWNED = "\n".join(line for line in SYSTEM.split("\n") if not line.startswith("3. ")).replace(
@@ -66,7 +68,7 @@ class Request:
 @dataclass(frozen=True)
 class Verdict:
     status: str  # "pass" | "fix"
-    items: tuple  # ((check, detail), ...)
+    items: tuple  # ((check, detail) or (check, detail, file), ...): the third only for a usable "file" (_item)
 
 
 def _cut(text, cap):
@@ -125,12 +127,17 @@ def _no_constant(name):
 
 
 def _item(x):
-    if type(x) is not dict or set(x) != {"check", "detail"}:
+    """(check, detail), with the file as a third entry when "file" is a usable path; None for a bad item.
+    PRESREPORT2: a missing or strange "file" is no file, never a bad reply: the verdict must still count."""
+    if type(x) is not dict or set(x) - {"file"} != {"check", "detail"}:
         return None
     c, d = x["check"], x["detail"]
     if type(c) is not str or type(d) is not str or not 0 < len(c) <= CHECK_MAX or len(d) > DETAIL_MAX:
         return None
-    return c, d
+    f = x.get("file")
+    if type(f) is not str or len(f) > FILE_MAX or ".." in f or not FILE_RE.fullmatch(f):
+        return c, d
+    return c, d, f
 
 
 def parse(text):

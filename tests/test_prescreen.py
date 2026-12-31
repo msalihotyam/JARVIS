@@ -150,6 +150,26 @@ class ParseTest(unittest.TestCase):
         self.assertIsInstance(v, ps.Verdict)
         self.assertEqual(len(v.items), 12)
 
+    def item(self, **kw):
+        v = ps.parse(json.dumps({"status": "fix", "items": [{"check": "c", "detail": "d", **kw}]}))
+        self.assertIsInstance(v, ps.Verdict)
+        return v.items
+
+    def test_neg_a_reply_without_the_file_key_is_still_good(self):  # PRESREPORT2
+        self.assertEqual(self.item(), (("c", "d"),))
+        self.assertEqual(self.item(file="build/reports/SRC.md"), (("c", "d", "build/reports/SRC.md"),))
+        self.assertEqual(self.item(file="d/" * 99 + "ab"), (("c", "d", "d/" * 99 + "ab"),))  # 200 characters
+        self.assertIn('plus optionally the key "file"', ps.SYSTEM)
+        only_file = json.dumps({"status": "fix", "items": [{"check": "c", "file": "a.py"}]})
+        self.assertEqual(ps.parse(only_file), ps.Refused("bad_reply"))  # it never stands in for a needed key
+
+    def test_neg_a_strange_path_counts_as_no_file(self):  # PRESREPORT2
+        for f in ("build/reports/../x.md", "..", "a..b.md", "C:/x.md", "C:x.md", "build\\reports\\SRC.md", "/build/x.md",
+                  "//host/x.md", "build//x.md", "build/reports/", "", " ", "a b.md", "a.md\n", "a\x00.md", "ç.md", "\ud800",
+                  "{SRC}.md", "a.md, b.md", "d/" * 99 + "abc", None, 1, True, ["a.md"], {"a.md": 1}):
+            with self.subTest(file=repr(f)[:60]):
+                self.assertEqual(self.item(file=f), (("c", "d"),))
+
     def test_hostile_json_and_non_text_never_raise(self):
         values = adversarial.HOSTILE_JSON + (adversarial.deep_json(),) + adversarial.HOSTILE_NUMBERS
         adversarial.each(self, values + (None, b"{}"),
@@ -537,8 +557,9 @@ class TierTest(unittest.TestCase):
         import hashlib
         req = ps.build("spec", "rep", "stat", "pre")
         digest = hashlib.sha256(json.dumps(dataclasses.asdict(req)).encode()).hexdigest()
+        # PRESREPORT2: SYSTEM offers the optional key "file" (base 9b4db9d was a3882184...ce16335)
         # PRESCREENIMPACT1RLFIX3: SYSTEM check 3 reworded (base 8a8ef0d was e25e95c2...3cc436)
-        self.assertEqual(digest, "a3882184f39f761d6dd2fd230ed7baa2c09f04fc1ea85b9be15d4a6c9ce16335")
+        self.assertEqual(digest, "8ba43dbbadbbdff4043d79f02c178486a77b91c90aab3daaa85018f37b08aa45")
         self.assertEqual(req, ps.build("spec", "rep", "stat", "pre", ps.MODEL))
         send = FakeSend()
         ps.run("spec", "rep", "stat", "pre", send=send, ledger=FakeLedger())

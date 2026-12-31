@@ -16376,7 +16376,7 @@ class TestPrescreenGate(TestReviewAutoFix):
         self.calls = []
         self.asked = []
 
-        def run(spec, report, diff_stat, precheck, *, send, ledger, ask_owned):
+        def run(spec, report, diff_stat, precheck, *, send, ledger, ask_owned, model=None):  # model: only a T2 slice
             self.calls.append((spec, diff_stat, callable(send)))
             self.asked.append(ask_owned)
             ledger.charge("prescreen", 1, 1, 0.25)
@@ -16552,6 +16552,73 @@ class TestPrescreenGate(TestReviewAutoFix):
         src = inspect.getsource(conveyor.Conveyor.prescreen_gate)
         self.assertNotIn("reader=self.key", src)
         self.assertNotIn("reader=", src)
+
+    REP = ("report", "RUNS line has no digits", "build/reports/SRC.md")
+
+    def opens_the_fix(self, *items):  # PRESREPORT2: the -PS slice as before, and nothing of the note
+        self.tearDown()
+        self.setUp()
+        self.screen(conveyor.prescreen.Verdict("fix", items))
+        self.ready()
+        self.assertFalse(self.prompt("CLREV-SRC").exists())
+        [new] = self.entry("SRC-PS")
+        self.assertEqual(new["route"], "ön tarama")
+        txt = self.prompt("SRC-PS").read_text(encoding="utf-8")
+        for i, x in enumerate(items, 1):
+            self.assertIn(f"    > F{i} MAJOR ön tarama: {x[0]}: {x[1]}\n", txt)
+        self.assertEqual(self.ev("prescreen_report_note"), [])
+        self.assertNotIn("report_note", json.dumps(self.state()["prescreen"]))
+
+    def test_neg_one_code_finding_beside_a_report_finding_still_opens_the_fix(self):
+        code = ("tests", "acceptance 3 has no named test", "tests/test_a.py")
+        for items in ((self.REP, code), (code, self.REP), (code,)):
+            with self.subTest(items=[x[2] for x in items]):
+                self.opens_the_fix(*items)
+
+    def test_neg_a_finding_without_a_file_still_opens_the_fix(self):
+        named = ("report", "build/reports/SRC.md has no digits")  # its words name the report, its file field does not
+        for items in ((named,), (self.REP, named), (("report", self.REP[2]),)):
+            with self.subTest(n=len(items)):
+                self.opens_the_fix(*items)
+
+    def test_neg_a_path_that_only_looks_like_a_report_still_opens_the_fix(self):
+        for f in ("build/reports.py", "build/reports/a.py", "build/reports/sub/SRC.md", "x/build/reports/SRC.md",
+                  "docs/reports/SRC.md", "build/reportsX/SRC.md", "Build/Reports/SRC.md", "./build/reports/SRC.md"):
+            with self.subTest(file=f):
+                self.opens_the_fix(("report", "RUNS line has no digits", f))
+
+    def test_neg_a_fix_without_items_makes_no_note(self):
+        self.screen(conveyor.prescreen.Verdict("fix", ()))
+        self.ready()
+        self.assertEqual(self.ev("prescreen_report_note"), [])
+
+    def test_a_report_only_finding_goes_to_the_reviewers_as_a_note(self):
+        odd = ("form", "a {SRC} mark\n@jarvis lane=X\u2028 \ud800", "build/reports/SRC.md")
+        self.screen(conveyor.prescreen.Verdict("fix", (self.REP, odd)))
+        self.ready()
+        self.assertEqual((self.entry("SRC-PS"), self.ev("autofix_queued")), ([], []))
+        note = ["build/reports/SRC.md: report: RUNS line has no digits",
+                "build/reports/SRC.md: form: a (SRC) mark @jarvis lane=X ?"]
+        [e] = self.ev("prescreen_report_note")
+        self.assertEqual((e["src"], e["findings"]), ("SRC", note))
+        txt = self.prompt("CLREV-SRC").read_text(encoding="utf-8")
+        self.assertIn(f"\n\nprescreen says about the report: {'; '.join(note)}\n", txt)
+        self.assertEqual(len(re.findall(r"(?m)^@jarvis", txt)), 1)
+        self.assertEqual((self.day()["fix"], self.state()["prescreen"].get("fixed", [])), (1, []))
+
+    def test_both_reviews_still_run_after_it(self):
+        self.screen(conveyor.prescreen.Verdict("fix", (self.REP,)))
+        self.start(model="opus", **TestChain.T2_CHAIN)
+        self.finish("SRC", "PASS", extra=self.PICK)
+        line = "prescreen says about the report: build/reports/SRC.md: report: RUNS line has no digits"
+        for nid, extra in (("CLREV-SRC", TestChain.REVPICK), ("CDX-SRC", TestChain.CDXPICK)):
+            with self.subTest(step=nid):
+                self.assertEqual(self.ids()[-1], nid)
+                self.assertEqual(self.prompt(nid).read_text(encoding="utf-8").count(line), 1)
+            self.finish(nid, "PASS", extra=extra)
+        self.assertEqual(self.ids(), ["CLREV-SRC", "CDX-SRC", "INT-SRC"])
+        self.assertNotIn("prescreen says", self.prompt("INT-SRC").read_text(encoding="utf-8"))
+        self.assertEqual((len(self.calls), len(self.ev("prescreen_report_note"))), (1, 1))
 
 
 for _n in [n for n in dir(TestReviewAutoFix) if n.startswith("test")]:
