@@ -1624,6 +1624,74 @@ class ResumeClickTest(Base):
         self.assertEqual(self.modes, ["cut", "resume", "run"])
         self.assertIsNotNone(src.read_trial(self.state, self.BOOT, self.RUN))  # drop_trial took no mark from it
 
+    def test_neg_a_refused_resume_takes_no_mark_of_an_open_trial(self):
+        """Only the mark that the call itself wrote ends with it."""
+        runs, good = self.click_runs(), dict(self.reports)
+        self.assertIsNone(runs.open_trial(self.RUN, self.HASH, "small"))
+        mark = self.mark.read_bytes()
+        self.reviewer.return_value = False
+        self.refused(runs, "no_reviewer", [])
+        self.reviewer.return_value = True
+        self.reports["cut"] = None
+        self.refused(runs, "cut_failed", ["cut"])
+        self.reports["cut"] = {**good["cut"], "cut": [self.ROW2]}
+        self.refused(runs, "not_cut", ["cut"])
+        self.reports.update(good)
+        with mock.patch.object(src, "write_trial", return_value=src.Refused("io")):
+            self.refused(runs, "io", ["cut"])
+        self.assertEqual(self.mark.read_bytes(), mark)
+        self.assertIs(type(runs.start(self.RUN)), str)  # the start it was made for
+        self.children.pop().live = False
+        join_watchers()
+        self.reports["resume"] = {"end": "failed", "runs": []}
+        self.refused(runs, "resume_failed", ["cut", "resume"])
+        self.assertFalse(self.mark.exists())  # its own
+
+    def test_neg_a_yes_taken_back_during_a_refused_resume_leaves_no_mark(self):
+        runs, got, good = self.click_runs(), [], dict(self.reports)
+        for report, reason in ((None, "cut_failed"), ({**good["cut"], "cut": [self.ROW2]}, "not_cut")):
+            with self.subTest(reason):
+                self.assertIsNone(runs.open_trial(self.RUN, self.HASH, "small"))
+                self.reports["cut"] = report
+                self.hooks["cut"] = lambda: got.append(runs.drop_trial(self.RUN))
+                self.refused(runs, reason, ["cut"])
+                self.assertFalse(self.mark.exists())
+        self.assertEqual(got, [True, True])
+        self.assertIsNone(runs.open_trial(self.RUN, self.HASH, "small"))
+        self.refused(runs, "not_cut", ["cut"])
+        self.assertTrue(self.mark.exists())  # an earlier drop does not count for this one
+
+    def test_neg_a_mark_that_was_made_is_never_an_io_error(self):
+        """A resume that hears "io" leaves the mark, so none may be there of its own."""
+        runs = self.click_runs()
+        with mock.patch.object(type(self.mark), "unlink", side_effect=PermissionError("held")):
+            self.assertIsNone(src.write_trial(self.state, self.BOOT, self.RUN, self.HASH, "small"))
+        self.assertTrue(self.mark.exists())
+        self.mark.unlink()
+        with mock.patch.object(src.os, "replace", side_effect=PermissionError("held")):
+            self.refused(runs, "io", ["cut"])
+        self.assertEqual([p.name for p in self.mark.parent.glob(f"{self.mark.name}*")], [])
+
+    def test_neg_a_plain_resume_claims_the_run(self):
+        runs, got = self.click_runs(), []
+        self.assertIsNone(runs.open_trial(self.RUN, self.HASH, "small"))
+
+        def others():
+            got.extend((runs.resume(self.RUN), runs.resume(self.OTHER), runs.resume_trial(self.RUN),
+                        runs.resume_trial(self.OTHER), runs.open_trial(self.OTHER, self.HASH, "small"),
+                        runs.start(self.OTHER)))
+            got.extend((runs.drop_trial(self.RUN), self.mark.exists()))  # that mark is not the resume's
+        self.hooks["resume"] = others
+        self.assertEqual(runs.resume(self.RUN), self.RUN)
+        self.assertEqual(got, [*[src.Refused("busy")] * 6, True, False])
+        self.assertEqual(self.modes, ["resume"])
+        self.reports["resume"] = {"end": "failed", "runs": []}  # the claim ends with the call, however that ends
+        self.assertEqual(runs.resume(self.RUN), src.Refused("resume_failed"))
+        with mock.patch.object(runs, "_resume_child", side_effect=RuntimeError("x")), self.assertRaises(RuntimeError):
+            runs.resume(self.RUN)
+        self.reports["resume"] = {"end": "done", "runs": [self.RUN]}
+        self.assertIs(type(runs.resume_trial(self.RUN)), str)
+
     def test_neg_a_start_that_fails_meanwhile_takes_no_mark_from_a_resume(self):
         ready, got = [True], []
         runs = self.click_runs(available=lambda: ready[0])

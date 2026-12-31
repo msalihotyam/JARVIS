@@ -358,13 +358,22 @@ def _plan_size(state, run_id, bound):
     return classify(_plan_facts(brief), Plan.from_dict(bound["plan"]))[0]
 
 
+def _no_brief(state, run_id):
+    """True when the brief of an intake run is not there whole: its live child refuses such a job (``_Live._load``),
+    and the size of its plan, and so its time, is not known. A run id that is none of an intake has no brief."""
+    from jarvis import work_brief_store
+
+    item = _ITEM_RUN.fullmatch(run_id)
+    return item is not None and work_brief_store.read_brief_state(state, item.group(1)) != "ready"
+
+
 def _time_is_up(memory, state, run_id, now):
     """True when the wall time of the approved plan is over since the first click (PROJRESUME3): a cut does not set
-    the clock back. A click that cannot be read is no time left. A run without the row is not judged here: its
-    first live start after the resume counts from the making of the run (``_Live._clock``)."""
+    the clock back. A click that cannot be read is no time left. A run without the row counts from its making, as
+    in ``_Live._clock``."""
     click = _first_click(memory.work_events(run_id))
     if click is None:
-        return False
+        click = memory.latest_work_run(run_id).created_at.isoformat()
     from jarvis.work_controls import budget_for
     from jarvis.work_live_ports import _moment
     from jarvis.work_plan import Plan
@@ -395,6 +404,8 @@ def _cut(core, pairs, notes):
             bound, approval = _latest(core, run.run_id, "plan"), _latest(core, run.run_id, "approval")["approval"]
             one = {"run": run.run_id, "plan_hash": bound["plan_hash"],
                    "size": _plan_size(pairs["--state"], run.run_id, bound)}
+            if _no_brief(pairs["--state"], run.run_id):  # asked last: a brief lost before this gave no true size
+                continue
             if approval["approver"] == "operator" and cut_ok(one):  # run_grant would refuse any other yes
                 found.append((run.updated_at, run.run_id, one))
         except Exception:  # noqa: BLE001 - one bad record must not take the question away from the rest
@@ -434,8 +445,12 @@ def _resume(core, pairs, notes):
         if refusal is not None:
             notes["reason"] = f"approval refused: {refusal}"
             return "failed", []
+        # The size of the trial mark is not read here: the live child is the one gate for it (``_Live._prepare``).
         if _time_is_up(memory, pairs["--state"], run_id, now):
             notes["reason"] = "the time of the job ran out"
+            return "failed", []
+        if _no_brief(pairs["--state"], run_id):  # asked last: a brief lost before this gave no true time
+            notes["reason"] = "the brief is not ready"
             return "failed", []
         try:
             for step in steps:

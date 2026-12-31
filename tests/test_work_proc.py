@@ -2806,6 +2806,61 @@ class CutLiveJobTest(LiveChildTest):
         self.assertEqual([made.isoformat()], self.clicks())
         self.assertEqual("done", got["end"], got)  # half an hour of its eight is gone, and not a second is given back
 
+    def assert_not_resumed(self, reason):
+        """The cut run is not offered, the resume says why, and the run stays where it is."""
+        def rows():
+            return (self.memory.work_events(tlc.RUN), self.memory.work_steps(tlc.RUN),
+                    self.memory.latest_work_run(tlc.RUN))
+        before = rows()
+        self.assertEqual([], self.mode("cut")["cut"])
+        got = self.mode("resume")
+        self.assertEqual(("failed", [], reason), (got["end"], got["runs"], got["reason"]))
+        self.assertEqual(before, rows())
+        self.assertIs(RunState.INTERRUPTED, before[2].state)
+
+    def test_neg_a_cut_run_without_its_click_has_no_more_time_than_its_plan(self):
+        with mock.patch.object(work_proc._Live, "_clock", lambda _live, _run, mark, _resumed: mark["at"]):
+            self.cut()  # a child of the version before
+        self.assertEqual([], self.clicks())
+        self.pass_time(28799 - 1801 - (tlc.NOW - self.memory.latest_work_run(tlc.RUN).created_at).total_seconds())
+        self.assertEqual([tlc.RUN], [one["run"] for one in self.mode("cut")["cut"]])  # its last second
+        self.pass_time(1)
+        self.assert_not_resumed("the time of the job ran out")
+
+    def test_neg_a_cut_run_whose_brief_cannot_be_read_does_not_go_on(self):
+        self.cut()
+        brief = self.state / "work_briefs" / f"{tlc.ITEM}.json"
+        whole = brief.read_bytes()
+        for name, raw in (("empty", b""), ("no brief", b"{}"), ("torn", whole[:-20]), ("missing", None)):
+            with self.subTest(name):
+                brief.unlink() if raw is None else brief.write_bytes(raw)
+                self.assert_not_resumed("the brief is not ready")
+        brief.write_bytes(whole)
+        self.goes_on()  # the refusals took nothing from it
+
+    def test_neg_a_brief_lost_during_the_question_gives_an_old_run_no_more_time(self):
+        """Without its brief a job counts as large, and so its plan's longer time would be left."""
+        from jarvis import work_intake
+
+        self.cut()
+        self.pass_time(28800 - 1801)
+        brief, real = self.state / "work_briefs" / f"{tlc.ITEM}.json", work_intake._read_brief
+        whole, reads = brief.read_bytes(), []
+
+        def lost(path):
+            reads.append(path)
+            if len(reads) == nth:
+                brief.unlink()
+            return real(path)
+        for nth in (1, 2, 3):
+            for mode in ("cut", "resume"):
+                with self.subTest(mode, nth=nth), mock.patch.object(work_intake, "_read_brief", lost):
+                    brief.write_bytes(whole)
+                    reads.clear()
+                    got = self.mode(mode)
+                    self.assertEqual([], got["cut" if mode == "cut" else "runs"])
+                    self.assertIs(RunState.INTERRUPTED, self.memory.latest_work_run(tlc.RUN).state)
+
     def test_neg_a_click_that_cannot_be_written_starts_no_program(self):
         self.of_size("medium")
         self.ready(size="medium")
@@ -2835,7 +2890,7 @@ class CutLiveJobTest(LiveChildTest):
         for size, wall in (("small", 7200), ("medium", 28800), ("large", 40000)):
             for first, after, up in ((click, wall - 1, False), (click, wall, True), (click, 0, False),
                                      (click, -1, True), ("yesterday", 1, True), ("2026-01-01T09:00:00", 1, True),
-                                     (7, 1, True), (None, wall, False)):
+                                     (7, 1, True), (None, wall - 1, False), (None, wall, True)):
                 with self.subTest(size=size, click=first, after=after), \
                         mock.patch("jarvis.work_plan.classify", return_value=(size, ())), \
                         mock.patch.object(work_proc, "_first_click", return_value=first):
@@ -3400,7 +3455,16 @@ class SnapshotTest(Tmp):
 
 
 FAR = NOW + timedelta(days=36500)
-SOON = NOW + timedelta(days=1)  # long past on any day these tests run: NOW is a fixed day in the past
+SOON = NOW + timedelta(minutes=30)  # past at the hour of still_now()
+
+
+def still_now(test):
+    """Resumes of this test happen an hour after the making of the run: its plan has two, whatever day it is."""
+    def at(run):
+        return NOW + timedelta(hours=1) if run is None else max(NOW + timedelta(hours=1), run.updated_at)
+    still = mock.patch.object(work_proc, "_now_after", at)
+    still.start()
+    test.addCleanup(still.stop)
 
 
 def cut_build(db, run_id="r", *, expires=FAR, cut=StepState.INTERRUPTED, recover=True):
@@ -3433,6 +3497,10 @@ def cut_build(db, run_id="r", *, expires=FAR, cut=StepState.INTERRUPTED, recover
 
 class ProjResume1Test(Tmp):
     """PROJRESUME1: a build cut by a restart goes on at its cut slice, only while the approval holds."""
+
+    def setUp(self):
+        super().setUp()
+        still_now(self)
 
     def resume_argv(self, run="r", boot=BOOT):
         return ["--mode", "resume", "--db", str(self.db), "--state", str(self.state), "--lease-dir", str(self.leases),
@@ -3746,6 +3814,9 @@ class ProjResume2Test(Tmp):
         self.reviewer = mock.patch.object(job_sources, "reviewer_present", return_value=True).start()
         self.addCleanup(mock.patch.stopall)
         self.addCleanup(self.join)
+        still_now(self)
+        # these ledgers have no briefs; CutLiveJobTest reads real ones
+        mock.patch("jarvis.work_brief_store.read_brief_state", return_value="ready").start()
 
     @staticmethod
     def join():

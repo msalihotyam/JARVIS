@@ -941,8 +941,9 @@ def _put_trial(state, mark):
         try:
             part.write_text(json.dumps(mark), encoding="utf-8")
             os.replace(part, path)
-        finally:
+        except BaseException:  # only then is there a part to remove: "io" always means that no mark was made
             part.unlink(missing_ok=True)
+            raise
     except (TypeError, ValueError):
         return Refused("bad_argument")
     except OSError:
@@ -1171,7 +1172,9 @@ class WorkRuns:
         self._watchers = []  # (run id, thread) of each watcher that may still write its job's end
         self._starting = None  # the run id whose start() holds _lock
         self._marked = set()  # run ids whose ended job left a trial mark that could not be removed
-        self._resuming = None  # the run id whose resume_trial() is on its way; no other job starts meanwhile
+        # The run id whose resume_trial() is on its way, (run id,) for a plain resume(): that one has no mark of its
+        # own, so it keeps no mark from its end. No other job starts meanwhile.
+        self._resuming, self._dropped = None, False  # _dropped: drop_trial came while resume_trial was at work
         self._resumed = set()  # run ids that went on in this service, or may have: each goes on once
         self._asking = threading.Lock()  # one question for the cut runs at a time: they share a report file
         self._unclosed = False  # a child's close failed; it stays set, for a second close of that child says nothing
@@ -1351,7 +1354,10 @@ class WorkRuns:
     def drop_trial(self, run_id):
         """The mark of a job that will not start any more; one that cannot be removed closes the next start."""
         with self._lock:
-            return run_id in self._live or run_id == self._resuming or self._end_mark(run_id)
+            if run_id == self._resuming:
+                self._dropped = True  # resume_trial ends the mark when it starts no job
+                return True
+            return run_id in self._live or self._end_mark(run_id)
 
     def cut_runs(self):
         """Which runs that a restart cut can go on now, newest last: [{"run", "plan_hash", "size"}], or a Refused.
@@ -1388,7 +1394,8 @@ class WorkRuns:
         Only a click calls this, no boot and no timer. The rules are those of open_trial (three folders, a
         reviewer, no other live job) and the child's: a build a restart cut, whose approval still holds. The run
         is claimed before the first step, so a second click is "busy", and "once" when it already went on in this
-        service. The claim ends only when it is sure that the run did not go on; without a job the mark ends too.
+        service. The claim ends only when it is sure that the run did not go on; without a job the mark that this
+        very call wrote ends too, and only that one: the mark of an open_trial() stays for its start.
         It waits for two short children, each at most WORK_WAIT, so never call it on a window's thread.
         at: the moment of the click as write_trial takes it. The budget of the run counts on (run_usage)."""
         if type(run_id) is not str or not _INTAKE_FACTS["run"].fullmatch(run_id):
@@ -1402,9 +1409,9 @@ class WorkRuns:
                 return Refused("busy")
             if run_id in self._resumed:
                 return Refused("once")
-            self._resuming = run_id
+            self._resuming, self._dropped = run_id, False
             self._resumed.add(run_id)
-        sure, job = True, None  # sure: the run did not go on
+        sure, wrote, job = True, False, None  # sure: the run did not go on; wrote: the mark is of this call
         try:
             if not reviewer_present():
                 return Refused("no_reviewer")
@@ -1419,6 +1426,7 @@ class WorkRuns:
                     self._state, self._boot, run_id, facts["plan_hash"], facts["size"], at)
                 if no is not None:
                     return no
+                wrote = True
                 self._marked.discard(run_id)  # as in open_trial
             sure = False
             got = self._resume_child(run_id)
@@ -1434,7 +1442,7 @@ class WorkRuns:
                 self._resuming = None
                 if sure:
                     self._resumed.discard(run_id)
-                if type(job) is not str:
+                if (wrote or self._dropped) and type(job) is not str:
                     self._not_begun(run_id)
 
     def lives(self, run_id):
@@ -1559,7 +1567,12 @@ class WorkRuns:
                 return Refused("busy")  # its run child is alive: the run is not cut
             if self._resuming is not None:
                 return Refused("busy")  # they would share a report file
-        got = self._resume_child(run_id)
+            self._resuming = (run_id,)
+        try:
+            got = self._resume_child(run_id)
+        finally:
+            with self._lock:
+                self._resuming = None
         if type(got) is Refused:
             return got
         if got is None or got["end"] != "done" or got["runs"] != [run_id]:
