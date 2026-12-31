@@ -58,7 +58,7 @@ import threading
 import urllib.parse
 import weakref
 import zlib
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
@@ -85,6 +85,7 @@ _PIC_BREAK = re.compile("\r\n|[\n\r\u2028\u2029\ufdd0\ufdd1]")  # where the pict
 _PIC_CHARS = re.compile("[ -~\xa0-\xac\xae-\u0148\u014a-\u017f\u0391-\u03a1\u03a3-\u03c9\u0400-\u045f\u2010-\u2027"
                         "\u2030-\u203a\u20ac\u20ba\u2122\u2190-\u2199\u2212\u221e\u2248\u2260\u2264\u2265\u2605\u2606"
                         "\u26a0\u2713\u2717]*")
+_PIC_MARKS = {"code": "`", "bold": "**"}  # the marks a picture may leave out; any other one keeps the table text
 _PIC_ARROW = re.compile("->|<-|=>|<==")  # the font draws these, and longer ones with them, as one arrow
 # a file JARVIS wrote: a plain name directly in the output folder, with one of the kinds it writes
 _DOC_NAME = re.compile(r'[^\\/:*?"<>|\x00-\x1f]{1,95}\.(?:csv|md|html|svg|docx|xlsx)')
@@ -1013,11 +1014,26 @@ def _pieces(line, room):
     return count
 
 
-def _written(source, block):
-    """True when the picture shows every cell of a table, header too, exactly as source has it in that place.
+def _marked(cell):
+    """The text of a parsed cell with its bold and code marks put back; None when ** may be no mark (2**3**4, **/a/**)."""
+    text = ""
+    for at, inline in enumerate(cell):
+        mark = _PIC_MARKS.get(inline.kind, "")
+        if mark == "**":
+            after = cell[at + 1].text[:1] if at + 1 < len(cell) else ""
+            if text[-1:] not in ("", " ", "(") or after not in ("", *" ,:;!?)%") \
+                    or not {inline.text[0], inline.text[-1]}.isdisjoint("/\\"):
+                return None
+        text += mark + inline.text + mark
+    return text
 
-    The cells of source are cut here at every separator and nothing in them is read: markup, a link, an escape or a
-    quote the parser took out, and a csv row it padded or cut, all leave a cell or a row that differs."""
+
+def _written(source, block):
+    """True when the picture shows every cell of a table, header too, as source has it in that place, less its marks.
+
+    The cells of source are cut here at every separator and nothing in them is read. The parsed cells get only their
+    bold and code marks back: other markup, a link, an escape or a quote the parser took out, and a csv row it padded
+    or cut, all leave a cell or a row that differs."""
     lines = source.replace("\r\n", "\n").replace("\r", "\n").strip("\n").split("\n")
     mark = {"csv": ",", "tsv": "\t"}.get(lines[0].strip(" `~").lower())
     if mark:
@@ -1025,12 +1041,12 @@ def _written(source, block):
     else:
         rows = [line.strip().removeprefix("|").removesuffix("|").split("|") for line in lines]
         del rows[1:2]  # the line of dashes
-    drawn = [["".join(inline.text for inline in cell) for cell in row] for row in (block.header, *block.rows)]
+    drawn = [[_marked(cell) for cell in row] for row in (block.header, *block.rows)]
     return drawn == [[cell.strip() for cell in row] for row in rows]
 
 
 def _whole(block):
-    """True when the picture of a table surely holds all its text; False on any doubt."""
+    """True when the picture of a table surely holds its cells, a long line elided as tg_render does; False on doubt."""
     room = int((PIC_WIDTH - PIC_PAD * 2) / len(block.header) - PIC_GAP)
     height = PIC_PAD * 2 + PIC_HEAD + PIC_ROW * len(block.rows)
     for row in (block.header, *block.rows):
@@ -1039,10 +1055,10 @@ def _whole(block):
             if any(inline.href and inline.href != inline.text for inline in cell):
                 return False  # the picture shows a link's words, not its address
             text = "".join(inline.text for inline in cell).replace("\t", " ")
-            lines = _PIC_BREAK.split(text)
-            if max(map(len, lines)) > PIC_LINE_CHARS or not all(map(_PIC_CHARS.fullmatch, lines)) \
-                    or _PIC_ARROW.search(text):
-                return False  # cut with an ellipsis, or an empty box or an arrow in place of characters
+            lines = [line if len(line) <= PIC_LINE_CHARS else line[:PIC_LINE_CHARS - 1] + "…"
+                     for line in _PIC_BREAK.split(text)]
+            if not all(map(_PIC_CHARS.fullmatch, lines)) or any(map(_PIC_ARROW.search, lines)):
+                return False  # an empty box or an arrow in place of characters
             tallest = max(tallest, sum(_pieces(line, room) for line in lines))
         height += PIC_LINE * (tallest - 1)
     return height <= PIC_HEIGHT  # a taller table loses the last lines of its cells
@@ -1061,6 +1077,14 @@ def sweep_pictures(folder, only=None):
                 pass  # still held: the next stop or start tries again
 
 
+def _ticked(block):
+    """A table with the emoji check mark, which the picture's font lacks, as the check mark the font has."""
+    def row(cells):
+        return tuple(tuple(replace(inline, text=re.sub("\u2705\ufe0f?", "\u2713", inline.text)) for inline in cell)
+                     for cell in cells)
+    return replace(block, header=row(block.header), rows=tuple(map(row, block.rows)))
+
+
 class Pictures:
     """talk_tg_out's pictures port (TGPHOTO1). folder gives, at each write, the checked folder inside the client's
     store root or None (nothing is sent): the picture is a file there only while it is uploaded. parse and render are
@@ -1073,7 +1097,8 @@ class Pictures:
         self._left = set()  # names of own files _send could not remove
 
     def draw(self, source):
-        """PNG bytes of the one chart or table in source, or None; a table only when its picture shows it as written."""
+        """PNG bytes of the one chart or table in source, or None; a table only when its picture shows it as written,
+        less bold and code marks and the end of a line over PIC_LINE_CHARS."""
         try:
             return self._draw(source)
         except Exception:  # noqa: BLE001 - no exception text: it could carry the reply
@@ -1090,9 +1115,14 @@ class Pictures:
             return None
         if not _sendable(doc.blocks[0]):  # a link the text gate refuses does not leave as a picture
             return None
-        if doc.blocks[0].kind == "table" and not (_written(source, doc.blocks[0]) and _whole(doc.blocks[0])):
-            return None
-        got = self._render(doc.blocks[0])
+        block = doc.blocks[0]
+        if block.kind == "table":
+            if not _written(source, block):
+                return None
+            block = _ticked(block)
+            if not _whole(block):
+                return None
+        got = self._render(block)
         return got if type(got) is bytes and len(got) <= telegram_client.UPLOAD_CAPS["sendPhoto"] else None
 
     def send(self, picture, chat_id):

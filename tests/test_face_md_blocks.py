@@ -606,3 +606,26 @@ class MdFenceNegativeTests(unittest.TestCase):
             doc = md.parse(fence("md", f"[l]({p}) ![i]({p})"))
             with self.subTest(path=p):
                 self.assertEqual(links(doc), [])
+
+
+class ChartValueTests(unittest.TestCase):
+    """A chart with a value that is no number stays the code block it was written as."""
+
+    def refused(self, values):
+        for kind in ("line", "bar"):
+            body = ('{"type": "%s", "title": "T", "labels": ["a", "b"], "series": [{"name": "s", "values": [1, 2]}, '
+                    '{"name": "t", "values": %s}]}' % (kind, values))
+            with self.subTest(kind=kind, values=values):
+                self.assertEqual([b.kind for b in md.parse(fence("chart", body)).blocks], ["code"])
+
+    def test_the_same_chart_of_numbers_is_a_chart(self):
+        for kind in ("line", "bar"):
+            body = '{"type": "%s", "title": "T", "labels": ["a", "b"], "series": [{"name": "s", "values": [1, 2]}]}' % kind
+            self.assertEqual([b.kind for b in md.parse(fence("chart", body)).blocks], ["chart"])
+
+    def test_neg_a_series_of_nulls_is_refused(self):
+        self.refused("[null, null]")
+
+    def test_neg_a_text_value_in_a_chart_is_refused(self):
+        for values in ('["1", 2]', '["", 2]', '["null", 2]', "[true, 2]", "[[], 2]", "[NaN, 2]", "[1e999, 2]"):
+            self.refused(values)

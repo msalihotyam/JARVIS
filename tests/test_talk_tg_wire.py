@@ -740,22 +740,57 @@ class PicturesTest(unittest.TestCase):
         self.assertEqual(got.outcomes, (("reply:r1", "sent"),))
         return client.calls, len(client.got)
 
-    def test_neg_a_table_with_a_cell_over_24_reaches_the_phone_as_its_whole_text(self):
+    def test_neg_a_table_over_the_caps_is_as_before(self):
+        def grid(cols, rows):
+            line = "| **a** " + "| b " * (cols - 1) + "|"
+            return "\n".join([line, "| --- " * cols + "|"] + [line] * rows)
+        for cols, rows, photos in ((8, 2, 1), (9, 2, 0), (2, 40, 1), (2, 41, 0)):
+            texts, got = self.told(grid(cols, rows))
+            self.assertEqual(got, photos, (cols, rows))
+            self.assertEqual("".join(texts), "[tablo: yukarıda, 1. resim]" if photos else grid(cols, rows))
+
+    def test_a_bold_cell_table_is_drawn(self):
+        for cell, seen in (("**Toplam**:", "Toplam:"), ("**1.250** TL", "1.250 TL"), ("(**x**)", "(x)"),
+                           ("`2*3*4`", "2*3*4"), ("echo `date`", "echo date"), ("**a** ve `b`", "a ve b"),
+                           ("✅ **ödendi**", "✓ ödendi"), ("✅\ufe0f", "✓")):
+            for old in ("Kalem 7 ", "Durum"):
+                self.blocks.clear()
+                self.assertEqual(self.pics().draw(BIG.replace(old, cell + " ")), PNG, (old, cell))
+                block = self.blocks[0]
+                self.assertIn(seen, ["".join(i.text for i in c) for row in (block.header, *block.rows) for c in row])
+        texts, photos = self.told(BIG.replace("Kalem 7 ", "**Kalem** `7` ✅ "))  # the real renderer
+        self.assertEqual((texts, photos), (["[tablo: yukarıda, 1. resim]"], 1))
+
+    def test_neg_stars_that_may_be_no_mark_keep_the_text(self):
+        for cell in ("2**3**4", "x **2**3", "x**2** y", "**.py,**.md", "**/a/**", "**/*.py, src/**", "**C:\\a\\**", "***x***"):
+            self.assertIsNone(self.pics().draw(BIG.replace("Kalem 7 ", cell + " ")), cell)
+        self.assertEqual(self.blocks, [])
+
+    def test_a_long_cell_is_elided_not_refused(self):
         cells = ("Ödeme 14 Ocak 2027 tarihine kadar bekliyor", "Bankadan IBAN'ı sor, tutar 12.450 TL, sonra 3. şubeyi ara")
         body = "| İş | Not |\n| --- | --- |\n| " + " | ".join(cells) + " |"
         head = BIG.replace("| Tutar |", "| Tutar (KDV ve kargo dahil) |")
         for table in (body, head):
             texts, photos = self.told("Özet:\n\n" + table)
-            self.assertEqual(photos, 0)
-            self.assertEqual("".join(texts), "Özet:\n\n" + table)
-        texts, photos = self.told(body + "\n\nara\n\n" + BIG + "\n\n" + CHART)  # the others stay pictures, well numbered
-        self.assertEqual(photos, 2)
-        self.assertEqual("".join(texts), body + "\n\nara\n\n[tablo: yukarıda, 2. resim]\n\n[grafik: yukarıda, 1. resim]")
+            self.assertEqual((photos, "".join(texts)), (1, "Özet:\n\n[tablo: yukarıda, 1. resim]"))
+        for cell in ("x" * 25, "a" * 20 + " `" + "b" * 5 + "`", "ş" * 25, "kısa\u2028" + "x" * 25,
+                     "x" * 25 + "\u2029kısa", "x" * 22 + "->" + "y", "x" * 23 + "🔴🔴"):  # what is cut off is not drawn
+            for old in ("Kalem 7 ", "Durum"):
+                self.assertEqual(self.pics().draw(BIG.replace(old, cell + " ")), PNG, (old, cell))
+        for cell in ("x" * 21 + "->" + "yy", "🔴" + "x" * 30):  # what is left still has to be drawable
+            self.assertIsNone(self.pics().draw(BIG.replace("Kalem 7 ", cell + " ")), cell)
+
+    def test_a_long_line_is_counted_as_it_is_elided(self):
+        for cell in ("W" * 25, "W" * 200, "bir iki üç dört beş altı yedi"):
+            block = md_blocks.parse("\n".join(["| a " * 8 + "|", "| --- " * 8 + "|"] + [f"| {cell} " * 8 + "|"] * 9)).blocks[0]
+            height = int.from_bytes(tg_render.render(block, timeout_s=60.0)[20:24], "big")
+            self.assertIs(talk_tg_wire._whole(block), True, cell)
+            with mock.patch.object(talk_tg_wire, "PIC_HEIGHT", height - 1):
+                self.assertIs(talk_tg_wire._whole(block), False, cell)
 
     def test_neg_a_table_its_picture_would_not_hold_whole_is_not_drawn(self):
         link = "[fatura](https://ornek.test/f/12)"
-        for cell in ("x" * 25, "x" * 24 + "**y**", "a" * 20 + "`" + "b" * 5 + "`", "a b\t" * 6 + "z", "ş" * 25, "🟢" * 25,
-                     link, "![plan](https://ornek.test/p.png)", "kısa\u2028" + "x" * 25, "x" * 25 + "\u2029kısa"):
+        for cell in ("x" * 24 + "**y**", "a b\t" * 6 + "z", "🟢" * 25, link, "![plan](https://ornek.test/p.png)"):
             for old in ("Kalem 7 ", "Durum"):
                 self.assertIsNone(self.pics().draw(BIG.replace(old, cell + " ")), (old, cell))
         self.assertEqual(self.blocks, [])
@@ -766,10 +801,14 @@ class PicturesTest(unittest.TestCase):
             self.assertEqual(self.pics().draw(BIG.replace("Kalem 7 ", cell + " ")), PNG, cell)
 
     def test_neg_a_table_with_a_character_the_font_lacks_is_not_drawn(self):
-        for cell in ("✅", "❌ iptal", "🔴", "日本", "█", "⚠️", "\u200b", "\xad", "\ufdfd"):
+        for cell in ("❌ iptal", "🔴", "日本", "█", "⚠️", "\u200b", "\xad", "\ufdfd"):
             self.assertIsNone(self.pics().draw(BIG.replace("Kalem 7 ", cell + " ")), ascii(cell))
-        texts, photos = self.told(BIG.replace("Kalem 7 ", "✅ "))
-        self.assertEqual((photos, "".join(texts).count("✅")), (0, 1))
+        texts, photos = self.told(BIG.replace("Kalem 7 ", "❌ "))
+        self.assertEqual((photos, "".join(texts).count("❌")), (0, 1))
+        body = "| İş | Not |\n| --- | --- |\n| ❌ | Bankadan IBAN'ı sor, tutar 12.450 TL, sonra 3. şubeyi ara |"
+        texts, photos = self.told(body + "\n\nara\n\n" + BIG + "\n\n" + CHART)  # the others stay pictures, well numbered
+        self.assertEqual(photos, 2)
+        self.assertEqual("".join(texts), body + "\n\nara\n\n[tablo: yukarıda, 2. resim]\n\n[grafik: yukarıda, 1. resim]")
 
     def test_neg_a_table_with_characters_the_font_joins_to_an_arrow_is_not_drawn(self):
         for cell in ("A->B", "a <- b", "a=>b", "-->", "<--", "<->", "<==", "<=>", "==>", "x\x9cy"):
@@ -799,8 +838,8 @@ class PicturesTest(unittest.TestCase):
 
     def test_neg_a_table_with_a_cell_the_markup_changes_is_not_drawn(self):
         for cell in ("2*3*4=24", "5*x + 3*y", "(a)*(b)*(c)", "*.py,*.md", "__init__.py", "__init__", "\\\\srv\\dosya", "C:\\*.txt",
-                     "`f **b** c` 2**3**4", "2*3*4 [ *y* ](bad)", "ls *log*", "echo `date`", "**Toplam**:", "*not*", "(**x**)",
-                     "a\\|b", "C:\\dir", "`2*3*4`", "**1.250** TL", "~~eski~~ *yeni*", "`a` ve \\`b\\`", "\\*x\\*"):
+                     "`f **b** c` 2**3**4", "2*3*4 [ *y* ](bad)", "ls *log*", "*not*",
+                     "a\\|b", "C:\\dir", "__Toplam__:", "``a``", "~~eski~~ *yeni*", "`a` ve \\`b\\`", "\\*x\\*"):
             self.assertIsNone(self.pics().draw(BIG.replace("Kalem 7 ", cell + " ")), cell)
         for cell in ("a_b_c", "5 * 3 * 2", "~~eski~~", "***", "\"a\", b"):
             self.assertEqual(self.pics().draw(BIG.replace("Kalem 7 ", cell + " ")), PNG, cell)
@@ -818,7 +857,7 @@ class PicturesTest(unittest.TestCase):
             self.assertEqual((texts, photos), (["[tablo: yukarıda, 1. resim]"], 1))
 
     def test_neg_a_header_the_markup_changes_keeps_the_text(self):
-        for head in ("**A**", "a\\|b", "`a`", "__init__"):
+        for head in ("*A*", "a\\|b", "2**3**4", "__init__"):
             big = BIG.replace("| Ad |", f"| {head} |")
             self.assertIsNone(self.pics().draw(big), head)
         texts, photos = self.told(big)
