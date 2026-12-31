@@ -1883,6 +1883,17 @@ def files_overlap(a, b):
     return any(x.startswith(y) or y.startswith(x) for x in pa for y in pb)
 
 
+def covered(p, globs):
+    """True when the path is one of the globs or matches one at the same depth: the rule of the chain verdict."""
+    return any(p == g or (p.count("/") == g.count("/") and fnmatch.fnmatchcase(p, g)) for g in globs)
+
+
+def utf8_text(text):
+    """The text with a lone surrogate written as \\udXXX: a path or an id of a bad row can hold one, and no
+    UTF-8 file (pager, status page) can take it."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def root_id(name):
     """A lane's root for the breaker count: INT5, INT5-AFX, INT5-2-AFX, INT5-S and INT5-R are
     all INT5 (case-insensitive). Any other name is its own root."""
@@ -1976,9 +1987,9 @@ def validate_slice(s):
         return "bad impact: a path twice"
     for x in impact:
         if x not in s.get("files", []):
-            return f"bad impact: {x} is not in files"
+            return f"bad impact: {ascii(x)[1:-1]} is not in files"  # ascii: the pager file must be able to hold it
         if not re.fullmatch(r"tests/[\w./-]+", x) or ".." in x:
-            return f"bad impact: {x} is not a test path"
+            return f"bad impact: {ascii(x)[1:-1]} is not a test path"
     if "stack_files" in s:  # STACKLOCK1: read only for this lane (chain_verify), so lock_files() leaves them out
         held = s["stack_files"]
         if type(held) is not list or not all(type(x) is str for x in held):
@@ -1986,11 +1997,13 @@ def validate_slice(s):
         if len(set(held)) != len(held):
             return "bad stack_files: a path twice"
         for x in held:
+            if re.search(r"[*?\[]", x):
+                return f"bad stack_files: {ascii(x)[1:-1]} is a pattern"
             if x not in s.get("files", []):
-                return f"bad stack_files: {x} is not in files"
+                return f"bad stack_files: {ascii(x)[1:-1]} is not in files"
         if type(s.get("stack")) is not list or not s["stack"]:
             return "bad stack_files: the row has no stack"
-        if not lock_files(s):
+        if all(covered(x, held) for x in lock_files(s)):
             return "bad stack_files: no file is left that the lane edits itself"
     if s.get("worker", "claude") not in (*WORKERS, "auto"):  # absent = claude; "auto" = Conveyor.route
         return "bad worker"
@@ -2623,7 +2636,7 @@ def lint_slice(s, prompt_text, exists, known_ids, owned=True, kind=None):
             return f"granted path {f} not in the main checkout (mark it (new) in the prompt)"
     unknown = [d for d in s.get("depends_on", []) if d not in known_ids]
     if unknown:
-        return f"unknown depends_on {', '.join(unknown)}"
+        return f"unknown depends_on {', '.join(ascii(d)[1:-1] for d in unknown)}"
     return None
 
 
@@ -4711,7 +4724,8 @@ class Conveyor:
                 self.api_backoff_until = self.now() + API_STOP_GRACE_S * 10
                 return False
             self.record(lanes, name, f"api-{pid}", d.model, d.effort, base, dest, files=s.get("files", []),
-                        slice_=True, worker="api", api_pid=[pid, born])  # the restart orphan kill
+                        slice_=True, worker="api", stack_files=s.get("stack_files"),
+                        api_pid=[pid, born])  # the restart orphan kill
         self.api_proc[name] = (proc, meter, th)
         self.api_diag[name] = diag
         busy.add(name)
@@ -5454,7 +5468,7 @@ class Conveyor:
                 return f"not a repo file path: {p[:80]}", paths  # a folder would cover the R1 files in it
             if any(d in p.lower() for d in GRANT_DENY):
                 return f"security list (R1): {p}", paths
-            if files_overlap([p], lanes.get(name, {}).get("stack_files", [])):  # STACKLOCK1: it would stay unlocked
+            if covered(p, lanes.get(name, {}).get("stack_files", [])):  # STACKLOCK1: it would stay unlocked
                 return f"{p} is a stack file of this lane (read only)", paths
             other = next((n for n in self.running(lanes) if n != name
                           and files_overlap([p], lanes[n].get("files", []))), None)
@@ -7180,7 +7194,8 @@ class Conveyor:
             dest.write_text(text, encoding="utf-8")
             rewritten = old not in ("main", base) and self.rewrite_prompt(s, old, base)  # CONVBASE1
         self.record(lanes, sid, lane_id, s["model"], s["effort"], base, dest,
-                    files=s.get("files", []), slice_=True, rules=s.get("rules"), **trial)
+                    files=s.get("files", []), slice_=True, rules=s.get("rules"),
+                    stack_files=s.get("stack_files"), **trial)
         busy.add(sid)
         if old not in ("main", base):  # BASEAUTO1
             self.event("base_refreshed", slice=sid, old=old, new=base, prompt_rewritten=rewritten)
@@ -7677,7 +7692,7 @@ class Conveyor:
 
     def note_backlog_errors(self, errors):
         """One backlog-invalid attention episode per distinct error text."""
-        text = "; ".join(errors)[:300]
+        text = utf8_text("; ".join(errors)[:300])
         cur = self.pager_flag("backlog_invalid")
         if text and (not cur or cur[0] != text):
             self.pager_flag("backlog_invalid", [text, self.now()])
@@ -7708,8 +7723,8 @@ class Conveyor:
             else:  # a cap refused the last one: the next choice of the same judging
                 s = rows.pop(0) if rows else None
             judged, rows = rows, None  # every other way out of this turn judges again
-            self.backlog_view = [{"id": k, "state": v} for k, v in view.items()] + \
-                                [{"error": e} for e in errors]
+            self.backlog_view = [{"id": k, "state": utf8_text(v)} for k, v in view.items()] + \
+                                [{"error": utf8_text(e)} for e in errors]
             if first_pick:  # every slice judged once: a stable item for the attention list
                 first_pick = False
                 self.note_backlog_errors(errors + [f"slice {k}: {v}" for k, v in view.items()
@@ -9542,11 +9557,11 @@ class Conveyor:
             if any(not CHAIN_NAME_RE.fullmatch(p) or ".." in p for p in names):  # checked before the exclusion
                 return None, f"{c[:7]} changes an unsafe file name"
             files = sorted(p for p in names if not chain_report_file(p))
-            def covered(p, globs):
-                return any(p == g or (p.count("/") == g.count("/") and fnmatch.fnmatchcase(p, g)) for g in globs)
             # the row can change after the start: what the record left unlocked counts too
             held = [*s.get("stack_files", []), *ln.get("stack_files", [])] if c == sha else []
-            outside = [p for p in files if not covered(p, s.get("files", [])) or covered(p, held)]
+            # held is asked of every name: a report name may be a stack file too
+            outside = [p for p in sorted(names)
+                       if covered(p, held) or (p in files and not covered(p, s.get("files", [])))]
             if outside:
                 return None, "files outside the grant: " + ", ".join(map(repr, outside[:3]))
             if not files:

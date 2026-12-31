@@ -222,6 +222,12 @@ class TestLaunch(ApiLane):
         self.assertTrue(self.proc.stdin.closed)
         self.assertNotIn(MARK, self.disk_text())  # lanes.json, events, started prompt
 
+    def test_the_api_start_records_the_stack_files(self):  # STACKLOCK1FIX F1
+        read = "jarvis/read.py"
+        self.assertTrue(self.launch(self.slice_(files=["jarvis/x.py", read], stack=["d" * 40], stack_files=[read])))
+        ln = self.lanes["S1"]
+        self.assertEqual((ln["worker"], ln["stack_files"], conveyor.lock_files(ln)), ("api", [read], ["jarvis/x.py"]))
+
     def test_at_most_one_overflow_lane(self):
         self.assertTrue(self.launch(self.slice_()))
         self.assertFalse(self.launch(self.slice_("S2")))

@@ -893,7 +893,7 @@ class TestBacklog(Base):
         self.assertEqual(self.fake.bg_names(), ["OK"])
         v = self.view()
         self.assertEqual(v["DEP"], "held: unknown depends_on GHOST")
-        self.assertEqual(v["NUL"], "held: unknown depends_on G\x00")  # a NUL path never crashes the pass
+        self.assertEqual(v["NUL"], "held: unknown depends_on G\\x00")  # a NUL path never crashes the pass
         self.assertTrue(v["MISS"].startswith("held: granted path jarvis/nope.py not in"))
         self.assertEqual(v["INTCONV"], "held: @main-checkout needs an integration (INT...) id")
         (item,) = [a for a in self.status()["attention"] if a["id"] == conveyor.BACKLOG_BAD_ID]
@@ -14041,6 +14041,20 @@ class TestChain(AutopilotBase):
                     self.assertFalse(self.prompt("INT-SRC").exists())
                     self.assertFalse(self.prompt("CLREV-SRC").exists())
 
+    def test_neg_an_own_commit_that_touches_a_report_named_stack_file_is_refused(self):
+        self.stacked()
+        rep = "build/reports/NOTE.md"
+        key = self.PIN + ("diff", "--name-only", "--ignore-submodules=none", "--no-renames", "-z", f"{self.SHA}^", self.SHA)
+        s = {"files": [*self.STACK["files"], rep], "stack": self.STACK["stack"], "review_base": self.RB}
+        for names in (f"scripts/a.py\0{rep}\0", f"{rep}\0"):
+            self.git.fail[key] = (0, names)
+            for row, ln in (([rep], []), ([], [rep])):
+                with self.subTest(names=names, row=row, ln=ln):
+                    self.assertEqual(self.c.chain_verify({**s, "stack_files": row}, {"stack_files": ln}, self.SHA),
+                                     (None, f"files outside the grant: {rep!r}"))
+        self.git.fail[key] = (0, f"scripts/a.py\0{rep}\0")  # not held: a report name stays outside the verdict
+        self.assertEqual(self.c.chain_verify(s, {}, self.SHA), (ORIGIN, sorted(self.STACK["files"])))
+
     def test_neg_the_stack_files_of_the_lane_record_count_after_the_row_lost_them(self):
         self.stacked()
         s = {"files": self.STACK["files"], "stack": self.STACK["stack"], "review_base": self.RB}
@@ -22398,8 +22412,9 @@ class TestStackFiles(Base):
     A = {"id": "A", "chain": ["CLREV", "INT"], "approved": True, "stack": [S1], "review_base": RB,
          "files": [OWN, READ], "stack_files": [READ]}
     B = {"id": "B", "files": [READ]}
+    n6_claim, lease, n6_result = TestN6Lease.n6_claim, TestN6Lease.lease, TestN6Lease.n6_result
 
-    def rows(self, *rows):
+    def rows(self, *rows, run=True):
         (self.base / "prompts").mkdir(parents=True, exist_ok=True)
         for s in rows:
             if s.get("stack"):
@@ -22407,7 +22422,8 @@ class TestStackFiles(Base):
                     f"@jarvis lane={s['id']} model=sonnet effort=medium base=main\nBASE AT {s['stack'][-1]}\n" + "".join(f"{f} (new)\n" for f in s["files"]),
                     encoding="utf-8")
         self.backlog(*rows)
-        self.c.pass_once()
+        if run:
+            self.c.pass_once()
 
     def check(self, **kw):
         s = {"title": "t", "model": "opus", "effort": "high", "tier": "T1", "prompt": "p.md", **self.A, **kw}
@@ -22425,7 +22441,44 @@ class TestStackFiles(Base):
     def test_neg_a_stack_file_that_is_not_in_files_is_refused(self):
         for x in ("scripts/other.py", "jarvis/READ.py", "jarvis\\read.py", self.READ + " ", ""):
             with self.subTest(x=x):
-                self.assertEqual(self.check(stack_files=[x]), f"bad stack_files: {x} is not in files")
+                self.assertEqual(self.check(stack_files=[x]), f"bad stack_files: {ascii(x)[1:-1]} is not in files")
+
+    def test_neg_a_pattern_in_stack_files_is_refused(self):
+        for x in ("scripts/*.py", "jarvis/rea?.py", "jarvis/[r]ead.py", "*", "jarvis/**"):
+            with self.subTest(x=x):
+                self.assertEqual(self.check(files=[x, self.OWN], stack_files=[x]), f"bad stack_files: {x} is a pattern")
+        self.assertEqual(self.check(files=["scripts/*.py", "scripts/a.py"], stack_files=["scripts/*.py"]),
+                         "bad stack_files: scripts/*.py is a pattern")  # it covers the file that is left
+        # a pattern that the lane edits itself is still a grant, also over a plain stack file
+        self.assertIsNone(self.check(files=["jarvis/*.py", self.READ]))
+
+    def test_neg_an_odd_path_refuses_only_its_own_row(self):
+        for odd in ("\ud800", "jarvis/\udfff.py", "tests/\ud800\n.py"):
+            for key, kw, why in (
+                    ("stack_files", {}, "bad stack_files: %s is not in files"),
+                    ("stack_files", {"files": [self.OWN, odd]}, None),  # the granted path of lint_slice
+                    ("impact", {}, "bad impact: %s is not in files"),
+                    ("impact", {"files": [self.OWN, self.READ, odd]}, "bad impact: %s is not a test path"),
+                    ("stack", {}, "bad stack"),
+                    ("depends_on", {}, "unknown depends_on %s")):
+                with self.subTest(odd=ascii(odd), key=key, why=why):
+                    self.rows(self.A, run=False)  # A's prompt
+                    self.backlog({**self.A, **kw, key: [odd]}, self.B)
+                    self.c.pass_once()
+                    self.assertEqual(self.fake.bg_names(), ["B"])
+                    self.assertIn("B", str(self.status()["backlog"]))  # the status page is written too
+                    if why:
+                        self.assertIn(why.replace("%s", ascii(odd)[1:-1]), self.c.pager_flag("backlog_invalid")[0])
+                self.tearDown()
+                self.doCleanups()
+                self.setUp()
+
+    def test_neg_an_odd_id_refuses_only_its_own_row(self):
+        self.backlog(self.B, {**self.B, "id": "\ud800", "prompt": "build/conveyor/prompts/B.md"})
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["B"])
+        self.assertIn("(\\ud800): bad id", self.c.pager_flag("backlog_invalid")[0])
+        self.assertIn("(\\ud800): bad id", self.status()["backlog"][-1]["error"])
 
     def test_neg_a_row_whose_every_file_is_a_stack_file_is_refused(self):
         why = "bad stack_files: no file is left that the lane edits itself"
@@ -22458,6 +22511,24 @@ class TestStackFiles(Base):
         ln = self.lanes()["A"]
         self.assertEqual(ln["files"], [self.OWN, self.READ])
         self.assertEqual(ln["resume_refused"], f"{self.READ} is a stack file of this lane (read only)")
+
+    def test_the_grant_check_matches_a_stack_file_like_chain_verify(self):
+        for held, p, refused in ((self.READ, self.READ, True), (self.READ, self.READ + "i", False),
+                                 ("jarvis/*.py", "jarvis/data.json", False), ("jarvis/*.py", self.READ, True),
+                                 ("jarvis/*.py", "jarvis/ui/x.py", False)):  # a record of before the pattern rule
+            with self.subTest(held=held, p=p):
+                got = self.c.grant_check("A", [p], f"STATUS: BLOCKED\nNEEDS FILES: {p}\n",
+                                         {"A": {"files": [self.OWN], "stack_files": [held]}})
+                self.assertEqual("stack file of this lane" in str(got), refused, got)
+
+    def test_an_n6_claim_records_the_stack_files(self):
+        self.rows({**self.A, "tier": "T1"}, self.B, run=False)
+        self.n6_claim("A")
+        self.c.pass_once()
+        self.assertEqual(self.n6_result()["state"], "started")
+        self.assertEqual(self.lanes()["A"]["stack_files"], [self.READ])
+        self.c.pass_once()
+        self.assertEqual(sorted(self.fake.bg_names()), ["A", "B"])  # its read only file holds nobody
 
     def test_a_read_only_stack_file_does_not_hold_another_slice(self):
         self.rows(self.A, self.B)
