@@ -281,6 +281,62 @@ class CoreProjectDriveTests(unittest.TestCase):
                 for target in ("src/a.py", "src/b.py"):  # no lease was claimed, so none can leak
                     self.memory.claim_work_lease(target, "other", "new", now=self.drive_now, lease=LEASE)
 
+    # PROJPAUSE2: two optional ports may be handed through, by name and only when callable; anything else refuses.
+    def optional_ports(self, extra):
+        """A ready run whose provider gives every required port and *extra*: (task, the typed build_ports mock)."""
+        self.setUp()
+        typed = mock.patch("jarvis.work_ports.build_ports", mock.create_autospec(REAL_BUILD_PORTS)).start()
+        first, _ = self.ready()
+        base = self.core.project_drive
+        core_given = {"store", "run_id", "boot_id", "lease", "lease_target", "targets", "jarvis_repo", "plan_hash"}
+        required = {
+            name: mock.Mock() for name, p in inspect.signature(REAL_BUILD_PORTS).parameters.items()
+            if p.default is inspect.Parameter.empty and name not in core_given | {"worker"}
+        }
+        self.core.project_drive = lambda run_id, step: {**base(run_id, step), **required, **extra}
+        return first, typed
+
+    def test_neg_core_takes_no_other_port(self):
+        def port(*_args):
+            return ()
+
+        for name, value in (("root_cause", "a sentence"), ("root_cause", None), ("gate_findings", []),
+                            ("gate_findings", "x"), ("correction_findings", port), ("root_causes", port),
+                            ("save_step", port), ("state", port), ("Root_Cause", port)):
+            with self.subTest(name=name, value=str(value)[:20]):
+                first, typed = self.optional_ports({name: value})
+                before_run, before_steps = self.memory.latest_work_run("r"), self.memory.work_steps("r")
+                result = self.resume(first)
+                self.assertIs(result.status, RunStatus.FAILED)
+                self.assertIn("refused: drive_deps", result.result.summary)
+                typed.assert_not_called()
+                self.worker.start.assert_not_called()
+                self.assertEqual(self.drive_calls, [])
+                self.assertEqual(self.memory.latest_work_run("r"), before_run)
+                self.assertEqual(self.memory.work_steps("r"), before_steps)
+
+    def test_the_two_optional_ports_reach_the_driver(self):
+        def cause(*_args):
+            return "cause"
+
+        def findings(*_args):
+            return ()
+
+        for given in ({"root_cause": cause}, {"gate_findings": findings},
+                      {"root_cause": cause, "gate_findings": findings}):
+            with self.subTest(given=sorted(given)):
+                first, typed = self.optional_ports(given)
+                self.resume(first)
+                self.assertTrue(self.drive_calls)
+                typed.assert_called()
+                self.assertFalse(set(given) & set(typed.call_args.kwargs))
+                for name in ("root_cause", "gate_findings"):
+                    if name in given:
+                        self.assertIs(getattr(typed.return_value, name), given[name])
+                    else:
+                        self.assertIsNot(getattr(typed.return_value, name, None), cause)
+                        self.assertIsNot(getattr(typed.return_value, name, None), findings)
+
     # PM26W1FIX5 F3: an exception inside resume_project_run (not a ValueError) strands no lease either.
     def test_fix5_f3_proof_leases_released_when_resume_raises(self):
         first, _ = self.ready()
@@ -539,6 +595,7 @@ class RealDriverTests(CoreProjectDriveTests):
         self.assertIs(self.memory.load_task(first.id).status, TaskStatus.FAILED)
 
     # The fake-drive wiring tests do not apply to the real driver.
+    test_the_two_optional_ports_reach_the_driver = None
     test_a1_each_slice_is_one_chain_task_driven_once_per_resume = None
     test_a2_gates_rechecked_before_every_step = None
     test_a3_n5_applied_step_is_not_applied_again = None

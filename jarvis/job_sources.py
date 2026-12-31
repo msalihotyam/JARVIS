@@ -1022,6 +1022,7 @@ LIVE_WHY = {
     "destination_exists": "Teslim klasörü zaten var",
     "stopped": "İş durduruldu",
     "plan_invalid": "Plan gerçek çalıştırmaya uymuyor",
+    "stuck_twice": "İkinci kez takıldı, iş durdu",
 }
 LIVE_OTHER = "Beklenmeyen bir nedenle durdu"
 RESUME_WHY = {  # what resume_trial and cut_runs can answer beside the words a start can end with; for the row (VZRESUME1)
@@ -1034,6 +1035,27 @@ RESUME_WHY = {  # what resume_trial and cut_runs can answer beside the words a s
     "lease_held": "Önceki çalışmanın kapandığı kesin değil; en çok 30 dakika sonra yeniden bas",
     "io": "Çalıştırma izni yazılamadı; yeniden bas",
     "bad_argument": "İstek geçersiz",
+}
+# PROJPAUSE2: what the child says when it refuses "stop" or "again" for a paused job, word for word as work_proc
+# writes it, plus its two ends "busy" and "unknown_run"; for the two clicks (VZPACK1). Behind "approval refused"
+# the child adds ": <why>".
+PAUSED_WHY = {
+    "the run is not paused": "Bu iş artık duraklatılmış değil",
+    "the stop marks cannot be read": "Durdurma kayıtları okunamadı; yeniden bas",
+    "the operator stopped it": "Bu işi sen durdurdun",
+    "not one stuck slice": "Takılan tek bir adım yok, bu iş yeniden denenemez",
+    "it was tried again already": "Bu adım zaten bir kez daha deneniyor",
+    "it is stuck for the second time": "Bu adım ikinci kez takıldı, bir daha denenmez",
+    "the finding cannot be read": "Adımın neden takıldığı okunamadı",
+    "the slice cannot be tried again": "Bu adım yeniden denenemez",
+    "approval refused": "Planın onayı artık geçerli değil",
+    "the time of the job ran out": "İşin süresi doldu",
+    "the brief is not ready": "İşin tanımı hazır değil",
+    "the budget is spent": "İşin bütçesi bitti",
+    "the inbox cannot be read": "Yazdığın düzeltme okunamadı; yeniden bas",
+    "the sentence says nothing new": "Yazdığın cümle yeni bir şey söylemiyor; nedeni yaz ve yeniden bas",
+    "busy": RESUME_WHY["lease_held"],
+    "unknown_run": "Bu iş kayıtta yok",
 }
 # VXMARK1: the part of a live job that was at work, as jarvis.work_live_ports leaves it in the work folder
 LIVE_STEPS = {"write": "Yazma", "test": "Test", "review": "İnceleme", "delivery": "Teslim"}

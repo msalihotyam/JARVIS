@@ -1943,6 +1943,8 @@ class AgentCore:
         deps = dict(provided)
         boot_id, now, lease = deps.pop("boot_id"), deps.pop("now"), deps.pop("lease")
         boot = {name: deps.pop(name) for name in ("boot_scan", "boot_record", "boot_resume") if name in deps}
+        # The two optional ports of one more round (work_driver); a value that is not callable stays and is refused below.
+        boot.update({name: deps.pop(name) for name in ("root_cause", "gate_findings") if callable(deps.get(name))})
         resume_args = {
             name: deps.pop(name)
             for name in ("granted_targets", "usage", "quota_available", "large_budget") if name in deps
