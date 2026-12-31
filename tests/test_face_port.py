@@ -270,6 +270,15 @@ class CommandTests(unittest.TestCase):
                     (1,), (None,), 0, {}):
             self.assertFalse(port.is_sent_ids(bad), bad)
 
+    def test_a_view_says_no_start_unless_the_service_says_yes(self):  # OWNWIN1
+        vm = port.present([], {"ring": "idle"}, None, "yazili", "small", "ok")
+        self.assertIs(vm.can_start, False)
+        self.assertIs(port.device_view(port.common_view(vm), {}).can_start, False)
+        # the private layer of a device cannot claim it: only the service writes it
+        self.assertIs(port.device_view(port.common_view(vm), {"can_start": True}).can_start, False)
+        slots = {name: getattr(vm, name) for name in port.ViewModel.__slots__}
+        self.assertIs(port.ViewModel(**{**slots, "can_start": True}).can_start, True)
+
     def test_closed_set_each_valid_command_is_typed(self):
         self.assertEqual({c["name"] for c in VALID} | {"talk_cancel", "send_to_phone", "pair_code", "transcript_clear",
                                                          "topic_open", "recap", "attach_blob", "detach",

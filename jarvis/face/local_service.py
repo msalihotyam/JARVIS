@@ -625,7 +625,8 @@ class LocalService:
                  feed=None, feed_clock=time.monotonic, focus=None, outbox=None, jobs=None,
                  speaker=None, said=None, speak_wait=0.2, requests=None, wall=None, holo_open=None,
                  files=None, phone=None, phone_ready=None, attachments=None, runs=None, tz=None, day_text=None,
-                 starts=None, brain_choice=None, attention=None, out_root=None):
+                 starts=None, brain_choice=None, attention=None, out_root=None,
+                 own_device=None):
         # ATTINTAKE1R: files is the uploaded-file store (FileBlobs), attachments the one AttachIndex writer;
         # either None refuses attach_blob / detach "not_available".
         self._files, self._attach = files, attachments
@@ -672,6 +673,8 @@ class LocalService:
         self._runs, self._detail, self._fixer = _run_source(runs), (), None
         self._starts, self._cards = _start_source(starts), []  # AC2WIRE1: Başlat, the plan cards (memory only) and the waiting jobs
         self.can_start = self._starts is not None  # the view shows Başlat only for exactly True
+        # OWNWIN1: the id that the host paired for this PC; net_server takes its key from 127.0.0.1 only, so the id is this PC
+        self._own = own_device if is_device(own_device) else LOCAL_DEVICE
         self._fix_n, self._fixes = 0, queue.Queue(CORRECTIONS_DEPTH)  # (job id, correction id, text)
         self._unread = True  # until the core has read the log once (its now is set then, a failed read leaves it 0)
         self._counts = {"steps": 0, "errors": 0, "refusals": 0, "brain_failures": 0, "last_error": None}
@@ -762,13 +765,18 @@ class LocalService:
         if self._attach is not None:  # ATTINTAKE1R: this device's pending chips only
             layer = {**layer, "draft_chips": tuple(_chip(r) for r in self._attach.pending(device))}
         vm = device_view(shown, layer)
-        if device != LOCAL_DEVICE:  # VXMARK1: the real run is offered in this PC's own window only
+        own = self._is_own(device)
+        if not own:  # VXMARK1: the real run is offered in this PC's own window only
             vm = _without_go(vm)
         with self._claim_lock:  # NITROONCE1FIX: the receipt a window clears its draft by: this device's accepted ids
             sent = tuple(i for i, c in self._claims.get(device, {}).items()
                          if c.done.is_set() and c.answer is not None and type(c.answer) is not Refusal)[-SENT_IDS:]
         return ViewModel(**{**{s: getattr(vm, s) for s in ViewModel.__slots__}, "folded": folded, "newer": newer,
-                            "sent_ids": sent})
+                            "sent_ids": sent, "can_start": own and self.can_start is True})
+
+    def _is_own(self, device):
+        """OWNWIN1: is this device this PC itself, in process or as the window that the service paired for this PC?"""
+        return type(device) is str and device in (LOCAL_DEVICE, self._own)
 
     def _with_turn_chips(self, vm):
         """ATTINTAKE1R: each PC turn row carries the attachments bound to it (ids; origin "phone" for a Telegram
@@ -1717,8 +1725,10 @@ class LocalService:
             vm = self._rebuild()
         if not self._draw(vm) or self._stop.is_set():
             return False
-        seen, whole = self.view(LOCAL_DEVICE), _readable(text)
-        return type(seen) is ViewModel and any(r.entry_id == row_id and r.text == whole for r in seen.rows)
+        whole = _readable(text)
+        views = [self.view(d) for d in {LOCAL_DEVICE, self._own}]  # OWNWIN1: also where the paired window of this PC stands now
+        return all(type(seen) is ViewModel and any(r.entry_id == row_id and r.text == whole for r in seen.rows)
+                   for seen in views)
 
     def _dialog_open(self, key):
         """V2VOICECONFIRM1 F1: whether the start dialog of a Kalanlar row waits for an answer typed here as well.
@@ -1726,14 +1736,14 @@ class LocalService:
         FIX F9: it waits only once its question was shown (a stage); a dialog still being prepared asks nothing."""
         try:
             talk = getattr(self._starts, "_talk", None)
-            return key == _voice_key(LOCAL_DEVICE) and talk is not None and getattr(talk, "stage", None) is not None
+            return self._is_own(key) and talk is not None and getattr(talk, "stage", None) is not None
         except Exception:  # noqa: BLE001 - a broken start object never blocks the chat
             return False
 
     def _start_answer(self, command, key, word):
         """AC7WIRE1: a message typed here may answer the open dialog of a Kalanlar row; None: it is not for the dialog."""
         take = getattr(self._starts, "answer", None)
-        if key != _voice_key(LOCAL_DEVICE):
+        if not self._is_own(key):
             return None
         try:
             got = take(command.text, word, self._screened)
@@ -2374,6 +2384,7 @@ _START_TEXTS = {"unknown_item": "Bu iş Kalanlar listesinde artık yok; başlat�
                 "waiting": "Bu iş onaylandı; satırındaki “Gerçekten çalıştır” ile başlar.",
                 "expired": "Bu işin onayının süresi doldu; işi Kalanlar'a başka sözlerle yeniden ekle.",
                 "going": "Bu iş zaten başlatılıyor.",
+                "running": "Bu iş zaten çalışıyor.",  # OWNWIN1: a second click while the first one's run is alive
                 "not_offered": "Bu iş şu an gerçekten çalıştırılamaz; hiçbir şey başlatılmadı."}
 _ANSWER_TAKEN = "Yanıtın alındı."
 _ANSWER_WAIT = "Bir proje sorusu hazırlanıyor; mesajın alınmadı. Soru ekrana gelince yeniden yaz."

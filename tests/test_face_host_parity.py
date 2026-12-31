@@ -810,5 +810,32 @@ class HoloCardSetupTests(unittest.TestCase):
         self.assertEqual("rapor.md", svc.view(port.LOCAL_DEVICE).holo["title"])
 
 
+
+class OwnWindowSetupTests(unittest.TestCase):
+    """OWNWIN1 on service_host.build: "Başlat" for this PC's own window (its paired key over loopback) and
+    port.LOCAL_DEVICE; a paired phone or Nitro is told no. It is a flag of the view, so it is no ROWS row."""
+
+    boot = LocalWindowPinTests.boot
+
+    def said(self, run, key, peer=net_server.LOOPBACK, extra="X-Face-Starts: 1\r\n"):
+        status, body = run.ask(req("GET", "/view?since=0", key=key, extra=extra), peer)
+        return wire.decode_view(body)[2].can_start if status == 200 else status
+
+    def test_only_this_pc_is_told_that_it_may_start(self):
+        saved = {}
+        run = self.boot(make_root(self), saved, itertools.count(1000, 10))
+        own, nitro = saved["key"], run.host._registry.pair(run.host._registry.issue_code(NOW), "Nitro", NOW)
+        service = run.host._service
+        for can in (True, False):  # the host of this test has no start object: the flag is set where the host sets it
+            for layer in (service, getattr(service, "_inner", service)):
+                layer.can_start = can
+            with self.subTest(can=can):
+                self.assertIs(service.view(port.LOCAL_DEVICE).can_start, can)
+                self.assertIs(self.said(run, own), can)
+                self.assertIs(self.said(run, own, extra=""), False)  # a window of before OWNWIN1 gets the view it knows
+                self.assertEqual([self.said(run, nitro.key, peer) for peer in (TAIL, net_server.LOOPBACK)], [False, False])
+                self.assertEqual(self.said(run, own, TAIL), 401)
+
+
 if __name__ == "__main__":
     unittest.main()

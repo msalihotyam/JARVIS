@@ -256,8 +256,8 @@ _PANES = (
     ("topics", port.is_canonical_topics),
     ("jobs", port.is_canonical_jobs),  # FACEJOBS1: None (no job source) is the default, never written
 )
-_FLAGS = ("topic_switch", "recap", "phone_ready", "speech_available", "dictation_available")  # view flags (FACETOPICCMD1B, FACEPORTGAP4B,
-# FACESPEAKBIND1A, DICTAVAIL1): written only when not the default, so dictation_available only while False;
+_FLAGS = ("topic_switch", "recap", "phone_ready", "speech_available", "dictation_available", "can_start")  # view flags
+# (FACETOPICCMD1B, FACEPORTGAP4B, FACESPEAKBIND1A, DICTAVAIL1, OWNWIN1): written only when not the default, so dictation_available only while False;
 # a non-bool flag refuses the whole view (0 == False would hide it)
 _OPTIONAL = frozenset({"transcripts", "draft_chips", "speech", "conveyor_requests", "folded", "newer", "proposals", "waiting", "remaining_ids", "job_detail", "warm", "alert", "sent_ids", "holo", *(name for name, _ in _PANES), *_FLAGS})  # absent means the default
 
@@ -347,10 +347,11 @@ def decode_view(body):
 
 VIEW_WAITS_HEADER = "X-Face-Waits"  # TURNLANE1FIX F7: a window that reads "waiting" sends it as "1"
 VIEW_SENDS_HEADER = "X-Face-Sends"  # NITROONCE1FIX: a window that reads "sent_ids" sends it as "1"
+VIEW_STARTS_HEADER = "X-Face-Starts"  # OWNWIN1: a window that reads "can_start" sends it as "1"
 
 
 @_public
-def encode_view(boot, version, view, waits=True, sends=True):
+def encode_view(boot, version, view, waits=True, sends=True, starts=True):
     """Canonical view envelope; WireError("too_large") past MAX_VIEW_BYTES (server answers 500)."""
     _check(type(view) is port.ViewModel and type(view.rows) is tuple and type(view.open_cards) is frozenset, "view")
     _check(all(type(r) is port.Row and type(r.chips) is tuple and type(r.failed) is bool for r in view.rows), "view")
@@ -396,11 +397,13 @@ def encode_view(boot, version, view, waits=True, sends=True):
         data["sent_ids"] = list(view.sent_ids)  # NITROONCE1FIX: written even when empty: it says the service tells them
     if not sends:
         data.pop("sent_ids", None)  # only a window that sends VIEW_SENDS_HEADER reads the field
+    if not starts:
+        data.pop("can_start", None)  # OWNWIN1: only this PC's own window that sends VIEW_STARTS_HEADER gets the field
     out = _dumps({"wire": WIRE, "boot": boot, "version": version, "view": data})
     back = decode_view(out)  # the server never sends what a window refuses
     _check(back[:2] == (boot, version) and all(
         getattr(back[2], n) == getattr(view, n) for n in port.ViewModel.__slots__
-        if (waits or n != "waiting") and (sends or n != "sent_ids")), "view")
+        if (waits or n != "waiting") and (sends or n != "sent_ids") and (starts or n != "can_start")), "view")
     return out
 
 

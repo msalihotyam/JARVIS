@@ -2111,6 +2111,68 @@ class StartCommandTests(Case):
         svc._feed = None
         self.assertIsNone(fake.row_text(START_ID))
 
+    # -- OWNWIN1: the window that the service paired for this PC is this PC ---------------------------------------
+
+    OWN = "b" * 16
+
+    def own_service(self, own=OWN, **kw):
+        fake = StartFake(**kw)
+        svc, _jobs = self.voice(feed=FakeFeed(START_PANE), starts=fake, own_device=own)
+        svc.can_start = fake.can_start  # service_host sets it on the outer service
+        return svc, fake
+
+    def test_the_own_window_of_this_pc_sees_the_start_and_the_real_run_and_no_other_does(self):
+        svc, fake = self.own_service()
+        fake.rows = (("run-1", "Tarif defteri · sırada", VOICE_NOW),)
+        fake.offers = lambda: {"run-1": "Soru?"}
+        fake.changed()
+        for device, mine in ((ls.LOCAL_DEVICE, True), (self.OWN, True), (VOICE_REMOTE, False), (None, False)):
+            with self.subTest(device=device):
+                vm = svc.view(device)
+                self.assertEqual([(j["id"], j.get("go")) for j in vm.jobs["queued"]], [("run-1", "Soru?" if mine else None)])
+                self.assertIs(vm.can_start, mine)
+
+    def test_neg_a_service_that_cannot_start_says_so_to_its_own_window(self):
+        for can in (False, None, 1, "yes"):
+            with self.subTest(can=can):
+                svc, _fake = self.own_service(can_start=can)
+                self.assertEqual([svc.view(d).can_start for d in (ls.LOCAL_DEVICE, self.OWN)], [False, False])
+
+    def test_the_own_window_answers_the_dialog_and_another_window_chats(self):
+        svc, fake = self.own_service()
+        calls = []
+        fake.answer = lambda *call: calls.append(call[:2]) or "taken"
+        self.assertEqual(self.say(svc, "evet", self.OWN), ls._ANSWER_TAKEN)
+        self.assertEqual(calls, [("evet", True)])
+        VoiceCmdTests.chat(self, svc, "evet", VOICE_REMOTE)
+        self.assertEqual(len(calls), 1)
+
+    def test_neg_the_open_dialog_waits_for_this_pc_only(self):
+        svc, fake = self.own_service()
+        self.assertIs(svc._dialog_open(self.OWN), False)  # no dialog yet
+        fake._talk = SimpleNamespace(stage="ask")
+        self.assertEqual([svc._dialog_open(key) for key in (ls.LOCAL_DEVICE, self.OWN, VOICE_REMOTE, None)],
+                         [True, True, False, False])
+
+    def test_neg_an_odd_own_id_makes_nobody_this_pc(self):
+        class Text(str):
+            pass
+        for odd in (None, "", "x", 7, "B" * 16, "b" * 15, "b" * 17, Text(self.OWN), ["b"], True):
+            with self.subTest(odd=repr(odd)):
+                svc, _fake = self.own_service(odd)
+                self.assertEqual([svc._is_own(d) for d in (ls.LOCAL_DEVICE, odd, self.OWN, None, "")], [True] + [False] * 4)
+        svc, _fake = self.own_service()
+        self.assertEqual([svc._is_own(d) for d in (self.OWN, Text(self.OWN), None, ["b"])], [True, False, False, False])
+
+    def test_neg_a_question_the_own_window_does_not_show_was_not_asked(self):
+        svc, fake = self.own_service()
+        self.assertIs(fake.say("Soru"), True)
+        whole = svc.view
+        for hidden in (ls.LOCAL_DEVICE, self.OWN):
+            with self.subTest(hidden=hidden), mock.patch.object(
+                    svc, "view", lambda d: None if d == hidden else whole(d)):
+                self.assertIs(fake.say("Soru"), False)
+
     def test_another_device_starts_and_taps_nothing(self):
         svc, fake = self.started()
         self.assertTrue(fake.show_card(start_card(1)))

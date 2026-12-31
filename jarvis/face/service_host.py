@@ -543,6 +543,8 @@ class WorkStarts:
                 return job_sources.Refused("closed")
             if run_id in self._clicked:
                 return job_sources.Refused("going")
+            if run_id not in self._waits and self._runs.lives(run_id):  # OWNWIN1: the first click's child is at work
+                return job_sources.Refused("running")
             if run_id not in self._waits or self._no_go(run_id) is not None:
                 return job_sources.Refused("not_offered")
             self._clicked[run_id] = _GO_NOW
@@ -1481,7 +1483,7 @@ class Host:
         if type(listed) is tuple:
             self._devices = sum(1 for d in listed if d.revoked is False)
         self._begin("local_service", say)
-        got = self._make_service(root, say)
+        got = self._make_service(root, say, device.device_id)
         if got is not None:
             return got
         self._begin("loopback", say)
@@ -1518,7 +1520,7 @@ class Host:
             if say is not None:
                 say("uyarılar başlatılamadı")
 
-    def _make_service(self, root, say):
+    def _make_service(self, root, say, own_device):
         p, talk = self._p, root / "talk"
         log = local_service.KeyedFile(talk / local_service.LOG_NAME)
         lines = talk_boundary.KeyedLog(log).read()  # as LocalService.default(): a bad log refuses to start
@@ -1614,6 +1616,7 @@ class Host:
                                                  files=files, feed=feed, feed_clock=p["clock"], focus=topics,
                                                  **{"attachments": self._attach, "runs": self._work, "tz": p["tz"],
                                                     "day_text": self.day_text, "out_root": out_root,
+                                                    "own_device": own_device,  # OWNWIN1: the same id the loopback server gets
                                                     "brain_choice": None if p["catalog"] is None else pick.save,
                                                     **phone,
                                                     **({} if self._starts is None else {"starts": self._starts}),

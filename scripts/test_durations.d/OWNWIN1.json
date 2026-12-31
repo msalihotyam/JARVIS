@@ -1,0 +1,6 @@
+{"version": 1, "classes": {
+  "tests.test_face_host_parity.OwnWindowSetupTests": 1.0,
+  "tests.test_face_view.OwnWindowStartTest": 0.5,
+  "tests.test_own_window.OtherWindowTests": 6.0,
+  "tests.test_own_window.OwnWindowTests": 8.0
+}}

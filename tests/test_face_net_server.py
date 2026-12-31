@@ -1585,6 +1585,22 @@ class SendIdRouteTests(unittest.TestCase):
                 self.assertEqual(want, wire.decode_view(body)[2].sent_ids)
                 self.assertEqual(want is not None, "sent_ids" in json.loads(body)["view"])
 
+    def test_neg_only_the_own_window_that_asks_hears_that_it_may_start(self):  # OWNWIN1
+        view = port.ViewModel(**{**{s: getattr(VIEW, s) for s in port.ViewModel.__slots__}, "can_start": True})
+        h = Harness(self, local=True, service=DeviceFake((view,)))  # a service that says yes to everybody
+        _device, nitro = h.pair("Nitro")
+        own, asks = h.local[1], "X-Face-Starts: 1\r\n"
+        for key, peer, extra, want in ((nitro, TAIL, asks, False), (nitro, net_server.LOOPBACK, asks, False),
+                                       (own, net_server.LOOPBACK, "", False),
+                                       (own, net_server.LOOPBACK, "X-Face-Starts: 0\r\n", False),
+                                       (own, net_server.LOOPBACK, asks, True)):
+            with self.subTest(own=key == own, peer=peer, extra=extra):
+                status, body = h.ask(req("GET", "/view?since=0", key=key, extra=extra), peer)
+                self.assertEqual(200, status)
+                self.assertEqual(want, "can_start" in json.loads(body)["view"])
+                self.assertIs(wire.decode_view(body)[2].can_start, want)
+        self.assertEqual((401, b""), h.ask(req("GET", "/view?since=0", key=own, extra=asks), TAIL))
+
     def test_neg_an_odd_id_or_an_id_elsewhere_is_malformed(self):
         h = Harness(self)
         _device, key = h.pair("Nitro")

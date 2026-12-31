@@ -141,6 +141,24 @@ class ViewTests(WireCase):
                 data["view"]["sent_ids"] = bad
                 self.assertReason("view", wire.decode_view, json.dumps(data).encode())
 
+    def test_can_start_is_an_optional_closed_boolean_that_only_a_window_that_asks_gets(self) -> None:  # OWNWIN1
+        slots = {s: getattr(VIEW, s) for s in port.ViewModel.__slots__}
+        self.assertIs(VIEW.can_start, False)
+        old = wire.encode_view("b", 1, VIEW)
+        self.assertNotIn("can_start", json.loads(old)["view"])  # an older service writes the same bytes
+        self.assertIs(wire.decode_view(old)[2].can_start, False)
+        view = port.ViewModel(**{**slots, "can_start": True})
+        out = wire.encode_view("b", 1, view)
+        self.assertIs(json.loads(out)["view"]["can_start"], True)
+        self.assertEqual(wire.decode_view(out), ("b", 1, view))
+        self.assertEqual(wire.encode_view("b", 1, view, starts=False), old)
+        data = json.loads(old)
+        for bad in (None, 0, 1, 1.0, "x", "true", [], {}):
+            with self.subTest(bad=bad):
+                data["view"]["can_start"] = bad
+                self.assertReason("number" if type(bad) is float else "view", wire.decode_view, json.dumps(data).encode())
+                self.assertReason("view", wire.encode_view, "b", 1, port.ViewModel(**{**slots, "can_start": bad}))
+
     def test_view_query(self) -> None:
         self.assertEqual(wire.parse_view_query("since=0"), (0, None))
         self.assertEqual(wire.parse_view_query("since=5&boot=abc"), (5, "abc"))

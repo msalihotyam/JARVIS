@@ -698,6 +698,7 @@ class HostileAnswerTests(_Base):
             "holo": (None, "x", 1, [], {}, {"kind": "text", "title": "a.md"},  # E2WIRE1: absent or the exact card
                      {"kind": "image", "title": "a", "text": "t"}, {"kind": "text", "title": "a", "text": " "},
                      {"kind": "text", "title": "a", "text": "t", "x": 1}),
+            "can_start": (None, 0, 1, "x", []),  # OWNWIN1: a view flag, bool or absent
         }
         self.assertEqual(set(shapes), set(face_port.ViewModel.__slots__))
         cases = []
@@ -706,7 +707,7 @@ class HostileAnswerTests(_Base):
             if field not in ("transcripts", "board", "remaining", "topics", "topic_switch", "recap",
                              "draft_chips", "phone_ready", "speech", "jobs",
                              "speech_available", "conveyor_requests", "folded", "newer", "proposals", "waiting", "remaining_ids",
-                             "dictation_available", "job_detail", "warm", "alert", "sent_ids", "holo"):  # the optional keys (FACEPORTGAP3; FACECILA4D K72 newer)
+                             "dictation_available", "job_detail", "warm", "alert", "sent_ids", "holo", "can_start"):  # the optional keys (FACEPORTGAP3; FACECILA4D K72 newer)
                 cases.append({**good, "view": {k: v for k, v in good["view"].items() if k != field}})
         cases += [{**good, "view": {**good["view"], "extra": 1}}, {**good, "extra": 1}, {**good, "view": []},
                   {k: v for k, v in good.items() if k != "boot"}, {k: v for k, v in good.items() if k != "view"}]
@@ -1578,6 +1579,7 @@ class SendIdTests(_Base):  # NITROONCE1: the id goes out, and an older service t
         self.assertEqual(self.ids(fake), [None, None])
         heads = {k.lower(): v for k, v in fake.seen("/view")[0]["headers"].items()}
         self.assertEqual(heads.get("x-face-sends"), "1")  # the field is asked for
+        self.assertEqual(heads.get("x-face-starts"), "1")  # OWNWIN1: so is can_start
 
     def test_neg_no_answer_to_a_post_is_sent_again_or_takes_the_id_off(self):
         for status in (400, 401, 404, 409, 429, 500, 503):  # CDX F2: a 400 may come from the transport

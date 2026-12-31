@@ -336,6 +336,7 @@ class ViewModel(_Record):
         "alert",
         "sent_ids",
         "holo",
+        "can_start",
     )
     _defaults = {
         "open_cards": frozenset(), "link": "unknown", "transcripts": (),
@@ -358,6 +359,7 @@ class ViewModel(_Record):
         # view sets it. None = this service tells none (an older one), so a window clears no draft by itself.
         "sent_ids": None,
         "holo": None,  # E2WIRE1: {"kind", "title", "text"} of the one open card, None = none; the asking window only
+        "can_start": False,  # OWNWIN1: True only in the view of this PC's own window, when the service can start a job
     }
 
     def __init__(self, *args, **kwargs):

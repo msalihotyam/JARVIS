@@ -184,7 +184,7 @@ class ClickTest(LiveCase):
         self.assertTrue(until(self.runs))
         got = self.press("work_go", job_id=run)
         self.assertIsInstance(got, port.Refusal)
-        self.assertIn(got.reason, ("going", "not_offered"))
+        self.assertIn(got.reason, ("going", "running"))
         self.work.children[-1].close()
         self.assertTrue(until(lambda: self.mark() is None))
         self.assertIsInstance(self.press("work_go", job_id=run), port.Refusal)
@@ -475,7 +475,7 @@ class LiveRowsTest(LiveCase):
         self.assertNotIn("“Tarif defteri” sıradan çıkarıldı; hiç başlamadı.", self.texts())
         starts._pump()
         self.assertEqual((len(self.runs()), starts.waiting(), self.row(run)), (1, (), {}))
-        self.refused(run, "not_offered")  # nothing is left to click
+        self.refused(run, "running")  # its own run is still alive, being stopped
         self.assertEqual(self.host.stop(5.0), "stopped")
 
     def test_neg_a_stop_in_the_moment_a_live_run_starts_stops_it_once(self):

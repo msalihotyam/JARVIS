@@ -3667,5 +3667,42 @@ def turn_wheel(win, at):
         Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
 
 
+
+class OwnWindowStartTest(unittest.TestCase):
+    """OWNWIN1: a remote window shows Başlat only when the service said yes in a good view of an ok link."""
+
+    def face(self, said, mode="remote", can=None, link="ok"):
+        shown = port.ViewModel(**{**{s: getattr(vm(), s) for s in port.ViewModel.__slots__}, "can_start": said, "link": link})
+        service = Script(lambda: shown)
+        if can is not None:
+            service.can_start = can  # what a window's own service object claims
+        face = view.FaceView(service, Clock())
+        face.setConnection(mode, "" if mode == "local" else "127.0.0.1")
+        face.refresh()
+        return face, service
+
+    def test_the_service_says_yes_for_this_window(self):
+        self.assertIs(self.face(True)[0].startAvailable, True)
+
+    def test_neg_only_a_true_of_the_service_counts(self):
+        for said in (False, None, 1, "yes", [True]):
+            for can in (None, True):
+                with self.subTest(said=said, can=can):
+                    self.assertIs(self.face(said, can=can)[0].startAvailable, False)
+
+    def test_neg_another_mode_or_a_lost_link_shows_no_start(self):
+        for mode, link in (("", "ok"), ("nitro", "ok"), ("remote", "lost")):
+            with self.subTest(mode=mode, link=link):
+                self.assertIs(self.face(True, mode, link=link)[0].startAvailable, False)
+        face, service = self.face(True)
+        service.answers[:] = [lambda: None]
+        face.refresh()
+        self.assertIs(face.startAvailable, False)
+
+    def test_the_in_process_window_still_asks_its_own_service(self):
+        self.assertIs(self.face(False, "local", can=True)[0].startAvailable, True)
+        self.assertIs(self.face(True, "local")[0].startAvailable, False)
+
+
 if __name__ == "__main__":
     unittest.main()

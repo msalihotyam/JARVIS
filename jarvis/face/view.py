@@ -743,9 +743,10 @@ class FaceView(QObject):
         if file_ok != self._file_ok:
             self._file_ok = file_ok
             self.fileAttachAvailableChanged.emit()
-        # AC2VIEW1: Başlat only in this PC's own local mode, and only when the service itself says it can start (K41)
-        start_ok = (type(self._mode) is str and self._mode == "local" and self._link == "ok"
-                    and type(self._vm) is port.ViewModel and self._can_start)
+        # AC2VIEW1: Başlat only when the service itself says it can start (K41): in local mode the service object says it;
+        # OWNWIN1: over a link only the view that the service made for this window, never the client object
+        start_ok = (type(self._mode) is str and self._link == "ok" and type(self._vm) is port.ViewModel and (
+            self._can_start if self._mode == "local" else self._mode == "remote" and self._vm.can_start is True))
         if start_ok != self._start_ok:
             self._start_ok = start_ok
             self.startAvailableChanged.emit()
@@ -963,6 +964,7 @@ class FaceView(QObject):
         "unknown_job": "Bu iş artık bekleyenlerde yok",
         "not_offered": "Bu iş şimdi başlatılamaz",
         "going": "Bu iş zaten başlatılıyor",
+        "running": "Bu iş zaten çalışıyor",
         "waiting": "Bu iş “Gerçekten çalıştır” ile başlar",
         "expired": "Onayın süresi doldu; işi yeniden ekle",
     }

@@ -1,0 +1,357 @@
+"""OWNWIN1: this PC's own window (loopback and the key that the service paired for this PC) from "Başlat" to the real run.
+
+The service is service_host's own build in a temp home, the server is the real loopback one, the window is a FaceView over
+a RemoteService. Fake are only the model answers, the child programs and the store of the key. The walk is TRIALWALK1's.
+"""
+import json
+import os
+import threading
+import time
+from types import SimpleNamespace as NS
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QThreadPool, QTimer  # noqa: E402
+from PySide6.QtGui import QGuiApplication  # noqa: E402
+
+from jarvis import job_sources, start_dialog, work_intake, work_live_ports  # noqa: E402
+from jarvis.face import keystore, net_client, net_server, port, service_config, view, wire  # noqa: E402
+from jarvis.memory import SQLiteMemoryStore  # noqa: E402
+from tests import test_face_service_host as tsh  # noqa: E402
+from tests import test_live_mark  # noqa: E402
+from tests.test_face_net_server import TAIL  # noqa: E402
+from tests.test_start_chain import NOW  # noqa: E402
+from tests.test_work_plan import example  # noqa: E402
+from tests.test_work_planner import FakePlanner, covering  # noqa: E402
+
+JOB = ("kelime_say.py icinde say(metin) fonksiyonu: bir metindeki kelimeleri sayip sozluk dondursun; "
+       "tests/test_kelime_say.py icinde unittest ile testi olsun.")
+FACTS, REST = "ornek yanit bir", "ornek yanit iki"
+RUNNING = "Bu iş zaten çalışıyor"
+FAR = "127.0.0.2"
+QUESTION = ("Claude bu işi kelime-sayaci klasöründe yazacak ve testlerini bu bilgisayarda çalıştıracak. "
+            "En çok 10 oturum, parça başına en çok 5 düzeltme. Başlasın mı?")
+
+
+def far_opener():
+    """The client's own opener, but its connections leave from FAR."""
+    class Conn(net_client._Conn):
+        def connect(self):
+            self.source_address = (FAR, 0)
+            super().connect()
+
+    class Handler(net_client._Handler):
+        def http_open(self, req):
+            return self.do_open(Conn, req)
+    with mock.patch.object(net_client, "_Handler", Handler):
+        return net_client.build_opener()
+
+
+class Kids:
+    """The dialog, the planner, the approval and the facts of the click: real code, given model answers."""
+
+    def __init__(self, target):
+        self.target = target
+
+    def propose(self, kind, context):
+        if kind == "questions":
+            return ([{"slot": "goal", "text": "Asil amac ne?"}, {"slot": "users", "text": "Kim kullanacak?"},
+                     {"slot": "platform", "text": "Hangi platform?"}] if context["round"] == 1 else
+                    [{"slot": slot, "text": f"{slot}?"} for slot in context["empty"]])
+        return {FACTS: {"goal": "kelime saymak", "users": "Salih", "platform": "Windows",
+                        "target_location": self.target},
+                REST: {"definition_of_done": "say() sozluk dondurur", "constraints": "yok", "out_of_scope": "arayuz",
+                       "acceptance_examples": [{"text": "iki kelime sayilir", "check": "test_say"}],
+                       "data_sensitivity": "düşük", "outgoing_or_money": False}}.get(context["text"])
+
+    def __call__(self, argv):
+        code, rest = argv[3], argv[4:]
+        if code == job_sources.GO_CODE:
+            work_live_ports.main(rest)
+        elif code == job_sources.DIALOG_CODE:
+            start_dialog.main(rest, now=lambda: NOW, **({} if rest[0] == "--text-of" else {"propose": self.propose}))
+        else:
+            plan = {**example(), **covering("unit", "contract-1"), "project_root": self.target, "connector_classes": [],
+                    "operation_classes": [], "expires_at": tsh.START_NOW + 7 * 86_400}
+            work_intake.main(rest, plan_model=FakePlanner(json.dumps(plan)), clock=lambda: NOW)
+        return tsh.OwnedChild()
+
+
+class WindowCase(test_live_mark.LiveCase):
+    """The service with its loopback server, and the windows that ask it."""
+
+    def setUp(self):
+        super().setUp()
+        self.app = QGuiApplication.instance() or QGuiApplication([])
+        self.keep, self.windows = {}, []
+        (self.temp / "projeler").mkdir()  # the project's own folder is new: when it exists the plan is "medium"
+        self.patch(tsh, "service_config", NS(ServiceConfig=self.config))
+        self.store = NS(save=lambda key: self.keep.update(key=key), save_address=lambda *_a: None,
+                        load=lambda *_a: keystore.DeviceKey(self.keep["key"]) if "key" in self.keep
+                        else port.Refusal("missing"), load_address=lambda *_a: port.Refusal("missing"))
+        real = net_server.Server.handle_connection
+        # A client of far_opener() connects from 127.0.0.2: at the server's door that is the other PC's address.
+        self.patch(net_server.Server, "handle_connection",
+                   lambda server, conn, peer: real(server, conn, TAIL if peer == FAR else peer))
+        self.addCleanup(self.quiet)
+
+    def config(self, port):
+        self.port = port
+        return service_config.ServiceConfig(port=port, **self.folders)
+
+    def serve(self):
+        self.boot(intake=Kids(str(self.temp / "projeler" / "kelime-sayaci")), names=(), store=lambda: self.store)
+        SQLiteMemoryStore(self.root / "data" / "jarvis.db")  # the temp root's own
+        self.own = self.connect(self.remote(self.keep["key"]))
+
+    def remote(self, key, far=False):
+        service = net_client.RemoteService("127.0.0.1", self.port, key, opener=far_opener() if far else None)
+        self.addCleanup(service.close)
+        return service
+
+    def connect(self, service, mode="remote", host="127.0.0.1"):
+        """A window as shell.py opens it."""
+        window = view.FaceView(service, time.monotonic, wall=lambda: float(tsh.START_NOW))
+        self.windows.append(window)  # a window that Python drops while Qt still uses it is a crash
+        window.setConnection(mode, host)
+        self.need(window, lambda: window._link == "ok" and window._vm is not None, "the window is connected")
+        return window
+
+    def nitro(self):
+        """The window of another paired PC, whose requests come from its own address."""
+        registry = self.host._registry
+        paired = registry.pair(registry.issue_code(tsh.START_NOW), "nitro", tsh.START_NOW)
+        return self.connect(self.remote(paired.key, far=True), host=TAIL), paired
+
+    def quiet(self):
+        for window in self.windows:
+            for timer in window.findChildren(QTimer):
+                timer.stop()
+        QThreadPool.globalInstance().waitForDone(3000)
+        self.app.processEvents()
+
+    def pump(self, window, check, seconds=15.0):
+        end = time.monotonic() + seconds
+        while True:
+            window.refresh()
+            self.app.processEvents()
+            got = check()
+            if got or time.monotonic() > end:
+                return got
+            time.sleep(0.02)
+
+    def need(self, window, check, what):
+        got = self.pump(window, check)
+        self.assertTrue(got, f"{what}: {str([r.text[:60] for r in getattr(window._vm, 'rows', ())][-2:])[:160]}")
+        return got
+
+    def settle(self, window):
+        """Two whole pulls later: what the service said until now is in the window."""
+        for _ in range(2):
+            self.pump(window, lambda: False, 0.15)
+            QThreadPool.globalInstance().waitForDone(3000)
+
+    def type(self, window, text):
+        """The composer: what a typed or a dictated text goes through."""
+        window.last_refusal = None
+        window.textEdited(text)
+        window.send()
+        self.need(window, lambda: window._c.text == "" or window.last_refusal, f"{text[:20]} is taken")
+        self.assertIsNone(window.last_refusal)
+
+    @staticmethod
+    def reads(window, words):
+        return any(words in row.text for row in window._vm.rows)
+
+    @staticmethod
+    def shown(window, run, part="queued"):
+        return next((row for row in window._jobs.get(part, ()) if row.get("id") == run), {})
+
+    @staticmethod
+    def live(window, part):
+        """The live job's row has an id of its own (work_run-...), not the one of the waiting row."""
+        return next((row for row in window._jobs.get(part, ()) if row.get("kind") == "work_run"), {})
+
+    @property
+    def stage(self):
+        return getattr(self.starts._talk, "stage", None)
+
+    # ---- the walk
+
+    def write_row(self, window):
+        self.type(window, "yeni iş başlat")
+        self.need(window, lambda: self.reads(window, "Yeni iş ne olsun"), "the question")
+        self.type(window, JOB)
+        self.need(window, lambda: self.reads(window, "Yeni iş olarak anladığım"), "the echo")
+        self.type(window, "evet yaz")
+        self.item_id = self.need(window, lambda: window._vm.remaining_ids, "the row in Kalanlar")[0]
+        self.run_id = "item-" + self.item_id
+
+    def press_start(self, window):
+        self.assertIs(window.startAvailable, True)
+        window.startRemaining(self.item_id)
+        self.need(window, lambda: self.stage == "ask", "the dialog")
+
+    def answer(self, window, text, after):
+        self.type(window, text)
+        self.need(window, lambda: self.stage == after, f"{text} -> {after}")
+
+    def to_the_real_button(self, window, started=False):
+        """Başlat, the typed answers, the card -> the waiting row holds "Gerçekten çalıştır"."""
+        if not started:
+            self.write_row(window)
+            self.press_start(window)
+        self.answer(window, "evet", "questions")
+        self.answer(window, FACTS, "questions")
+        self.need(window, lambda: self.reads(window, "definition_of_done"), "the second round")
+        self.answer(window, REST, "readback")
+        self.type(window, "evet")
+        card = next(iter(self.need(window, lambda: window._vm.open_cards, "the plan card")))
+        self.need(window, lambda: window._cards.get(card), "the card is drawn")
+        window.cardTap(card, "approve")
+        return self.need(window, lambda: self.shown(window, self.run_id).get("go"), "Gerçekten çalıştır")
+
+
+class OwnWindowTests(WindowCase):
+    def test_the_predator_window_goes_from_start_to_the_real_run(self):
+        self.serve()
+        window = self.own
+        self.assertEqual(self.to_the_real_button(window), QUESTION)
+        self.assertEqual((self.runs(), self.mark()), ([], None))  # his yes to the plan ran nothing
+        window.goJob(self.run_id)
+        self.need(window, self.runs, "the run")
+        self.assertEqual((len(self.runs()), self.mark()["run"]), (1, self.run_id))
+        row = self.need(window, lambda: self.live(window, "running"), "the running row")
+        window.last_refusal = None
+        self.assertIsNone(window.stopJob(row["id"]))
+        self.need(window, lambda: self.live(window, "running").get("state") == "durduruluyor", "Durdur")
+        self.work.children[-1].close()  # the fake child ends only here
+        self.need(window, lambda: self.live(window, "done"), "the stopped run")
+        self.assertIsNone(window.last_refusal)
+        self.assertEqual(len(self.runs()), 1)
+
+    def test_two_clicks_make_one_child(self):
+        self.serve()
+        window = self.own
+        self.to_the_real_button(window)
+        window.goJob(self.run_id)
+        self.need(window, self.runs, "the run")
+        self.need(window, lambda: self.live(window, "running"), "the running row")
+        mark = self.mark()
+        window.goJob(self.run_id)  # its row left the list with the first click, or the service refuses it
+        got = window._service.submit({"name": "work_go", "job_id": self.run_id})  # the click of a list one pull old
+        self.assertEqual(got, port.Refusal("running"))
+        self.settle(window)
+        self.assertEqual((len(self.runs()), self.mark()), (1, mark))
+        self.assertEqual(type(window)._REMAINING_NOTICES["running"], RUNNING)
+        self.assertIn(RUNNING, self.host._service.view(port.LOCAL_DEVICE).rows[-1].text)
+
+    def test_the_paired_window_and_the_in_process_window_click_at_once(self):
+        self.serve()
+        self.to_the_real_button(self.own)
+        self.quiet()
+        gate, got = threading.Barrier(2), {}
+        clicks = {"paired": self.own._service.submit,
+                  "in process": lambda command: self.host._service.send(command, port.LOCAL_DEVICE)}
+
+        def click(name):
+            gate.wait(10)
+            got[name] = clicks[name]({"name": "work_go", "job_id": self.run_id})
+        threads = [threading.Thread(target=click, args=(name,)) for name in clicks]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertTrue(tsh.until(self.runs))
+        refused = [answer.reason for answer in got.values() if type(answer) is port.Refusal]
+        self.assertEqual(len(refused), 1, str(got)[:80])
+        self.assertIn(refused[0], ("going", "running"))
+        self.assertEqual((len(self.runs()), self.mark()["run"]), (1, self.run_id))
+
+    def test_the_in_process_window_is_unchanged(self):
+        self.serve()
+        self.quiet()
+        window = self.connect(self.host._service, mode="local", host="")
+        self.assertEqual(self.to_the_real_button(window), QUESTION)
+        window.goJob(self.run_id)
+        self.need(window, self.runs, "the run")
+        self.need(window, lambda: self.live(window, "running"), "the running row")
+        self.assertEqual((len(self.runs()), self.mark()["run"]), (1, self.run_id))
+        window._can_start = False  # in process the service object says it, not the view
+        window.refresh()
+        self.assertIs(window._vm.can_start, True)
+        self.assertIs(window.startAvailable, False)
+
+
+class OtherWindowTests(WindowCase):
+    def still_waits(self, stage=None):
+        self.assertEqual((self.stage, self.runs(), self.mark()), (stage, [], None))
+
+    def test_neg_a_paired_window_at_another_address_gets_no_start_and_no_go(self):
+        self.serve()
+        self.to_the_real_button(self.own)
+        window, paired = self.nitro()
+        row = self.need(window, lambda: self.shown(window, self.run_id), "the waiting row")
+        self.assertIsNone(row.get("go"))
+        self.assertIs(window.startAvailable, False)
+        self.assertIs(window._vm.can_start, False)
+        self.assertEqual(window.goJob(self.run_id), port.Refusal("not_offered"))
+        near = self.connect(self.remote(paired.key))  # its key makes it another window, also from this PC
+        self.need(near, lambda: self.shown(near, self.run_id), "the waiting row")
+        for seen in (window, near):
+            for command in ({"name": "work_go", "job_id": self.run_id},
+                            {"name": "remaining_start", "item_id": self.item_id}):
+                with self.subTest(near=seen is near, name=command["name"]):
+                    self.assertEqual(seen._service.submit(command), port.Refusal("local_only"))
+            self.assertIs(seen.startAvailable, False)
+            self.assertIsNone(self.shown(seen, self.run_id).get("go"))
+        self.still_waits()
+        self.assertIsNone(self.row(self.run_id, self.host._service.view(paired.device.id)).get("go"))
+
+    def test_neg_the_own_key_from_another_address_is_refused(self):
+        self.serve()
+        self.write_row(self.own)
+        start = {"name": "remaining_start", "item_id": self.item_id}
+        self.assertEqual(self.remote(self.keep["key"], far=True).submit(start), port.Refusal("unpaired"))
+        looks = self.remote(self.keep["key"], far=True)
+        looks.view()  # starts its poll
+        self.assertTrue(tsh.until(lambda: looks.view() == port.Refusal("unpaired")))
+        self.still_waits()
+        self.press_start(self.own)  # the same key from this PC is the start: it was the address
+
+    def test_neg_a_window_that_claims_can_start_by_itself_gets_nothing(self):
+        self.serve()
+        self.write_row(self.own)
+        window, _paired = self.nitro()
+        window._service.can_start = True
+        window.setConnection("remote", TAIL)
+        self.settle(window)
+        self.assertIs(window._can_start, True)  # the claim is there
+        self.assertIs(window.startAvailable, False)
+        window.startRemaining(self.item_id)
+        self.settle(window)
+        self.still_waits()
+
+    def test_neg_a_typed_yes_from_the_nitro_stays_chat(self):
+        self.serve()
+        self.write_row(self.own)
+        self.press_start(self.own)
+        window, _paired = self.nitro()
+        self.type(window, "evet")
+        self.settle(window)
+        self.still_waits("ask")
+        self.to_the_real_button(self.own, started=True)  # the question still waits for this PC's own answer
+
+    def test_neg_an_older_service_without_the_field_shows_no_start(self):
+        real = wire.encode_view
+
+        def older(boot, version, seen, waits=True, sends=True, starts=True):
+            return real(boot, version, seen, waits, sends, False)
+        with mock.patch.object(wire, "encode_view", older):
+            self.serve()
+            self.write_row(self.own)
+            self.assertIs(self.own._vm.can_start, False)
+            self.assertIs(self.own.startAvailable, False)
+            self.assertEqual(self.own._link, "ok")
+        self.still_waits()

@@ -435,7 +435,8 @@ class Server:
             if headers.get("content-length", "0") != "0" or rest:
                 raise _Bad(wire.STATUS_MALFORMED)
             return (*self._view(query, found, _bearer(headers), headers.get("x-face-waits") == "1",
-                                headers.get("x-face-sends") == "1"), found)
+                                headers.get("x-face-sends") == "1",
+                                local and headers.get("x-face-starts") == "1"), found)
         body = self._body(conn, deadline, path, headers, rest)
         if path == "/command":
             return wire.STATUS_OK, self._command(body, "local" if local else "remote", found), found
@@ -600,7 +601,7 @@ class Server:
             return False
         return type(found) is devices.Refusal and found.reason in ("revoked", "unknown_key")
 
-    def _view(self, query, device, key=None, waits=False, sends=False):
+    def _view(self, query, device, key=None, waits=False, sends=False, starts=False):
         try:
             since, boot = wire.parse_view_query(query)
         except wire.WireError:
@@ -623,7 +624,7 @@ class Server:
                     self._forget(device)
                     raise _Bad(wire.STATUS_UNAUTHORIZED)
                 if version > since:
-                    return wire.STATUS_OK, wire.encode_view(self._boot, version, view, waits, sends)
+                    return wire.STATUS_OK, wire.encode_view(self._boot, version, view, waits, sends, starts)
                 if waiter["released"] or self._stop.is_set() or self._monotonic() >= end:
                     return wire.STATUS_NO_CHANGE, b""
                 self._stop.wait(self._poll)
