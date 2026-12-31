@@ -29,7 +29,7 @@ Who frees what such a crash left: no one by itself, and no length of time does. 
 - R31: the claim is per lane and main sha; it no longer counts when main moves. ``reopen`` drops one whose
   lane certainly did not start; after a restart the conveyor asks ``open_claims`` which are left;
 - R26: ``reader/`` holds one receipt per report, by its bytes; a rewritten report is free;
-- R10 and R21: the next presence change or cleanup retry is a new key;
+- R21: the next cleanup retry is a new key;
 - R19R20: ``push/`` holds one claim per candidate sha, for good once its push was sent. A person looks at
   the remote main first, then deletes ``<sha>.claim`` (and ``<sha>.settled``).
 Until then each question is answered by an event with its reason ("already_claimed" and the like).
@@ -60,7 +60,7 @@ from jarvis import (n6_act_ci, n6_act_clean, n6_act_power, n6_act_push, n6_act_r
                     n6_cleanup, n6_intseq, n6_presence, n6_pushgate, n6_reader2)
 from jarvis.n6_act_power import _bad_folder  # pyright: ignore[reportPrivateUsage]
 from jarvis.n6_ci_watch import CiVerdict
-from jarvis.n6_takeover import GROUPS, is_taken_over
+from jarvis.n6_takeover import GROUPS, RETIRED, is_taken_over
 from scripts.n6_phase3_gate import Phase3, phase3_open
 
 NOT_WIRED: dict[str, str] = {}
@@ -70,6 +70,8 @@ MEMORY_CAP = 1000
 NO_IDS = frozenset({"no_failing_ids", "bad_failing_ids"})
 RECEIPT_MAX = 8192  # bytes: more than a receipt with the longest key can have
 NO_RECORD = "takeover_record_missing"  # nobody signed anything for the group
+NO_GROUP = "retired_group"  # RETIRED stays with the conveyor, whatever file is there
+TODAY = (NO_RECORD, NO_GROUP)  # the path of today: the conveyor acts, and an old receipt does not stop it
 # (group, key) the conveyor was given in this process -> the mark of the turn that may forget it, oldest first
 _CONVEYOR_ACTED: OrderedDict[tuple[object, object], object] = OrderedDict()
 # held from the claim until the memory was asked or written: no other thread decides in between
@@ -85,7 +87,7 @@ class Desk:
     receipts: Path  # an existing folder of its own, one file per (group, key)
     now: Callable[[], datetime]
     event: Callable[..., object]  # event("n6_cede", group=, key=, who=, reason=)
-    quiet: bool = False  # no event when the conveyor acts because the group has no record at all
+    quiet: bool = False  # no event when the conveyor acts because the group has no record at all or is RETIRED
 
 
 @dataclass(frozen=True)
@@ -123,6 +125,8 @@ def ceded(group: object, desk: Desk) -> Ceded:
     """On only for a signed group in a signed Phase 3; never raises. Every call reads the files again. Phase 3 is
     judged again when one byte of them changed; else its gate may give the answer it kept for the same bytes."""
     try:
+        if type(group) is str and group == RETIRED:
+            return Ceded(False, NO_GROUP)
         if type(group) is not str or group not in GROUPS:
             return Ceded(False, "unknown_group")
         if group in NOT_WIRED:
@@ -159,7 +163,7 @@ def _identity(path: Path) -> tuple[int, int]:
 
 def _unfit(group: object, key: object) -> str:
     """Why this (group, key) can have no receipt at all, or ""."""
-    if type(group) is not str or group not in GROUPS:
+    if type(group) is not str or group not in (*GROUPS, RETIRED):  # the conveyor's turn for RETIRED keeps its receipt
         return "no_receipt_unknown_group"
     # isprintable: no control character and no lone surrogate reaches the receipt or the event
     if type(key) is not str or not 0 < len(key) <= KEY_CAP or not key.isprintable():
@@ -290,7 +294,7 @@ def one_of(group: object, n6_act: Callable[[], object], conveyor_act: Callable[[
     with _DECIDING:
         claim = _claim(group, key, who, reason, ts, desk)
         problem = claim.problem
-        if problem == "already_claimed" and choice.reason == NO_RECORD and not _n6_took(group, key, desk):
+        if problem == "already_claimed" and choice.reason in TODAY and not _n6_took(group, key, desk):
             problem = "receipt_of_an_earlier_call"  # nobody signed for the group: the path of today
         if choice.on and not problem and (group, key) in _CONVEYOR_ACTED:
             problem = "conveyor_acted_before"
@@ -301,7 +305,7 @@ def one_of(group: object, n6_act: Callable[[], object], conveyor_act: Callable[[
     if choice.on and problem:
         return _told(desk, group, key, Turn("nobody", problem + _release(claim)))
     reason = problem or reason
-    quiet = desk.quiet and who == "conveyor" and choice.reason == NO_RECORD
+    quiet = desk.quiet and who == "conveyor" and choice.reason in TODAY
     try:
         answer = n6_act() if who == "n6" else conveyor_act()
     except BaseException as exc:
@@ -418,7 +422,8 @@ def _push(desk: Desk, *, candidate: object, claims: object, git: Any, repo: obje
                   f"{res.outcome}: {res.reason}", res)
 
 
-# group -> adapter(desk, **the act module's values); with NOT_WIRED it names every group once
+# group -> adapter(desk, **the act module's values); with NOT_WIRED it names every group once, and RETIRED,
+# whose adapter is never reached: ceded() refuses it
 ADAPTERS: dict[str, Callable[..., Acted]] = {"R17R18": _ci, "R21": _clean, "R31": _seq, "R26": _read,
                                              "R10": _power, "R19R20": _push}
 

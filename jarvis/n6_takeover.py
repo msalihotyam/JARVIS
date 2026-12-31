@@ -24,7 +24,8 @@ from pathlib import Path
 from jarvis import n6_gate
 from jarvis.n6_gate import _Refused
 
-GROUPS = ("R17R18", "R21", "R31", "R26", "R10", "R19R20")  # scripts/n6_group_gate.py order; a test pins it
+GROUPS = ("R17R18", "R21", "R31", "R26", "R19R20")  # scripts/n6_group_gate.py order; a test pins it
+RETIRED = "R10"  # the power plan switch: no group since 31 Dec 2026 (Salih), so no record of it is ever read
 KEYS = frozenset({"group", "gate_sha256", "approved_by", "ts", "revoked"})
 SIGNER = "Salih"
 GATE_CAP = 1 << 20  # a READY output also names every unsafe event of the groups after it
@@ -39,9 +40,14 @@ def _note(group: str) -> str:
             rf" and {_COUNT} disagreements before it left out \(Salih, [0-9a-f]{{7}}\)")
 
 
-# exactly what render() prints: every group once, in order; READY has at most the note, NOT_READY has some reasons
-_GATE = re.compile("".join(
-    rf"{g}: (?:(?P<{g}>READY)(?:{_note(g)})?|NOT_READY(?:\n  REASON: [^\r\n]+)+)\n" for g in GROUPS))
+def _block(group: str) -> str:
+    """What render() prints for one group; READY has at most the note, NOT_READY has some reasons."""
+    return rf"{group}: (?:(?P<{group}>READY)(?:{_note(group)})?|NOT_READY(?:\n  REASON: [^\r\n]+)+)\n"
+
+
+# exactly what render() prints: every group once, in order. The outputs signed before RETIRED left the order hold
+# its block before the last group; their bytes are signed, so they are read as they are and the block says nothing.
+_GATE = re.compile("".join(map(_block, GROUPS[:-1])) + f"(?:{_block(RETIRED)})?" + _block(GROUPS[-1]))
 
 
 def _isoformat(stamp: str) -> bool:
@@ -101,7 +107,7 @@ def _check(group: str, folder: Path, gate_file: Path) -> None:
     except UnicodeDecodeError:
         raise _Refused("gate_not_utf8") from None
     said = _GATE.fullmatch(text.replace("\r\n", "\n"))  # redirected stdout on Windows is CRLF
-    if said is None or not all(_isoformat(said[f"{g}_at"]) for g in GROUPS if said[f"{g}_at"] is not None):
+    if said is None or not all(_isoformat(said[f"{g}_at"]) for g in (*GROUPS, RETIRED) if said[f"{g}_at"] is not None):
         raise _Refused("gate_malformed")
     if said[group] != "READY":
         raise _Refused("gate_not_ready")

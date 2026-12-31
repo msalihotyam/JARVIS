@@ -31,7 +31,7 @@ LIVE_RUNNER, LIVE_REMOTE = n6_cede.PUSH_RUNNER, n6_cede.PUSH_REMOTE  # what ship
 conveyor = tc.conveyor  # the copy the shared setUp builds; `from scripts import conveyor` is another one
 
 setUpModule = tc.setUpModule
-WIRED = ("R17R18", "R21", "R31", "R26", "R10")
+WIRED = ("R17R18", "R21", "R31", "R26")
 TID = "tests.test_alpha.AlphaTests.test_one"
 # the ci field ci_step leaves on a red lane, its failed log already read (failed_a1)
 RED_URL = "https://github.com/x/y/actions/runs/10"
@@ -263,12 +263,30 @@ class WireTests(Wire, tc.Base):
         self.assertNotIn("INT-2", self.fake.bg_names())
         self.assertIsNone(self.c.int_open)  # it became a lane: N6's claim on it is not given back
         acted = [g for g, who in self.turns() if who == "n6"]
-        self.assertEqual(sorted(acted), ["R10", "R17R18", "R26", "R31"])
+        self.assertEqual(sorted(acted), ["R17R18", "R26", "R31"])
+        self.assertEqual(self.ev("error"), [])
+
+    def test_neg_a_signed_r10_cedes_nothing(self):
+        """N6R10OUT1: with every group ceded and a hand-made R10 signature the conveyor keeps the power plan."""
+        self.sign(*tk.GROUPS)
+        gate = tk.gate_output(len(tk.GROUPS) - 1).replace(b"R19R20: ", b"R10: READY\nR19R20: ")
+        (self.n6 / "gates" / "R10.txt").write_bytes(gate)
+        rec = json.loads((self.n6 / "takeover" / "R26.json").read_text(encoding="utf-8"))
+        rec |= {"group": "R10", "gate_sha256": hashlib.sha256(gate).hexdigest()}
+        (self.n6 / "takeover" / "R10.json").write_text(json.dumps(rec), encoding="utf-8")
+        with mock.patch.dict(n6_cede.WIRED, {"R10": self.fail}):
+            self.go_away()
+        self.assertEqual(self.switched(), [["LC.exe", "--activate", "JarvisFocus"]])
+        self.assertEqual(self.turns(), [])
         self.assertEqual(self.ev("error"), [])
 
     def test_ceded_power_without_an_approval_switches_nothing(self):
+        """R10 is retired; were it still ceded, no approval would mean no switch."""
         self.sign(*WIRED)
-        self.go_away()
+        real = n6_cede.ceded
+        with mock.patch.object(n6_cede, "ceded",
+                               lambda g, d: n6_cede.Ceded(True, "signed") if g == "R10" else real(g, d)):
+            self.go_away()
         self.assertEqual(self.switched(), [])
         self.assertEqual(self.turns(), [("R10", "n6")])
 
@@ -1688,8 +1706,8 @@ class RealPushTests(TempRemote, Wire, tc.Base):
     start_local = staticmethod(n6_act_push._spawn_owned)
 
     def test_neg_the_live_runner_is_still_shut(self):
-        """With the runner that ships: fewer than six valid records never reach it, and with a wrong key it starts
-        nothing. (N6CEDEPUSH2 held here that it is shut with all six records too.)"""
+        """With the runner that ships: fewer than five valid records never reach it, and with a wrong key it starts
+        nothing. (N6CEDEPUSH2 held here that it is shut with all the records too.)"""
         self.assertIs(LIVE_RUNNER, n6_act_push.pinned_git)
         self.assertEqual(LIVE_REMOTE, n6_act_push.PINNED_REMOTE)
         for groups in ((), WIRED, ("R19R20",), *(tuple(g for g in tk.GROUPS if g != gone) for gone in WIRED)):

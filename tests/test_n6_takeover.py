@@ -283,12 +283,11 @@ class RestartNoteTest(Base):
 
     def test_ready_group_with_the_restart_note_is_read(self):
         raw = self.restarted()
-        self.assertIn(f"R26: READY\n{self.NOTE}R10: NOT_READY\n".encode(), raw)
+        self.assertIn(f"R26: READY\n{self.NOTE}R19R20: NOT_READY\n".encode(), raw)
         for stored in (raw, raw.replace(b"\n", b"\r\n")):
             self.gate("R26", stored)
             self.assertEqual(self.ask("R26"), n6_takeover.Takeover(True, "signed"))
-        self.gate("R10", self.restarted(self.INDEX + 1))  # the gate prints the note again for every later group
-        self.assertTrue(self.ask("R10"))
+        self.gate(LAST, self.restarted(self.INDEX + 1))  # the gate prints the note again for every later group
         self.assertTrue(self.ask(LAST))
 
     def test_rendered_restart_note_matches_the_reader(self):
@@ -342,10 +341,10 @@ class RestartNoteTest(Base):
         self.assert_malformed(*(self.NOTE.replace(self.AT, stamp) for stamp in stamps))
 
     def test_neg_bad_time_under_another_group_is_malformed(self):
-        raw = self.restarted(self.INDEX + 1).replace(b"2026-12-22T08", b"2026-13-22T08")  # R26's note in R10's output
+        raw = self.restarted(self.INDEX + 1).replace(b"2026-12-22T08", b"2026-13-22T08")  # R26's note in R19R20's output
         self.gate("R26", self.restarted())
-        self.gate("R10", raw)
-        self.assert_off("gate_malformed", "R10")
+        self.gate(LAST, raw)
+        self.assert_off("gate_malformed", LAST)
 
     def test_neg_changed_number_breaks_the_signature(self):
         raw = self.restarted()
@@ -360,6 +359,85 @@ class RestartNoteTest(Base):
                 self.record("R26")  # the form is good: only the signature stood against it
                 self.assertTrue(self.ask("R26"))
                 self.gate("R26", raw)
+
+
+class RetiredGroupTest(Base):
+    """N6R10OUT1: R10, the power plan switch, is no group any more (Salih, 31 Dec 2026)."""
+
+    WAITS = "R10: NOT_READY\n  REASON: earlier group R26 has not taken over\n"
+    NOTE = ("  REASON: NOTE: count restarts at 2026-12-22T08:50:00+03:00: 4 agreements and 1 disagreements before it"
+            " left out (Salih, a07bfff)\n")
+
+    def with_r10(self, block, index=-1, before=f"{LAST}: "):
+        """The gate output of group ``index`` with ``block`` where the gate printed R10 until 31 Dec 2026."""
+        text = gate_output(range(len(GROUPS))[index]).decode()
+        self.assertEqual(text.count(before), 1)
+        return text.replace(before, block + before).encode()
+
+    def test_neg_a_signed_r10_file_counts_for_nothing(self):
+        for block in ("", "R10: READY\n"):
+            with self.subTest(block=block):
+                self.gate("R10", self.with_r10(block))
+                self.assert_off("unknown_group", "R10")
+                self.assertTrue(self.ask(LAST))
+                self.record_path("R26").unlink()
+                self.assert_off("out_of_order_R26_record_missing", LAST)
+                self.gate("R26", gate_output(GROUPS.index("R26")))
+                self.record_path(LAST).unlink()
+                self.assert_off("record_missing", LAST)
+                self.gate(LAST, gate_output(len(GROUPS) - 1))
+
+    def test_neg_r19r20_still_needs_r26_and_its_own_signature(self):
+        self.assertTrue(self.ask("R19R20"))
+        self.record("R26", revoked=True)
+        self.assertEqual(self.ask("R19R20").reason, f"out_of_order_R26_{self.ask('R26').reason}")
+        self.assertFalse(self.ask("R19R20"))
+        self.record_path("R26").unlink()
+        self.assert_off("out_of_order_R26_record_missing", "R19R20")
+        self.record("R26")
+        self.assertTrue(self.ask("R19R20"))
+        self.record("R19R20", approved_by="orchestrator")
+        self.assert_off("record_signer", "R19R20")
+        self.record_path("R19R20").unlink()
+        self.assert_off("record_missing", "R19R20")
+
+    def test_neg_r19r20_is_still_last(self):
+        for module in (n6_takeover, n6_group_gate):
+            self.assertEqual((module.GROUPS[-1], module.GROUPS.count("R19R20")), ("R19R20", 1))
+        for earlier in ("R17R18", "R21", "R31", "R26"):
+            with self.subTest(missing=earlier):
+                self.record_path(earlier).unlink()
+                self.assert_off(f"out_of_order_{earlier}_record_missing", "R19R20")
+                self.record(earlier)
+
+    def test_the_order_without_r10(self):
+        for module in (n6_takeover, n6_group_gate):
+            self.assertEqual(module.GROUPS, ("R17R18", "R21", "R31", "R26", "R19R20"))
+            self.assertEqual(module.RETIRED, "R10")
+        self.assertNotIn("R10", gate_output(len(GROUPS) - 1).decode())
+
+    def test_output_signed_before_r10_left_is_still_read(self):
+        for i, group in enumerate(GROUPS):
+            for block in (self.WAITS, "R10: READY\n", "R10: READY\n" + self.NOTE):
+                with self.subTest(group=group, block=block):
+                    self.gate(group, self.with_r10(block, i))
+                    self.assertEqual(self.ask(group), n6_takeover.Takeover(True, "signed"))
+
+    def test_neg_r10_block_out_of_place_is_malformed(self):
+        last = gate_output(len(GROUPS) - 1)
+        for raw in (self.with_r10(self.WAITS * 2), self.with_r10(self.WAITS, before="R26: "),
+                    self.WAITS.encode() + last, last + self.WAITS.encode(), self.with_r10("R10: MAYBE\n"),
+                    self.with_r10("R10: NOT_READY\n"), self.with_r10("R10: READY\n  REASON: x\n"),
+                    self.with_r10("R10: READY\n" + self.NOTE.replace("2026-12-22T08", "2026-13-22T08"))):
+            with self.subTest(raw=raw[:80]):
+                self.gate(LAST, raw)
+                self.assert_off("gate_malformed", LAST)
+
+    def test_neg_ready_r10_block_makes_no_group_ready(self):
+        raw = self.with_r10("R10: READY\n", 0)
+        self.assertIn(b"R21: NOT_READY\n", raw)
+        self.gate(SECOND, raw)
+        self.assert_off("gate_not_ready", SECOND)
 
 
 class OrderTest(Base):

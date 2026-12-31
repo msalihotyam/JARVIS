@@ -18,7 +18,8 @@ Input shapes: a shadow row is {group, event_id, n6_decision, conveyor_decision, 
 (as n6_shadow_run writes them); an E8 reading is {"slices": int, "worse": [measure, ...],
 "false_pass": [slice_id, ...], "security": int, "refused": [text, ...], "start": text} per group, every key
 required; a drill receipt is
-{group, passed}. An unknown group id anywhere raises ``GateError``; so does a malformed row or a
+{group, passed}. An unknown group id anywhere raises ``GateError`` (``RETIRED`` is one, but its shadow rows are only
+checked for their form and count for no group); so does a malformed row or a
 later group marked taken over before an earlier one; shadow, drills and taken_over must be lists (of
 objects / of group ids), e8 an object, and both decisions non-empty strings.
 
@@ -92,7 +93,8 @@ from jarvis.n6_kpi import (  # noqa: E402
 from jarvis.n6_kpi import _CLEAN, _LIMITED_SQL, _SLICE_ID  # noqa: E402  # pyright: ignore[reportPrivateUsage]
 from n6_e8_report import MEASURES  # noqa: E402
 
-GROUPS = ("R17R18", "R21", "R31", "R26", "R10", "R19R20")  # takeover order; R19R20 last
+GROUPS = ("R17R18", "R21", "R31", "R26", "R19R20")  # takeover order; R19R20 last
+RETIRED = "R10"  # no group since 31 Dec 2026 (Salih); the shadow history keeps its rows, they count for no group
 MIN_EVENTS = 5
 E8_WINDOW = 10
 REAL_ORIGIN = "live"
@@ -113,7 +115,7 @@ _KEY = {"n6_kpi_row": "(slice_id, source)", "n6_kpi_origin": "(slice_id, source)
 _READ_ERRORS = (ValueError, TypeError, OverflowError, sqlite3.Error)  # their text can quote a cell
 T = TypeVar("T")
 _RESTART_KEYS = frozenset(("group", "not_before", "fixed_by", "reason", "approved_by", "approved_words", "ts"))
-MAX_RESTART_BYTES = 64 * 1024  # six records with the longest texts stay far below
+MAX_RESTART_BYTES = 64 * 1024  # five records with the longest texts stay far below
 MAX_RESTART_TEXT = 300
 _START_KEYS = frozenset(("start", "reason", "approved_by", "approved_words", "ts"))
 MAX_START_AGE = timedelta(hours=1)  # start to signature: later, the results of the first slices could be known
@@ -329,12 +331,15 @@ def check(shadow: Sequence[Mapping[str, Any]], e8: Mapping[str, Any],
         missing = [k for k in _ROW_KEYS if k not in row]
         if missing:
             raise GateError(f"shadow row lacks {' '.join(missing)}")
-        g, event = _group(row["group"], "shadow row"), row["event_id"]
+        g = RETIRED if row["group"] == RETIRED else _group(row["group"], "shadow row")
+        event = row["event_id"]
         if not isinstance(event, str) or not event.strip():
             raise GateError(f"shadow row event_id is missing or malformed: {event!r}")
         # str only: JSON true == 1 would hide a disagreement
         if any(not isinstance(row[k], str) or not row[k] for k in ("n6_decision", "conveyor_decision")):
             raise GateError(f"shadow row {event!r} has an empty or non-text decision")
+        if g == RETIRED:
+            continue
         if g in restarted:
             at = _event_time(event)
             if at is not None and at < restarted[g][0]:

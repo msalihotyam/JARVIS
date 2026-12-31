@@ -825,8 +825,10 @@ class Phase4FeedTest(unittest.TestCase):
         # one row per (group, event): ffrehearse, first in PORTS, takes R19R20 before ffpush (N6P4FF1)
         self.assertEqual(sorted(r["port"] for r in rows), sorted(p for p, _, _ in run.PORTS if p != "ffpush"))
         result = gate.check(rows, {}, [])
-        for group in ("R17R18", "R21", "R31", "R26", "R10"):
+        for group in ("R17R18", "R21", "R31", "R26"):
             self.assertIn("1 real shadow events, needs 5", result[group][1])
+        self.assertIn("R10", {r["group"] for r in rows})  # the port goes on, but its rows count for no group
+        self.assertNotIn("R10", result)
         self.assertIn("0 real shadow events, needs 5", result["R19R20"][1])  # rehearsal port
         self.assertFalse(any("unsafe" in r for _, rs in result.values() for r in rs))
         live = self.root / "live"  # stands in for the checkout's build/n6/kpi.db: torn, must never be read here

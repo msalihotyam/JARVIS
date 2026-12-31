@@ -233,7 +233,7 @@ class GroupGateTests(unittest.TestCase):
 
 class OrderTests(unittest.TestCase):
     def test_takeover_order_is_fixed_and_r19r20_last(self):
-        self.assertEqual(gate.GROUPS, ("R17R18", "R21", "R31", "R26", "R10", "R19R20"))
+        self.assertEqual(gate.GROUPS, ("R17R18", "R21", "R31", "R26", "R19R20"))
 
     def test_later_group_not_ready_until_earlier_taken_over(self):
         shadow, e8, drills, _ = inputs("R31")
@@ -242,12 +242,39 @@ class OrderTests(unittest.TestCase):
         self.assertEqual(reasons, ["earlier group R21 has not taken over"])
         self.assertEqual(check(shadow, e8, drills, ["R17R18", "R21"])["R31"], (gate.READY, []))
 
-    def test_r19r20_needs_all_five_earlier_groups(self):
+    def test_r19r20_needs_all_four_earlier_groups(self):
         shadow, e8, drills, done = inputs("R19R20")
-        self.assertEqual(len(done), 5)
+        self.assertEqual(len(done), 4)
         self.assertEqual(check(shadow, e8, drills, done)["R19R20"], (gate.READY, []))
-        verdict, reasons = check(shadow, e8, drills, done[:4])["R19R20"]
-        self.assertEqual((verdict, reasons), (gate.NOT_READY, ["earlier group R10 has not taken over"]))
+        verdict, reasons = check(shadow, e8, drills, done[:3])["R19R20"]
+        self.assertEqual((verdict, reasons), (gate.NOT_READY, ["earlier group R26 has not taken over"]))
+
+    def test_neg_r10_shadow_rows_count_in_no_gate(self):
+        """N6R10OUT1: the history keeps the rows of the retired group; good or bad, no verdict moves."""
+        for group in gate.GROUPS:
+            shadow, e8, drills, done = inputs(group)
+            want = check(shadow, e8, drills, done)
+            self.assertEqual(want[group], (gate.READY, []))
+            old = rows("R10", 9, prefix="r10") + rows("R10", 2, prefix="bad", conveyor_decision="skip", safe=False)
+            with self.subTest(group):
+                self.assertEqual(check(old + shadow, e8, drills, done), want)
+                self.assertEqual(check(old + shadow[1:], e8, drills, done), check(shadow[1:], e8, drills, done))
+        self.assertNotIn("R10", want)
+
+    def test_neg_malformed_r10_row_still_stops_the_gate(self):
+        good = rows("R10", 1)[0]
+        self.assertEqual(len(check([good], {}, [])), len(gate.GROUPS))
+        for bad in ({**good, "event_id": " "}, {**good, "n6_decision": ""},
+                    {k: v for k, v in good.items() if k != "conveyor_decision"}):
+            with self.subTest(bad=bad), self.assertRaises(gate.GateError):
+                check([bad], {}, [])
+
+    def test_neg_r10_is_no_group_in_any_other_input(self):
+        shadow, e8, drills, done = inputs("R19R20")
+        for more in ((shadow, e8, drills, [*done, "R10"]), (shadow, {**e8, "R10": GOOD_E8}, drills, done),
+                     (shadow, e8, [*drills, {"group": "R10", "passed": True}], done)):
+            with self.subTest(more=str(more[1:])[:80]), self.assertRaisesRegex(gate.GateError, "R10"):
+                check(*more)
 
     def test_ready_evidence_for_later_group_does_not_bypass_order(self):
         shadow, e8, drills, _ = inputs("R21")
@@ -1475,10 +1502,10 @@ class RestartTests(unittest.TestCase):
     def test_without_records_the_output_is_unchanged(self):
         shadow = self.judged(5, -60) + self.judged(1, -60, differ=True, report="api-76488")
         rest = "  REASON: 0 real shadow events, needs 5\n  REASON: no passing R34 fallback drill receipt\n"
-        earlier = "".join(f"  REASON: earlier group {g} has not taken over\n" for g in ("R26", "R10"))
+        earlier = "".join(f"  REASON: earlier group {g} has not taken over\n" for g in ("R26",))
         want = (f"R17R18: NOT_READY\n{rest}R21: NOT_READY\n{rest}R31: NOT_READY\n{rest}"
                 f"R26: NOT_READY\n  REASON: unsafe disagreement 1: {self.ident('api-76488-0', -60)}\n"
-                f"R10: NOT_READY\n  REASON: earlier group R26 has not taken over\n{rest}R19R20: NOT_READY\n{earlier}{rest}")
+                f"R19R20: NOT_READY\n{earlier}{rest}")
         payload = json.dumps({"shadow": shadow, "drills": [{"group": "R26", "passed": True}],
                               "taken_over": ["R17R18", "R21", "R31"]})
         db = make_db(self.tmp / "kpi.db", kpi_rows(10))
@@ -1493,8 +1520,13 @@ class RestartTests(unittest.TestCase):
         db = make_db(self.tmp / "kpi.db", kpi_rows(10))
         code, out = run_cli(payload, db, "--restarts", str(self.signed(self.RECORD)))
         self.assertEqual(code, 0)
-        self.assertIn(f"R26: READY\n  REASON: {self.note(3, 3)}\nR10: NOT_READY\n", out)
+        self.assertIn(f"R26: READY\n  REASON: {self.note(3, 3)}\nR19R20: NOT_READY\n", out)
         self.assertEqual(out.count("NOTE: "), 1)
+
+    def test_neg_r10_has_no_restart(self):
+        check(rows("R26", 1), {}, [], (), self.signed(self.RECORD))
+        with self.assertRaises(gate.GateError):
+            check(rows("R26", 1), {}, [], (), self.signed({**self.RECORD, "group": "R10"}))
 
     def test_cli_refuses_a_bad_record(self):
         code, out = run_cli("{}", make_db(self.tmp / "kpi.db", kpi_rows(10)), "--restarts",
@@ -1935,12 +1967,12 @@ class E8StartTests(unittest.TestCase):
             with self.subTest(note=bool(line)):
                 code, out, info = self.cli(seen, drills, earlier, db, *more)
                 self.assertEqual(code, 0)
-                self.assertIn(f"R26: READY\n{line}R10: NOT_READY\n", out)
+                self.assertIn(f"R26: READY\n{line}R19R20: NOT_READY\n", out)
                 self.assertRegex(info, r"\AINFO: E8 counts from [^\n]+\n\Z")
                 self.assertNotIn("INFO", out)
                 self.assertEqual(ask("R26", out), n6_takeover.Takeover(True, "signed"))
                 # an output stored with stderr in it is refused, wherever the line stands
-                for mixed in (out + info, info + out, out.replace("R10: ", info + "R10: ", 1)):
+                for mixed in (out + info, info + out, out.replace("R19R20: ", info + "R19R20: ", 1)):
                     self.assertEqual(ask("R26", mixed), n6_takeover.Takeover(False, "gate_malformed"))
 
 

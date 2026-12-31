@@ -1,7 +1,9 @@
 # pyright: strict
 """N6ACTPOWER1: R10 act step. Runs one approved power plan switch, once, NOT wired.
 
-Nothing in scripts/ or jarvis/ calls this yet. ``act`` does nothing unless the injected
+Unused: R10 is no takeover group since 31 Dec 2026, as Salih does not want this power plan switch.
+
+``act`` does nothing unless the injected
 ``taken_over`` check answers exactly ``True`` for group ``R10`` (fail closed). The real power
 command is not here: the caller injects ``switch(plan) -> rc``. ``PowerGate`` stays the only
 path to it, so its own rules (power_switch on, an own active plan) hold unchanged.

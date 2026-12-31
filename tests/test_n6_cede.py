@@ -24,7 +24,7 @@ from unittest import mock
 from jarvis import n6_act_reader, n6_cifix, n6_intseq
 from jarvis import n6_presence as presence
 from jarvis.n6_ci_watch import CiVerdict
-from jarvis.n6_takeover import Takeover
+from jarvis.n6_takeover import RETIRED, Takeover
 from scripts import n6_cede
 from scripts.n6_cede import ADAPTERS, GROUPS, NOT_WIRED, Acted, Desk, ceded, one_of
 from scripts.n6_phase3_gate import Phase3
@@ -114,6 +114,21 @@ class CededTests(Base):
         self.assert_kept("takeover_" + self.ask(CI).reason)
         self.assertEqual(self.turn().who, "conveyor")
         self.assertEqual(self.ran, ["conveyor"])
+
+    def test_neg_a_signed_r10_stays_with_the_conveyor(self):
+        """N6R10OUT1: a retired group is never ceded; with a quiet desk that is no news, as with no record."""
+        self.gate("R10", tk.gate_output(len(GROUPS) - 1))
+        self.assertTrue(ceded(GROUPS[-1], self.desk()))
+        self.assert_kept("retired_group", group="R10")
+        self.assert_conveyor("retired_group", group="R10")
+        self.assertEqual([(e["who"], e["reason"]) for e in self.events], [("conveyor", "retired_group")])
+        self.assertEqual([(f["group"], f["who"]) for f in self.files()], [("R10", "conveyor")])
+        self.ran.clear()
+        self.assert_conveyor("receipt_of_an_earlier_call", group="R10")  # as for a group without a record
+        self.events.clear()
+        self.ran.clear()
+        self.assert_conveyor("retired_group", group="R10", key="k2", desk=self.desk(quiet=True))
+        self.assertEqual(self.events, [])
 
     def test_neg_phase3_unsigned_keeps_group(self):
         self.signed = Phase3(False, "no_signature")
@@ -777,6 +792,12 @@ class AdapterTests(Base):
                    "head": SHA, "commits": None, "on_main": [SHA]}])
 
     def power(self, answer=0, desk=None, idle=600):
+        """R10 is retired, so its adapter is asked as if the group were still ceded; a given desk decides itself."""
+        still = mock.patch.object(n6_cede, "ceded", return_value=n6_cede.Ceded(True, "signed"))
+        with contextlib.nullcontext() if desk else still:
+            return self._power(answer, desk, idle)
+
+    def _power(self, answer, desk, idle):
         plan = presence.PowerProposal(presence.AWAY, "JarvisFocus", True)
         ref = "present->away@1"
         own = self.root.resolve() / "power"
@@ -786,6 +807,14 @@ class AdapterTests(Base):
             approved_at=10_000.0, now=10_000.0, max_age_s=900, pace=presence.Pace(3, 5, 10, power_switch=True),
             query_rc=0, query_out="Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)",
             idle_s=lambda: idle, switch=lambda p: self.effect(answer, p), receipts=own)
+
+    def test_neg_retired_r10_adapter_switches_nothing(self):
+        self.gate("R10", tk.gate_output(len(GROUPS) - 1))
+        got = self.power(desk=self.desk())
+        self.assertIs(got.happened, False)
+        self.assertEqual(self.ran, [])
+        self.assertIs(self.power().happened, True)  # only the group's place in the order stood against it
+        self.assertEqual(len(self.ran), 1)
 
     def effect(self, answer, what):
         self.ran.append(what)
@@ -1604,7 +1633,7 @@ class ConveyorFirstTests(Base):
 
 class BoundaryTests(unittest.TestCase):
     def test_every_group_is_named_once(self):
-        self.assertEqual(sorted([*ADAPTERS, *NOT_WIRED]), sorted(GROUPS))
+        self.assertEqual(sorted([*ADAPTERS, *NOT_WIRED]), sorted([*GROUPS, RETIRED]))
 
     def test_neg_no_push_process_or_network_import(self):
         tree = ast.parse(Path(n6_cede.__file__).read_text(encoding="utf-8"))
@@ -1616,7 +1645,7 @@ class BoundaryTests(unittest.TestCase):
             "jarvis.n6_act_ci", "jarvis.n6_act_clean", "jarvis.n6_act_power", "jarvis.n6_act_reader",
             "jarvis.n6_act_seq", "jarvis.n6_cifix", "jarvis.n6_cleanup", "jarvis.n6_intseq", "jarvis.n6_presence",
             "jarvis.n6_reader2", "jarvis.n6_act_power._bad_folder", "jarvis.n6_ci_watch.CiVerdict",
-            "jarvis.n6_takeover.GROUPS", "jarvis.n6_takeover.is_taken_over"})
+            "jarvis.n6_takeover.GROUPS", "jarvis.n6_takeover.RETIRED", "jarvis.n6_takeover.is_taken_over"})
         self.assertFalse({n.split(".")[0] for n in names} & {"subprocess", "socket", "urllib", "http", "os", "asyncio"})
 
     def test_nothing_uses_it_yet(self):

@@ -546,8 +546,8 @@ class InboxTests(Base):
         self.assertEqual(self.run_drill("R21").receipt["lost"], 1)
 
     def test_every_gate_group_has_an_adapter(self):
-        self.assertEqual(set(drill._ADAPTERS), set(gate.GROUPS))
-        for group in gate.GROUPS:
+        self.assertEqual(set(drill._ADAPTERS), {*gate.GROUPS, gate.RETIRED})
+        for group in (*gate.GROUPS, gate.RETIRED):
             with self.subTest(group):
                 self.assertGreaterEqual(len(drill._ADAPTERS[group]), 1)
         self.assertEqual({(port, group, judge) for group, ports in drill._ADAPTERS.items()
