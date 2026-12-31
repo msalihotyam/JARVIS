@@ -248,11 +248,16 @@ def _plain(text):
     return text.translate(_ASCII)
 
 
+_END = "--- end of output ---"
+
+
 def _headed(plain):
     """True when a label stands in the head of a table: the line above one that starts with --- or holds only dash groups
     of any length. Above such dash groups a wrapped head may have three lines."""
     head, blank = [], False
     for line in map(str.strip, plain.split("\n")):
+        if line == _END:
+            continue  # no rule and no head: a label above it still heads a rule below it
         if not line:
             blank = True
             continue
@@ -335,7 +340,9 @@ class Broker:
         with self._lock:
             job = self._job
         if job is not None and job.state == "asked":
-            status = "expired" if self._clock() >= job.until else "" if self._asks(job.asker) else "withdrawn"
+            status = "expired" if self._clock() >= job.until else ""
+            if not status and (not self._asks(job.asker) or self._gone(job.ref)):
+                status = "withdrawn"
             if status and self._finish(job, "asked", status) and ended is not None and job.card_id is not None:
                 ended(job.card_id)
         if not self._ready:
@@ -364,6 +371,13 @@ class Broker:
             self._answer(ref, "unknown_outcome" if ref in started else "restarted")
         for ref in started - asked:
             _drop(self._mark(ref))
+
+    def _gone(self, ref):
+        """True only when the ask file is certainly not there: nobody can read an answer to it. In doubt it is there."""
+        try:
+            return self._ask_of(ref) is None
+        except Exception:
+            return False
 
     def _asks(self, asker):
         """True only when the process that asked certainly still waits."""
@@ -402,7 +416,10 @@ class Broker:
             return self._answer(ref, "busy")
         if not _PLAIN.fullmatch(ask["command"]):
             return self._answer(ref, "not_showable")
-        card = self._card(ask["command"], ask["shell"], ask["folder"], self._roots)
+        try:
+            card = self._card(ask["command"], ask["shell"], ask["folder"], self._roots)
+        except Exception:
+            return self._answer(ref, "not_run")
         if type(card) is not dict:
             code = getattr(card, "refused_reason", None)
             return self._answer(ref, code if type(code) is str and code in CODES else "not_run")
@@ -411,9 +428,13 @@ class Broker:
         job = _Job(ref, data, card, self._clock() + APPROVE_S, (ask["pid"], ask["born"]))
         with self._lock:
             self._job = job  # before the card: its tap can come at once
-        got = create(KIND, card_text(card), ref, card["digest"])
-        if got.verdict != "created":
-            self._finish(job, "asked", "too_long" if got.reason == "text too long to show" else "not_run")
+        try:
+            got = create(KIND, card_text(card), ref, card["digest"])
+            status = "" if got.verdict == "created" else "too_long" if got.reason == "text too long to show" else "not_run"
+        except Exception:
+            status = "not_run"
+        if status:
+            self._finish(job, "asked", status)
 
     def seen(self, ref, card_id, state):
         """A card row of ref went out: the first gives the card's id, a last one without approval ends the ask."""

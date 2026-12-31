@@ -367,6 +367,67 @@ class AskTest(Case):
         self.broker.poll(mock.Mock(side_effect=RuntimeError("x")))
         self.assertEqual(self.spawn.calls, [])
 
+    def test_card_that_cannot_be_made_ends_the_job(self):
+        def odd(result):
+            return lambda *_args: result
+        for n, create in enumerate((mock.Mock(side_effect=RuntimeError("x")), odd(None), odd(NS()), odd(NS(verdict="refused"))), 1):
+            with self.subTest(n=n):
+                self.leave(n=n)
+                self.broker.poll(create)
+                self.assertIsNone(self.broker._job)
+                self.assert_no_run("not_run", n)
+        self.carded(n=9)  # the next ask is not told "busy"
+
+    def test_a_card_part_that_raises_answers_the_ask(self):
+        self.broker = self.make(card=mock.Mock(side_effect=RuntimeError("x")))
+        self.flow = self.flow_of(self.broker)
+        self.poll()
+        self.leave()
+        self.poll()
+        self.assertEqual(self.rows, [])
+        self.assert_no_run("not_run")
+
+    def test_a_tap_inside_a_create_that_raises_keeps_its_answer(self):
+        self.leave()
+
+        def create(_kind, _text, ref_, digest):
+            self.broker.seen(ref_, "card-" + "a" * 32, "PENDING")
+            self.outcome = self.broker.approve(ref_, digest)
+            raise RuntimeError("late")
+        self.broker.poll(create)
+        self.assertTrue(self.outcome.done)
+        self.assertEqual((len(self.spawn.calls), self.answer()[0]), (1, "done"))
+
+    def test_removed_ask_file_is_noticed(self):
+        path = self.box / f"{ref()}.ask.json"
+        self.carded()
+        ended = []
+        self.broker.poll(self.flow.create, ended.append)
+        self.assertEqual((ended, self.answer()), ([], None))  # the file is there: the card stays
+        path.unlink()
+        for _ in range(2):
+            self.broker.poll(self.flow.create, ended.append)
+        self.assertEqual(ended, [self.rows[0]["card_id"]])
+        self.assertIsNone(self.broker._job)
+        self.assert_no_run("withdrawn")
+        self.tap(ended[0])
+        self.assertEqual((self.outcome.line, self.spawn.calls), (LATE, []))
+        self.carded(n=2)  # the next ask gets its card
+
+    def test_an_ask_file_that_cannot_be_read_is_not_gone(self):
+        card_id = self.carded()
+        self.leave(n=2)
+        real, ended = card_command._read, []
+
+        def read(path, cap):
+            if ref() in path:
+                raise PermissionError("held")
+            return real(path, cap)
+        with mock.patch.object(card_command, "_read", read):
+            self.broker.poll(self.flow.create, ended.append)
+        self.assertEqual((ended, self.answer(), self.answer(2)), ([], None, ("busy", "")))  # the round went on
+        self.assertEqual(self.tap(card_id).verdict, "approved")
+
     def test_the_card_shows_all_that_runs(self):
         self.carded("Write-Output one; Write-Output two")
         text = self.rows[0]["text"]
@@ -883,6 +944,18 @@ class OutputTest(Case):
                     "Id Name\n-- ----\n1  the password was changed", "Id Mapping User\n-- ------- ----\n1  a       bob",
                     "N Pinned User\n- ------ ----\n1 True   bob", "Host Ping\n---- ----\npc1  12",
                     "the password was changed\r\n\r\nId Name\r\n-- ----\r\n1  bob")
+
+    def test_end_of_output_line_is_no_table(self):
+        self.passes("the password was changed\n--- end of output ---", "the password was changed\r\n  --- end of output ---\r\n",
+                    "--- end of output ---\nthe password was changed")
+
+    def test_real_key_value_is_still_withheld(self):
+        end = "--- end of output ---"
+        self.withheld(f"password: hunter2\n{end}", f"{end}\napi_key=x1", f"Password\n{end}\nhunter2", f"Password {end}",
+                      f"Id Password User\n-- -------- ----\n1 hunter2 bob\n{end}",
+                      f"Id Password User\n{end}\n-- -------- ----\n1 hunter2 bob",
+                      f"Id Password User\n{end}\n---+--------+----\n1 hunter2 bob",
+                      "Id Password User\n--- end of table ---\n1 hunter2 bob", f"Id Password User\n{end}-\n1 hunter2 bob")
 
     def test_a_word_that_only_holds_pin_and_a_file_name_pass(self):
         self.passes("C:\\work\\spin.exe", "token.py", "pinned", "C:\\work\\spin.exe\r\nC:\\work\\token.py\r\n", "SPIN.EXE",
