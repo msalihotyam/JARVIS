@@ -21806,9 +21806,9 @@ class QueueGit(StackGit):
         a = tuple(args)
         if self.raise_on and a[:len(self.raise_on)] == self.raise_on or any(a[:len(k)] == k for k in self.fail):
             return super().__call__(args, timeout)
-        if a[:3] == ("gh", "run", "view") and a[4:] == ("--json", "jobs,status,createdAt"):
+        if a[:3] == ("gh", "run", "view") and a[4:] == ("--json", "jobs,status,createdAt,attempt"):
             self.calls.append(args)
-            return 0, json.dumps(self.view)
+            return 0, json.dumps({"attempt": self.runs[0]["attempt"], **self.view})
         if a[:3] == ("gh", "run", "cancel"):
             self.calls.append(args)
             if self.hook:
@@ -21901,7 +21901,8 @@ class TestCIQueue(AutopilotBase):
         self.t += conveyor.CI_QUEUE_S
         self.git.calls.clear()
         for bad in ({"event": "workflow_dispatch"}, {"status": "in_progress"}, {"status": None},
-                    {"status": ["queued"]}, {"attempt": None}, {"attempt": "1"}, {"attempt": True}, {"url": None},
+                    {"status": ["queued"]}, {"attempt": None}, {"attempt": "1"}, {"attempt": True}, {"attempt": 0},
+                    {"attempt": -1}, {"attempt": 1.0}, {"url": None},
                     {"url": "https://github.com/x/y/actions/runs/10/job/3"}, {"url": "x"}):
             with self.subTest(bad):
                 was = dict(self.git.runs[0])
@@ -21913,13 +21914,20 @@ class TestCIQueue(AutopilotBase):
                 self.git.runs[0] = was
 
     def test_neg_an_unreadable_answer_cancels_nothing(self):
-        good = json.dumps({**self.git.view, "createdAt": self.iso(self.t - 10 * conveyor.CI_QUEUE_S)})
+        good = json.dumps({**self.git.view, "attempt": 1, "createdAt": self.iso(self.t - 10 * conveyor.CI_QUEUE_S)})
         made = {**json.loads(good)}
         bad = [(1, good), (0, ""), (0, "{"), (0, "[]"), (0, "null"), (0, "[" * 100000),
                (0, good + " " * conveyor.CI_VIEW_MAX)]
         bad += [(0, json.dumps({**made, "createdAt": x})) for x in (
             None, "", 0, 1767130038, "0001-01-01T00:00:00Z", "2026-12-30", "2026-12-30T21:27:18+03:00",
-            "2026-13-30T21:27:18Z", self.iso(self.t + 10 ** 6))]
+            "2026-13-30T21:27:18Z", self.iso(self.t + 10 ** 6), "2026-1-2T3:4:5Z", "2026-01-02T03:04:61Z",
+            "2026-01-02T03:04:60Z", "2026-01-02T03:04:05Z\n", "2026-01-02T03:04:0\u0665Z", " 2026-01-02T03:04:05Z")]
+        # another attempt than the listed one, or one that is no whole number
+        bad += [(0, json.dumps({**made, "attempt": x})) for x in (2, 0, None, "1", True, 1.0, [1])]
+        # a job GitHub calls queued that has a result; the same key twice, at the top and in a job
+        bad += [(0, json.dumps({**made, "jobs": [{"status": "queued", "conclusion": x}]})) for x in ("success", 1)]
+        bad += [(0, good[:-1] + x) for x in (', "status": "queued"}', ', "attempt": 1}')]
+        bad += [(0, good.replace('"status": "waiting"', '"status": "in_progress", "status": "waiting"'))]
         bad += [(0, json.dumps({**made, "jobs": x})) for x in (None, {}, "", ["queued"], [None], [{}], 3)]
         bad += [(0, json.dumps({**made, "status": x})) for x in ("in_progress", "completed", None, ["queued"])]
         bad += [(0, json.dumps({k: v for k, v in made.items() if k != gone})) for gone in made]
@@ -21953,6 +21961,34 @@ class TestCIQueue(AutopilotBase):
         self.later(conveyor.CI_QUEUE_GAP_S)
         self.assertEqual(self.git.asked("cancel"), [self.CANCEL])
 
+    def test_neg_the_age_of_a_rerun_starts_again_for_another_run_and_never_before_createdat(self):
+        self.t += 10 * conveyor.CI_QUEUE_S
+        self.git.view["createdAt"] = self.iso(self.t - 5 * conveyor.CI_QUEUE_S)
+        old = [self.URL, 2, self.t - 5 * conveyor.CI_QUEUE_S]
+        self.git.runs[0]["attempt"] = 2
+        for url, status in ((self.URL + "1", "queued"), (self.URL, "waiting")):  # the url / the attempt changed
+            ci = {"queued": old if url != self.URL else [url, 1, old[2]]}
+            self.c.ci_waiting = (url, status, 2)
+            with self.subTest(url):
+                self.assertIsNone(self.check(**ci))
+                self.assert_untouched()
+        self.c.ci_waiting = (self.URL, "queued", 2)
+        self.git.view["createdAt"] = self.iso(self.t - conveyor.CI_QUEUE_S + 1)  # made after `queued` says
+        self.assertIsNone(self.check(queued=old))
+        self.assert_untouched()
+        self.git.view["createdAt"] = self.iso(self.t - conveyor.CI_QUEUE_S)
+        self.assertIn("cancel was asked", self.check(queued=old))
+
+    def test_every_status_of_an_unstarted_run_counts(self):
+        for status in ("queued", "waiting", "pending", "requested"):
+            with self.subTest(status):
+                self.tearDown()
+                self.setUp()
+                self.git.runs[0]["status"] = self.git.view["status"] = status
+                self.git.view["jobs"][0].update(status=status, conclusion="", startedAt="2026-01-02T03:04:05Z")
+                self.later()
+                self.assertEqual(self.git.asked("cancel"), [self.CANCEL])
+
     def test_the_jobs_are_asked_for_once_per_gap(self):
         self.assertEqual(self.t - self.lanes()["INT1"]["ci"]["queue_ask"], 60)
         for step, asked in ((60, 1), (60, 1), (conveyor.CI_QUEUE_GAP_S - 181, 1), (1, 2), (60, 2)):
@@ -21978,7 +22014,12 @@ class TestCIQueue(AutopilotBase):
         for how in ({"side_effect": OSError("disk")}, {"return_value": False}):
             with self.subTest(how), mock.patch.object(self.c, "write_atomic", **how):
                 self.assertIsNone(self.check())
-        for text in ("{", json.dumps({"since": 1, "ci_queue": {SHA_A: {}}}),
+        rec = {"lane": "INT1", "ts": 1, "url": self.URL, "attempt": 1}
+        odd = [{**rec, k: x} for k, xs in {"ts": (True, None), "url": (None, 1, "", "x", self.URL + "/job/3"),
+                                           "attempt": (None, "1", True, 1.0, 0, -1)}.items() for x in xs]
+        odd += [{k: v for k, v in rec.items() if k != gone} for gone in ("ts", "url", "attempt")]
+        for text in (*(json.dumps({"since": 1, "ci_queue": {SHA_B: r}}) for r in odd),
+                     "{", json.dumps({"since": 1, "ci_queue": {SHA_A: {}}}),
                      json.dumps({"since": 1, "ci_queue": {SHA_A: {"ts": "1"}}}),
                      json.dumps({"since": 1, "ci_queue": []}), json.dumps({"since": 1, "ci_queue": {SHA_A: 1}})):
             with self.subTest(text):
@@ -21987,6 +22028,11 @@ class TestCIQueue(AutopilotBase):
                 self.assertIsNone(self.check())
                 self.assertFalse(self.c.ci_queue_claim("INT1", SHA_A, self.URL, 1))
         self.assertEqual((self.git.asked("cancel"), self.ev("ci_queue_cancel")), ([], []))
+        for f in (self.c.auto_file, self.c.auto_file.with_name("autopilot.json.bak")):
+            f.write_text(json.dumps({"since": 1, "ci_queue": {SHA_B: rec}}), encoding="utf-8")
+        for attempt in (True, 1.0, "1", None, 2):
+            self.assertIs(self.c.ci_queue_claim("INT1", SHA_B, self.URL, attempt, "again"), False)
+        self.assertTrue(self.c.ci_queue_claim("INT1", SHA_B, self.URL, 1, "again"))  # the whole record is good
 
     def test_neg_a_cancel_that_raises_or_dies_keeps_its_claim(self):
         for how in ("raises", "refused", "store", "dies"):
@@ -22029,7 +22075,7 @@ class TestCIQueue(AutopilotBase):
         self.later(60)
         self.assertEqual(self.git.asked("rerun"), [["gh", "run", "rerun", "10"]])  # whole, not --failed
         (ev,) = self.ev("ci_queue_rerun")
-        self.assertEqual((ev["lane"], ev["sha"], ev["rc"]), ("INT1", SHA_A, 0))
+        self.assertEqual((ev["lane"], ev["sha"], ev["url"], ev["rc"]), ("INT1", SHA_A, self.URL, 0))
         self.assertEqual((self.ev("ci_rerun"), self.auto().get("ci_rerun")), ([], None))
         self.assertEqual((self.approvals(), self.git.pushes()), ([], []))
         self.git.runs[0].update(status="completed", conclusion="success")
@@ -22092,6 +22138,86 @@ class TestCIQueue(AutopilotBase):
         self.later(60)
         self.assertEqual((self.lanes()["INT1"]["status"], len(self.git.asked("rerun"))), ("GREEN", 1))
 
+    def second_lane(self, first):
+        """INT2 waits for the same sha as INT1; the pass looks at it before (`first`) or after INT1."""
+        lanes = self.lanes()
+        lanes["INT2"] = json.loads(json.dumps(lanes["INT1"]))
+        lanes["INT2"]["finished_ts"] += -1 if first else 1
+        (self.base / "lanes.json").write_text(json.dumps(lanes), encoding="utf-8")
+
+    def both(self):
+        return [self.lanes()[n]["status"] for n in ("INT1", "INT2")]
+
+    def test_neg_no_lane_of_the_sha_reruns_what_an_accepted_restart_answers(self):
+        """CIQUEUE1FIX2: the list shows the cancelled attempt for some more passes, to two lanes."""
+        for first in (True, False):
+            for late in (True, False):  # INT2 starts to wait after the restart / it waited all along
+                with self.subTest(first=first, late=late):
+                    self.tearDown()
+                    self.setUp()
+                    if not late:  # one lane cancels, the other asks for the restart in the same pass
+                        self.second_lane(first)
+                    self.git.fail[("gh", "run", "rerun")] = (0, "")
+                    self.later()
+                    for i in range(4):
+                        self.later(60)
+                        if late and not i:
+                            lanes = self.lanes()
+                            kept = lanes["INT1"]["ci"].pop("asked")
+                            (self.base / "lanes.json").write_text(json.dumps(lanes), encoding="utf-8")
+                            self.second_lane(first)
+                            lanes = self.lanes()
+                            lanes["INT1"]["ci"]["asked"] = kept
+                            (self.base / "lanes.json").write_text(json.dumps(lanes), encoding="utf-8")
+                        self.assertEqual(self.git.asked("rerun"), [["gh", "run", "rerun", "10"]])
+                        self.assertEqual((self.ev("ci_rerun"), self.both()), ([], ["CI_PENDING"] * 2))
+                    self.git.runs[0].update(conclusion="success", attempt=2)  # the list caught up
+                    self.later(60)
+                    self.assertEqual((self.both(), len(self.git.asked("rerun"))), (["GREEN"] * 2, 1))
+
+    def test_neg_the_restart_of_one_lane_holds_no_other_run(self):
+        """Another url or sha, a later attempt or an odd one is not what the accepted restart answers."""
+        for asked, sha in (([self.URL + "1", 1], SHA_A), ([self.URL, 1], SHA_B), ([self.URL, 0], SHA_A),
+                           ([self.URL, True], SHA_A), (None, SHA_A), (7, SHA_A), ([self.URL], SHA_A),
+                           ({"a": 1}, SHA_A), ("x", SHA_A), ([], SHA_A)):
+            with self.subTest(asked=asked, sha=sha):
+                self.tearDown()
+                self.setUp()
+                self.second_lane(False)
+                lanes = self.lanes()
+                lanes["INT2"]["status"] = "BLOCKED"
+                lanes["INT2"]["ci"].update(asked=asked, sha=sha)
+                lanes["INT3"] = {k: v for k, v in lanes["INT2"].items() if k != "ci"}  # no ci record
+                lanes["INT4"] = {**lanes["INT3"], "ci": ["odd"]}
+                (self.base / "lanes.json").write_text(json.dumps(lanes), encoding="utf-8")
+                self.git.runs[0].update(status="completed", conclusion="cancelled")
+                self.later(60)
+                self.assertEqual([(e["lane"], e["reason"]) for e in self.ev("ci_rerun")], [("INT1", "cancelled")])
+
+    def test_neg_a_restart_that_could_not_be_recorded_is_tried_again(self):
+        """CIQUEUE1FIX2: neither gh nor the ordinary rerun is asked until the claim is on disk."""
+        real = self.c.write_atomic
+        for how in ("held open", "raises"):
+            def broken(path, text):
+                if path != self.c.auto_file:
+                    return real(path, text)
+                if how == "raises":
+                    raise OSError("disk")
+                return False
+            with self.subTest(how):
+                self.tearDown()
+                self.setUp()
+                real = self.c.write_atomic
+                self.later()
+                with mock.patch.object(self.c, "write_atomic", broken):
+                    for _ in range(3):
+                        self.later(60)
+                        self.assertEqual((self.git.asked("rerun"), self.ev("ci_rerun")), ([], []))
+                        self.assertEqual(self.lanes()["INT1"]["status"], "CI_PENDING")
+                self.later(60)
+                self.assertEqual(self.git.asked("rerun"), [["gh", "run", "rerun", "10"]])
+                self.assertEqual((len(self.ev("ci_queue_rerun")), self.ev("ci_rerun")), (1, []))
+
     def test_neg_a_cancel_this_never_asked_for_is_the_ordinary_one(self):
         self.git.runs[0].update(status="completed", conclusion="cancelled")
         self.later(60)
@@ -22115,6 +22241,58 @@ class TestCIQueue(AutopilotBase):
         self.git.runs[0].update(status="completed", conclusion="success")
         self.later(60)
         self.assertEqual(self.lanes()["INT1"]["status"], "GREEN")
+
+    def test_neg_a_wait_that_was_paged_gets_no_queue_page(self):
+        """CIQUEUE1FIX2: ci_slow's page came first; the cancel gh refused comes late in the same wait."""
+        self.git.fail[("gh", "run", "cancel")] = (1, "HTTP 502")
+        self.git.fail[("gh", "run", "view")] = (1, "HTTP 502")
+        self.later(conveyor.CI_PAGE_S)
+        slow = [p for p in orch_pages(self.base) if "sonuçsuz" in p]
+        self.assertEqual(len(slow), 1)
+        del self.git.fail[("gh", "run", "view")]
+        for _ in range(4):
+            self.later()
+        self.assertEqual((len(self.git.asked("cancel")), self.said()), (1, []))
+        self.assertNotIn("paged", self.auto()["ci_queue"][SHA_A])
+        self.assertEqual([p for p in orch_pages(self.base) if "sonuçsuz" in p], slow)
+
+    def test_neg_a_queue_page_the_inbox_did_not_take_leaves_the_wait_its_page(self):
+        self.git.fail[("gh", "run", "cancel")] = (1, "HTTP 502")
+        self.later()
+        with mock.patch.object(self.c, "_orch_note", return_value=False):
+            self.later()
+        self.assertIn("paged", self.auto()["ci_queue"][SHA_A])
+        self.assertNotIn("paged", self.lanes()["INT1"]["ci"])
+        for _ in range(5):
+            self.later()
+        self.assertEqual((self.said(), len([p for p in orch_pages(self.base) if "sonuçsuz" in p])), ([], 1))
+
+    def test_neg_a_slow_page_the_inbox_did_not_take_is_tried_again(self):
+        self.git.fail[("gh", "run", "view")] = (1, "HTTP 502")
+        with mock.patch.object(self.c, "_orch_note", return_value=False):
+            self.later(conveyor.CI_PAGE_S)
+        self.assertNotIn("paged", self.lanes()["INT1"]["ci"])
+        for _ in range(3):
+            self.later()
+        self.assertEqual(len([p for p in orch_pages(self.base) if "sonuçsuz" in p]), 1)
+
+    def test_the_queue_page_claims_no_cancel_gh_refused(self):
+        self.git.fail[("gh", "run", "cancel")] = (1, "HTTP 502")
+        self.later()
+        self.later()
+        (page,) = self.said()
+        self.assertIn("koşunun iptali bir kez denendi", page)
+        self.assertNotIn("iptal edildi", page)
+
+    def test_an_orch_page_answers_whether_it_is_in_the_inbox(self):
+        self.assertIs(self.c.page("one", to="orch"), True)
+        with mock.patch.object(self.c, "write_atomic", return_value=False):
+            self.assertIs(self.c.page("two", to="orch"), False)
+        with mock.patch.object(self.c, "write_atomic", side_effect=OSError("disk")):
+            self.assertIs(self.c.page("three", to="orch"), False)
+        with mock.patch.object(conveyor, "file_lock", side_effect=OSError("held")):
+            self.assertIs(self.c.page("four", to="orch"), False)
+        self.assertEqual([p for p in orch_pages(self.base) if p in ("one", "two", "three", "four")], ["one"])
 
 
 if __name__ == "__main__":
