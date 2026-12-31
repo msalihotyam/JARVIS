@@ -947,7 +947,8 @@ class OutputTest(Case):
 
     def test_end_of_output_line_is_no_table(self):
         self.passes("the password was changed\n--- end of output ---", "the password was changed\r\n  --- end of output ---\r\n",
-                    "--- end of output ---\nthe password was changed")
+                    "--- end of output ---\nthe password was changed",
+                    "the password was changed\n--- end of output ---\n\n  --- end of output ---\n \n")
 
     def test_real_key_value_is_still_withheld(self):
         end = "--- end of output ---"
@@ -956,6 +957,25 @@ class OutputTest(Case):
                       f"Id Password User\n{end}\n-- -------- ----\n1 hunter2 bob",
                       f"Id Password User\n{end}\n---+--------+----\n1 hunter2 bob",
                       "Id Password User\n--- end of table ---\n1 hunter2 bob", f"Id Password User\n{end}-\n1 hunter2 bob")
+
+    def test_many_end_of_output_lines_search_the_line_above_once(self):
+        with mock.patch.object(card_command, "_HEAD") as label:
+            label.search.return_value = None
+            self.assertFalse(card_command._headed("a" * 50 + "\n--- end of output ---\n" * 500 + "x"))
+        self.assertEqual(label.search.call_count, 1)
+
+    def test_neg_a_table_around_the_end_of_output_line_is_withheld(self):
+        end = "--- end of output ---"
+        self.withheld(*(text.replace("\n", stop) for stop in ("\n", "\r\n") for text in (
+            f"Id Password User\n{end}\n1 hunter2 bob", f"Id Password User\n{end}\n1 hunter2 bob\n{end}\n",
+            f"Id Password User\n{end}\n{end}\n1 hunter2 bob", f"Id Password User\n\n  {end}  \n\n 1 hunter2 bob\n\n",
+            f"{end}\nId Password User\n{end}\n1 hunter2 bob", f"Id \u015eifre Ad\n{end}\n1 abcde al",
+            f"N UserPIN B\n{end}\n1 4826 x", f"Id Password User\n{end}\n----",
+            f"Id Password User\n(a)\n(b)\n{end}\n-- -------- ----\n1 hunter2 bob")))  # it takes no place in a wrapped head
+        head, row = f"Id Password User\n{end}\n".encode(), b"1 hunter2 bob\n"
+        for parts in ((row, head), (head, row)):  # the row in the other stream
+            with self.subTest(parts=parts):
+                self.assertEqual(self.ran(FakeChild(*parts)), ("done", HELD.format(0, len(head + row))))
 
     def test_a_word_that_only_holds_pin_and_a_file_name_pass(self):
         self.passes("C:\\work\\spin.exe", "token.py", "pinned", "C:\\work\\spin.exe\r\nC:\\work\\token.py\r\n", "SPIN.EXE",

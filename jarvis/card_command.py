@@ -253,18 +253,23 @@ _END = "--- end of output ---"
 
 def _headed(plain):
     """True when a label stands in the head of a table: the line above one that starts with --- or holds only dash groups
-    of any length. Above such dash groups a wrapped head may have three lines."""
-    head, blank = [], False
-    for line in map(str.strip, plain.split("\n")):
-        if line == _END:
-            continue  # no rule and no head: a label above it still heads a rule below it
+    of any length. Above such dash groups a wrapped head may have three lines. _END is no rule when no text follows it."""
+    lines = [line.strip() for line in plain.split("\n")]
+    while lines and lines[-1] in ("", _END):
+        lines.pop()
+    head, blank, last = [], False, ""
+    for line in lines:
         if not line:
             blank = True
             continue
+        if line == last == _END:
+            continue  # the line above it was searched already: many of them stay cheap
+        last = line
         groups = not line.replace("-", "").strip()
         if (groups or line.startswith("---")) and any(map(_HEAD.search, head if groups else head[-1:])):
             return True
-        head, blank = ([] if blank else head[-2:]) + [line], False
+        if line != _END:  # it is no head: a label above it still heads a rule below it
+            head, blank = ([] if blank else head[-2:]) + [line], False
     return False
 
 
