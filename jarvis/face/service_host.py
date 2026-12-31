@@ -7,6 +7,8 @@ registry -> local_pair.ensure -> LocalService -> loopback server (127.0.0.1, loc
 what started, in reverse order, and returns StartFailure(step, reason).
 SVCCTL4: the identity record belongs to the lock: main's on_lock callback writes it right after the lock is
 won, before the slow steps, so a stop during the start finds this process; a failed start takes it away again.
+LEDGERBIRTH1: then, still before anything that needs it, the work ledger is made when this PC has none
+(job_sources.first_ledger); one that cannot be made is one line and the service runs on.
 E7FRESH1: next to that record it writes the commit its code came from (app_version), read before the start; a
 version that cannot be read or written is one line and the service runs on.
 Telegram (K24) is built by talk_tg_wire only when telegram_live is true and telegram_chat is valid; the bot's
@@ -1634,7 +1636,7 @@ def default_parts() -> dict:
             "attention_focus": (ui_input.last_input_ms, attn_focus.read_locked, attn_focus.read_notification_state),
             "day_interval": DAY_INTERVAL,
             "phone_budget": PHONE_BUDGET, "listen_wait": LISTEN_WAIT, "dictation": dictation.default_transcriber,
-            "voice": voice_decode.for_phone, "tts": tts_engine.make_tts, "work": _work_runs, "starts": _work_starts, "live_roots": _live_roots, "live_programs": _live_programs, "cards": _card_pieces,
+            "voice": voice_decode.for_phone, "tts": tts_engine.make_tts, "work": _work_runs, "starts": _work_starts, "ledger": job_sources.first_ledger, "live_roots": _live_roots, "live_programs": _live_programs, "cards": _card_pieces,
             "screen": dora_screen.screen, "tz": local_service.local_offset,
             "output_folder": None,  # CHATFILEWIRE1: the file folder of an injected brain; None refuses output_get
             # BRAINPICK3A: the provider catalog's path, or root -> path; None refuses brain_choice "not_available"
@@ -1663,6 +1665,7 @@ class Host:
         self._starts = None
         self._attention = self._attn_closer = None  # E3SERVICE1: the alert ladder and the one thread that closes it
         self._work = None  # JOBPROC1: the work-run children (job_sources.WorkRuns)
+        self._new_ledger = False  # LEDGERBIRTH1: True when this start made the ledger
         self._servers = {}
         self._wake, self._halt = _Wake(), threading.Event()
         self._undo = None  # SVCCTL4: takes back what on_lock wrote, for a start that fails after the lock
@@ -1716,6 +1719,7 @@ class Host:
         self._lock = lock
         if callable(on_lock):  # still the lock step: before any step that can take long
             self._undo = on_lock()
+        self._first_ledger(root, say)
         self._begin("registry", say)
         registry = self._registry = p["registry"](root)
         listed = registry.list()
@@ -1761,6 +1765,18 @@ class Host:
         self._day_thread = timer
         self._attn("start", say)
         return None
+
+    def _first_ledger(self, root, say):
+        """LEDGERBIRTH1: under the instance lock, once per start; whatever goes wrong there never stops the service."""
+        try:
+            word, left = self._p["ledger"](root)
+        except Exception:  # noqa: BLE001
+            word, left = "raised", ()
+        for name in left:
+            say("iş kaydı: yarım kalmış dosya kullanılmadı: " + name)
+        if word not in ("there", "made"):
+            say("iş kaydı oluşturulamadı: " + word)
+        self._new_ledger = word == "made"
 
     def _attn(self, name, say=None):
         """E3SERVICE1: one call of the ladder; whatever goes wrong there never stops the service."""
@@ -1835,7 +1851,7 @@ class Host:
                 try:  # a failed work recovery is said and skipped, never the start
                     live = p["live_roots"](self._config) if p.get("live_roots") is not None else None  # VXMARK1
                     self._work = p["work"](jobs, root, talk / "state", self._boot, **({"live": live} if type(live) is tuple else {}))
-                    got = self._work.recover()
+                    got = [] if self._new_ledger else self._work.recover()  # LEDGERBIRTH1: a new ledger holds no run
                 except Exception:  # noqa: BLE001
                     got = None
                 if type(got) is not list:

@@ -1989,8 +1989,9 @@ def known_usage(case, pct=10):
 
 
 def start_parts(intake, work):
-    """The host parts that let Başlat work with fake children and the real cards, queue and runner."""
-    return {"cards": card_pieces,
+    """The host parts that let Başlat work with fake children and the real cards, queue and runner.
+    "ledger" says "there" and makes no file: these tests count fake children; the real birth is in test_ledger_birth."""
+    return {"cards": card_pieces, "ledger": lambda _root: ("there", ()),
             "starts": lambda *args: service_host._work_starts(*args, spawn=intake, sense=room, every=0.01),
             "work": lambda jobs, root, state, boot: job_sources.WorkRuns(
                 jobs, root, state, boot, launch=work, available=lambda: True, poll=60, redact=talk_redact.redact)}

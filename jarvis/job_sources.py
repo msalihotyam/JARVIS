@@ -800,7 +800,9 @@ WORK_MODULE = "jarvis.work_proc"
 _TRUSTED_ROOT = str(Path(__file__).resolve().parent.parent)
 WORK_CODE = (f"import runpy,sys;sys.path.insert(0,{_TRUSTED_ROOT!r});"
              f"runpy.run_module({WORK_MODULE!r},run_name='__main__',alter_sys=True)")
-WORK_DB = ("data", "jarvis.db")  # under the service root; the child opens it, never this process
+WORK_DB = ("data", "jarvis.db")  # under the service root; the child opens it, this process only makes it (first_ledger)
+LEDGER_SIDES = ("-wal", "-shm", "-journal")  # what SQLite keeps beside a ledger
+_LEDGER_BIRTH = re.compile(re.escape(WORK_DB[-1]) + r"\.birth-[0-9a-f]{16}(?:-wal|-shm|-journal)?")
 WORK_ENDS = ("done", "interrupted", "busy", "failed", "unknown_run", "no_db", "bad_args", "no_drive")  # == work_proc.ENDS
 INTAKE_MODULE = "jarvis.work_intake"  # AC2WIRE1: the plan and approve children; same launch form as WORK_CODE
 INTAKE_CODE = (f"import runpy,sys;sys.path.insert(0,{_TRUSTED_ROOT!r});"
@@ -833,6 +835,59 @@ DETAIL_CAP = 8  # job_detail rows in one view
 DETAIL_AGE = 3600  # seconds; the child writes only at a checkpoint and one step may be long
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _BOOT = re.compile(r"[0-9a-f]{16}")
+
+
+def _lies(path):
+    """Something is at this very name (a link that leads nowhere too); what cannot be told raises."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def first_ledger(root):
+    """LEDGERBIRTH1: the ledger of a PC that has none, for the start of the service only (no child makes one).
+
+    (word, names of the files a cut birth left behind). "made"; "there" when the name is taken, by whatever it
+    is: that is never opened, replaced or renamed here; else why there is none. Never raises.
+    It is built and checked under a name of its own and gets its real one in a single step that refuses a taken
+    name, so a cut birth is never taken for a ledger and of two services one makes it."""
+    db, left = Path(root).joinpath(*WORK_DB), ()
+    new = db.with_name(f"{db.name}.birth-{secrets.token_hex(8)}")
+    with contextlib.suppress(OSError):  # no folder yet: nothing was left behind
+        left = tuple(sorted(name for name in os.listdir(db.parent) if _LEDGER_BIRTH.fullmatch(name)))
+    try:
+        if _lies(db):
+            return "there", left
+        if any(_lies(f"{db}{side}") for side in LEDGER_SIDES):
+            return "old_journal", left  # SQLite would play the journal of a lost ledger into the new one
+        import sqlite3  # here: a service that has its ledger never loads the store
+
+        from jarvis.memory import SCHEMA_VERSION, SQLiteMemoryStore
+
+        SQLiteMemoryStore(new)
+        with contextlib.closing(sqlite3.connect(new)) as conn:
+            if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                return "not_sound", left
+            if conn.execute("SELECT version FROM schema_version").fetchall() != [(SCHEMA_VERSION,)]:
+                return "bad_version", left
+        if any(_lies(f"{new}{side}") for side in LEDGER_SIDES):
+            return "still_open", left  # a part of it is not in the file yet
+        try:
+            contract_dialog._publish(new, db)
+        except FileExistsError:
+            return "there", left  # another service was first
+        except OSError:
+            if not (_lies(db) and os.path.samefile(new, db)):
+                raise  # else it has its name, and only the spare one could not be taken away
+        return "made", left
+    except Exception as e:  # noqa: BLE001 - no ledger is a reason word, never a service that does not start
+        return type(e).__name__, left
+    finally:
+        for side in ("", *LEDGER_SIDES):  # only names of this call; the real one is not among them
+            with contextlib.suppress(OSError):
+                os.unlink(f"{new}{side}")
 
 
 def _report_json(path, cap=REPORT_CAP):
