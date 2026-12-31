@@ -49,7 +49,8 @@ from tests.test_face_net_server import TAIL, FakeConn, req
 
 REPO = Path(__file__).resolve().parent.parent
 NOW = datetime(2026, 10, 1, 9, tzinfo=timezone.utc)
-BOOT, BOOT_B = "0123456789abcdef", "fedcba9876543210"
+REFUSED = "the ledger refused the move"
+BOOT, BOOT_B, BOOT_C = "0123456789abcdef", "fedcba9876543210", "00112233445566ff"
 CHILD = (f"import sys;sys.path.insert(0,{str(REPO)!r});"
          "from tests.test_work_proc import child_main;sys.exit(child_main(sys.argv[1:]))")
 OWNED = owned_process.ownership_is_available()
@@ -3098,7 +3099,7 @@ class PausedLiveJobTest(LiveChildTest):
         self.paused()
         with mock.patch.object(AgentCore, "advance_project_run", side_effect=WorkLedgerError("no such move")):
             got = self.mode("stop")
-        self.assertEqual(("failed", "no such move", []), (got["end"], got["reason"], got["runs"]))
+        self.assertEqual(("failed", REFUSED, []), (got["end"], got["reason"], got["runs"]))
         self.assertIs(RunState.PAUSED, self.states()[0])
 
     def test_each_part_of_a_larger_job_is_told_before_it_runs(self):
@@ -3242,7 +3243,7 @@ class OneMoreRoundTest(LiveChildTest):
 
         with mock.patch.object(AgentCore, "advance_project_run", lost):
             got = self.tap()
-        self.assertEqual(("failed", "answer lost"), (got["end"], got["reason"]))
+        self.assertEqual(("failed", "the ledger refused the move"), (got["end"], got["reason"]))
         self.refused("the run is not paused")
         self.assertEqual(1, len(self.markers()))
 
@@ -3344,7 +3345,8 @@ class OneMoreRoundTest(LiveChildTest):
             "two failed": ("not one stuck slice", own(work_proc, "_failed", return_value=found * 2)),
             "cap": ("it is stuck for the second time", mock.patch("jarvis.work_regress.RETRY_CAP", 1)),
             "other marker": ("it is stuck for the second time",
-                             own(work_proc, "_round", return_value=({"step": step.key, "attempt": 7}, False))),
+                             mock.patch.multiple(work_proc, _stuck_twice=mock.Mock(), _round=mock.Mock(
+                                 return_value=({"step": step.key, "attempt": 7}, False)))),
             "findings": ("the finding cannot be read", mock.patch(driver + "_ledger_findings", return_value=[])),
             "held": (gone, mock.patch(driver + "_ledger_findings", return_value=[
                 {"gate": "review", "detail": "x", "n6_hold": "yes"}])),
@@ -3354,14 +3356,14 @@ class OneMoreRoundTest(LiveChildTest):
             "time": ("the time of the job ran out", own(work_proc, "_time_is_up", return_value=True)),
             "brief": ("the brief is not ready", own(work_proc, "_size_and_brief", return_value=(size, False))),
             "inbox": ("the inbox cannot be read", own(work_inbox, "read", return_value=None)),
-            "task": (gone, own(work_proc, "_reopen", return_value=False)),
+            "task": (gone, own(work_proc, "_slice_task", return_value=None)),
         }
         for name, (why, patch) in cases.items():
             with self.subTest(name=name), patch:
                 self.refused(why)
         with self.subTest(name="the ledger"), own(AgentCore, "advance_project_run",
                                                   side_effect=WorkLedgerError("no such move")):
-            self.refused("no such move")
+            self.refused("the ledger refused the move")
         with self.subTest(name="paused out of another state"):
             run = self.memory.latest_work_run(tlc.RUN)
             got = work_proc._why_not_again(self.core, self.pairs(), dataclasses.replace(run, resume_state=RunState.PLANNING))
@@ -3454,7 +3456,13 @@ class OneMoreRoundTest(LiveChildTest):
         self.assertEqual(2, len(self.starts("claude")))
         self.assertIs(RunState.FAILED, self.states()[0])
 
-    def test_neg_a_kill_inside_the_round_gives_no_second_one(self):
+    def resume(self, boot=BOOT_C):
+        work_proc.main(["--mode", "resume", "--db", str(self.db), "--state", str(self.state), "--lease-dir",
+                        str(self.root / "leases"), "--boot", boot, "--run", tlc.RUN, "--report", str(self.report)])
+        return job_sources.read_work_report(self.report)
+
+    def killed_in_the_round(self):
+        """His one more round begins its writer and the child dies there; the next process then recovers the run."""
         self.paused()
         self.assertEqual("done", self.tap()["end"])
         job_sources.end_trial(self.state, tlc.RUN, BOOT)
@@ -3476,14 +3484,204 @@ class OneMoreRoundTest(LiveChildTest):
         self.end_programs()
         self.scenario()
         self.pass_time(1801)
-        self.open("boot-c")
-        self.core.recover_project_runs("boot-c", now=work_proc.datetime.now.return_value)
+        self.open(BOOT_C)
+        self.core.recover_project_runs(BOOT_C, now=work_proc.datetime.now.return_value)
+        self.assertIs(RunState.INTERRUPTED, self.states()[0])
         self.assertEqual("failed", self.tap()["end"])
         self.assertEqual((1, 2), (len(self.markers()), len(self.starts("claude"))))
+
+    def restarted_at_the_pause(self):
+        """The app starts again while the run waits for his word, and he clicks "devam et"."""
+        self.paused()
+        self.open(BOOT_B)
+        self.core.recover_project_runs(BOOT_B, now=work_proc.datetime.now.return_value)
+        self.assertIs(RunState.INTERRUPTED, self.states()[0])
+        said = self.resume(boot=BOOT_B)
+        self.assertEqual(("failed", "it waits at a stuck slice", []), (said["end"], said["reason"], said["runs"]))
+        self.assertIs(RunState.PAUSED, self.states()[0])
+        self.assertEqual(1, len(self.starts("claude")))
+
+    def test_neg_a_resume_of_a_paused_run_keeps_the_one_more_round(self):
+        self.restarted_at_the_pause()
+        self.assertEqual("done", self.tap()["end"])
+        self.assertEqual("failed", self.round(review=tlc.BLOCKER)["end"])
+        self.assertEqual((1, 2), (len(self.markers()), len(self.starts("claude"))))
+        self.assertIs(RunState.FAILED, self.states()[0])
+
+    def test_a_paused_run_can_still_be_stopped_after_a_restart(self):
+        self.restarted_at_the_pause()
+        work_proc.main(["--mode", "stop", "--db", str(self.db), "--state", str(self.state), "--lease-dir",
+                        str(self.root / "leases"), "--boot", BOOT_B, "--run", tlc.RUN, "--report", str(self.report)])
+        self.assertEqual("done", job_sources.read_work_report(self.report)["end"])
+        self.assertIs(RunState.CANCELLED, self.states()[0])
+
+    def test_only_a_failed_slice_with_no_round_and_no_cut_slice_waits_for_him(self):
+        self.paused()
+        steps, events = self.memory.work_steps(tlc.RUN), self.memory.work_events(tlc.RUN)
+        cut = NS(key="other", state=StepState.INTERRUPTED)
+        self.assertTrue(work_proc._waits_for_him(steps, events))
+        self.assertFalse(work_proc._waits_for_him([*steps, cut], events))
+        self.assertFalse(work_proc._waits_for_him(steps, []))
+        self.assertFalse(work_proc._waits_for_him([dataclasses.replace(steps[0], state=StepState.PENDING)], events))
+        self.assertEqual("done", self.tap()["end"])
+        self.assertFalse(work_proc._waits_for_him(steps, self.memory.work_events(tlc.RUN)))
+
+    def test_neg_a_kill_inside_the_round_gives_no_second_one(self):
+        self.killed_in_the_round()
+        said = self.resume()
+        self.assertEqual(("failed", "it is stuck for the second time"), (said["end"], said["reason"]))
+        self.assertIs(RunState.FAILED, self.states()[0])
         job_sources.end_trial(self.state, tlc.RUN, BOOT_B)
-        self.mark(boot="boot-c", at=work_proc.datetime.now.return_value)
-        self.assertNotEqual("done", self.child(boot="boot-c")["end"])
+        for _ in range(2):  # nothing brings it back: not the run child, not another resume
+            self.mark(boot=BOOT_C, at=work_proc.datetime.now.return_value)
+            self.assertNotIn(self.child(boot=BOOT_C)["end"], ("done", "bad_args"))
+            self.assertEqual("failed", self.resume()["end"])
+            job_sources.end_trial(self.state, tlc.RUN, BOOT_C)
+        self.assertEqual((1, 2), (len(self.markers()), len(self.starts("claude"))))
+        self.assertIs(RunState.FAILED, self.states()[0])
+        memory = self.core.memory
+        self.assertIsNotNone(work_proc._stuck(memory.latest_work_run(tlc.RUN), memory.work_steps(tlc.RUN),
+                                              memory.work_events(tlc.RUN)))
+
+    def test_neg_a_ledger_that_refuses_the_end_of_a_cut_round_is_asked_again(self):
+        self.killed_in_the_round()
+        with mock.patch.object(AgentCore, "advance_project_run", side_effect=WorkLedgerError("no such move")):
+            said = self.resume()
+        self.assertEqual(("failed", "the ledger refused the move"), (said["end"], said["reason"]))
+        self.assertIs(RunState.INTERRUPTED, self.states()[0])
+        said = self.resume()
+        self.assertEqual(("failed", "it is stuck for the second time"), (said["end"], said["reason"]))
+        self.assertIs(RunState.FAILED, self.states()[0])
         self.assertEqual(2, len(self.starts("claude")))
+
+    def test_neg_a_cut_round_is_ended_also_when_the_approval_or_the_time_is_over(self):
+        self.killed_in_the_round()
+        with mock.patch.object(AgentCore, "project_approval_refusal", return_value="expired"), \
+                mock.patch.object(work_proc, "_time_is_up", return_value=True):
+            self.assertEqual("it is stuck for the second time", self.resume()["reason"])
+        self.assertIs(RunState.FAILED, self.states()[0])
+
+    def test_only_a_begun_round_of_an_open_slice_is_spent(self):
+        def step(key, state):
+            return NS(key=key, state=state)
+
+        def row(kind, key=None, **payload):
+            return NS(payload_json=json.dumps(payload), step_key=key, kind=kind)
+
+        marker = row(EventKind.RUN_STATE, one_more={"step": "a", "attempt": 1})
+        began, other = row(EventKind.STEP_STATE, "a", state="running"), row(EventKind.STEP_STATE, "b", state="running")
+        a, b = step("a", StepState.ACCEPTING), step("b", StepState.RUNNING)
+        for want, steps, events in (
+                (True, [a, b], [marker, began]), (True, [b, a], [marker, began, other]),
+                (False, [a], [marker]), (False, [a], [marker, other]), (False, [a], [began]), (False, [], [marker, began]),
+                (False, [step("a", StepState.ACCEPTED), b], [marker, began, other])):
+            with self.subTest(steps=[s.state.value for s in steps], events=len(events), want=want):
+                self.assertIs(want, work_proc._spent(steps, events))
+
+    def test_neg_a_marker_that_is_not_written_leaves_the_task_as_it_ended(self):
+        self.paused()
+        before = self.slice_task()
+        self.assertIs(TaskStatus.FAILED, before.status)
+        for error, seen in ((WorkLedgerError("no"), None), (tlc.Died(), tlc.Died)):
+            with self.subTest(error=type(error).__name__), \
+                    mock.patch.object(AgentCore, "advance_project_run", side_effect=error):
+                if seen is None:
+                    self.assertEqual("failed", self.tap()["end"])
+                else:
+                    with self.assertRaises(seen):
+                        self.tap()
+            self.assertEqual(before, self.slice_task())
+            self.assertEqual([], self.markers())
+        self.assertIs(RunState.PAUSED, self.states()[0])
+        self.assertEqual("done", self.tap()["end"])
+        self.assertEqual(before, self.slice_task())  # the tap writes the round alone; its child opens the task
+        self.assertEqual("done", self.round()["end"])
+        self.assertIs(TaskStatus.COMPLETED, self.slice_task().status)
+
+    def say_in_the_run(self, text):
+        """A sentence that comes while the writer of the first round is at work: nobody reads it before the pause."""
+        self.ready()
+        self.scenario(review=tlc.BLOCKER)
+
+        def once():
+            if self.starts("claude"):
+                self.on_sleep = lambda: None
+                self.say(text)
+
+        self.on_sleep = once
+        self.assertEqual("live: paused", self.child()["reason"])
+        self.assertIs(RunState.PAUSED, self.states()[0])
+
+    def test_neg_a_sentence_from_before_the_pause_is_not_its_cause(self):
+        self.say_in_the_run("use the short name in the title")
+        self.assertEqual([["c1"]], [p[work_proc.OPEN_AT_PAUSE] for p in self.payloads() if work_proc.OPEN_AT_PAUSE in p])
+        self.assertEqual("done", self.tap()["end"])
+        [marker] = self.markers()
+        self.assertIn(work_proc.HIS_WORD, marker["cause"])
+        self.assertNotIn("short name", marker["cause"])
+
+    def test_a_sentence_said_at_the_pause_is_its_cause_beside_an_older_one(self):
+        self.say_in_the_run("use the short name in the title")
+        self.say("the import points at the wrong module", "c2")
+        self.assertEqual("done", self.tap()["end"])
+        [marker] = self.markers()
+        self.assertTrue(marker["cause"].endswith(": the import points at the wrong module"), marker["cause"])
+
+    def test_neg_without_a_sound_note_the_finding_is_the_cause(self):
+        self.paused()
+        self.say("the import points at the wrong module")
+        for note in (None, "c1", {"c1": 1}, ["c0", 7]):
+            rows = [{"to": "paused"}] + ([] if note is None else [{work_proc.OPEN_AT_PAUSE: note}])
+            with self.subTest(note=note):
+                self.assertIsNone(work_proc._open_at_pause([NS(payload_json=json.dumps(r)) for r in rows]))
+        self.assertEqual(["c0"], work_proc._open_at_pause([NS(payload_json=json.dumps({work_proc.OPEN_AT_PAUSE: ["c0"]}))]))
+        self.assertIsNone(work_proc._open_at_pause(
+            [NS(payload_json=json.dumps(r)) for r in ({work_proc.OPEN_AT_PAUSE: ["c0"]}, {"to": "building"})]))
+        with mock.patch.object(work_proc, "_open_at_pause", return_value=None):
+            self.assertEqual("done", self.tap()["end"])
+        self.assertIn(work_proc.HIS_WORD, self.markers()[0]["cause"])
+
+    def test_neg_a_note_that_cannot_be_written_never_hides_the_pause(self):
+        for error in (WorkLedgerError("no"), sqlite3.OperationalError("locked"), OSError("disk"), ValueError("odd")):
+            with self.subTest(error=type(error).__name__):
+                core = mock.Mock()
+                core.memory.latest_work_run.return_value = NS(
+                    state=RunState.PAUSED, resume_state=RunState.BUILDING, updated_at=tlc.NOW)
+                core.memory.work_events.return_value, core.memory.work_steps.return_value = [NS(
+                    seq=1, payload_json="{}", step_key=None, kind=EventKind.RUN_STATE)], []
+                core.memory.append_work_event.side_effect = error
+                work_proc._paused(core, {**self.pairs(), "--boot": BOOT})
+                self.assertEqual(1, core.memory.append_work_event.call_count)
+
+    def test_neg_only_a_run_paused_in_its_build_gets_the_note_and_only_once(self):
+        noted = {work_proc.OPEN_AT_PAUSE: ["c0"]}
+        for resume_state, payload, writes in ((RunState.BUILDING, {}, 1), (RunState.BUILDING, noted, 0),
+                                              (RunState.PLANNING, {}, 0), (None, {}, 0)):
+            with self.subTest(resume_state=resume_state, payload=payload):
+                core = mock.Mock()
+                core.memory.latest_work_run.return_value = NS(
+                    state=RunState.PAUSED, resume_state=resume_state, updated_at=tlc.NOW)
+                core.memory.work_events.return_value, core.memory.work_steps.return_value = [NS(
+                    seq=1, payload_json=json.dumps(payload), step_key=None, kind=EventKind.RUN_STATE)], []
+                work_proc._paused(core, {**self.pairs(), "--boot": BOOT})
+                self.assertEqual(writes, core.memory.append_work_event.call_count)
+
+    def test_neg_a_note_beside_the_lease_that_fails_never_keeps_the_lease(self):
+        self.paused()
+        lease = self.root / "leases" / f"{tlc.RUN}.json"
+        for name, failure in (("the write", mock.patch("os.replace", side_effect=PermissionError)),
+                              ("the clean up", mock.patch.multiple("os", replace=mock.Mock(side_effect=PermissionError),
+                                                                   unlink=mock.Mock(side_effect=PermissionError)))):
+            with self.subTest(name=name):
+                held = n6_lease.acquire(lease, BOOT, tlc.RUN, 60.0, work_proc.time.time.return_value)
+                self.assertIsNotNone(held)
+                with failure:
+                    work_proc._own(lease, held)  # raises nothing
+                self.assertTrue(n6_lease.release(lease, held, work_proc.time.time.return_value))
+        (lease.parent / f"{tlc.RUN}.owner").unlink(missing_ok=True)
+        (lease.parent / f"{tlc.RUN}.owner").mkdir()  # a folder where the note belongs
+        self.assertEqual("done", self.tap()["end"])
+        self.assertIsNotNone(n6_lease.acquire(lease, BOOT_C, "next", 60.0, work_proc.time.time.return_value))  # given back
 
     def test_neg_the_ports_are_for_that_slice_and_that_try(self):
         self.paused()
@@ -3527,7 +3725,10 @@ class OneMoreRoundTest(LiveChildTest):
             self.assertEqual(before + 1, len(asked))
         self.assertEqual(("live: paused", True), (got.get("reason"), bool(asked)), got)
         self.assertIs(RunState.PAUSED, self.states()[0])
-        self.refused("it is stuck for the second time")
+        got = self.tap()  # the end that is owed is written by the next request, and it starts nothing
+        self.assertEqual(("failed", "it is stuck for the second time"), (got["end"], got["reason"]))
+        self.assertIs(RunState.FAILED, self.states()[0])
+        self.assertEqual((1, 2), (len(self.markers()), len(self.starts("claude"))))
 
     def test_neg_a_bad_row_never_stops_the_reading(self):
         rows = [NS(payload_json=text, step_key="k", kind=EventKind.PROGRESS)
@@ -3536,6 +3737,36 @@ class OneMoreRoundTest(LiveChildTest):
         self.assertEqual(3, len(list(work_proc._payloads(rows))))
         self.assertEqual(({"step": "k", "attempt": 1}, True), work_proc._round(rows, "k"))
         self.assertEqual([], work_proc._gate_rows(rows, "k"))
+
+
+class PutTest(Tmp):
+    """PROJPAUSE2FIX: one whole write, made under a name nobody can lay a link at beforehand."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = Path(self.db).parent
+        self.home.mkdir(parents=True, exist_ok=True)
+
+    def test_neg_a_link_at_an_old_temp_name_is_not_written_through(self):
+        victim = self.home / "victim.txt"
+        victim.write_bytes(b"his")
+        target, lease = self.home / "report.json", self.home / "r.json"
+        for name in ("report.json.tmp", f"r.owner.{os.getpid()}.tmp"):
+            os.link(victim, self.home / name)
+        self.assertTrue(work_proc._report(target, "done", ["r"]))
+        work_proc._own(lease, NS(owner=BOOT, epoch=3))
+        self.assertEqual(b"his", victim.read_bytes())
+        self.assertEqual("done", json.loads(target.read_bytes())["end"])
+        note = json.loads((self.home / "r.owner").read_bytes())
+        self.assertEqual((BOOT, 3, str(os.getpid())), (note["boot"], note["epoch"], note["pid"]))
+
+    def test_neg_a_failed_write_leaves_the_old_file_and_no_other(self):
+        target = self.home / "a.txt"
+        work_proc._put(target, b"old")
+        before = sorted(p.name for p in self.home.iterdir())
+        with mock.patch("os.replace", side_effect=PermissionError), self.assertRaises(PermissionError):
+            work_proc._put(target, b"new")
+        self.assertEqual((b"old", before), (target.read_bytes(), sorted(p.name for p in self.home.iterdir())))
 
 
 class StuckTest(unittest.TestCase):
@@ -4279,7 +4510,7 @@ class ProjResume1Test(Tmp):
                 raise work_ledger.WorkLedgerError("disk")
             return real(*args, **kw)
         with mock.patch.object(SQLiteMemoryStore, "append_work_step", autospec=True, side_effect=call):
-            self.assertEqual(self.resume()[1]["reason"], "disk")
+            self.assertEqual(self.resume()[1]["reason"], REFUSED)
         keys, before = {s: self.steps()[s].key for s in ("s2", "s3")}, len(self.events())
         self.assertEqual(self.marks(), [keys["s2"], keys["s3"]])
         self.assertEqual(self.resume()[0], 0)
@@ -4320,7 +4551,7 @@ class ProjResume1Test(Tmp):
                             with self.assertRaises(Stop):
                                 work_proc.main(self.resume_argv())
                         else:
-                            self.assertEqual(self.resume(), (1, {"end": "failed", "runs": [], "reason": "disk"}))
+                            self.assertEqual(self.resume(), (1, {"end": "failed", "runs": [], "reason": REFUSED}))
                     step = self.steps()["s2"]
                     self.assertEqual(self.marks(), [step.key])  # written before the stop, and it stays
                     self.assertIs(run_state(self.db), RunState.INTERRUPTED)
@@ -4341,7 +4572,7 @@ class ProjResume1Test(Tmp):
         before = self.cut()
         with mock.patch.object(SQLiteMemoryStore, "append_work_event", autospec=True,
                                side_effect=work_ledger.WorkLedgerError("disk")):
-            self.assertEqual(self.resume(), (1, {"end": "failed", "runs": [], "reason": "disk"}))
+            self.assertEqual(self.resume(), (1, {"end": "failed", "runs": [], "reason": REFUSED}))
         self.unchanged(before)
         self.assertEqual(self.resume()[0], 0)
         self.assertEqual((len(self.marks()), self.sessions()), (1, 2))

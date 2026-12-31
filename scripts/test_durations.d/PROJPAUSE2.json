@@ -2,6 +2,7 @@
  "version": 1,
  "classes": {
   "tests.test_job_sources.PausedWordsTest": 0.1,
-  "tests.test_work_proc.OneMoreRoundTest": 170.0
+  "tests.test_work_proc.OneMoreRoundTest": 260.0,
+  "tests.test_work_proc.PutTest": 0.1
  }
 }
