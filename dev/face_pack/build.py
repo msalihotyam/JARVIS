@@ -347,6 +347,8 @@ def _plan(repo_root, commit):
             return Refusal(f"python file outside the client modules: {rel}")
         if not _inside(root / rel, rel, root):
             return Refusal(f"path leaves the repo: {rel}")
+        if (root / rel).stat().st_nlink > 1:  # its bytes may belong to a file outside the list
+            return Refusal(f"hard link refused: {rel}")
     if sum((root / rel).stat().st_size for rel in rels) > SIZE_CAP:
         return Refusal("package over the 30 MB size cap")
     files = tuple((rel, (root / rel).read_bytes()) for rel in rels)

@@ -327,6 +327,15 @@ class ExclusionTests(unittest.TestCase):
             _winapi.CreateJunction(str(tmp / "outside"), str(root / "jarvis/ui/qml/assets"))
         self.refused(junction, "path leaves the repo: jarvis/ui/qml/assets/app.ico")
 
+    def test_neg_a_hard_link_is_refused(self):
+        def hard(rel):
+            def mutate(tmp, root):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).unlink(missing_ok=True)
+                os.link(write(tmp, "outside/x", b"x = 1"), root / rel)
+            self.refused(mutate, "hard link refused: " + rel)
+        each(self, (*BESIDE, "jarvis/face/wire.py", "jarvis/face/fonts/L.ttf", "jarvis/face/qml/L.qml"), hard)
+
     def test_qml_junction_out_of_repo_refused(self):
         import _winapi
 

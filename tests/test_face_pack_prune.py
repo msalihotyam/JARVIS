@@ -5,6 +5,7 @@ Every test works in its own TemporaryDirectory and sets file times itself.
 
 import _winapi
 import contextlib
+import dataclasses
 import io
 import json
 import os
@@ -320,7 +321,7 @@ LEFT_OUT = {
 SERVICE = ("jarvis.face.service_host", "jarvis.face.service_config", "jarvis.face.net_server", "jarvis.face.devices",
            "jarvis.face.watch", "jarvis.face.outbox", "jarvis.face.proposals", "jarvis.face.file_blobs",
            "jarvis.face.local_pair", "jarvis.brain_out", "jarvis.job_registry", "jarvis.memory", *LEFT_OUT)
-ASKED = re.compile(r"""["']([\w./-]*\w\.(?:qml|ttf|ico|svg|png))["']""")
+ASKED = re.compile(r"""["']([\w ./\\:-]*\w\.(?:qml|ttf|ico|svg|png))["']""")
 # Where a bare name in a .py file is looked for; every other name counts from the folder of the file that holds it.
 ASSET_HOME = {".qml": "jarvis/face/qml", ".ttf": "jarvis/face/fonts", ".ico": "jarvis/ui/qml/assets"}
 MADE = {("jarvis/face/tg_render.py", "out.png")}  # a picture this file writes in its own temp folder, no asset
@@ -422,16 +423,23 @@ print("root" if getattr(shell, "data_root", lambda: shell.ROOT)() == shell.ROOT 
 
 
 def lacking(plan):
-    """What the packaged window asks for and the package does not hold, except LEFT_OUT: modules and named files."""
+    """What the packaged window asks for and the package does not hold, except LEFT_OUT: modules and named files.
+
+    A name counts when it stands whole between quotes. Not read: a name put together at run time (f"Inter-{w}.ttf",
+    a join or a sum), one without quotes, one with other characters than ASKED has, and other endings. The source is
+    read as written: the backslash of an escape ("..\\fonts" is a form feed at run time) counts as a separator, and
+    words in front of a name in the same quotes belong to the name, so such a text is named as missing.
+    """
     names = {entry.split(": ", 1)[1] for entry in plan.optional} - set(LEFT_OUT)
     held = {rel for rel, _ in plan.files}
     for rel, data in plan.files:
         if rel.endswith((".py", ".qml")):
             for name in ASKED.findall(data.decode("utf-8")):
-                folder = posixpath.dirname(rel)
-                if rel.endswith(".py") and "/" not in name:
-                    folder = ASSET_HOME.get(posixpath.splitext(name)[1], folder)
-                if posixpath.normpath(f"{folder}/{name}") not in held and (rel, name) not in MADE:
+                folder, path = posixpath.dirname(rel), name.replace("\\", "/")
+                if rel.endswith(".py") and "/" not in path:
+                    folder = ASSET_HOME.get(posixpath.splitext(path)[1], folder)
+                absolute = path.startswith("/") or ":" in path  # a drive or a scheme: never a file of the package
+                if (absolute or posixpath.normpath(f"{folder}/{path}") not in held) and (rel, name) not in MADE:
                     names.add(name)
     return sorted(names | set(plan.missing))
 
@@ -534,6 +542,29 @@ class PackageTests(unittest.TestCase):
                 self.assertEqual(lacking(self.edited(rel, self.named(rel, names))), names)
         # The picture that tg_render makes is let through there only.
         self.assertEqual(lacking(self.edited("jarvis/face/view.py", "\nNEW = 'out.png'\n")), ["out.png"])
+        self.assertEqual(lacking(self.edited("jarvis/face/tg_render.py", "\nNEW = 'missing.png'\n")), ["missing.png"])
+
+    def test_neg_a_name_with_a_space_or_a_backslash_is_checked(self):
+        for rel in ("jarvis/face/qml/Theme.qml", "jarvis/face/view.py"):
+            for name in (r"icons\missing.png", r"icons\\missing.png", "Open Sans.ttf", r"my icons\new one.svg"):
+                with self.subTest(rel=rel, name=name):
+                    self.assertEqual(lacking(self.edited(rel, self.named(rel, [name]))), [name])
+        for rel, name in (("jarvis/face/qml/Theme.qml", r"..\\fonts\\Inter-Regular.ttf"),
+                          ("jarvis/face/view.py", r"fonts\\Inter-Regular.ttf")):
+            with self.subTest(rel=rel, held=name):
+                self.assertEqual(lacking(self.edited(rel, self.named(rel, [name]))), [])
+
+    def test_neg_an_absolute_name_is_missing(self):
+        for rel, held in (("jarvis/face/qml/Theme.qml", "Theme.qml"),
+                          ("jarvis/face/view.py", "fonts/Inter-Regular.ttf")):
+            for name in ("/" + held, "//" + held, "\\" + held, "C:/" + held, "C:\\" + held, "qrc:/" + held):
+                with self.subTest(rel=rel, name=name):
+                    self.assertEqual(lacking(self.edited(rel, self.named(rel, [name]))), [name])
+
+    def test_neg_a_listed_file_that_is_absent_is_named(self):
+        # No packed file asks for this one by name, so only the plan's own list can tell.
+        plan = dataclasses.replace(self.plan, missing=("jarvis/out_name.py",))
+        self.assertEqual(lacking(plan), ["jarvis/out_name.py"])
 
     def test_the_window_starts_from_the_package_without_app_home(self):
         self.assertNotIn("jarvis/app_home.py", {rel for rel, _ in self.plan.files})
