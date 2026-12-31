@@ -987,6 +987,73 @@ class OutputTest(Case):
             with self.subTest(text[:20]):
                 self.assertEqual(self.ran(FakeChild(text.encode()))[1], f"exit code 0\n[stdout]\n{text}\n[stderr]\n")
 
+    FORMS = ("Detokenize: True", "Detokenize: False", "token.pyd", "token.psd1")  # the only ones the owner let through
+
+    def test_real_key_value_is_still_withheld(self):
+        for form in self.FORMS:
+            self.withheld(*(f"{line}\n{form}" for line in (
+                GH, f"api_key={SYNTH}", "Password: hunter2", "token: abc", "AccessToken=x1", "PIN: 4826", "PIN\u0130: 4826",
+                "Key Content : x", "Parola x1", "Par ola hunter2", "Pass\nword hunter2", "to\nken abc", "client_secret.json: x1",
+                "The password is swordfish", "password swordfish", "\u015eifre swordfish", "Id Password User\n-- -------- ----\n1  hunter2  bob")))
+            for parts in ((f"Password hunter2\n{form}", ""), ("", f"Password hunter2\n{form}"), ("Password hunter2", form),
+                          (form, "Password hunter2"), (form, "hunter2"), ("hunter2", form)):
+                with self.subTest(parts=parts):
+                    data = [part.encode() for part in parts]
+                    self.assertEqual(self.ran(FakeChild(*data)), ("done", HELD.format(0, len(b"".join(data)))))
+        with mock.patch.object(cmd_run, "_oem_code_page", return_value=857):  # a label only in the runner's other reading
+            for page in ("cp857", "cp1254"):
+                self.assertIn("\n[output withheld (", self.ran(FakeChild("\u015eifre x1\ntoken.pyd".encode(page)))[1])
+            for text in (b"Pass\x87word x1\ntoken.pyd", b"PI\x87N 4826\nDetokenize: True", b"to\x87ken abc\ntoken.psd1"):
+                self.assertIn("\n[output withheld (", self.ran(FakeChild(text))[1])
+
+    def test_neg_a_value_beside_a_harmless_form_is_withheld(self):
+        self.withheld("Detokenize: hunter2", "token.pyd=abc123", "token.pyd: s3cret", "Detokenize: True token: abc")
+        for form in self.FORMS:
+            self.withheld(*(form + tail for tail in (
+                " hunter2", "  hunter2", "\thunter2", "\nhunter2", "\r\nhunter2", "\n\n \r\n\thunter2", "\rhunter2", "=hunter2", ": hunter2",
+                ":1:hunter2", ",hunter2", "|hunter2", "\"hunter2", "hunter2", "1", "\n: hunter2", "\nDetokenize: hunter2",
+                "\n--- end of output ---", f"\n{form}\nhunter2", " Detokenize: True", "\nDetokenize:\nTrue")))
+            self.withheld(*(head + form for head in (
+                "hunter2 ", "hunter2  ", "hunter2\t", "hunter2\r", "hunter2=", "hunter2: ", "hunter2/", "C:\\hunter2\\", "Password: ",
+                "password=", "\"", "- ")))
+
+    def test_neg_look_alikes_of_the_three_forms_are_withheld(self):
+        self.withheld(
+            "Detoken\u0131ze: True", "DETOKEN\u0130ZE: True", "Detoken\u00eeze: True", "token.p\u015fd1",  # folded to ASCII by _plain
+            "t\u00f6ken.pyd", "D\u0435tokenize: True", "Detokenize: \u0422rue", "to\u212aen.pyd", "deto\u212aenize: True", "t\u043eken.pyd",
+            "token\uff0epyd", "Detokenize\uff1a True", "token.p\u0443d", "token.p\u017fd1", "tok\u0435n.psd1",
+            "Detokenize\u200b: True", "to\u200bken.pyd", "token.pyd\u200b", "\ufefftoken.pyd", "token\u00ad.psd1", "Detokenize:\u00a0True",
+            "token.pyd\u202e", "token.pyd\x1b[0m", "\x1b[1mDetokenize: True", "token.pyd\0", "token.pyd\x0b", "token.pyd\u2028",
+            "\\u0020token.pyd", "token\\u002epyd", "token%2Epyd", "token\\.pyd", "Detokenize&#58; True", "Detokenize\\u003a True", "token.pyd\\n",
+            "token.pyd\\nhunter2", "Detokenize: Tr\\u0075e", "`token.pyd`", "'token.psd1'", "token\u2026pyd", "token\u00b7pyd")
+
+    def test_neg_any_other_token_word_is_withheld(self):
+        self.withheld(
+            "token: True", "Tokenize: True", "Detokenizer: True", "Detokenized: True", "MyDetokenize: True", "Detokenize2: True",
+            "Detokenize_: True", "Detoken: True", "Detokenize.x: True", "Auto Detokenize: True", "UseToken: False", "AccessToken: True",
+            "Detokenize: 1", "Detokenize: true", "Detokenize: FALSE", "Detokenize: Yes", "Detokenize: $True", "Detokenize: True.", "Detokenize: Truex",
+            "Detokenize: None", "Detokenize = True", "Detokenize=True", "Detokenize:\tTrue", "Detokenize:: True", "Detokenize\nTrue",
+            "mytoken.pyd", "my_token.pyd", "tokens.pyd", "token2.pyd", "token .pyd", "token. pyd", "token..pyd", "Token.pyd", "token.PYD", "TOKEN.PSD1",
+            "token.pyd.x1", "token.pydx", "token.pyd1", "token.psd", "token.psd2", "token.psd12", "token.psd1x", "token.pdb", "token.abc123",
+            "secret.pyd", "password.psd1", "apikey.pyd", "secret.pyd\ntoken.pyd", "mytoken.pyd\ntoken.pyd", "token.pdb\ntoken.psd1")
+
+    def test_the_three_harmless_forms_are_shown(self):
+        for form in (*self.FORMS, "detokenize: True", "DETOKENIZE: False", "Detokenize : True", "Detokenize   :   False", "Detokenize:True"):
+            self.passes(form, f"{form}\n", f"  {form} \t\r\n\r\n", f"\r\nName\r\n----\r\n{form}\r\n\r\n", f"types.pyd\n{form}",
+                        f"Enabled: True\n\n{form}\n", f"{form}\n{form}")
+            self.assertEqual(self.ran(FakeChild(b"", form.encode())), ("done", f"exit code 0\n[stdout]\n\n[stderr]\n{form}"))
+            self.assertEqual(self.ran(FakeChild(form.encode(), b"\r\n")), ("done", f"exit code 0\n[stdout]\n{form}\n[stderr]\n\r\n"))
+        self.passes("\r\n".join(self.FORMS), "a.txt\ntoken.psd1\n\ntoken.pyd\n")
+
+    def test_neg_the_screen_still_sees_a_harmless_form(self):
+        seen = []
+
+        def screen(text):
+            seen.append(text)
+            return ("token.pyd" not in text or text.startswith("exit code")), ""
+        self.assertEqual(self.ran(FakeChild(b"token.pyd"), screen=screen), ("done", HELD.format(0, 9)))
+        self.assertIn("token.pyd", seen)
+
 
 class LeftTest(Case):
     """What an earlier service left, and the mark that says a command may have started."""
