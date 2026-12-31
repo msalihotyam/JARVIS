@@ -14027,6 +14027,34 @@ class TestChain(AutopilotBase):
         self.assertIn(conveyor.CHAIN_MARK, text)  # key 1 stays the orchestrator's
         self.no_authority()
 
+    # ---- STACKLOCK1: the lane's own commit may not change a file that only its stack changes ----
+    def test_neg_an_own_commit_that_touches_a_stack_file_stops_the_chain(self):
+        reviews = ("CLREV-SRC", "CDX-SRC")
+        for held, key in (("scripts/a.py", "scripts/a.py"), ("scripts/*.py", "scripts/a.py")):
+            for done in ((), reviews):  # before the first review, and before the INT or a train
+                with self.subTest(held=held, done=done):
+                    lanes = {**self.stacked(), **{n: self.step_ln(n) for n in done}}
+                    why, ap = self.direct(lanes, done=done, **{
+                        **self.STACK, "files": [*self.STACK["files"], held], "stack_files": [held]})
+                    self.assertEqual(why, f"files outside the grant: {key!r}")
+                    self.assertNotIn("chain_slices", ap)
+                    self.assertFalse(self.prompt("INT-SRC").exists())
+                    self.assertFalse(self.prompt("CLREV-SRC").exists())
+
+    def test_neg_the_stack_files_of_the_lane_record_count_after_the_row_lost_them(self):
+        self.stacked()
+        s = {"files": self.STACK["files"], "stack": self.STACK["stack"], "review_base": self.RB}
+        self.assertEqual(self.c.chain_verify(s, {"stack_files": ["scripts/a.py"]}, self.SHA),
+                         (None, "files outside the grant: 'scripts/a.py'"))
+
+    def test_a_stack_commit_may_change_its_stack_files_and_the_diff_stays_the_whole_stack(self):
+        self.stacked()
+        s = {"files": self.STACK["files"], "stack": self.STACK["stack"], "review_base": self.RB}
+        plain = self.c.chain_verify(s, {}, self.SHA)
+        self.assertEqual(plain, (ORIGIN, sorted(self.STACK["files"])))
+        held = ["scripts/b.py", "tests/t.py"]
+        self.assertEqual(self.c.chain_verify({**s, "stack_files": held}, {"stack_files": held}, self.SHA), plain)
+
     # ---- CONVCHAIN1FIXD: the review gate reads an allowlist of exact machine lines ----
     NEED_NONE = 'report needs exactly one "FINDINGS: none" line'
 
@@ -22361,6 +22389,114 @@ class TestCIQueue(AutopilotBase):
         with mock.patch.object(conveyor, "file_lock", side_effect=OSError("held")):
             self.assertIs(self.c.page("four", to="orch"), False)
         self.assertEqual([p for p in orch_pages(self.base) if p in ("one", "two", "three", "four")], ["one"])
+
+
+class TestStackFiles(Base):
+    """STACKLOCK1: a stacked lane holds a lock only on the files that it edits itself."""
+    OWN, READ, T = "jarvis/own.py", "jarvis/read.py", "tests/test_x.py"
+    S1, RB = "d" * 40, "f" * 40
+    A = {"id": "A", "chain": ["CLREV", "INT"], "approved": True, "stack": [S1], "review_base": RB,
+         "files": [OWN, READ], "stack_files": [READ]}
+    B = {"id": "B", "files": [READ]}
+
+    def rows(self, *rows):
+        (self.base / "prompts").mkdir(parents=True, exist_ok=True)
+        for s in rows:
+            if s.get("stack"):
+                (self.base / "prompts" / f"{s['id']}.md").write_text(
+                    f"@jarvis lane={s['id']} model=sonnet effort=medium base=main\nBASE AT {s['stack'][-1]}\n" + "".join(f"{f} (new)\n" for f in s["files"]),
+                    encoding="utf-8")
+        self.backlog(*rows)
+        self.c.pass_once()
+
+    def check(self, **kw):
+        s = {"title": "t", "model": "opus", "effort": "high", "tier": "T1", "prompt": "p.md", **self.A, **kw}
+        return conveyor.validate_slice({k: v for k, v in s.items() if v != "absent"})
+
+    def test_neg_stack_files_without_a_stack_is_refused(self):
+        self.assertIsNone(self.check())
+        for stack in ("absent", None, [], "", self.S1, {self.S1: 1}):
+            with self.subTest(stack=stack):
+                self.assertEqual(self.check(stack=stack, review_base="absent"), "bad stack_files: the row has no stack")
+        self.rows({k: v for k, v in self.A.items() if k not in ("stack", "review_base")})
+        self.assertEqual(self.fake.bg_names(), [])  # the row never starts
+        self.assertIn("bad stack_files: the row has no stack", str(self.status()["attention"]))
+
+    def test_neg_a_stack_file_that_is_not_in_files_is_refused(self):
+        for x in ("scripts/other.py", "jarvis/READ.py", "jarvis\\read.py", self.READ + " ", ""):
+            with self.subTest(x=x):
+                self.assertEqual(self.check(stack_files=[x]), f"bad stack_files: {x} is not in files")
+
+    def test_neg_a_row_whose_every_file_is_a_stack_file_is_refused(self):
+        why = "bad stack_files: no file is left that the lane edits itself"
+        self.assertEqual(self.check(stack_files=[self.OWN, self.READ]), why)
+        files = [self.OWN, self.READ, self.T]
+        self.assertEqual(self.check(files=files, stack_files=[self.OWN, self.READ], impact=[self.T]), why)
+        self.assertIsNone(self.check(files=files, impact=[self.T]))
+
+    def test_neg_stack_files_of_another_shape_are_refused(self):
+        for bad in (None, self.READ, {self.READ: 1}, (self.READ,), [1], [None], [[self.READ]], [{}]):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.check(stack_files=bad), "bad stack_files: not a list of paths")
+        self.assertEqual(self.check(stack_files=[self.READ, self.READ]), "bad stack_files: a path twice")
+
+    def test_neg_two_lanes_never_edit_the_same_file(self):
+        self.rows(self.A, {"id": "B", "files": [self.OWN]},  # A edits it
+                  {"id": "C", "files": [self.READ]}, {**self.A, "id": "D", "files": ["scripts/d.py", self.READ]},
+                  {"id": "E", "files": [self.READ, "scripts/e.py"]})  # C edits it
+        self.assertEqual(sorted(self.fake.bg_names()), ["A", "C", "D"])
+        self.assertEqual({k: self.view()[k] for k in "BE"}, {"B": "overlap", "E": "overlap"})
+        lanes = self.lanes()
+        own = [f for n in ("A", "C", "D") for f in conveyor.lock_files(lanes[n])]
+        self.assertEqual(sorted(own), [self.OWN, self.READ, "scripts/d.py"])
+
+    def test_neg_a_lane_is_not_granted_its_own_stack_file(self):
+        self.rows(self.A)
+        self.t += 60
+        self.report("A", "BLOCKED", mtime=self.t, extra=f"NEEDS FILES: {self.READ}\n")
+        self.c.pass_once()
+        ln = self.lanes()["A"]
+        self.assertEqual(ln["files"], [self.OWN, self.READ])
+        self.assertEqual(ln["resume_refused"], f"{self.READ} is a stack file of this lane (read only)")
+
+    def test_a_read_only_stack_file_does_not_hold_another_slice(self):
+        self.rows(self.A, self.B)
+        self.assertEqual(sorted(self.fake.bg_names()), ["A", "B"])
+        ln = self.lanes()["A"]
+        self.assertEqual((ln["files"], ln["stack_files"]), ([self.OWN, self.READ], [self.READ]))
+        self.assertNotIn("stack_files", self.lanes()["B"])
+
+    def test_a_restart_keeps_the_stack_files_of_a_running_lane(self):
+        self.rows(self.A)
+        self.t += 60
+        self.report("A", "BLOCKED", mtime=self.t, extra="NEEDS FILES: jarvis/more.py\n")
+        self.c.pass_once()  # resumed in place
+        self.assertEqual(self.lanes()["A"]["files"], [self.OWN, self.READ, "jarvis/more.py"])
+        self.c.release_lock()
+        self.c = Conveyor(self.root, self.fake, now=lambda: self.t,  # a restart: a new object, same files
+                          send=lambda text, **kw: self.pushes.append(text) or "sent",
+                          post=self.fake_post, key=lambda: self.key,
+                          cmd=self.git, disk=self.fake_disk, projects=self.root / "projects",
+                          mem=lambda: self.memory, idle=lambda: self.idle, procs=self.procs,
+                          net=lambda: self.net, popen=self.fake_popen)
+        self.assertTrue(self.c.acquire_lock())
+        self.rows(self.A, self.B, {"id": "C", "files": ["jarvis/more.py"]})
+        self.assertEqual(self.lanes()["A"]["stack_files"], [self.READ])
+        self.assertIn("B", self.fake.bg_names())
+        self.assertNotIn("C", self.fake.bg_names())
+
+    def test_a_row_without_the_key_locks_as_before(self):
+        a = {k: v for k, v in self.A.items() if k != "stack_files"}
+        self.rows(a, self.B)
+        self.assertEqual(self.fake.bg_names(), ["A"])
+        self.assertEqual(self.view()["B"], "overlap")
+        self.assertNotIn("stack_files", self.lanes()["A"])
+        files = [self.OWN, self.READ, self.T]
+        for x, want in (({}, files), ({"impact": [self.T]}, files[:2]), ({"stack_files": None}, files),
+                        ({"impact": [self.T], "stack_files": [self.READ]}, [self.OWN])):
+            with self.subTest(x=x):
+                self.assertEqual(conveyor.lock_files({"files": files, **x}), want)
+        self.assertEqual(conveyor.lock_files({}), [])
 
 
 if __name__ == "__main__":
