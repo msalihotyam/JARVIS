@@ -420,6 +420,35 @@ class PairScreenTests(unittest.TestCase):
             self.assertFalse(self.visible(name), name)
         self.assertLess(self.at(self.one("pairTitle"))[1], self.at(self.one("pairStatus"))[1])
 
+    def test_hidden_form_is_never_sent(self):
+        """PK5QML1: once paired the form is gone, and so is its hold on the keyboard and on the model."""
+        for name in INPUTS + ("pairSubmit",):
+            with self.subTest(focus=name):
+                self.load(dict(READY))
+                self.focus(name)
+                self.set(dict(READY, status="done", message="Eşleşti"))
+                self.assertFalse(self.visible(name))
+                held = self.view.activeFocusItem()
+                self.assertNotEqual(held.objectName() if held is not None else "", name)
+                self.type("7")
+                for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+                    QTest.keyClick(self.view, key)
+                pump()
+                self.assertEqual((self.face.submits, self.face.edits), ([], []))
+                self.root.metaObject().invokeMethod(self.root, "submit")     # whoever asks: a hidden form sends nothing
+                self.assertEqual(self.face.submits, [])
+        self.load(dict(READY))
+        before = self.view.activeFocusItem()                                 # not in the form: nothing is moved
+        self.set(dict(READY, status="done"))
+        self.assertEqual(self.view.activeFocusItem(), before)
+        self.assertNotEqual(before, self.root)
+        self.load(dict(READY))
+        self.root.metaObject().invokeMethod(self.root, "submit")             # the shown form still does
+        self.assertEqual(len(self.face.submits), 1)
+        self.root.setVisible(False)
+        self.root.metaObject().invokeMethod(self.root, "submit")
+        self.assertEqual(len(self.face.submits), 1)
+
     def test_errors_name_their_field(self):                         # acceptance 7 (runtime part)
         self.load(ERRORS)
         for key, name, caption, _ in FIELDS:

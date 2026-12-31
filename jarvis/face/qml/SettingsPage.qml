@@ -20,6 +20,7 @@ Item {
 
     Shortcut {
         sequence: "Esc"
+        autoRepeat: false               // one hold closes one layer: the bar's, then a new press this page
         enabled: page.visible && !page.escTaken
         onActivated: page.closeAsked()
     }
@@ -138,7 +139,11 @@ Item {
                 label: "Kod göster"
                 onAsked: face.pairCodeRequest()
             }
-            PairCodeCard { id: codeCard }
+            PairCodeCard {
+                id: codeCard
+                property bool byHim: false      // PK5QML1: his Kapat, not a code that ran out
+                function closeCard() { byHim = true; face.pairCodeHide() }
+            }
         }
     }
 
@@ -157,11 +162,14 @@ Item {
             if (!page.visible) {
                 handed = false
             } else if (visible) {
-                if (handed && (free || at === page))
+                if (handed && codeCard.held && !codeCard.byHim)   // it ran out under his hand: Return must not ask a new one
+                    page.forceActiveFocus(Qt.OtherFocusReason)
+                else if (handed && (free || at === page))
                     forceActiveFocus(Qt.TabFocusReason)
                 handed = false
             } else if (activeFocus || focus && free) {
                 handed = true
+                codeCard.byHim = false
                 if (codeCard.shown)
                     codeCard.takeFocus()
                 else

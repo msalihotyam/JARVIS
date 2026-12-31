@@ -17,7 +17,14 @@ Item {
 
     function str(v) { return typeof v === "string" ? v : "" }
     function err(key) { var e = p.errors; return e && typeof e === "object" ? str(e[key]) : "" }
-    function submit() { if (can) face.pairSubmit() }
+    function submit() { if (can && visible && !done) face.pairSubmit() }
+    // PK5QML1: hiding an item does not take its keyboard, so the form gives it up when it goes
+    function letGo() {
+        for (let at = screen.Window.activeFocusItem; at; at = at.parent)
+            if (at === col)
+                return screen.forceActiveFocus(Qt.OtherFocusReason)
+    }
+    onDoneChanged: letGo()
 
     // MOTIONPAGE1: the form slides in when the screen appears; an edit, an error or a status moves nothing
     function appear() {

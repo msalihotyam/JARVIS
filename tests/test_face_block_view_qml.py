@@ -465,6 +465,41 @@ class MenuTests(WindowCase):
         self.settle()
         self.assertFalse(self.win.findChild(QObject, "exportDialog").property("visible"))
 
+    def test_greyed_export_does_nothing(self):
+        self.face.setConnection("remote", "10.0.0.5")
+        self.open_menu()
+        greyed = self.shown("blockMenuExport")[0]
+        self.assertIs(greyed.property("enabled"), False)
+        self.click(self.at(greyed))
+        self.key(Qt.Key_Down)                                                # the keys do not reach it either
+        self.assertFalse(greyed.property("activeFocus"))
+        self.settle()
+        self.assertTrue(self.menu.property("visible"))
+        self.assertFalse(self.win.findChild(QObject, "exportDialog").property("visible"))
+
+    def test_disabled_entry_hands_the_focus_on(self):
+        """PK5QML1: the entry he stands on goes grey (or goes away) under him; the keyboard stays in the menu."""
+        for downs, entry in ((1, "blockMenuExport"), (2, "blockMenuPng"), (3, "blockMenuJpg")):
+            with self.subTest(entry=entry):
+                self.open_menu()
+                for _ in range(downs):
+                    self.key(Qt.Key_Down)
+                self.assertTrue(self.shown(entry)[0].property("activeFocus"))
+                self.face.setConnection("remote", "10.0.0.5")
+                self.settle()
+                self.assertTrue(self.menu.property("visible"))
+                self.assertTrue(self.shown("blockMenuCopy")[0].property("activeFocus"))
+                self.key(Qt.Key_Return)                                      # and it works there
+                self.until(lambda: self.menu.property("copied"))
+                self.assertFalse(self.win.findChild(QObject, "exportDialog").property("visible"))
+                self.face.setConnection("local", "")
+                self.shut(self.menu)
+        held = self.win.activeFocusItem()                                    # a closed menu takes no keyboard
+        self.assertFalse(self.focus_is_inside(self.menu.property("contentItem")))
+        self.face.setConnection("remote", "10.0.0.5")
+        self.settle()
+        self.assertEqual(self.win.activeFocusItem(), held)
+
     def test_neg_a_chart_has_no_excel_entry(self):
         self.open_menu(1)
         self.assertEqual(self.names(), ["blockMenuCopy"])

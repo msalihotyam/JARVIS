@@ -320,6 +320,47 @@ class SettingsPageTests(_Window):
         self.settle()
         self.assertTrue(self.field().hasActiveFocus())
 
+    def test_expired_code_return_asks_no_new_code(self):
+        """PK5QML1: he did not close the card, so the Return he was about to press must not land on "Kod göster"."""
+        for held in ("pairCodeCard", "pairCodeClose"):
+            with self.subTest(focus=held):
+                self.own()
+                self.ask()
+                self.win.requestActivate()
+                self.face._now = lambda: 1.0
+                self.item("settingsShowCode").forceActiveFocus()
+                before = len(self.service.codes())
+                self.key()
+                self.settle()
+                self.assertEqual(before + 1, len(self.service.codes()))
+                if held == "pairCodeClose":
+                    self.key(Qt.Key.Key_Tab)
+                self.assertEqual(held, self.focus())
+                self.face._now = lambda: 100_000.0
+                self.face._tick_code()  # the code ran out
+                self.settle()
+                self.assertFalse(self.face.pairCode["visible"])
+                self.assertEqual("settingsPage", self.focus())
+                self.key()
+                self.settle()
+                self.assertEqual(before + 1, len(self.service.codes()))
+                self.face._now = lambda: 1.0
+                self.item("settingsShowCode").forceActiveFocus()  # a wish of its own still gets one
+                self.key()
+                self.settle()
+                self.assertEqual(before + 2, len(self.service.codes()))
+                self.key(Qt.Key.Key_Tab)
+                self.key()  # and his own Kapat still brings the keyboard back
+                self.settle()
+                self.assertEqual("settingsShowCode", self.focus())
+                self.key()  # the next code runs out by itself: his earlier Kapat does not count for it
+                self.settle()
+                self.assertTrue(self.face.pairCode["visible"])
+                self.face._now = lambda: 100_000.0
+                self.face._tick_code()
+                self.settle()
+                self.assertEqual("settingsPage", self.focus())
+
     def test_neg_the_keyboard_never_leaves_the_page_with_the_button(self):
         """The link goes while the button has the keyboard: the next press must not reach the bar or a window button."""
         self.own()
@@ -479,6 +520,30 @@ class SettingsPageTests(_Window):
         self.face.speakingChanged.emit()
         T.APP.processEvents()
         self.escape()
+        self.assertFalse(self.page())
+
+    def test_held_escape_does_not_close_the_settings(self):
+        """PK5QML1: one hold of Esc closes one layer: here the reading aloud, not the page under it too."""
+        def press(repeat):
+            self.win.requestActivate()
+            QTest.simulateEvent(self.win, True, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier, "", repeat)
+            self.settle()
+        self.own()
+        self.ask()
+        self.face._speaking = True
+        self.face.speakingChanged.emit()
+        T.APP.processEvents()
+        with mock.patch.object(self.face, "_hush") as stopped:
+            press(False)
+        stopped.assert_called_once_with()
+        self.face._speaking = False
+        self.face.speakingChanged.emit()
+        T.APP.processEvents()
+        for _ in range(3):
+            press(True)
+        self.assertTrue(self.page())
+        QTest.keyRelease(self.win, Qt.Key.Key_Escape)
+        press(False)  # a press of its own closes it
         self.assertFalse(self.page())
 
     def test_an_alert_over_the_open_page_is_shown_and_not_yet_seen(self):
