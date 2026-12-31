@@ -1637,6 +1637,66 @@ class DocumentsTest(unittest.TestCase):
                   ("telegram", "a.md", ("1234567890\\:" + "a1B2C" * 7).encode()))
         self.assertIs(self.sent("a.md", "1\\. madde \\* yıldız \\_alt\\_ C:\\yol".encode()), True)
 
+    def test_neg_a_real_key_glued_to_a_word_is_still_a_key(self):  # SKMID1
+        for key in ("sk-proj-" + "a1B2" * 10, KEY, "sk-ant-" + "b7Xq" * 6, "sk-" + "a1B2c" * 4, "sk-" + "Zy9x" * 12):
+            for front in ("x", "7", "Ri", "risk-", "ı"):
+                self.assertTrue(talk_tg_wire._keyed(front + key), (front, key[:12]))
+                self.assertTrue(talk_tg_wire._keyed(f"{front}{key[:9]}\r\n{key[9:]}"), (front, key[:12], "line end"))
+            for glued in (f"x{key}", f"7{key}"):
+                self.held((key[:12], "a.csv", glued.encode()), (key[:12], "a.html", f"<p>{glued}</p>".encode()),
+                          (key[:12], "a.docx", docx(f"<w:p><w:r><w:t>{glued}</w:t></w:r></w:p>")))
+            self.held((f"tag {key[:12]}", "a.html", f"<p>Anahtar<b>{key}</b></p>".encode()),
+                      (f"tags {key[:12]}", "a.html", f"<p>Anahtar<b>{key[:9]}</b><i>{key[9:]}</i></p>".encode()),
+                      (f"tag {key[:12]}", "a.docx", docx(f"<w:p><w:r><w:t>No7</w:t></w:r><w:r><w:t>{key}</w:t></w:r></w:p>")))
+        self.assertTrue(talk_tg_wire._keyed("risk-analiz-raporu ve x" + KEY))  # a word in front hides nothing
+        self.assertTrue(talk_tg_wire._keyed("xsk-A1bcdef-\r\nsk-abcd"))  # one glued run, a line end before its own sk-
+
+    def test_neg_a_free_standing_sk_word_is_a_key_as_today(self):
+        word = "sk-abcdefghijkl"
+        for front in ("", " ", "_", "-", "=", "/", '"', "\n", "an ", "文"):
+            self.assertTrue(talk_tg_wire._keyed(front + word), ascii(front))
+            self.assertTrue(talk_tg_wire._keyed(front + word.upper()), ascii(front))
+        self.assertFalse(talk_tg_wire._keyed(word[:-1]))  # 11 letters, as today
+        for cut in range(1, len(word)):  # free, then broken by a line end behind a word
+            self.assertTrue(talk_tg_wire._keyed(f"Anahtar\n{word[:cut]}\r\n{word[cut:]}"), cut)
+        self.held(("free", "a.csv", word.encode()), ("free", "a.docx", docx(f"<w:p><w:r><w:t>{word}</w:t></w:r></w:p>")),
+                  ("free, in tags", "a.html", f"<p>Anahtar</p><p>{word[:6]}<b>{word[6:]}</b></p>".encode()))
+
+    def test_neg_a_folded_look_stays_strict(self):
+        for front in ("Straße ", "STRAẞE "):  # folding makes two letters of one: which letter was upper case is lost
+            self.assertTrue(talk_tg_wire._keyed(front + "risk-degerlendirme-raporu"))
+            self.assertTrue(talk_tg_wire._keyed(front + "xsk-" + "a1B2c" * 4))
+        self.held(("folded", "a.csv", "Straße,risk-degerlendirme-raporu".encode()))
+        self.assertFalse(talk_tg_wire._keyed("Straße, risk-analiz"))
+        for run in ("abcdefghijklm1", "abcdefghijklmN"):  # one of the two is not enough, both are
+            self.assertFalse(talk_tg_wire._keyed("xsk-" + run), run)
+        self.assertTrue(talk_tg_wire._keyed("xsk-abcdefghijkl1N"))
+        self.assertFalse(talk_tg_wire._keyed("N1 risk-degerlendirme-raporu 1N"))  # only the run itself counts
+
+    def test_neg_other_key_kinds_are_unchanged(self):
+        asked = [[own.pattern for own in table if own.pattern.startswith("sk-")] for table in talk_tg_wire._DOC_KEYS]
+        self.assertEqual(asked, [["sk-[a-z0-9_-]{12,}"], ["sk-[A-Za-z0-9_-]{12,}"]])  # the one kind, from both sources
+        for key in ("ghp_" + "a1b2" * 9, "github_pat_" + "a1b2" * 9, "AKIAIOSFODNN7EXAMPLE", "AIza" + "a1b2c" * 7,
+                    "ya29." + "a1b2" * 9, "1//0" + "a1b2" * 9, "bearer " + "a1b2" * 9, "1234567890:" + "a1b2c" * 7):
+            self.assertTrue(talk_tg_wire._keyed("x" + key), key[:12])  # no digit and upper case letter asked
+            self.assertTrue(talk_tg_wire._keyed(f"risk-degerlendirme-raporu x{key}"), key[:12])
+
+    def test_a_word_that_ends_in_sk_goes_to_the_phone(self):
+        for word in ("risk-degerlendirme-raporu", "disk-temizleme-araclari"):
+            for name, raw in (("a.csv", f"ad,not\n{word},1A\n".encode()), ("a.md", f"# {word}\n\n2026 A".encode()),
+                              ("a.html", f'<p id="{word}">Bir <b>{word}</b></p>'.encode()),
+                              ("a.svg", f"<svg><text>{word}</text></svg>".encode()),
+                              ("a.docx", docx(f"<w:p><w:r><w:t>{word[:7]}</w:t></w:r><w:r><w:t>{word[7:]}</w:t></w:r></w:p>")),
+                              ("a.xlsx", pack({"xl/sharedStrings.xml": f"<si><t>{word}</t></si>"}))):
+                self.assertIs(self.sent(name, raw), True, (name, word))
+
+    def test_ten_turkish_and_english_words_of_this_form_pass(self):
+        for word in ("risk-değerlendirme-raporu", "Disk-Temizleme-Araçları", "RİSK-YÖNETİMİ-PLANI", "disk-bölümleme-rehberi",
+                     "risk-analizi-2026-taslak", "task-management-overview", "Desk-Organisation-Ideas", "disk-partitioning-guide",
+                     "mask-manufacturing-notes", "kiosk-installation-manual"):
+            self.assertFalse(talk_tg_wire._keyed(word), ascii(word))
+            self.assertIs(self.sent("a.md", f"- {word}\n- 7 Mart".encode()), True, ascii(word))
+
 
 class DocumentsWiringTest(unittest.TestCase):
     """TGDOCWIRE1: what service_host gets from documents_wiring; every doubt is None and Telegram goes on."""

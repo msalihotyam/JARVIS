@@ -42,6 +42,7 @@ a container or a page that is not exactly in the form its producer writes is not
 TGDOC1FIX2: a key counts whatever stands glued to it, and the only data a file may embed is a plain picture.
 TGDOCWIRE1: the service host makes Documents once, with documents_wiring. The long fixed names every Word or Excel file
 has in [Content_Types].xml, which the filter takes for a credential, are left out of the look at that one part.
+SKMID1: an "sk-" inside a word (risk-..., disk-...) is a key only with a digit and an upper case letter behind it.
 """
 from __future__ import annotations
 
@@ -169,6 +170,9 @@ def _bare(shapes):
 _DOC_KEYS = (_bare(shape for _kind, shape in talk_redact._LOWER_SHAPES),
              _bare([*(shape for _kind, shape in talk_redact._CASED_SHAPES),
                     *(shape for shape in contracts._CREDENTIAL_VALUE_PATTERNS if shape.pattern.startswith(r"\b"))]))
+_SK_FREE = dict(talk_redact._LOWER_SHAPES)["openai_key"]  # with its edge: no letter or digit in front
+_SK_GLUED, = _bare([_SK_FREE])
+_SK_START = re.compile(r"(?<![a-z0-9])(?=s[^\w-]{0,4}k[^\w-]{0,4}-)", re.IGNORECASE)  # free before the line ends go
 _PIC_NARROW = frozenset("abcdefghijklnopqrstuvxyzçğıöşü0123456789 .,:;'!|()/-")
 _STORE_REASONS = ("not_windows", "read_error", "missing", "malformed")
 
@@ -1393,12 +1397,31 @@ def _doc_text(name, raw):
     return ["\n".join(reads)], looks, bare
 
 
+def _sk_key(form):
+    """Whether an "sk-" key stands in form (folded, its case kept). One that stands free is a key as the phone filter
+    has it; one glued to a letter or digit may be a word's end, so its run must hold a digit and an upper case letter."""
+    look = talk_redact._lower(form)
+    if _SK_FREE.search(look):
+        return True
+    for found in _SK_GLUED.finditer(look):
+        run = slice(found.start() + len("sk-"), found.end())
+        if len(look) != len(form):
+            return True  # an ß became two letters: the run's own case cannot be told
+        if re.search("[0-9]", look[run]) and any(map(str.isupper, form[run])):
+            return True
+    return False
+
+
 def _keyed(text):
-    """Whether a key stands anywhere in text, whatever is glued to it; also with the line ends gone, as the filter does."""
+    """Whether a key stands anywhere in text, whatever is glued to it; also with the line ends gone, as the filter does.
+    The table has the "sk-" pattern twice, from both of its sources: _sk_key answers for both."""
     folded = talk_redact._fold(text)[1]
     joined = talk_redact._joined(folded)
+    if any(map(_sk_key, {folded, joined, talk_redact._joined(_SK_START.sub(" ", folded))})):
+        return True
     return any(shape.search(look) for form in {folded, joined}
-               for look, shapes in zip((talk_redact._lower(form), form), _DOC_KEYS) for shape in shapes)
+               for look, shapes in zip((talk_redact._lower(form), form), _DOC_KEYS) for shape in shapes
+               if not shape.pattern.startswith("sk-"))
 
 
 def _doc_pieces(text):

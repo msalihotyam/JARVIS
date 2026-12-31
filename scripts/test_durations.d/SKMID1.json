@@ -1,0 +1,8 @@
+{"version": 1, "classes": {}, "tests": {
+  "tests.test_talk_tg_wire.DocumentsTest.test_a_word_that_ends_in_sk_goes_to_the_phone": 0.2,
+  "tests.test_talk_tg_wire.DocumentsTest.test_neg_a_folded_look_stays_strict": 0.1,
+  "tests.test_talk_tg_wire.DocumentsTest.test_neg_a_free_standing_sk_word_is_a_key_as_today": 0.1,
+  "tests.test_talk_tg_wire.DocumentsTest.test_neg_a_real_key_glued_to_a_word_is_still_a_key": 0.5,
+  "tests.test_talk_tg_wire.DocumentsTest.test_neg_other_key_kinds_are_unchanged": 0.1,
+  "tests.test_talk_tg_wire.DocumentsTest.test_ten_turkish_and_english_words_of_this_form_pass": 0.2
+}}
