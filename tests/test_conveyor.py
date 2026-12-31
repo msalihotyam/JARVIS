@@ -22068,6 +22068,7 @@ class TestCIQueue(AutopilotBase):
                 self.assertEqual((len(self.git.asked("cancel")), len(self.said())), (n, 1))
 
     def test_a_run_nobody_starts_is_cancelled_and_run_again(self):
+        """The cancel event and the restart event each name the run's url."""
         self.later()
         self.assertEqual(self.git.asked("cancel"), [self.CANCEL])
         (ev,) = self.ev("ci_queue_cancel")
@@ -22116,8 +22117,8 @@ class TestCIQueue(AutopilotBase):
                 else:
                     self.git.fail[("gh", "run", "rerun")] = (1, "HTTP 502")
                 self.later(60)
-                self.assertEqual([e["rc"] for e in self.ev("ci_queue_rerun")],
-                                 ["TimeoutError" if how == "raises" else 1])
+                self.assertEqual([(e["url"], e["rc"]) for e in self.ev("ci_queue_rerun")],
+                                 [(self.URL, "TimeoutError" if how == "raises" else 1)])
                 self.assertEqual((self.ev("ci_rerun"), self.lanes()["INT1"]["status"]), ([], "CI_PENDING"))
                 self.git.raise_on, self.git.fail = None, {}
                 self.later(60)
