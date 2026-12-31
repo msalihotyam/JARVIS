@@ -3054,6 +3054,42 @@ class RowWordsTest(Base):
         self.assertEqual([row["id"] for row in runs.detail()], ["job-" + run for run in ids[:1:-1]])
         self.assertEqual(len(runs._paused), src.DETAIL_CAP)
 
+    def test_neg_a_card_from_before_the_end_is_no_paused_card(self):
+        runs, job_id = self.start()
+        self.snap(self.RUN, job_id)
+        old = {**runs._card(self.RUN, job_id), "blocked": ""}  # a sound card, only an old one
+        for card, kept in ((old, []), ({**old, "blocked": "the import is wrong"}, [self.RUN])):
+            done = Child()
+            done.live = False
+            with self.subTest(kept=kept), mock.patch.object(runs, "_card", return_value=card):
+                self.finish(job_id, end="failed", reason=src.LIVE + "paused", stuck=[1, 1, "review"])
+                runs._watch(self.RUN, job_id, done, self.state / "work_runs" / f"{job_id}.json")
+                self.assertEqual(list(runs._paused), kept)
+
+    def test_neg_a_stage_that_moves_between_the_reads_is_not_told(self):
+        runs, job_id = self.start()
+        self.stage("write", "1/5")
+        old = self.look(runs, job_id)
+        for steps, parts in ((["review", "write"], ["1/5", "2/5"]), (["write", "write"], ["1/5", "2/5"]),
+                             (["review", "write"], ["2/5", "2/5"])):
+            with self.subTest(steps=steps, parts=parts), mock.patch.object(src, "read_step", side_effect=steps), \
+                    mock.patch.object(src, "read_part", side_effect=parts):
+                self.assertEqual(runs._tell_stage(self.RUN, job_id, "old words"), "old words")
+                self.assertEqual(self.record(job_id).title, old)
+        self.stage("write", "2/5")
+        self.assertNotEqual(self.look(runs, job_id), old)  # the next look tells it
+
+    def test_a_refused_resume_names_its_end(self):
+        runs = self.click_runs()
+        for why, word in (("it waits at a stuck slice", "at_pause"), ("the ledger refused the move", "ledger_refused"),
+                          ("it is stuck for the second time", "stuck_twice"), ("something else", "resume_failed"),
+                          (None, "resume_failed")):
+            with self.subTest(why=why):
+                self.reports["resume"] = {"end": "failed", "runs": [], **({} if why is None else {"reason": why})}
+                self.assertEqual(runs.resume_trial(self.RUN), src.Refused(word))
+                self.assertIn(word, src.RESUME_WHY)
+        self.assertEqual(self.children, [])
+
     def test_neg_live_and_stopped_cards_together_stay_under_the_cap(self):
         runs, job_id = self.start()
         card = self.snap(self.RUN, job_id)

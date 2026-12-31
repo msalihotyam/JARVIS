@@ -1030,6 +1030,9 @@ RESUME_WHY = {  # what resume_trial and cut_runs can answer beside the words a s
     "once": "Bu iş zaten bir kez sürdürüldü; servis yeniden başlayınca yeniden dene",
     "cut_failed": "Yarım kalan işler okunamadı; yeniden bas",
     "resume_failed": "İş kaldığı yerden sürdürülemedi",
+    "at_pause": "Bu iş takıldığı adımda bekliyor; bir daha dene ya da durdur",
+    "stuck_twice": LIVE_WHY["stuck_twice"],
+    "ledger_refused": "Kayıt bu adımı kabul etmedi; yeniden bas",
     "no_reviewer": LIVE_WHY["no_reviewer"],
     "trial_taken": "Başka bir iş gerçek çalıştırma için sırada; bitince yeniden bas",
     "lease_held": "Önceki çalışmanın kapandığı kesin değil; en çok 30 dakika sonra yeniden bas",
@@ -1419,7 +1422,7 @@ class WorkRuns:
             pass
         with self._lock:  # the run is busy until its end is recorded: a new start is then always the later job
             why, where = self._why(run_id, got), self._where(run_id, got)
-            if type(card) is dict:  # the latest DETAIL_CAP of them
+            if type(card) is dict and card["blocked"]:  # the latest DETAIL_CAP; without a cause it is a card from before the end
                 self._paused = dict([*self._paused.items(), (run_id, card)][-DETAIL_CAP:])
             try:
                 self._sources.end(job_id, got is not None and got["end"] == "done", *(() if why is None else (why,)),
@@ -1451,8 +1454,10 @@ class WorkRuns:
 
     def _tell_stage(self, run_id, job_id, told):
         """Give the row the words of the step at work; the words it has now."""
-        step = read_step(self._work_root, run_id)
-        words = stage_words(step, read_part(self._work_root, run_id))
+        seen, again = ((read_step(self._work_root, run_id), read_part(self._work_root, run_id)) for _ in range(2))
+        if seen != again:  # the child was between two slices: the next look tells it
+            return told
+        words = stage_words(*seen)
         if words != told:
             self._sources.tell(job_id, words)
         return words
@@ -1568,7 +1573,11 @@ class WorkRuns:
             got = self._resume_child(run_id)
             sure = type(got) is Refused or (got is not None and got["end"] != "done")
             if sure or got is None or got["runs"] != [run_id]:
-                return Refused("lease_held" if type(got) is dict and got["end"] == "busy" else "resume_failed")
+                end, why = (got["end"], got.get("reason")) if type(got) is dict else (None, None)
+                return Refused("lease_held" if end == "busy" else
+                               "at_pause" if why == "it waits at a stuck slice" else
+                               "stuck_twice" if why == "it is stuck for the second time" else
+                               "ledger_refused" if why == "the ledger refused the move" else "resume_failed")
             job = self._start(run_id, shown, run_id)
             return job
         except Exception:  # noqa: BLE001 - nobody knows how far it came: the claim stays
