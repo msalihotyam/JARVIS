@@ -968,6 +968,21 @@ class BrainChoiceEndToEndTests(unittest.TestCase):
                 self.assertEqual(before + 1, len(opener.readers))
                 self.assertNotIn(opener.readers[-1], opener.polls)
 
+    def test_the_second_pc_shows_a_new_choice_soon_after_it_was_made(self):
+        """CDX F10: nobody opens a menu there. The next answer brings a new row, and the poll reads the pick again."""
+        run, here, _ = self.window()
+        there, other = self.second(run)
+        self.assertNotEqual("opus", there.brain["family"])
+        self.assertIsNone(here.chooseBrain("opus", "high"))
+        settle(here)
+        self.ask(here, "naber")
+
+        def shown():
+            there.refresh()
+            return (settle(there).brain["family"], there.brain["effort"]) == ("opus", "high")
+        self.assertTrue(until(shown), there.brain)
+        self.assertEqual(other.polls, set(other.readers))  # on the poll's own thread, no connection beside it
+
     def file_bytes(self):
         return brain_choice.path(self.root).read_bytes()
 
@@ -1095,7 +1110,10 @@ class BrainAheadTests(unittest.TestCase):
         return answer(status, body)
 
     def view(self, *rows, sent_ids=()):
-        return NS(sent_ids=sent_ids, records=[NS(entry_id=row) for row in rows])
+        """The view a window holds: made by the service, encoded and decoded like every answer of the poll."""
+        shown = tuple(port.Row(row, "text", port.WHO["salih"], "", f"row {row}", "") for row in rows)
+        return wire.decode_view(wire.encode_view("boot-1", 1, port.ViewModel(shown, "idle", "", "yazili", "large",
+                                                                             sent_ids=sent_ids)))[2]
 
     def plan(self, view):
         with self.remote._lock:

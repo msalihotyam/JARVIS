@@ -102,8 +102,7 @@ def _read(resp, cap, deadline):
 
 
 def _last_row(view):
-    records = getattr(view, "records", None)
-    return getattr(records[-1], "entry_id", None) if records else None
+    return view.rows[-1].entry_id if view.rows else None
 
 
 def _why(exc):

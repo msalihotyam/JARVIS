@@ -4476,6 +4476,29 @@ class PhoneTapTest(StartCase):
                         self.assertEqual((self.runs.started, starts.waiting()), ([], ()))
                         starts.close()
 
+    def test_neg_a_close_between_the_tap_and_its_child_takes_the_stored_answer_back(self):
+        """CDX F5: the card file holds the answer, then the host closes before the child starts: nothing reaches the ledger."""
+        for choice in ("approve", "reject"):
+            for press in (self.phone, lambda starts, card, choice: starts.tap(card, choice)):  # the phone, the window
+                with self.subTest(choice=choice, phone=press == self.phone):
+                    starts, stored = self.make(), []
+                    card = self.card(starts)
+                    report = starts._report
+
+                    def closing(mode, *rest, starts=starts, card=card, stored=stored, report=report):
+                        if mode in ("approve", "reject"):
+                            stored.append(starts._store.cards[card].status)
+                            starts.close()
+                        return report(mode, *rest)
+                    self.intake.calls.clear()
+                    starts._report = closing
+                    self.assertIsNone(press(starts, card, choice))  # the phone hears no decision
+                    self.assertTrue(until(lambda: starts._store.cards[card].status == "TAKEN_BACK"),
+                                    starts._store.cards[card].status)
+                    self.assertEqual(stored, ["APPROVED" if choice == "approve" else "REJECTED"])  # it was in the card file
+                    self.assertEqual([c for c in self.intake.calls if c["--mode"] in ("approve", "reject")], [])
+                    self.assertEqual((self.runs.started, starts.waiting()), ([], ()))
+
     def test_neg_a_take_back_the_card_file_refuses_is_said(self):
         """CDX F5: the card file still holds the answer the ledger never got; the problem line names why."""
         for refusal, line in ((lambda *_a: talk_card.Outcome("REFUSED", "store_full"), "çok fazla açık kart var"),

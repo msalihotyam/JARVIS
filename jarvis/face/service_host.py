@@ -873,6 +873,8 @@ class WorkStarts:
         try:
             with self._lock:  # close() cannot miss a child that is being started
                 if self._closed:
+                    if mode in ("approve", "reject"):
+                        self._press.undone = True  # no child, nothing in the ledger: the stored answer is taken back
                     return "closed"
                 try:
                     report.parent.mkdir(parents=True, exist_ok=True)
