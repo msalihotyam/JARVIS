@@ -111,7 +111,8 @@ class LiveCase(unittest.TestCase):
 
     def mark(self):
         try:  # one step: the service may take the file away between a look and a read
-            text = (self.state / job_sources.TRIAL_FILE).read_text(encoding="utf-8")
+            with job_sources._TRIAL_LOCK:  # Windows refuses the service's removal while the file is open here
+                text = (self.state / job_sources.TRIAL_FILE).read_text(encoding="utf-8")
         except FileNotFoundError:
             return None
         return json.loads(text)
@@ -147,6 +148,26 @@ class MarkHelperTest(unittest.TestCase):
         for error in (PermissionError("held"), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"), NotADirectoryError("x")):
             with self.subTest(type(error).__name__), self.assertRaises(type(error)):
                 self.read(side_effect=error)
+
+    def test_neg_the_service_cannot_remove_the_mark_while_it_is_read(self):
+        held = []
+
+        def reads(end):
+            def read(**_):
+                held.append(job_sources._TRIAL_LOCK.locked())  # the lock under which end_trial removes the file
+                if isinstance(end, Exception):
+                    raise end
+                return end
+            return read
+
+        self.assertEqual(self.read(side_effect=reads('{"run": "one"}')), {"run": "one"})
+        self.assertFalse(job_sources._TRIAL_LOCK.locked())
+        self.assertIsNone(self.read(side_effect=reads(FileNotFoundError("gone"))))
+        self.assertFalse(job_sources._TRIAL_LOCK.locked())
+        with self.assertRaises(PermissionError):
+            self.read(side_effect=reads(PermissionError("held")))
+        self.assertFalse(job_sources._TRIAL_LOCK.locked())
+        self.assertEqual(held, [True, True, True])
 
 
 class ClickTest(LiveCase):
