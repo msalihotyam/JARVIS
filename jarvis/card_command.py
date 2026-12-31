@@ -249,14 +249,20 @@ def _plain(text):
 
 
 _END = "--- end of output ---"
+# A line that may tell of a label and shows no value: words of letters, one blank between them.
+_WORDS = re.compile(r"[^\W\d_]+(?: [^\W\d_]+)*\.?")
 
 
-def _headed(plain):
+def _headed(plain, words=False):
     """True when a label stands in the head of a table: the line above one that starts with --- or holds only dash groups
-    of any length. Above such dash groups a wrapped head may have three lines. _END is no rule when no text follows it."""
+    of any length. Above such dash groups a wrapped head may have three lines. _END is no rule when no text follows it,
+    but a label in the line above it still counts unless the output is only plain words: "Password for bob: x" is none."""
     lines = [line.strip() for line in plain.split("\n")]
+    ended = False
     while lines and lines[-1] in ("", _END):
-        lines.pop()
+        ended = lines.pop() == _END or ended
+    if ended and lines and not words and _HEAD.search(lines[-1]):
+        return True
     head, blank, last = [], False, ""
     for line in lines:
         if not line:
@@ -278,8 +284,10 @@ def _labelled(text):
     plain = _plain(text)
     if any(label in "".join(plain.casefold().split()) for label in _LABELS):
         return True
+    # Asked before the endings go: "hunter.zip" may be the value itself.
+    words = all(line in ("", _END) or _WORDS.fullmatch(line) for line in map(str.strip, plain.split("\n")))
     plain = _FILE.sub("", plain)
-    return _SECRET.search(plain) is not None or _headed(plain)
+    return _SECRET.search(plain) is not None or _headed(plain, words)
 
 
 def _readings(said, marked):

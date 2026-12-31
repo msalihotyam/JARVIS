@@ -956,7 +956,33 @@ class OutputTest(Case):
                       f"Id Password User\n-- -------- ----\n1 hunter2 bob\n{end}",
                       f"Id Password User\n{end}\n-- -------- ----\n1 hunter2 bob",
                       f"Id Password User\n{end}\n---+--------+----\n1 hunter2 bob",
-                      "Id Password User\n--- end of table ---\n1 hunter2 bob", f"Id Password User\n{end}-\n1 hunter2 bob")
+                      "Id Password User\n--- end of table ---\n1 hunter2 bob", f"Id Password User\n{end}-\n1 hunter2 bob",
+                      f"Password for alice: hunter2\n{end}", f"The password is hunter2\n{end}")
+
+    def test_neg_a_value_in_the_line_above_the_end_of_output_line_is_withheld(self):
+        end = "--- end of output ---"
+        lines = ("Password for alice: hunter2", "PASSWORD of bob = x", "Password for alice - swordfish", "Password for alice  swordfish",
+                 "Password for alice\tswordfish", "Password for alice: ****", "Password for alice \u2022 swordfish", "Pass-word of bob > x",
+                 "\u015eifreniz bu: abc", "\u015e\u0130FRE bob i\u00e7in \u2013 abc", "PIN of the card 4826", "UserPIN of bob: x",
+                 "the API key of bob is a1b2", "Token for alice's phone: x", "hunter2 is the password", "x: password", "hunter2 password was set",
+                 "the password is correct-horse", "the password is my_dog", "Password for alice:", "the secret of bob.txt: x",
+                 "the password is hunter.zip", "the password is Qwerty.ps1", "Yeni \u015fifre Kaplan.go.rs oldu",
+                 "hunter2\nis the new password for bob", "alice S3cr3t!9\nbob x\nThese are the passwords of all users.",
+                 "Kx9-77ab\r\nYukar\u0131daki \u015fifre ge\xe7icidir")
+        self.withheld(*(f"{line}\n{end}" for line in lines))
+        self.withheld(*(f"{lines[0]}{tail}" for tail in (
+            f"\r\n{end}\r\n", f"\n\n  {end}  \n \n", f"\n{end}\n\n{end}\n", "\n--- end.log of output ---", "\n--- end of o\u00fctput ---")))
+        self.withheld(f"ok\n  {lines[0]}  \n{end}", f"{end}\n{lines[0]}\n{end}", f"Id Name\n-- ----\n{lines[0]}\n{end}")
+        for parts in ((lines[0], end), (end, lines[0])):  # the marker in the other stream
+            with self.subTest(parts=parts):
+                self.assertEqual(self.ran(FakeChild(*(part.encode() for part in parts))), ("done", HELD.format(0, len("".join(parts)))))
+
+    def test_plain_words_above_the_end_of_output_line_pass(self):
+        end = "--- end of output ---"
+        self.passes(*(f"{line}\n{end}" for line in (
+            "the password was changed.", "The PIN of bob was changed", "\u015fifre bug\u00fcn de\u011fi\u015fti", "3 files: ok, a = b",
+            "Pinned: 3", "mapping: x", "the password is set\n2 files: ok", "done\n\nthe password was changed", f"{end}\nthe password was changed")),
+                    "--- end.log of output ---")
 
     def test_many_end_of_output_lines_search_the_line_above_once(self):
         with mock.patch.object(card_command, "_HEAD") as label:
