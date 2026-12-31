@@ -11,6 +11,7 @@ of its newest checkpoint, written before every step and at the end, and an inbox
 join the findings of the next worker task. A correction is data for that prompt: it approves nothing.
 JOBFEED1: a run started as a program has both on, at the paths of its --inbox and --snapshot flags, and
 does not start without them. The redactor is chosen here; no flag names one.
+VXPREVIEW1: so is the git runner of that preview (_job_git): it only reads, and only in the project folder of this run.
 
 AC2CHILD1: run as a program it passes the work_provider drive and steps. AC2WIRE2: the grant of a slice is
 what run_grant reads in the ledger of the run, and the quota comes from the two files of --usage-status and
@@ -1351,6 +1352,39 @@ def _latest(core, run_id, key):
     return next(p for e in reversed(core.memory.work_events(run_id)) if key in (p := json.loads(e.payload_json)))
 
 
+# Every git command work_preview asks for, and how many object names follow it. stage_git also allows commands that write.
+_READS = {("rev-parse",): 1, ("rev-parse", "--verify"): 1, ("ls-tree", "-r", "-z", "--full-tree"): 1,
+          ("diff-tree", "--raw", "-z", "--no-abbrev", "-r", "--no-renames"): 2,
+          ("diff-tree", "-p", "-r", "--no-renames"): 2, ("cat-file", "-s"): 1, ("cat-file", "blob"): 1}
+
+
+def _job_git(db, run_id):
+    """git(*args) for the preview of this run: the forms of _READS, in the project folder that its ledger names.
+
+    The folder is read at the first call and must be its own real path at every call, so a link never leads out
+    of it. stage_git keeps the PC's own config, hooks, pager and credentials away. Raises for anything else."""
+    known = []
+
+    def git(*args):
+        from jarvis import stage_git
+        from jarvis.memory import SQLiteMemoryStore
+        from jarvis.work_intake import _real_target
+
+        if not any(args[:len(form)] == form and len(args) == len(form) + names
+                   and not any(str(name).startswith("-") for name in args[len(form):])
+                   for form, names in _READS.items()):
+            raise ValueError("the preview only reads")
+        if not known:
+            if not Path(db).is_file():  # the store would make a new file
+                raise ValueError("no ledger")
+            known.append(_latest(SimpleNamespace(memory=SQLiteMemoryStore(Path(db))), run_id, "plan")["project_root"])
+        root = known[0]
+        if type(root) is not str or _real_target(root) != root:
+            raise ValueError("not the folder of the job")
+        return stage_git.run(root, *args)
+    return git
+
+
 def run_grant(db, run_id, now):
     """The targets the operator approved for this run, read from its own ledger record; () for anything else.
 
@@ -1902,8 +1936,8 @@ def _production(argv):
 
         return work_provider.slice_steps()(core, run_id)
 
-    # shortcut: no git runner reaches a child yet, so the preview in the snapshot is empty.
     made = {"drive": drive, "steps": steps, "held": held, "redact": _redact, "live": live,
+            "git": _job_git(pairs.get("--db"), pairs.get("--run")),
             "inbox": pairs.get("--inbox"), "snapshot": pairs.get("--snapshot")}
     if live.on:
         made["finish"] = live.finish  # together with the ports, never alone
