@@ -5222,3 +5222,82 @@ class ProjResume2Test(Tmp):
         self.assertIs(self.state_of(), RunState.INTERRUPTED)
         jr.FileStopMarkStore(self.state).append(job_sources.run_job_prefix(ITEM2) + "0" * 16)
         self.assertEqual([one["run"] for one in self.ask()[1]["cut"]], [ITEM])  # the stop of another run
+
+
+class WaitingRunsTest(Tmp):
+    """AC7ACCEPT4-PS: the mode "waiting" keeps its cap, and a run it cannot tell of hides no other."""
+    FACTS = {"state": "accepting", "plan_hash": "b" * 64, "brief_hash": "c" * 64, "commit": "a" * 40,
+             "plan_size": "small", "numbers": [1]}
+
+    def waiting(self, count):
+        """That many runs which wait for his acceptance, by id."""
+        runs = [f"item-{n:016x}" for n in range(1, count + 1)]
+        for run in runs:
+            seed(self.db, run)
+            core = AgentCore(ToolRegistry(), SQLiteMemoryStore(self.db))
+            for state in (RunState.BUILDING, RunState.ACCEPTING):
+                if core.memory.latest_work_run(run).state is not state:
+                    core.advance_project_run(run, state, boot_id=BOOT, at=NOW)
+        return runs
+
+    def ask(self):
+        """(exit code, the runs in the report as the host reads them)"""
+        code = work_proc.main(self.argv(mode="waiting"))
+        got = job_sources.read_waiting_report(self.report)
+        return code, None if got is None else sorted(got)
+
+    def test_neg_more_waiting_runs_than_the_cap_leave_a_report_the_host_reads(self):
+        runs = self.waiting(work_proc.WAITING_CAP + 1)
+        with mock.patch.object(work_proc, "_waiting_facts", lambda _pairs, _store, run: {"run": run.run_id, **self.FACTS}):
+            code, told = self.ask()
+        self.assertEqual((code, len(told or ())), (0, work_proc.WAITING_CAP))
+        self.assertLess(set(told), set(runs))
+
+    def test_neg_a_torn_run_hides_no_other(self):
+        torn, *others = self.waiting(3)
+
+        def facts(_pairs, _store, run):
+            if run.run_id == torn:
+                raise ValueError("a brief nobody can read")
+            return {"run": run.run_id, **self.FACTS}
+        with mock.patch.object(work_proc, "_waiting_facts", facts):
+            self.assertEqual(self.ask(), (0, others))
+
+    def test_neg_a_run_without_a_result_is_not_told(self):
+        """Only the brief and the project folder are given: the rest of the facts is work_proc's own."""
+        empty, good = self.waiting(2)
+        read = NS(digest="c" * 64, items=(NS(number=1, manual=True), NS(number=2, manual=False)))
+        found = {empty: None, good: "a" * 40}
+        with mock.patch.object(work_proc._Live, "_load", lambda _live, _run: (NS(plan_hash="b" * 64), None, self.root)), \
+                mock.patch("jarvis.work_contract.contract", return_value=read), \
+                mock.patch.object(work_intake, "_stored_size", return_value="small"), \
+                mock.patch.object(work_proc, "_result_commit", lambda _root, run: found[run]):
+            self.assertEqual(self.ask(), (0, [good]))
+            self.assertEqual(job_sources.read_waiting_report(self.report)[good], {"run": good, **self.FACTS})
+            found[good] = None
+            self.assertEqual(self.ask(), (0, []))
+
+
+class AnswersPathTest(Tmp):
+    """AC7ACCEPT4-PS: --answers names only the one file the store keeps for this run."""
+
+    def ended(self, path):
+        """(exit code, end word, steps that ran)"""
+        ran = []
+        seed(self.db)
+        code = work_proc.main(self.argv() + ["--answers", str(path)], drive=lambda *_a: {},
+                              steps=lambda _core, _run: [lambda: ran.append(1)])
+        return code, job_sources.read_work_report(self.report)["end"], len(ran)
+
+    def test_the_file_of_this_run_is_taken(self):
+        self.assertEqual(self.ended(job_sources.answers_path(self.state, "r")), (0, "done", 1))
+
+    def test_neg_any_other_file_is_a_bad_argument(self):
+        good = job_sources.answers_path(self.state, "r")
+        for name, path in (("another run", job_sources.answers_path(self.state, "r2")),
+                           ("another state folder", job_sources.answers_path(self.root / "else", "r")),
+                           ("another file beside it", good.with_name("r.json")), ("a relative path", good.name),
+                           ("a way around", good.parent / ".." / good.parent.name / good.name)):
+            with self.subTest(name):
+                self.db.unlink(missing_ok=True)
+                self.assertEqual(self.ended(path), (1, "bad_args", 0))

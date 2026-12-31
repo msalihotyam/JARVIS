@@ -11,6 +11,7 @@ import io
 import itertools
 import json
 import os
+import tempfile
 import threading
 import unittest
 from unittest import mock
@@ -32,7 +33,7 @@ from tests.test_brain_runtime import FIXED_NOW
 from tests.test_face_host_feed import FIRST_TOPICS, NOW, lane_ids, make_root
 from tests.test_face_local_service import until
 from tests.test_face_net_server import TAIL, FakeConn, live_run, req
-from tests.test_face_service_host import Brain, IntakeLaunch, WorkLaunch, put_brief, start_parts
+from tests.test_face_service_host import Brain, IntakeLaunch, WorkLaunch, put_brief, room, start_parts
 from tests.test_face_ui_gc import own_views
 from tests.test_face_view import settle
 from tests.test_remaining_add import INBOX, SHOWN, seed
@@ -285,6 +286,10 @@ def probe_phone_pictures(run, _side, _view):
     return run.host._pictures is not None
 
 
+def probe_work_page(_run, _side, view):
+    return any(chip.name.startswith("teslim-") for row in view.rows for chip in row.chips)
+
+
 ROWS = (
     Row("pane_feed", "local_service.default_feed(root, clock), polled by the host (HOSTFEED1)",
         "board lanes/queue, kalanlar rows and the Konular pane in the view", None, None, probe_pane_feed),
@@ -331,6 +336,9 @@ ROWS = (
     Row("phone_pictures", "talk_tg_wire.Pictures over the Telegram side -> talk_tg_out.step (TGPHOTOWIRE1)",
         "the host holds the port; PhonePicturesTests: an answer to either side goes out as a picture",
         "telegram off in this harness", None, probe_phone_pictures),
+    Row("work_page", "parts['work'] on_end -> WorkStarts -> WorkRuns.delivered_page -> the done row's page -> output_get "
+        "(AC7ACCEPT2)", "WorkPageTests: the done row has the page's chip and the page comes back on the asking window's own door",
+        "this config names no live folders: no run delivers", None, probe_work_page),
 )
 
 
@@ -372,7 +380,7 @@ class ParityCase(unittest.TestCase):
                  "dictation": lambda _talk: Transcriber(), "tts": tts, "serve": serve}
         intake = IntakeLaunch()
         starts = start_parts(intake, WorkLaunch())
-        parts.update(cards=starts["cards"], starts=starts["starts"], **more)  # the runner stays the host's own
+        parts.update({"cards": starts["cards"], "starts": starts["starts"], **more})  # the runner stays the host's own
         root = make_root(self)
         out = root / "cikti"
         out.mkdir(exist_ok=True)
@@ -431,7 +439,8 @@ class HostParityTests(ParityCase):
                           "workbook_state",
                           "attachments", "csv_table", "local_answer", "day_answer", "job_detail", "work_starts",
                           "work_go",  # CHANGED ASSERT (VXMARK1FIX): the click on "Gerçekten çalıştır"
-                          "card_line", "phone_ready", "topics", "alert", "output_file", "phone_pictures"}, set(names))
+                          "card_line", "phone_ready", "topics", "alert", "output_file", "phone_pictures",
+                          "work_page"}, set(names))  # CHANGED ASSERT (AC7ACCEPT4-PS): the summary page of a delivered run
         for row in ROWS:
             with self.subTest(row=row.name):
                 self.assertTrue(row.reached and row.present)
@@ -532,6 +541,64 @@ class PhonePicturesTests(ParityCase):
         self.assertEqual(photos, [("sendPhoto", 7, PNG, "resim.png")] * 2)
         self.assertEqual(drawn, ["chart"] * 2)
         self.assertEqual(list((run.root / "data" / "talk_attachments" / "tgphoto").iterdir()), [])
+
+
+class WorkPageTests(ParityCase):
+    """AC7ACCEPT4 point 7: on a host with live folders a delivered run's summary page is in both windows and opens from both."""
+
+    RUN, NAME, PAGE = "item-" + "a" * 16, "tarif-teslim-item-" + "a" * 16, "Teslim özeti: her şey yerinde."
+
+    def live(self):
+        """A host whose config names the three folders of a real run, and a delivery of RUN that waits in one of them."""
+        temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(temp.cleanup)
+        temp = Path(os.path.realpath(temp.name))
+        names = ("live_stage_root", "live_work_root", "live_delivery_root")
+        for name in (*names, "home"):
+            (temp / name).mkdir()
+        (temp / names[2] / self.NAME).mkdir()
+        (temp / names[2] / self.NAME / "OZET.txt").write_text(self.PAGE, encoding="utf-8")
+        # the real home holds TEMP, and a stage folder under the home is refused
+        home = mock.patch.object(service_host.Path, "home", return_value=temp / "home")
+        home.start()
+        self.addCleanup(home.stop)
+        return self.start(
+            config=service_config.ServiceConfig(port=47123, **{name: str(temp / name) for name in names}),
+            live_programs=lambda: None,  # with live folders the host hands its start object more than start_parts takes
+            starts=lambda *args, **kw: service_host._work_starts(*args, spawn=IntakeLaunch(), sense=room, every=0.01, **kw))
+
+    def ended(self, run, text, **got):
+        """The runner tells the end of RUN the way it does after each child -> the row it brings into this PC's window."""
+        run.host._work._ended(self.RUN, {"end": "done", "runs": [], **got})
+        self.assertTrue(until(lambda: any(text in row.text for row in run.local_view().rows)))
+        return next(row for row in run.local_view().rows if text in row.text)
+
+    def fetched(self, run, side, job):
+        if side == "remote":
+            return run.ask(req("GET", f"/blob/out/output/{job}/0", key=run.key))
+        return run.service.fetch("output", job, 0)
+
+    def test_the_page_is_in_both_windows_and_opens_from_both(self):
+        run = self.live()
+        row = self.ended(run, "teslim edildi", delivery=self.NAME)
+        views, jobs = {"remote": run.remote_view(), "local": run.local_view()}, {"remote": "a1" * 16, "local": "b2" * 16}
+        for side in SIDES:
+            with self.subTest(side):
+                self.assertIs(probe_work_page(run, side, views[side]), True)
+                seen = next(r for r in views[side].rows if r.entry_id == row.entry_id)
+                self.assertEqual([chip.name for chip in seen.chips], [f"teslim-{self.RUN}.md"])
+                _command(run, side, Command("output_get", entry_id=row.entry_id, index=0, job=jobs[side]))
+                self.assertEqual(self.fetched(run, side, jobs[side]), (200, self.PAGE.encode()))
+        for side, other in (("remote", "local"), ("local", "remote")):  # each on its own door only
+            with self.subTest(side, job=other):
+                self.assertNotEqual(self.fetched(run, side, jobs[other])[0], 200)
+
+    def test_neg_an_end_without_a_delivery_has_no_page_in_either_window(self):
+        run = self.live()
+        self.assertEqual(self.ended(run, "teslim özeti yok").chips, ())
+        for side, view in (("remote", run.remote_view()), ("local", run.local_view())):
+            with self.subTest(side):
+                self.assertIs(probe_work_page(run, side, view), False)
 
 
 class EchoBrain(Brain):

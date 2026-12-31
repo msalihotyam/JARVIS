@@ -168,6 +168,25 @@ class AcceptWindowTests(test_own_window.WindowCase):
         seen = next(r for r in window._vm.rows if r.entry_id == row.entry_id)
         self.assertEqual([c.origin for c in seen.chips], [""])  # AttachChip.canPhone asks for "pc"
 
+    def test_neg_a_page_row_that_left_the_window_opens_nothing(self):
+        self.up()
+        inner = self.host._service._inner
+
+        def said(n):
+            (self.out / f"teslim-{n}.md").write_text("Teslim özeti", encoding="utf-8")
+            inner._say_row(f"{n}. iş teslim edildi", page=f"teslim-{n}.md")
+            return inner._voice_rows[-1]["id"]
+
+        def opens(row):
+            return self.press("output_get", entry_id=row, index=0, job=test_start_chain.host.OUTPUT_JOB)
+        first = said(0)
+        self.assertNotIsInstance(opens(first), port.Refusal)
+        rows = [said(n) for n in range(1, test_start_chain.host.local_service._VOICE_ROWS + 1)]
+        self.assertNotIn(first, [row["id"] for row in inner._voice_rows])
+        self.assertIsInstance(opens(first), port.Refusal)
+        self.assertEqual(sorted(inner._work_pages), sorted(rows))  # the pages do not pile up over a long day
+        self.assertNotIsInstance(opens(rows[-1]), port.Refusal)
+
 
 if __name__ == "__main__":
     import unittest

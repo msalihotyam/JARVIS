@@ -3144,3 +3144,135 @@ class RowWordsTest(Base):
                 runs = self.live_runs(launch=launch)
             runs._resume_child(self.RUN)
         self.assertEqual(names, [f"resume-{self.RUN}-{boot}.json" for boot in (self.BOOT, "f" * 16)])
+
+
+ACCEPT_RUN = "item-" + "0a" * 8
+WAITS = {"run": ACCEPT_RUN, "state": "accepting", "plan_hash": "b" * 64, "brief_hash": "c" * 64, "commit": "a" * 40,
+         "plan_size": "small", "numbers": [2]}
+
+
+class WaitingReportTest(unittest.TestCase):
+    """AC7ACCEPT4-PS: the caps of the report about the runs that wait."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = pathlib.Path(tmp.name) / "waiting.json"
+
+    def read(self, runs, pad=0):
+        self.path.write_bytes(json.dumps({"end": "done", "runs": runs}).encode("utf-8") + b" " * pad)
+        return src.read_waiting_report(self.path)
+
+    def test_neg_a_report_with_more_runs_than_the_cap_is_refused(self):
+        runs = [{**WAITS, "run": f"item-{n:016x}"} for n in range(src.WAITING_CAP + 1)]
+        self.assertEqual(self.read(runs[:-1]), {run["run"]: run for run in runs[:-1]})
+        self.assertIsNone(self.read(runs))
+
+    def test_neg_a_report_over_the_byte_cap_is_refused(self):
+        self.assertEqual(self.read([WAITS]), {ACCEPT_RUN: WAITS})
+        pad = src.WAITING_BYTES - self.path.stat().st_size
+        self.assertEqual(self.read([WAITS], pad), {ACCEPT_RUN: WAITS})
+        self.assertIsNone(self.read([WAITS], pad + 1))
+
+
+class KeepPageTest(unittest.TestCase):
+    """AC7ACCEPT4-PS: which summary page of a delivery reaches the folder that "Aç" reads."""
+
+    NAME, KEPT = f"tarif-teslim-{ACCEPT_RUN}", f"teslim-{ACCEPT_RUN}.md"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+        self.deliveries, self.out = self.root / "teslim", self.root / "cikti"
+        self.deliveries.mkdir()
+
+    def page(self, folder, raw=b"Teslim"):
+        folder.mkdir()
+        (folder / src.PAGE).write_bytes(raw)
+
+    def keep(self):
+        return src.keep_page(self.deliveries, self.NAME, ACCEPT_RUN, self.out)
+
+    def refused(self):
+        self.assertIsNone(self.keep())
+        self.assertFalse(self.out.exists())
+
+    def test_neg_a_page_over_the_cap_is_not_kept(self):
+        self.page(self.deliveries / self.NAME, b"x" * (src.PAGE_CAP + 1))
+        self.refused()
+        (self.deliveries / self.NAME / src.PAGE).write_bytes(b"x" * src.PAGE_CAP)
+        self.assertEqual(self.keep(), self.KEPT)
+        self.assertEqual([p.name for p in self.out.iterdir()], [self.KEPT])
+        self.assertEqual((self.out / self.KEPT).stat().st_size, src.PAGE_CAP)
+
+    def test_neg_a_linked_delivery_folder_is_not_followed(self):
+        other, link = self.root / "baska", self.deliveries / self.NAME
+        self.page(other)
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(other), str(link))
+        else:
+            link.symlink_to(other, target_is_directory=True)
+        self.assertTrue((link / src.PAGE).is_file())  # only the rule keeps it out
+        self.refused()
+
+    def test_neg_a_linked_page_is_not_followed(self):
+        # A file link needs a right that not every Windows user has: only the answer about the page is faked.
+        self.page(self.deliveries / self.NAME)
+        with mock.patch.object(pathlib.Path, "is_symlink", lambda path: path.name == src.PAGE):
+            self.refused()
+        self.assertEqual(self.keep(), self.KEPT)
+
+
+class NextCardRefusalTest(unittest.TestCase):
+    """AC7ACCEPT4-PS: each way the next accept card of a result is refused by name, not lost."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = pathlib.Path(tmp.name) / "state"
+        (self.state / "work_briefs").mkdir(parents=True)
+        self.folder, self.accepts = self.state / src.ACCEPT_DIR, src.Accepts(self.state)
+
+    def facts(self, text="liste açılır"):
+        got = {"goal": "tarif saklamak", "users": "ben", "platform": "Windows",
+               "target_location": os.path.realpath(self.state.parent / "tarif"),
+               "definition_of_done": "tarif aranıyor", "constraints": "yok", "out_of_scope": "bulut",
+               "data_sensitivity": "düşük", "outgoing_or_money": False,
+               "acceptance_examples": [{"text": "tarif ekle", "check": "test_add"},
+                                       {"text": text, "check": "aç ve bak", "manual": True}]}
+        name = ACCEPT_RUN.removeprefix("item-") + ".json"
+        (self.state / "work_briefs" / name).write_text(json.dumps(got), encoding="utf-8")
+        read = src.work_contract.contract(clarify.fill_brief(clarify.ProjectBrief(), got))
+        self.assertIs(type(read), src.work_contract.Contract)
+        return {**WAITS, "brief_hash": read.digest}
+
+    def test_a_good_result_gets_its_card(self):
+        card = self.accepts.next_card(self.facts())
+        self.assertIs(type(card), src.accept_card.AskCard)
+        self.assertIn("liste açılır", card.text)
+
+    def test_neg_a_folder_that_cannot_be_made_is_io(self):
+        self.folder.write_bytes(b"")
+        self.assertEqual(self.accepts.next_card(self.facts()), src.Refused("io"))
+
+    def test_neg_answers_for_another_result_are_named(self):
+        facts = self.facts()
+        self.folder.mkdir()
+        old = src.accept_card.Answer(ACCEPT_RUN, facts["plan_hash"], facts["brief_hash"], "d" * 40, accepted=(2,))
+        self.assertIs(src.accept_store.record(self.folder, old), True)
+        self.assertEqual(self.accepts.next_card(facts), src.Refused("other_result"))
+
+    def test_neg_an_example_that_fits_no_card_is_too_long(self):
+        facts = self.facts("\\" * 1500)  # the card writes each of them twice
+        self.assertEqual(self.accepts.next_card(facts), src.Refused("too_long"))
+        self.assertIsNone(self.accepts._asked(ACCEPT_RUN))
+
+    def test_neg_a_card_that_is_refused_keeps_its_code(self):
+        facts = self.facts()
+        real = src.accept_card
+        with mock.patch.object(src, "accept_card", mock.Mock(wraps=real, AskCard=real.AskCard, Pending=real.Pending)) as card:
+            card.ask_card = lambda asked: src.accept_store.Refusal("unsafe", "a test")  # the store asks the real module, so only this step fails
+            self.assertEqual(self.accepts.next_card(facts), src.Refused("unsafe"))
+        self.assertIsNone(self.accepts._asked(ACCEPT_RUN))
