@@ -1054,6 +1054,7 @@ PAUSED_WHY = {
     "the budget is spent": "İşin bütçesi bitti",
     "the inbox cannot be read": "Yazdığın düzeltme okunamadı; yeniden bas",
     "the sentence says nothing new": "Yazdığın cümle yeni bir şey söylemiyor; nedeni yaz ve yeniden bas",
+    "the ledger refused the move": "Kayıt bu adımı kabul etmedi; yeniden bas",
     "busy": RESUME_WHY["lease_held"],
     "unknown_run": "Bu iş kayıtta yok",
 }

@@ -52,8 +52,10 @@ import itertools
 import json
 import os
 import re
+import sqlite3
 import stat
 import sys
+import tempfile
 import time
 from collections.abc import Mapping
 from dataclasses import replace
@@ -124,6 +126,7 @@ RESUMED_CUT = "resumed_cut"  # payload key of the marker a resumed slice leaves;
 LIVE_CLICK = "live_click"  # payload key of the row with the click of a live run's first start; its clock counts on
 ONE_MORE = "one_more"  # payload key of the marker of one more round: {"step", "attempt", "cause"}
 STUCK_TWICE = "stuck_twice"  # payload key of the row that ends a run whose one more round stuck too
+OPEN_AT_PAUSE = "open_at_pause"  # the ids of his sentences nobody had read when the run paused
 HIS_WORD = "Kullanıcı bir daha denenmesine karar verdi. Son bulgu: "  # the cause without a sentence of his
 
 
@@ -263,9 +266,7 @@ def _report(path, end, runs, notes=None):
             line = json.dumps({"end": end, "runs": runs, **extras}, ensure_ascii=True) + "\n"
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(target.name + ".tmp")
-        tmp.write_bytes(line.encode("ascii"))  # bytes: text mode on Windows turns "\n" into "\r\n", one past the cap
-        os.replace(tmp, target)
+        _put(target, line.encode("ascii"))  # bytes: text mode on Windows turns "\n" into "\r\n", one past the cap
         return True
     except (OSError, ValueError, TypeError):
         return False
@@ -458,19 +459,33 @@ def _gone(pid, born):
         return False
 
 
+def _put(target, data):
+    """Write ``target`` whole or not at all. The new file is made here under a name nobody can foretell, so no
+    link that lies there is written through. A failure raises; what it leaves behind never adds a second one."""
+    handle, fresh = tempfile.mkstemp(dir=target.parent, prefix=target.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "wb") as out:
+            out.write(data)
+        os.replace(fresh, target)
+    except BaseException:
+        try:
+            os.unlink(fresh)
+        except OSError:
+            pass
+        raise
+
+
 def _own(path, lease):
     """Say next to the lease which process took it (a run id has no dot: never a lease file). A note that
     cannot be written costs only the proof: the next resume then waits for the end of the lease."""
     from jarvis.card_command import born_of
 
-    note, pid = path.with_suffix(".owner"), os.getpid()
-    fresh = note.with_name(f"{note.name}.{pid}.tmp")
+    pid = os.getpid()
     try:
-        fresh.write_text(json.dumps({"boot": lease.owner, "epoch": lease.epoch, "pid": str(pid),
-                                     "born": born_of(pid)}), encoding="ascii")
-        os.replace(fresh, note)
+        _put(path.with_suffix(".owner"), json.dumps({"boot": lease.owner, "epoch": lease.epoch, "pid": str(pid),
+                                                     "born": born_of(pid)}).encode("ascii"))
     except (OSError, ValueError):
-        fresh.unlink(missing_ok=True)
+        pass
 
 
 def _take_over(path, boot, run_id):
@@ -509,8 +524,8 @@ def _resume(core, pairs, notes):
     lease = n6_lease.acquire(path, boot, run_id, DRIVER_TTL_S, time.time()) or _take_over(path, boot, run_id)
     if lease is None:
         return "busy", []  # a driver holds the run, or one of which nobody can say that it is dead
-    _own(path, lease)
     try:
+        _own(path, lease)
         run = memory.latest_work_run(run_id)
         why = _why_not_cut(memory, run, jr.FileStopMarkStore(Path(pairs["--state"])).load())
         if why is not None:
@@ -518,6 +533,15 @@ def _resume(core, pairs, notes):
             return "failed", []
         steps = memory.work_steps(run_id)
         now = max([_now_after(run)] + [s.updated_at for s in steps])
+        # Before every other question: a slice whose one more round began and was cut has none left, and core drives
+        # no begun slice again. Without this end the run would go on for ever with nothing to do.
+        if _spent(steps, memory.work_events(run_id)):
+            try:
+                core.advance_project_run(run_id, RunState.FAILED, boot_id=boot, at=now, extra={STUCK_TWICE: True})
+                notes["reason"] = "it is stuck for the second time"
+            except WorkLedgerError:
+                notes["reason"] = "the ledger refused the move"  # it stays interrupted: the next resume ends it
+            return "failed", []
         refusal = core.project_approval_refusal(run_id, at=now)
         if refusal is not None:
             notes["reason"] = f"approval refused: {refusal}"
@@ -532,6 +556,13 @@ def _resume(core, pairs, notes):
             notes["reason"] = "the brief is not ready"
             return "failed", []
         try:
+            if _waits_for_him(steps, memory.work_events(run_id)):
+                # It was paused, not at work: back to the pause, where his tap or his stop finds it. The ledger knows
+                # no direct move, and a kill between the two is one more cut that the next resume repairs.
+                for state in (RunState.BUILDING, RunState.PAUSED):
+                    core.advance_project_run(run_id, state, boot_id=boot, at=now)
+                notes["reason"] = "it waits at a stuck slice"
+                return "failed", []
             for step in steps:
                 events = memory.work_events(run_id)
                 # One cut, one mark: an earlier resume that stopped after the mark has written it already.
@@ -567,8 +598,8 @@ def _resume(core, pairs, notes):
                     run_id, events[-1].seq + 1, EventKind.STEP_STATE, now, step.key,
                     event_payload_json({"state": step.state.value, "attempt": step.attempt})))
             core.advance_project_run(run_id, RunState.BUILDING, boot_id=boot, at=now, extra={"resumed": True})
-        except WorkLedgerError as exc:
-            notes["reason"] = str(exc)
+        except WorkLedgerError:
+            notes["reason"] = "the ledger refused the move"
             return "failed", []
         return "done", [run_id]
     finally:
@@ -682,8 +713,8 @@ def _stop(core, pairs, notes):
     lease = n6_lease.acquire(path, boot, run_id, DRIVER_TTL_S, time.time()) or _take_over(path, boot, run_id)
     if lease is None:
         return "busy", []
-    _own(path, lease)
     try:
+        _own(path, lease)
         run = memory.latest_work_run(run_id)  # under the lease: nobody moves it now
         if run.state is not RunState.PAUSED:
             notes["reason"] = "the run is not paused"
@@ -691,8 +722,8 @@ def _stop(core, pairs, notes):
         core.advance_project_run(run_id, RunState.CANCELLED, boot_id=boot, at=_now_after(run),
                                  extra={"stopped": True})
         return "done", [run_id]
-    except WorkLedgerError as exc:
-        notes["reason"] = str(exc)
+    except WorkLedgerError:
+        notes["reason"] = "the ledger refused the move"
         return "failed", []
     finally:
         n6_lease.release(path, lease, time.time())
@@ -710,6 +741,24 @@ def _round(events, key):
         elif event.step_key == key and event.kind == EventKind.STEP_STATE:
             live = False
     return marker, live
+
+
+def _spent(steps, events):
+    """True when his one more round of a slice began and the slice is not accepted: it gets no other."""
+    rounds = [_round(events, step.key) for step in steps if step.state.value != "accepted"]
+    return any(marker is not None and not live for marker, live in rounds)
+
+
+def _waits_for_him(steps, events):
+    """True when a slice that failed its gates waits for his word and no slice was cut at work: core has nothing to
+    drive, so a run put back to BUILDING would stay there for ever."""
+    from jarvis import work_driver
+    from jarvis.work_ledger import StepState
+
+    if any(step.state in (StepState.RUNNING, StepState.INTERRUPTED) for step in steps):
+        return False
+    return any(step.state in work_driver._REVISABLE and _round(events, step.key)[0] is None
+               and any(r.get("passed") is False for r in _gate_rows(events, step.key)) for step in steps)
 
 
 def _gate_rows(events, key):
@@ -743,9 +792,8 @@ def _with_round(core, drive, run_id):
     return again
 
 
-def _reopen(memory, run_id, ordinal):
-    """Put the one failed task of the slice back to pending: core never drives a task that ended. This gives no
-    round by itself, core drives no slice of a paused run. False when there is not exactly one such task."""
+def _slice_task(memory, run_id, ordinal):
+    """(session id, task) of the one task of the slice, still to do or failed; None when it is not exactly that."""
     from jarvis.core import TaskStatus
     from jarvis.work_provider import _RUN_TASKS
 
@@ -758,11 +806,34 @@ def _reopen(memory, run_id, ordinal):
         if type(number) is int and number == ordinal and task.capability == "project_slice":
             found.append((session_id, task))
     if len(found) != 1 or found[0][1].status not in (TaskStatus.PENDING, TaskStatus.FAILED):
+        return None
+    return found[0]
+
+
+def _reopen(memory, run_id, ordinal):
+    """Put the one failed task of the slice back to pending: core never drives a task that ended. Only the run child
+    asks it, for a round that is written and not begun, so a kill between the two leaves it to the next child."""
+    from jarvis.core import TaskStatus
+
+    found = _slice_task(memory, run_id, ordinal)
+    if found is None:
         return False
-    session_id, task = found[0]
+    session_id, task = found
     if task.status is TaskStatus.FAILED:
         memory.save_task(session_id, replace(task, status=TaskStatus.PENDING, result_snapshot=None))
     return True
+
+
+def _open_at_pause(events):
+    """The ids of his sentences that were open when the run paused, or None when nothing says so."""
+    noted = None
+    for _, payload in _payloads(events):
+        if "to" in payload:
+            noted = None  # the run moved: that was of an earlier pause
+        elif OPEN_AT_PAUSE in payload:
+            ids = payload[OPEN_AT_PAUSE]
+            noted = ids if type(ids) is list and all(type(i) is str for i in ids) else None
+    return noted
 
 
 def _why_not_again(core, pairs, run):
@@ -820,13 +891,16 @@ def _why_not_again(core, pairs, run):
     said = work_inbox.read(Path(pairs["--state"]) / "work_runs", run_id)
     if type(said) is not tuple:
         return no("the inbox cannot be read")
-    sentence = " ".join(said[-1].text.split()) if said else ""
+    # Only a sentence of this pause is its cause. An older one is still open and reaches the next writer as it is.
+    old = _open_at_pause(events)
+    new = [c for c in said if c.id not in old] if old is not None else []
+    sentence = " ".join(new[-1].text.split()) if new else ""
     failure = f"{step.key}:{step.attempt}"
     cause = f"ROOT CAUSE {failure}: {sentence or HIS_WORD + ' '.join(_finding(payload).split())}"
     error = " ".join([f["detail"] for f in found] + [f.get("message", "") for f in found])  # as work_driver asks it
     if not root_cause_ok(cause, failure, error):
         return no("the sentence says nothing new")
-    if not _reopen(memory, run_id, step.ordinal):
+    if _slice_task(memory, run_id, step.ordinal) is None:
         return no("the slice cannot be tried again")
     return None, {"step": step.key, "attempt": step.attempt, "cause": cause}, now
 
@@ -843,17 +917,21 @@ def _again(core, pairs, notes):
     lease = n6_lease.acquire(path, boot, run_id, DRIVER_TTL_S, time.time()) or _take_over(path, boot, run_id)
     if lease is None:
         return "busy", []
-    _own(path, lease)
     try:
+        _own(path, lease)
         why, marker, now = _why_not_again(core, pairs, memory.latest_work_run(run_id))
+        if why in ("it was tried again already", "it is stuck for the second time"):
+            _stuck_twice(core, run_id, boot)  # owed when the ledger refused the end of that round
+            if memory.latest_work_run(run_id).state is RunState.FAILED:
+                why = "it is stuck for the second time"
         if why is not None:
             notes["reason"] = why
             return "failed", []
         core.advance_project_run(run_id, RunState.BUILDING, boot_id=boot, at=now,
                                  extra={"resumed": True, ONE_MORE: marker})
         return "done", [run_id]
-    except WorkLedgerError as exc:
-        notes["reason"] = str(exc)
+    except WorkLedgerError:
+        notes["reason"] = "the ledger refused the move"
         return "failed", []
     finally:
         n6_lease.release(path, lease, time.time())
@@ -875,8 +953,29 @@ def _stuck_twice(core, run_id, boot):
             core.advance_project_run(run_id, RunState.FAILED, boot_id=boot, at=_now_after(run),
                                      extra={STUCK_TWICE: True})
         except WorkLedgerError:
-            pass  # it stays paused; the next tap is refused by the marker
+            pass  # it stays paused; the next tap asks for this end again
         return
+
+
+def _paused(core, pairs):
+    """After a step that raised: the end of a second stuck round, or which of his sentences were open when the run
+    paused. Nothing here hides the error of the step."""
+    from jarvis import work_inbox
+    from jarvis.work_ledger import EventKind, RunState, WorkEvent, WorkLedgerError, event_payload_json
+
+    memory, run_id = core.memory, pairs["--run"]
+    try:
+        _stuck_twice(core, run_id, pairs["--boot"])
+        run = memory.latest_work_run(run_id)
+        if run is None or run.state is not RunState.PAUSED or run.resume_state is not RunState.BUILDING:
+            return
+        said, events = work_inbox.read(Path(pairs["--state"]) / "work_runs", run_id), memory.work_events(run_id)
+        if type(said) is not tuple or _open_at_pause(events) is not None:
+            return  # without the note a tap takes the finding as the cause; a first note is not written over
+        memory.append_work_event(WorkEvent(run_id, events[-1].seq + 1, EventKind.PROGRESS, _now_after(run), None,
+                                           event_payload_json({OPEN_AT_PAUSE: [c.id for c in said]})))
+    except (WorkLedgerError, sqlite3.Error, OSError, ValueError):
+        pass
 
 
 def _row(memory, run_id, job_id, redact, git):
@@ -1066,6 +1165,11 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
             return end, []
         if any(s.state.value not in ("pending", "accepted") for s in core.memory.work_steps(run_id)) and any(
                 ONE_MORE in payload for _, payload in _payloads(core.memory.work_events(run_id))):
+            events = core.memory.work_events(run_id)
+            for slice_ in core.memory.work_steps(run_id):
+                marker, live_round = _round(events, slice_.key)
+                if live_round and marker.get("attempt") == slice_.attempt:
+                    _reopen(core.memory, run_id, slice_.ordinal)  # a task in any other state is left to core
             drive = _with_round(core, drive, run_id)  # a begun slice has a marker; under the lease none is written now
         core.project_drive = drive if inbox is None else _with_corrections(drive, inbox, run_id)
         # Past the slices: core refuses each of them, also one whose child died before its task was saved.
@@ -1099,11 +1203,11 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
                 # Only the mark says so: a run that the core left interrupted by a refusal was not stopped by anyone.
                 marks = stops.load() if live is not None and live.on else None
                 if type(marks) is not set or job_id not in marks:
-                    _stuck_twice(core, run_id, pairs["--boot"])
+                    _paused(core, pairs)
                     raise
                 end = stopped()
                 if end in (None, WAITS):
-                    _stuck_twice(core, run_id, pairs["--boot"])
+                    _paused(core, pairs)
                     raise
                 return end, []
             if step is finishing:
@@ -1508,12 +1612,10 @@ class _Live:
         """PROJPAUSE1: which slice runs now, one atomic write next to the record of its step. The step of the
         slice before it goes first, so its last word never stands behind this number. Never raises."""
         records = Path(self._pairs["--work-root"], "projects")
-        fresh = records / f"part-{run_id}.new"
         try:
             (records / f"step-{run_id}.txt").unlink(missing_ok=True)
             records.mkdir(parents=True, exist_ok=True)
-            fresh.write_text(words, encoding="ascii")
-            os.replace(fresh, records / f"part-{run_id}.txt")
+            _put(records / f"part-{run_id}.txt", words.encode("ascii"))
         except OSError:
             pass  # the row then says less; the run goes on
 

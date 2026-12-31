@@ -2828,7 +2828,7 @@ class PausedWordsTest(unittest.TestCase):
              "it was tried again already", "it is stuck for the second time", "the finding cannot be read",
              "the slice cannot be tried again", "approval refused", "the time of the job ran out",
              "the brief is not ready", "the budget is spent", "the inbox cannot be read",
-             "the sentence says nothing new", "busy", "unknown_run")
+             "the sentence says nothing new", "the ledger refused the move", "busy", "unknown_run")
 
     def test_every_refusal_of_a_paused_job_has_one_clean_text(self):
         self.assertEqual(set(src.PAUSED_WHY), set(self.WORDS))
