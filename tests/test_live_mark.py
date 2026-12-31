@@ -110,8 +110,11 @@ class LiveCase(unittest.TestCase):
         return [call for call in self.work.calls if "run" in call]
 
     def mark(self):
-        path = self.state / job_sources.TRIAL_FILE
-        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+        try:  # one step: the service may take the file away between a look and a read
+            text = (self.state / job_sources.TRIAL_FILE).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        return json.loads(text)
 
     def nothing_runs(self):
         for _ in range(3):
@@ -123,6 +126,27 @@ class LiveCase(unittest.TestCase):
 
     def click(self, run):
         self.assertNotIsInstance(self.press("work_go", job_id=run), port.Refusal)
+
+
+class MarkHelperTest(unittest.TestCase):
+    """The helper LiveCase.mark over a stand-in path: exists() says yes, the read says what the test wants."""
+
+    def read(self, **read_text):
+        path = mock.MagicMock(**{"exists.return_value": True})
+        path.read_text.configure_mock(**read_text)
+        return LiveCase.mark(NS(state=mock.MagicMock(**{"__truediv__.return_value": path})))
+
+    def test_neg_a_mark_that_goes_away_while_it_is_read_is_no_mark(self):
+        self.assertIsNone(self.read(side_effect=FileNotFoundError("gone")))
+
+    def test_neg_a_torn_or_unreadable_mark_still_fails_the_test(self):
+        self.assertEqual(self.read(return_value='{"run": "one"}'), {"run": "one"})
+        for torn in ("", '{"run": '):
+            with self.subTest(torn), self.assertRaises(json.JSONDecodeError):
+                self.read(return_value=torn)
+        for error in (PermissionError("held"), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"), NotADirectoryError("x")):
+            with self.subTest(type(error).__name__), self.assertRaises(type(error)):
+                self.read(side_effect=error)
 
 
 class ClickTest(LiveCase):
