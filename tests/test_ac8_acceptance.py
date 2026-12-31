@@ -1,8 +1,9 @@
 """AC8ACCEPT1, AC8ACCEPT3: AC8 of V2 end to end with a fake Telegram.
 
 Every part runs on the service service_host.build builds, the plan and command cards too. The Telegram client is the real
-one, so each call passes its ALLOWED_METHODS. Only the HTTPS transport, the brain, the speech engine, the child processes
-and the clocks are fakes."""
+one, so each call passes its ALLOWED_METHODS. Fakes are the HTTPS transport, the secret reader, the brain, the speech
+engine (dictation and read-aloud are off), the key store and the server of the paired windows, the child processes and
+the clocks; no output folder is given."""
 import json
 import os
 import tempfile
@@ -16,8 +17,8 @@ from jarvis import card_command, job_sources, phone_card_source, talk_redact, ta
 from jarvis.face import port, service_config, service_host
 from tests import test_shell_card
 from tests.test_dora_screen import SYNTH, write_list
-from tests.test_face_service_host import (START_NOW, Brain, IntakeLaunch, WorkLaunch, _no_home_dictation, _no_tts,
-                                          known_usage, put_brief, room, start_parts, until)
+from tests.test_face_service_host import (HASH, START_NOW, Brain, IntakeLaunch, WorkLaunch, _no_home_dictation,
+                                          _no_tts, known_usage, put_brief, room, start_parts, until)
 from tests.test_first_use_tgmed import CHAT, Engine, Phone, Reply
 from tests.test_job_sources import deny_list
 from tests.test_talk_tg_card_in import press
@@ -139,16 +140,21 @@ class BuiltHost:
     def press_start(self):
         """Başlat on the one Kalanlar row."""
         self.assertTrue(until(lambda: getattr(self.view(), "remaining_ids", ())), "no Kalanlar row")
-        item_id = self.view().remaining_ids[0]
-        put_brief(self.root, item_id)
-        self.assertNotIsInstance(self.at_pc("remaining_start", item_id=item_id), port.Refusal)
+        self.item_id = self.view().remaining_ids[0]
+        put_brief(self.root, self.item_id)
+        self.assertNotIsInstance(self.at_pc("remaining_start", item_id=self.item_id), port.Refusal)
 
     def open_card(self):
+        """The id of the plan card that is shown now; self.shown: the run and the plan hash its row names."""
         self.press_start()
         self.assertTrue(until(lambda: self.view().open_cards), "no plan card")
         card, = self.view().open_cards
         # the window shows the card a moment before the service keeps the row the phone reads
         self.assertTrue(until(lambda: card in [row["card_id"] for row in self.host._card_rows()]), "no row for the phone")
+        shown, = [row["text"] for row in self.host._card_rows() if row["card_id"] == card]
+        head = shown.split("\n", 2)  # "plan <run>", the plan hash, then the text
+        self.shown = (head[0].removeprefix("plan "), head[1])
+        self.assertEqual(self.shown, ("item-" + self.item_id, HASH))
         return card
 
     # -- on the phone
@@ -195,11 +201,18 @@ class BuiltHost:
         return [args for args in self.intake.calls if args["--mode"] == mode]
 
     def runs(self):
-        """The work children started; the sweep of a start is none."""
-        return sum(argv[argv.index("--mode") + 1] == "run" for argv in self.launch.calls)
+        """The run of each work child started; the sweep of a start is none."""
+        return [argv[argv.index("--run") + 1] for argv in self.launch.calls if argv[argv.index("--mode") + 1] == "run"]
 
     def assert_nothing_done(self):
-        self.assertEqual((self.modes("approve"), self.modes("reject"), self.runs(), self.confirmations()), ([], [], 0, []))
+        self.assertEqual((self.modes("approve"), self.modes("reject"), self.runs(), self.confirmations()), ([], [], [], []))
+
+    def assert_shown_plan_ran_once(self):
+        """One yes and one work child, both for the card that was shown, and one message about it, some steps later too."""
+        self.steps()
+        self.assertEqual([(args["--run"], args["--plan-hash"]) for args in self.modes("approve")], [self.shown])
+        self.assertEqual((self.modes("reject"), self.runs()), ([], [self.shown[0]]))
+        self.wait_told()
 
 
 class Ac8AcceptanceTest(BuiltHost, unittest.TestCase):
@@ -235,15 +248,20 @@ class Ac8AcceptanceTest(BuiltHost, unittest.TestCase):
         self.assertEqual(self.view().open_cards, {card})
 
     def test_neg_old_card_after_restart_refused(self):
-        """The card was never answered: the restart alone ends it, before and after the switch is on again."""
+        """The card was never answered: the restart alone ends it, and it turns the switch off."""
         self.start_service()
         old = self.card_on_phone()
         self.assertEqual(self.host.stop(5.0), "stopped")
         self.start_service()
         self.assertEqual(self.tapped(1, old + ":a"), talk_tg_in.STALE)
+        new = self.open_card()
+        self.steps()
+        self.assertEqual(len(self.offers()), 1)  # only the old one: the switch did not stay on
         self.assertIsInstance(self.at_pc("phone_approve_on"), port.Command)
-        self.assertEqual(self.tapped(2, old + ":a"), talk_tg_in.STALE)
+        self.assertEqual(self.button("a", 1), new + ":a")
+        self.assertEqual(self.tapped(2, old + ":a"), talk_tg_in.STALE)  # so the card refuses, not the switch
         self.assert_nothing_done()
+        self.assertEqual(self.view().open_cards, {new})
 
     def test_neg_an_old_press_after_a_restart_is_refused_with_a_word(self):
         """The card was answered before the restart: its button is still in the chat and approves nothing again."""
@@ -256,8 +274,7 @@ class Ac8AcceptanceTest(BuiltHost, unittest.TestCase):
         self.start_service()
         self.assertIsInstance(self.at_pc("phone_approve_on"), port.Command)  # so the card refuses, not the switch
         self.assertEqual([self.tapped(2, old + ":a"), self.tapped(3, old + ":r")], [talk_tg_in.STALE] * 2)
-        self.assertEqual((len(self.modes("approve")), self.modes("reject"), self.runs()), (1, [], 1))
-        self.wait_told()
+        self.assert_shown_plan_ran_once()
 
     def test_neg_double_press_acts_once(self):
         self.start_service()
@@ -265,10 +282,8 @@ class Ac8AcceptanceTest(BuiltHost, unittest.TestCase):
         self.phone.updates += [self.tap(1, data), self.tap(1, data), self.tap(2, data)]  # all in one answer of Telegram
         self.assertTrue(until(lambda: self.answers(1) and self.answers(2)), "a press was never answered")
         self.wait_run()
-        self.steps()
+        self.assert_shown_plan_ran_once()
         self.assertEqual((self.answers(1), self.answers(2)), (["Onaylandı"], [talk_tg_in.STALE]))
-        self.assertEqual((len(self.modes("approve")), self.runs()), (1, 1))
-        self.wait_told()
 
     def test_neg_foreign_chat_ignored(self):
         self.start_service()
@@ -283,7 +298,7 @@ class Ac8AcceptanceTest(BuiltHost, unittest.TestCase):
         self.assertEqual((self.asked("selam"), self.asked("durum"), self.answers(2)), (1, 0, []))
         self.assertEqual(self.tapped(4, data), "Onaylandı")
         self.wait_run()
-        self.assertEqual(self.runs(), 1)
+        self.assert_shown_plan_ran_once()
 
     def test_neg_a_card_marked_secret_gets_no_button(self):
         self.start_service()
@@ -293,14 +308,17 @@ class Ac8AcceptanceTest(BuiltHost, unittest.TestCase):
         row["secret"] = True  # the switch is still off: no offer can be under way
         self.assertIsInstance(self.at_pc("phone_approve_on"), port.Command)
         self.steps()
-        self.assertEqual(self.offers(), [])
+        self.assertEqual(self.phone.lines, [])  # no message at all, so the card's words did not go out without buttons
         self.assertEqual(self.tapped(1, card + ":a"), talk_tg_in.STALE)
         self.assert_nothing_done()
+        self.steps()
+        self.assertEqual(self.phone.lines, [])
         row["secret"] = False
         self.assertEqual(self.button("a"), card + ":a")  # only the mark held it back
 
     def test_neg_a_card_without_reply_to_gets_no_button(self):
-        """The record refuses the card's line, so there is nothing the card could stand under."""
+        """The record refuses the card's line, so there is nothing the card could stand under. A row that is shown always
+        gets its reply_to from talk_tg_wire; the gate for a row without one is tested in tests.test_phone_card_source."""
         self.start_service()
         self.assertIsInstance(self.at_pc("phone_approve_on"), port.Command)
         record, refused = self.inner()._record, []
@@ -337,9 +355,8 @@ class Ac8AcceptanceTest(BuiltHost, unittest.TestCase):
         self.wait_run()
         self.wait_told()
         self.assertEqual([self.tapped(2, card + ":a"), self.tapped(3, card + ":r")], [talk_tg_in.STALE] * 2)
-        self.assertEqual((len(self.modes("approve")), self.modes("reject"), self.runs()), (1, [], 1))
+        self.assert_shown_plan_ran_once()
         self.assertEqual((self.view().open_cards, len(self.offers())), (frozenset(), 1))
-        self.wait_told()
 
     # -- the day
 
@@ -392,8 +409,8 @@ class Ac8AcceptanceTest(BuiltHost, unittest.TestCase):
         self.card_on_phone()  # the same running service, late in the evening
         self.assertEqual(self.tapped(4, self.button("a")), "Onaylandı")
         self.wait_run()
-        self.wait_told()
-        self.assertEqual((self.runs(), self.view().open_cards), (1, frozenset()))
+        self.assert_shown_plan_ran_once()
+        self.assertEqual(self.view().open_cards, frozenset())
         self.assertEqual(host.stop(5.0), "stopped")
         self.assertEqual({body["chat_id"] for body in self.phone.bodies("sendMessage")}, {CHAT})
 
