@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from jarvis import job_sources, talk_tg_out, talk_tg_wire, telegram_client
+from jarvis import day_summary, job_sources, talk_tg_out, talk_tg_wire, telegram_client
 from jarvis.face import local_service, md_blocks, service_config, service_host, tg_render
 from tests.adversarial import each
 from tests.test_face_local_service import until
@@ -14,6 +14,9 @@ from tests.test_face_service_host import Service, config, fakes
 from tests.test_talk_tg_in import CHAT
 from tests.test_talk_tg_out import BIG, CHART, PNG, reply
 from tests.test_talk_tg_wire import SECRET, FakeClient, Reader, no_socket, settle
+
+DAY = 1_800_000_000.0  # 11:00 in Istanbul: a host with the real clock also sends the day summary from 21:30 (DAYTICK1)
+EVENING = DAY + 12 * 3600  # 23:00 of the same day
 
 
 class HostTgTest(unittest.TestCase):
@@ -39,7 +42,8 @@ class HostTgTest(unittest.TestCase):
             self.stepped.set()
             if block is not None:
                 block.wait(10.0)
-        parts, _ = fakes(self.log, service=service, secret_reader=reader, phone_step=phone_step, phone_interval=0.01)
+        parts, _ = fakes(self.log, service=service, secret_reader=reader, phone_step=phone_step, phone_interval=0.01,
+                         wall=lambda: DAY)
         def make(getter, chat, store_root=None):
             self.roots.append(store_root)
             return self.client(getter, chat, **client_kw)
@@ -187,7 +191,7 @@ class HostPicturesTest(unittest.TestCase):
             self.made.append(client(getter, chat))
             return self.made[-1]
         got, _ = fakes(self.log, service=service, secret_reader=Reader(), phone_interval=0.01,
-                       **{"picture_render": self.render, **parts})
+                       **{"picture_render": self.render, "wall": lambda: DAY, **parts})
         got.pop("phone_step", None)  # the default: talk_tg_out.step
         real = job_sources.Sources.send_to_phone
 
@@ -235,6 +239,15 @@ class HostPicturesTest(unittest.TestCase):
         parts = service_host.default_parts()
         self.assertIs(parts["picture_parse"], md_blocks.parse)
         self.assertIs(parts["picture_render"], tg_render.render)
+
+    def test_an_evening_host_sends_the_day_summary_once_beside_the_answers(self):
+        host = self.start("selam", "tamam", wall=lambda: EVENING)
+        self.assertTrue(until(lambda: len(self.texts()) >= 3))
+        seen = host._counts["phone_steps"]
+        self.assertTrue(until(lambda: host._counts["phone_steps"] >= seen + 5))  # each step asks for the summary again
+        self.assertEqual(host.stop(20.0), "stopped")
+        self.assertEqual(self.texts(), ["selam", "tamam", day_summary.EMPTY])
+        self.assertEqual((host._counts["day_tick_errors"], host._counts["phone_errors"]), (0, 0))
 
     def test_neg_no_renderer_sends_text_as_before(self):
         self.text_only(self.start(CHART, picture_render=None))
@@ -438,7 +451,7 @@ class HostPicturesTest(unittest.TestCase):
     def test_the_start_sweeps_with_telegram_off(self):
         self.leave("tgphoto-abcd1234.png", "keep.png")
         got, _ = fakes(self.log, service=lambda _inbox, *_a, lock=None, **_k: Service(self.log, lock, "stopped"),
-                       secret_reader=Reader())
+                       secret_reader=Reader(), wall=lambda: DAY)
         host = service_host.build(self.root, config(), got)
         self.assertIsNone(host.start(say=lambda _line: None))
         self.addCleanup(host.stop, 5.0)

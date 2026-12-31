@@ -457,7 +457,7 @@ class FreshRootTest(tmw.Base):
     """TGMEDIAINDEX1FIX F2: the real host makes the store root itself; no test pre-creates data/talk_attachments."""
 
     def host(self):
-        parts, _state = fsh.fakes([])
+        parts, _state = fsh.fakes([], wall=lambda: 1_800_000_000.0)  # 11:00 in Istanbul, not the hour of the run
         host = service_host.build(self.root, fsh.config(remote_bind=fsh.REMOTE), parts)
         self.assertIsNone(host.start())
         self.addCleanup(host.stop)
