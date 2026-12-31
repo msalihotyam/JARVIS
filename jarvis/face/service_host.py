@@ -200,11 +200,17 @@ _GO_WHY = {"busy": "Başka bir gerçek çalıştırma sürüyor; bitince yeniden
 _GO_NOT_WRITTEN = "Çalıştırma izni yazılamadı; yeniden bas"
 _ROW_CHARS = 120  # == the port's longest job title
 
+_TOLD_MOST = "10"  # == work_live_ports.MAX_SESSIONS, the most that click_facts tells
+
 
 def _go_question(facts):
-    """The question before a real run, from the facts of the approved plan."""
+    """The question before a real run, from the facts of the approved plan. Its child tells at most _TOLD_MOST
+    sessions, the limit of a small job; a larger plan told with that number may use more, and the question says so."""
+    most = f"{facts['sessions']} oturum"
+    if facts["size"] != "small" and facts["sessions"] == _TOLD_MOST:
+        most = f"planında yazan sayıda oturum ({_TOLD_MOST} veya daha fazla)"
     return (f"Claude bu işi {facts['folder']} klasöründe yazacak ve testlerini bu bilgisayarda çalıştıracak. "
-            f"En çok {facts['sessions']} oturum, parça başına en çok {facts['corrections']} düzeltme. Başlasın mı?")
+            f"En çok {most}, parça başına en çok {facts['corrections']} düzeltme. Başlasın mı?")
 
 
 _random_bytes = secrets.SystemRandom().randbytes  # from the operating system
@@ -349,7 +355,7 @@ class WorkStarts:
 
     def __init__(self, runs, folder, db, boot, usage, *, wall, clock, cards, redact, spawn=local_service.start_owned,
                  sense=n6_sensors.sense, every=PUMP_S, commands=None, command_every=COMMAND_POLL_S,
-                 roots=None, programs=_live_programs):
+                 roots=None, programs=_live_programs, trial_passed=False):
         self._folder, self._db, self._boot, self._usage = Path(folder), str(db), boot, usage  # usage: (status_path, ledger_path)
         self._wall, self._clock, self._redact, self._sense, self._every = wall, clock, redact, sense, every
         self._spawn_child = spawn
@@ -375,6 +381,8 @@ class WorkStarts:
         # VXMARK1: with folders for real runs an approved plan waits here for his click; None = it is queued at once, as ever
         self._runs, self._roots, self._programs = runs, roots, programs
         self._live = None if roots is None else roots()  # None, the word of a bad folder, or the three folders
+        # VYSIZE1: the sizes a click may start, fixed for the life of this service; only the plain True opens the other two
+        self._go_sizes = ("small", "medium", "large") if trial_passed is True else ("small",)
         self._sizes = {}  # run -> (plan hash, size word), as read before its project folder existed
         self._facts = {}  # approved run -> plan_hash, size and what the question names (job_sources.INTAKE_MORE)
         self._waits = {}  # approved run that waits for the click -> why its last click started nothing, or ""
@@ -966,7 +974,7 @@ class WorkStarts:
             return job_sources.live_why(f"live: root_invalid: {self._live}")
         if facts["size"] is None:
             return _GO_UNREAD
-        if facts["size"] != "small":
+        if facts["size"] not in self._go_sizes:
             return _GO_LARGE
         return _GO_NO_FIX if facts["corrections"] == "0" else None
 
@@ -1408,7 +1416,8 @@ class Host:
         self._counts = {"phone_steps": 0, "phone_errors": 0, "phone_refusals": 0, "telegram_no_client": 0,
                         "telegram_failed": 0, "day_tick_errors": 0,
                         **{name: int(getattr(config, name, False) is True) for name in (
-                            "brain_live_ignored", "telegram_live_ignored", "telegram_chat_ignored", "pushover_live_ignored")}}
+                            "brain_live_ignored", "telegram_live_ignored", "telegram_chat_ignored", "pushover_live_ignored",
+                            "trial_passed_ignored")}}
 
     def start(self, say=None, on_lock=None):
         """None once everything listed above runs, else StartFailure; nothing stays half-running.
@@ -1577,7 +1586,8 @@ class Host:
                 if self._work is not None and p.get("starts") is not None:  # AC2WIRE1: the one queue over this runner
                     self._starts = p["starts"](self._work, Path(root), talk / "state", self._boot, p["wall"], p["clock"], p.get("cards"),
                                                 **({} if live is None else {"roots": lambda: p["live_roots"](self._config),
-                                                                            "programs": p["live_programs"]}))
+                                                                            "programs": p["live_programs"],
+                                                                            "trial_passed": getattr(self._config, "trial_passed", False)}))
             said = []  # SPEAKPORT1U / K41-b: the list the service fills and the one Speaker reads
             self._speaker = self._make_speaker(say, said, jobs)
             files = file_blobs.FileBlobs()  # ATTINTAKE1R: one store, filled by the sink and taken by the service
