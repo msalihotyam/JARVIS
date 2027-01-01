@@ -8,8 +8,8 @@ tray notification when he is at the PC; B important is told once, on Telegram an
 the PC on ring + tray notification too, over the daily cap it goes to the evening
 summary only; C job done is ring + summary. No tier speaks in the room.
 
-Nothing is sent here. The only mode is "shadow": a plan says what would be
-done. The caller records each step it takes and passes the times back in
+Nothing is sent here, in either mode: "shadow" and "live" give the same plan, and only
+the caller of a live plan sends. The caller records each step it takes and passes the times back in
 ``Alert.sent``; to do a step only once, it must claim (alert, channel) before
 it acts. A B alert that began keeps its route: with ``Alert.route`` set, plan()
 gives the steps of it that are missing, outside the daily cap. With ``Alert.begun``
@@ -42,7 +42,7 @@ B_PER_DAY = 4
 
 RECHECK_S = 60  # ask again this soon while a step waits for the focus to change
 ISTANBUL_OFFSET_S = 3 * 3600  # fixed +03:00, as work_controls.ISTANBUL
-MODES = ("shadow",)
+MODES = ("shadow", "live")
 TIERS = ("A", "B", "C")  # C11's weekly D suggestions are outside the ladder
 CHANNELS = ("ring", "toast", "telegram", "summary")
 # The one list of presence words; attn_focus imports them from here. active = at the PC,
@@ -54,7 +54,7 @@ MAX_TIME = 10**11 - 1
 _ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 
 REASONS = {
-    "bad_mode": "mode must be shadow",
+    "bad_mode": "mode must be shadow or live",
     "bad_focus": "focus must be a word; hand over Focus.state, not the Focus",
     "bad_time": "time must be integer epoch seconds",
     "bad_count": "count of B alerts told today must be an integer, 0 or more",

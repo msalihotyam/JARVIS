@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from jarvis import attn_ledger, attn_run, attn_tg, day_summary, job_sources, work_proc
+from jarvis import attn_ledger, attn_run, day_summary, job_sources, work_proc
 from jarvis import job_registry as jr
 from jarvis.face import port, service_host, wire
 from tests import test_face_host_parity as parity_mod
@@ -31,11 +31,8 @@ def leave():
 
 
 def ladder_live(case):
-    """The mode after the silent trial. It is not reachable in the product: attn_run and attn_tg only know "shadow"."""
-    for module in (attn_run, attn_tg):
-        patch = mock.patch.object(module, "MODES", ("shadow", "live"))
-        patch.start()
-        case.addCleanup(patch.stop)
+    """Names the tests of the mode after the silent trial. Nothing is patched: attn_run, attn_plan and attn_tg know
+    "live". The product reaches it only through the key attention_live, JSON true (tests/test_attention_live.py)."""
 
 
 class HostCase(parity_mod.ParityCase):
@@ -115,7 +112,7 @@ class ShadowTest(HostCase):
         self.quiet("shadow")
 
     def test_neg_live_is_not_reachable_from_the_part(self):
-        for mode in ("live", ["live"], None):
+        for mode in ("LIVE", "live ", True, 1, ["live"], None):
             with self.subTest(mode=mode):
                 self.quiet(mode)
 
@@ -1135,7 +1132,7 @@ class PartTest(unittest.TestCase):
                 self.assertEqual(2, len(self.known()))
 
     def test_neg_the_mode_is_live_only_for_a_known_name(self):
-        for mode in ("live", None, 1, [], "", "SHADOW"):
+        for mode in ("LIVE", "live ", True, None, 1, [], "", "SHADOW"):
             with self.subTest(mode):
                 self.assertIs(False, self.part(mode).live)
         ladder_live(self)

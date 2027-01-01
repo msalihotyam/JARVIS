@@ -2297,13 +2297,15 @@ class _Attention:
     """E3SERVICE1: the alert ladder of this service: attn_service.AttnService with the real facts and the paths under root.
 
     close() waits for the running pass, so it is never called under a lock that the clock, a source or redraw takes.
-    In shadow, the only mode, nothing is shown, sent or listed: the ledger alone records what would have happened."""
+    In shadow nothing is shown, sent or listed: the ledger alone records what would have happened. VXALERT1: "live" comes
+    from attention_live of service.json alone, and then with a ledger file of its own: the silent one says "told" for
+    alerts that nobody heard (attn_run)."""
 
     def __init__(self, root, parts, jobs, tg, say=None):
         base, tg, mode = Path(root).resolve(), tg or {}, parts["attention_mode"]
         ring = parts.get("pushover_live")  # PUSHRING2: the switch of service.json as the Host hands it, nothing else
         self._p, self._jobs, self._draw = parts, jobs, None
-        self._pano, self._ledger = base / "build" / "pano", base / "talk" / "state" / "attention.jsonl"
+        self._pano, self._ledger = base / "build" / "pano", base / "talk" / "state" / parts.get("attention_ledger", "attention.jsonl")
         self.live = type(mode) is str and mode != "shadow" and mode in attn_run.MODES
         self._lock, self._alerts = threading.Lock(), {}  # alert id -> the alert of the view
         self._asked = self._applied = 0  # order of the reads of _alerts: an older one never replaces a newer one
@@ -2319,7 +2321,7 @@ class _Attention:
             self._ledger, _ordinary(self._now),
             attn_service.Sources(*map(_ordinary, (self._job_rows, self._run_rows, self._waiting, self._quota))), self._focus,
             attn_run.Outputs(self._ring, self._toast, lambda _notice: True, tg.get("chat_id"), tg.get("redact"),
-                             getattr(tg.get("client"), "call", None)),
+                             getattr(tg.get("client"), "call", None), attn_run.AT_ONCE),
             _ordinary(self._dora), mode=mode if self.live else "shadow",
             # PUSHRING2: only the switch of service.json gives a ringer; it rings in a live pass only (attn_service)
             ringer=attn_service.ringer(parts.get("secret_reader"), parts.get("push_transport")) if ring is True else None)
@@ -2361,7 +2363,13 @@ class _Attention:
         if not self.live:
             return ()
         rows = self._loop.unseen(int(wall))
-        return ("Uyarı listesi okunamadı.",) if _refused(rows) else tuple(self._text(row.alert_id) for row in rows)
+        if _refused(rows):
+            return ("Uyarı listesi okunamadı.",)
+        held = sum(row.held for row in rows)
+        if held < 2:
+            return tuple(self._text(row.alert_id) for row in rows)
+        return (*(self._text(row.alert_id) for row in rows if not row.held),
+                f"{held} uyarı daha açık; telefona tek tek gönderilmedi.")  # one line for all of them
 
     def _now(self):
         return int(self._p["wall"]())
@@ -2520,7 +2528,7 @@ def default_parts() -> dict:
             "pair": local_pair.ensure, "service": local_service.LocalService, "serve": net_server.serve,
             "brain": None, "telegram": None, "secret_reader": None, "push_transport": None, "phone_step": talk_tg_out.step, "clock": time.monotonic,
             "wall": time.time, "interfaces": None, "server_options": {}, "phone_interval": PHONE_INTERVAL,
-            # E3SERVICE1: only "shadow" is reachable. attention_runs: (WorkRun rows, waiting run ids[, ids of the jobs that
+            # E3SERVICE1: "shadow" unless attention_live of service.json is true (VXALERT1). attention_runs: (WorkRun rows, waiting run ids[, ids of the jobs that
             # another alert or nobody tells]); None: ask the part "work" (WorkRuns.attention). When that has no answer either,
             # nobody knows the runs: a finished work_run job is then not told, its row in the window shows it
             "attention_mode": "shadow", "attention_runs": lambda: None,
@@ -2566,7 +2574,7 @@ class Host:
                         "telegram_failed": 0, "day_tick_errors": 0,
                         **{name: int(getattr(config, name, False) is True) for name in (
                             "brain_live_ignored", "telegram_live_ignored", "telegram_chat_ignored", "pushover_live_ignored",
-                            "trial_passed_ignored")}}
+                            "trial_passed_ignored", "attention_live_ignored")}}
 
     def start(self, say=None, on_lock=None):
         """None once everything listed above runs, else StartFailure; nothing stays half-running.
@@ -2759,7 +2767,10 @@ class Host:
             self._port_brain = local_service._PortBrain(brain)  # BRAINOUTCHIP1: the phone copy asks it for names
             try:
                 attention = self._attention = _Attention(
-                    root, {**p, "pushover_live": getattr(self._config, "pushover_live", None)}, jobs, self._tg, say)
+                    root, {**p, "pushover_live": getattr(self._config, "pushover_live", None),
+                           # VXALERT1: the one switch of the ladder; absent or not exactly true leaves the silent mode
+                           **({"attention_mode": "live", "attention_ledger": "attention_live.jsonl"}
+                              if getattr(self._config, "attention_live", None) is True else {})}, jobs, self._tg, say)
                 attention.facts_of = getattr(self._work, "attention", None)
             except Exception:  # noqa: BLE001 - the service works without the ladder
                 attention = self._attention = None

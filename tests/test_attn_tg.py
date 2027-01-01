@@ -247,9 +247,9 @@ class TestShadow(unittest.TestCase):
         self.assertEqual((store.events, phone.sent), ([], []))
 
     def test_neg_no_other_mode_is_reachable(self):
-        self.assertEqual(tg.MODES, ("shadow",))
+        self.assertEqual(tg.MODES, ("shadow", "live"))
         store, phone = Store(), Phone()
-        for mode in ("live", "SHADOW", "", None, True, ["shadow"]):
+        for mode in ("LIVE", "live ", "SHADOW", "", None, True, ["shadow"], ["live"]):
             self.assertEqual(tg.send_alert(alert(), CHAT, clean, store, phone, mode, sound=True),
                              Refusal("bad_mode"))
         self.assertEqual((store.events, phone.sent), ([], []))

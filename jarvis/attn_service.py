@@ -5,8 +5,8 @@ AttnService gets everything as arguments. One thread runs one pass at the start,
 the time the last pass asked for. Between passes it waits on one condition, so close() ends it at once; a pass that is
 running is waited for.
 
-- Mode "shadow" is the only one there is (attn_run.MODES): no output is called, the ledger says what would have been
-  done. Any other mode counts as shadow.
+- Mode "shadow": no output is called, the ledger says what would have been done. Mode "live" (attention_live in the
+  service settings) calls them. Any other mode counts as shadow.
 - A fact source that raises or answers the wrong type is named once per pass in ``problems``; the other facts go on.
 - A pass that fails is tried again RETRY_S later, not earlier, also when something changed or the clock is broken.
   After every other pass GAP_S goes by before the next one, so the loop cannot spin.
@@ -74,6 +74,7 @@ class Unseen:
     tier: str
     raised_at: int
     age_s: int
+    held: bool = False  # attn_run.held_back: it is in the summary and not on the phone
 
 
 class RingBook:
@@ -264,7 +265,8 @@ class AttnService:
         alerts = cast(Any, attn_ledger).load(self._path)
         if isinstance(alerts, attn_ledger.Refused):
             return alerts
-        return tuple(Unseen(alert.key, alert.tier, int(alert.raised_at), max(0, cast(int, now) - int(alert.raised_at)))
+        return tuple(Unseen(alert.key, alert.tier, int(alert.raised_at), max(0, cast(int, now) - int(alert.raised_at)),
+                            attn_run.held_back(alert))
                      for alert in sorted(alerts.values(), key=lambda a: (a.tier, a.raised_at))  # by the exact time
                      if alert.state == "open")
 
@@ -407,9 +409,10 @@ class AttnService:
         self._stop_owed = owed
         if got is None or got.mode != "live":
             return problems  # shadow: the ledger alone says that it would ring
-        # the ledger decides who waits, not the steps of the pass: seen and over leave by their state
+        # the ledger decides who waits, not the steps of the pass: seen and over leave by their state, and one that
+        # attn_run held back from the phone does not ring there either
         open_a = [alert for alert in sorted(alerts.values(), key=lambda a: (a.raised_at, a.key))
-                  if alert.tier == "A" and alert.state == "open"]
+                  if alert.tier == "A" and alert.state == "open" and not attn_run.held_back(alert)]
         # a failure counts for a day; a time after now is one a clock set back left behind
         self._failed = tuple(at for at in self._failed if 0 <= now - at < push_ring.DAY_S)[-FAILED_KEPT:]
         self._ended &= set(alerts)

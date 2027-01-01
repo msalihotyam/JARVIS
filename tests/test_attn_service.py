@@ -89,7 +89,7 @@ class LoopWorld(World):
 
 class LoopTest(LoopWorld):
     def test_neg_shadow_mode_calls_no_output(self):
-        for n, mode in enumerate(({}, {"mode": "live"}, {"mode": None}, {"mode": ["shadow"]})):
+        for n, mode in enumerate(({}, {"mode": "LIVE"}, {"mode": True}, {"mode": None}, {"mode": ["shadow"]})):
             with self.subTest(mode=mode):
                 key = f"money:{n}"
                 self.urgent(key)
@@ -535,7 +535,7 @@ class ShapeTest(LoopWorld):
     def test_neg_no_default_path_and_one_mode(self):
         with self.assertRaises(TypeError):
             AttnService()
-        self.assertEqual((attn_run.MODES, RETRY_S, self.service()._mode), (("shadow",), 60, "shadow"))
+        self.assertEqual((attn_run.MODES, RETRY_S, self.service()._mode), (("shadow", "live"), 60, "shadow"))
 
     def test_neg_a_waiting_object_of_a_wrong_type_is_replaced(self):
         for waiting in (None, 5, threading.Lock()):
@@ -561,7 +561,7 @@ class Sender:
 
 
 class RingWorld(LoopWorld):
-    """The ladder is live here (the base has shadow only) and every pass is called by the test itself."""
+    """The ladder is live here and every pass is called by the test itself."""
 
     def setUp(self):
         super().setUp()
@@ -608,6 +608,21 @@ class RingTest(RingWorld):
         self.assertEqual((got.mode, problems, self.sender.requests, service._ringing), ("live", [], [], None))
         for later in (60, 400, 4000, 90000):
             self.assertEqual((service._pass(NOW + later)[1], self.sender.requests), ([], []))
+
+    def test_neg_an_alert_that_is_held_back_never_rings(self):
+        """Over the bound one alert goes to the phone: the others do not come there as rings one after the other."""
+        keys = ("money:a", "money:b", "money:c", A)
+        for n, key in enumerate(keys):
+            self.urgent(key, at=NOW - 900 + n)
+        service = self.ringing(outputs=self.outputs(at_once=3))
+        for later in (0, 1, push_ring.RING_GAP_S, 2 * push_ring.RING_GAP_S):
+            service._pass(NOW + later)
+        self.assertEqual((service._ringing[0], service._waiting), (A, set()))
+        self.assertEqual({row.alert_id: row.held for row in service.unseen(NOW)}, {**dict.fromkeys(keys[:3], True), A: False})
+        self.assertIs(service.seen(A), True)
+        for later in (4000, 9000):
+            service._pass(NOW + later)
+        self.assertEqual(self.sender.urls().count(MESSAGES_URL), 1)
 
     def test_neg_a_failed_ring_keeps_telegram(self):
         self.sender.ring = OSError("down")

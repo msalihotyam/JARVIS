@@ -13,6 +13,8 @@
   well: a bad value is read as "" and counted. live_roots() is the one place that reads them, all or none.
 * VYSIZE1: trial_passed, written by hand after a good trial, is lenient like brain_live: only JSON true lets the
   button of a real run stand on a medium or large plan too. It is read once, at the start of the service.
+* VXALERT1: attention_live is lenient too: only JSON true lets the alert ladder send and show. pushover_live and
+  telegram_live do nothing for an alert while it is off. Nothing writes it; Salih does, by hand.
 * STTENGINE1FIX2: the dictation engine (python, script, model_dir) is NOT in this file. It lives in the protected
   engines file <home>\\.jarvis\\engines.json (spec A1/A3), read only by jarvis.engine_conf; a broken one only turns
   the engine off and can never stop the service, because the host's start check reads service.json alone.
@@ -40,9 +42,11 @@ _BAD_CHARS = set('<>"|?*/:~')
 # field -> expected type; nested dicts are sections
 _SCHEMA = {"net": {"port": int, "remote_bind": str, "blob_cap_bytes": int}, "telegram": {"enabled": bool},
            "brain_live": bool, "telegram_live": bool, "telegram_chat": int, "pushover_live": bool,
+           "attention_live": bool,
            "trial_passed": bool, "live_stage_root": str, "live_work_root": str, "live_delivery_root": str}
 _LIVE_ROOTS = ("live_stage_root", "live_work_root", "live_delivery_root")
-_LENIENT = ("brain_live", "telegram_live", "telegram_chat", "pushover_live", "trial_passed", *_LIVE_ROOTS)
+_LENIENT = ("brain_live", "telegram_live", "telegram_chat", "pushover_live", "attention_live", "trial_passed",
+            *_LIVE_ROOTS)
 CHAT_MAX = 2**52
 
 
@@ -64,6 +68,8 @@ class ServiceConfig:
     telegram_live_ignored: bool = False
     pushover_live: bool = False  # PUSHRING2: the ring for a tier A alert; off unless the file says JSON true
     pushover_live_ignored: bool = False
+    attention_live: bool = False  # VXALERT1: the alert ladder sends; off (silent) unless the file says JSON true
+    attention_live_ignored: bool = False
     trial_passed: bool = False  # VYSIZE1: a real run may be medium or large too; off unless the file says JSON true
     trial_passed_ignored: bool = False
     telegram_chat: int = 0  # the one allowed private chat; 0 = none (Telegram off)
@@ -244,6 +250,8 @@ def parse(raw: bytes) -> ServiceConfig | Refusal:
                          telegram_live_ignored=out.get("telegram_live_ignored", base.telegram_live_ignored),
                          pushover_live=out.get("pushover_live", base.pushover_live),
                          pushover_live_ignored=out.get("pushover_live_ignored", base.pushover_live_ignored),
+                         attention_live=out.get("attention_live", base.attention_live),
+                         attention_live_ignored=out.get("attention_live_ignored", base.attention_live_ignored),
                          trial_passed=out.get("trial_passed", base.trial_passed),
                          trial_passed_ignored=out.get("trial_passed_ignored", base.trial_passed_ignored),
                          telegram_chat=out.get("telegram_chat", base.telegram_chat),

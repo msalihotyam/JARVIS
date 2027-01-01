@@ -92,8 +92,8 @@ class ShadowTest(World):
         self.assertEqual(self.tick().steps, ())
 
     def test_neg_unknown_mode_is_shadow(self):
-        self.assertEqual(attn_run.MODES, ("shadow",))
-        for n, mode in enumerate(("live", "SHADOW", "", None, 1, ["shadow"], *HOSTILE_JSON)):
+        self.assertEqual(attn_run.MODES, ("shadow", "live"))
+        for n, mode in enumerate(("LIVE", "live ", "SHADOW", "", None, 1, ["shadow"], ["live"], True, *HOSTILE_JSON)):
             with self.subTest(n=n):
                 self.urgent(f"money:{n}", NOW + n)
                 got = self.tick(NOW + n, mode=mode)
@@ -108,7 +108,7 @@ class ShadowTest(World):
 
 
 class LiveWorld(World):
-    """Opens the mode that production cannot reach, for the fake outputs only."""
+    """The live mode, for the fake outputs only."""
     MODE = "live"
 
     def setUp(self):
@@ -345,6 +345,142 @@ class LadderTest(LiveWorld):
                 self.assertEqual((self.took(got), got.wake_at), ([], NOW + 1 + wait))
                 self.assertEqual(self.took(self.tick(NOW + wait)), [])  # a part of a second too early
                 self.assertEqual(self.took(self.tick(got.wake_at)), ["telegram"])
+
+
+class AtOnceTest(LiveWorld):
+    """Outputs.at_once: of more alerts than this that would begin on the phone in one pass, one is sent."""
+
+    def raised(self, *keys, tier="A", at=NOW - 900):
+        for n, key in enumerate(keys):
+            self.urgent(key, at + n, tier)
+
+    def steps(self):
+        return {key: {name for name, _ in row.steps} for key, row in self.ledger().items()}
+
+    def texts(self):
+        return [body["text"] for body in self.bodies]
+
+    def test_neg_of_four_only_the_newest_goes(self):
+        self.raised("money:a", "money:b", "money:c", "security_incident:d")
+        for later in (0, 1, 60):
+            self.assertEqual(self.tick(NOW + later, "away", at_once=3).problems, ())
+        self.assertEqual(self.calls, ["summary"] * 3 + ["telegram"])
+        self.assertEqual(self.steps(), {"money:a": {"summary"}, "money:b": {"summary"}, "money:c": {"summary"},
+                                        "security_incident:d": {"telegram"}})
+        for later in range(300, 1500, 300):  # its own repeats go on, the others never begin
+            self.tick(NOW + later, "away", at_once=3)
+        self.assertEqual(len(set(self.texts())), 1)
+        self.assertEqual([key for key, names in self.steps().items() if "telegram" in names], ["security_incident:d"])
+
+    def test_three_go_as_before(self):
+        self.raised("money:a", "money:b", "security_incident:d")
+        self.tick(place="away", at_once=3)
+        self.assertEqual(self.calls, ["telegram"] * 3)
+
+    def test_no_bound_is_as_before(self):
+        self.raised("money:a", "money:b", "money:c", "security_incident:d")
+        self.tick(place="away")
+        self.assertEqual(self.calls, ["telegram"] * 4)
+
+    def test_neg_shadow_writes_down_the_ladder_without_the_bound(self):
+        self.raised("money:a", "money:b", "money:c", "security_incident:d")
+        got = self.tick(place="away", mode="shadow", at_once=3)
+        self.assertEqual((self.took(got), self.calls), (["telegram"] * 4, []))
+
+    def test_neg_the_held_lines_are_written_before_the_send(self):
+        """A pass that dies in the send leaves nothing that would go out in the next one."""
+        self.raised("money:a", "money:b", "money:c", "security_incident:d")
+        found = []
+
+        def send(_):
+            found.append(self.steps())
+            raise KeyboardInterrupt
+        self.answer["telegram"] = send
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick(place="away", at_once=3)
+        self.assertEqual([found[0][key] for key in ("money:a", "money:b", "money:c")], [{"summary"}] * 3)
+        self.answer["telegram"] = Ok({})
+        self.tick(NOW + 1, "away", at_once=3)
+        self.assertEqual([self.steps()[key] for key in ("money:a", "money:b", "money:c")], [{"summary"}] * 3)
+
+    def test_neg_a_second_pass_during_the_send_sends_nothing(self):
+        self.raised("money:a", "money:b", "money:c", "security_incident:d")
+        inner = []
+
+        def send(_):
+            if not inner:
+                inner.append(None)
+                inner.append(self.tick(NOW, "away", at_once=3))
+            return Ok({})
+        self.answer["telegram"] = send
+        self.tick(place="away", at_once=3)
+        self.assertEqual((inner[1], self.calls), (Refusal("busy"), ["summary"] * 3 + ["telegram"]))
+
+    def test_neg_a_held_urgent_one_still_rings_at_the_pc_and_never_goes_to_the_phone(self):
+        self.raised("money:a", "money:b", "money:c", "security_incident:d")
+        self.tick(at_once=3)
+        for later in (1, 400, 4000):
+            self.tick(NOW + later, at_once=3)
+            self.tick(NOW + later + 1, "away", at_once=3)
+        steps = self.steps()
+        self.assertEqual([steps[key] for key in ("money:a", "money:b", "money:c")], [{"ring", "toast", "summary"}] * 3)
+        self.assertEqual(steps["security_incident:d"], {"ring", "toast", "telegram"})
+        self.assertEqual(len(set(self.texts())), 1)
+
+    def test_neg_an_important_one_never_goes_in_place_of_an_urgent_one(self):
+        self.raised("money:a", "security_incident:b")
+        self.raised("job_blocked:c", "job_blocked:d", tier="B", at=NOW - 100)  # newer, and less urgent
+        for later in (0, 1, 60):
+            self.tick(NOW + later, "away", at_once=3)
+        self.assertEqual(self.steps(), {"money:a": {"summary"}, "security_incident:b": {"telegram"},
+                                        "job_blocked:c": {"summary"}, "job_blocked:d": {"summary"}})
+
+    def test_neg_of_important_ones_over_the_cap_of_the_day_the_newest_goes(self):
+        keys = [f"job_blocked:{name}" for name in "abcdef"]
+        self.raised(*keys, tier="B")
+        for later in (0, 1, 60):
+            self.tick(NOW + later, "away", at_once=3)
+        self.assertEqual(self.steps(), {**{key: {"summary"} for key in keys[:-1]}, keys[-1]: {"telegram"}})
+
+    def test_repeats_of_what_is_on_the_phone_are_not_counted(self):
+        self.raised("money:a", "money:b", "security_incident:d")
+        self.tick(place="away", at_once=3)
+        self.urgent("data_loss_risk:e", NOW + 1)
+        self.tick(NOW + 300, "away", at_once=3)
+        self.assertEqual(self.calls, ["telegram"] * 7)
+        self.assertEqual(list(self.steps().values()), [{"telegram"}] * 4)
+
+    def test_neg_without_a_phone_nothing_is_held_back(self):
+        self.raised("money:a", "money:b", "money:c", "security_incident:d")
+        self.tick(send=None, at_once=3)
+        self.assertEqual(set(map(frozenset, self.steps().values())), {frozenset({"ring", "toast"})})
+
+    def test_neg_one_that_is_given_up_on_the_phone_is_neither_counted_nor_chosen(self):
+        self.raised("money:a", "money:b", "money:c", "security_incident:d")
+        self.assertIs(True, attn_ledger.give_up_step(self.path, "security_incident:d", "telegram", NOW - 1))
+        self.tick(place="away", at_once=3)
+        self.assertEqual(self.steps(), {"money:a": {"telegram"}, "money:b": {"telegram"}, "money:c": {"telegram"},
+                                        "security_incident:d": set()})
+
+    def test_neg_one_whose_text_is_refused_is_neither_counted_nor_chosen(self):
+        def redact(text):
+            return SimpleNamespace(flagged="güvenlik" in text.lower(), text=text)
+
+        self.raised("money:a", "money:b", "money:c", "security_incident:d")
+        self.tick(place="away", at_once=3, redact=redact)
+        self.assertEqual(self.steps(), {"money:a": {"telegram"}, "money:b": {"telegram"}, "money:c": {"telegram"},
+                                        "security_incident:d": set()})
+        self.raised("money:e", "money:f", "money:g", "money:h", at=NOW - 60)
+        self.tick(NOW + 1, "away", at_once=3, redact=redact)
+        self.assertEqual({key: took for key, took in self.steps().items() if key[-1] in "defgh"},
+                         {"money:e": {"summary"}, "money:f": {"summary"}, "money:g": {"summary"},
+                          "money:h": {"telegram"}, "security_incident:d": set()})
+
+    def test_neg_a_finished_job_told_in_the_summary_is_not_held_back(self):
+        self.raised("job_done:1", tier="C")
+        self.tick(place="away", at_once=3)
+        self.assertEqual(self.steps(), {"job_done:1": {"summary"}})
+        self.assertFalse(attn_run.held_back(self.ledger()["job_done:1"]))
 
 
 class CallerDutyTest(LiveWorld):

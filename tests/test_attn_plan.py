@@ -326,9 +326,9 @@ class TestRefusals(unittest.TestCase):
         self.assertEqual(got.wake_at, now + ap.RECHECK_S)
 
     def test_neg_only_shadow_mode(self):
-        for mode in ("on", "live", "SHADOW", "shadow ", "", None, True, ["shadow"]):
+        for mode in ("on", "LIVE", "live ", "SHADOW", "shadow ", "", None, True, ["shadow"]):
             self.refused(ap.plan([], "active", NOON, 0, mode), "bad_mode")
-        self.assertEqual(ap.MODES, ("shadow",))
+        self.assertEqual(ap.MODES, ("shadow", "live"))
         self.assertEqual(ap.plan([], "active", NOON, 0), ap.plan([], "active", NOON, 0, "shadow"))
 
     def test_neg_bad_now(self):

@@ -12,8 +12,8 @@ store interface as ``attn_events.Claims``. The claim is released only when the
 transport proves that nothing was delivered; a timeout, a broken answer, any
 other status or an exception keeps it, because the message may have arrived.
 
-The only mode is "shadow": every check runs, then the answer says what would be
-sent, and neither the store nor the transport is touched. Everything is
+Mode "shadow": every check runs, then the answer says what would be sent, and
+neither the store nor the transport is touched. Only "live" claims and sends. Everything is
 injected; nothing here opens a file or a socket or writes a log. Bad input gives
 a ``Refusal`` with a fixed ASCII reason that never echoes the input.
 """
@@ -26,14 +26,14 @@ from typing import Any, cast
 
 from jarvis import attn_tiers, telegram_out
 
-# Sending is opened only after the silent trial (attn_plan.SHADOW_TRIAL_DAYS).
-MODES: tuple[str, ...] = ("shadow",)
+# VXALERT1: "live" is reached only through attention_live in the service settings.
+MODES: tuple[str, ...] = ("shadow", "live")
 TIERS = ("A", "B")  # C and D never go to Telegram
 NOT_DELIVERED = (400, 401, 403, 404)  # the only answers that prove nothing arrived
 _ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")  # as in the ladder plan
 
 REASONS = {
-    "bad_mode": "mode must be shadow",
+    "bad_mode": "mode must be shadow or live",
     "bad_alert": "alert is not an Alert",
     "bad_id": "alert id must be 1-128 letters, digits or _ . : -",
     "bad_tier": "tier must be A or B",
