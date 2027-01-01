@@ -383,7 +383,7 @@ Window {
             snap()
         if (!quitting && unseen() && !quietMic())          // WINTRAY2D: the taskbar and every other way to hide
             Qt.callLater(showNormal)
-        if (unseen()) { settingsOpen = false; exportDialog.close() }   // no save dialog outlives its window
+        if (unseen()) { settingsOpen = false; exportDialog.close(); face.pictureDrop() }   // no save dialog and no picture in the making outlives its window
         if (unseen() && animating)                         // nothing runs unseen
             settle()
         if (back) {
@@ -993,7 +993,7 @@ Window {
             onShownChanged: {
                 const now = win.activeFocusItem
                 if (shown || now !== null && now !== win.contentItem && !holds(now)) return
-                if (back !== null && back.visible && back.enabled) back.forceActiveFocus()
+                if (back !== null && back.visible && back.enabled && back.Window.window === win) back.forceActiveFocus()
                 else win.toField(composer)                 // gone, hidden or switched off meanwhile
             }
             Connections {
@@ -1065,6 +1065,7 @@ Window {
         function onPictureFailed(sentence) { win.notice = sentence }
         function onPictureReady(name, kind) {
             win.drawing = ({})
+            if (win.unseen() || win.shellState === "ring") { face.pictureDrop(); return }   // nobody sees the window: nothing opens
             exportDialog.picture = kind
             exportDialog.blockIndex = -1
             exportDialog.nameFilters = kind === "png" ? ["PNG (*.png)"] : ["JPEG (*.jpg *.jpeg)"]

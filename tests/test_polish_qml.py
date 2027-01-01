@@ -13,6 +13,7 @@ from tests import test_wintray2 as T  # noqa: E402  first: it makes the QApplica
 from PySide6.QtCore import QObject, Qt, QUrl  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent, QQmlExpression, qmlContext  # noqa: E402
+from PySide6.QtQuick import QQuickItem, QQuickWindow  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 
 from jarvis.face import port, shell  # noqa: E402
@@ -93,6 +94,19 @@ class CardKeyboardTests(S._Window):
         S.QCoreApplication.sendPostedEvents(item, S.QEvent.Type.DeferredDelete)
         self.card(False)
         self.assertTrue(self.field().hasActiveFocus(), self.focus())
+
+    def test_neg_an_item_out_of_the_window_leaves_the_keyboard_to_the_composer(self):
+        other = QQuickWindow()
+        self.addCleanup(other.deleteLater)
+        other.show()
+        for name, place in (("no window", QQuickItem()), ("other window", other.contentItem())):
+            with self.subTest(name):
+                item = self.held_before()
+                item.setParentItem(place)
+                self.assertTrue(item.isVisible() and item.isEnabled())     # only the window tells
+                self.card(False)
+                self.assertTrue(self.field().hasActiveFocus(), self.focus())
+                item.setParentItem(None)
 
     def test_the_item_from_before_gets_the_keyboard_back(self):
         self.held_before()

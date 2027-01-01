@@ -518,6 +518,57 @@ class ExportWindowTests(unittest.TestCase):
         self.assertFalse(dialog.property("visible"))
         self.assertFalse(self.face.pictureBusy)
 
+    def gone_before_ready(self, go):
+        """The window goes while its picture is still being made, the picture comes late, then a new one from the shown window."""
+        self.face.setConnection("local", "")
+        self.face.setPictureEncoder(shot_attach._encode)
+        self.win.showNormal()
+        self.win.setProperty("shellState", "reader")
+        QTest.qWait(50)
+        dialog = self.win.findChild(QObject, "exportDialog")
+        self.assertTrue(self.face.pictureStart("1", table_index(self.face), "png"))     # never ends by itself: only a drop ends it
+        self.assertTrue(self.face.pictureBusy)
+        self.assertFalse(dialog.property("visible"))
+        go()
+        self.assertTrue(wait_until(lambda: not self.face.pictureBusy, 5_000), "the picture is still pending")
+        self.face.pictureReady.emit("tablo.png", "png")     # was already on its way
+        self.assertFalse(dialog.property("visible"))
+        self.win.showNormal()
+        self.win.setProperty("shellState", "reader")
+        QTest.qWait(50)
+        self.assertFalse(dialog.property("visible"))
+        self.win.openPicture("1", table_index(self.face), "png")
+        self.assertTrue(wait_until(lambda: dialog.property("visible"), 30_000), "no dialog for the new picture")
+        dialog.close()
+        self.assertFalse(self.face.pictureBusy)
+
+    def test_neg_minimise_before_the_picture_is_ready_opens_no_dialog(self):
+        self.gone_before_ready(self.win.showMinimized)
+
+    def test_neg_hide_before_the_picture_is_ready_opens_no_dialog(self):
+        self.gone_before_ready(self.win.hide)
+
+    def test_neg_the_ring_before_the_picture_is_ready_opens_no_dialog(self):
+        self.gone_before_ready(lambda: self.win.setProperty("shellState", "ring"))
+
+    def test_neg_a_picture_ready_in_an_unseen_window_is_dropped(self):
+        # claimed while nobody sees the window: the late answer opens nothing and does not block the next picture
+        self.face.setConnection("local", "")
+        dialog = self.win.findChild(QObject, "exportDialog")
+        ways = {"ring": lambda: self.win.setProperty("shellState", "ring"),
+                "hidden": self.win.hide, "minimised": self.win.showMinimized}
+        for name, go in ways.items():
+            with self.subTest(name):
+                self.win.showNormal()
+                self.win.setProperty("shellState", "reader")
+                QTest.qWait(50)
+                go()
+                self.assertTrue(self.face.pictureStart("1", table_index(self.face), "png"))
+                self.face.pictureReady.emit("tablo.png", "png")
+                self.assertFalse(dialog.property("visible"))
+                self.assertFalse(self.face.pictureBusy)
+                dialog.close()
+
     def test_dialog_suffix_follows_the_filter(self):
         # FACEEXPORT1FIX CDX F5: a name typed without an extension still gets .md / .xlsx (TABLEXLSX2: was .csv)
         dialog = self.win.findChild(QObject, "exportDialog")
