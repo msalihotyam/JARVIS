@@ -14,6 +14,8 @@ walk (it may have loaded the changed code), so its importers' tests always run. 
 that loads dynamically, spawns sys.executable or scans repo source (read_text/rglob/glob/os.walk
 next to __file__, "jarvis" or "tests") is always selected. A literal "dynamic import anywhere ->
 ALL" rule would fire on every run, since the repo always contains such modules.
+An always-selected test that names a changed script (it loads scripts/x.py by path, so there is no
+edge to see) also brings in the test modules that import it: they run that script through its helpers.
 Reuses scripts/code_map.py parsing; source is only read, never imported. No network.
 
     python scripts/test_select.py PATH [PATH ...]
@@ -77,6 +79,29 @@ def _opaque(rel: str, src: bytes) -> bool:
     return _is_test(rel) and bool(SPAWN.search(src) or (SCAN.search(src) and ANCHOR.search(src)))
 
 
+def _is_script(rel: str) -> bool:
+    return rel.startswith("scripts/")
+
+
+def _walk(importers: dict[str, set[str]], start: set[str]) -> set[str]:
+    """start plus everything that imports it, directly or transitively."""
+    hit: set[str] = set()
+    todo = list(start)
+    while todo:
+        rel = todo.pop()
+        if rel not in hit:
+            hit.add(rel)
+            todo.extend(importers[rel])
+    return hit
+
+
+def _naming(scripts: set[str], sources: dict[str, bytes]) -> set[str]:
+    """The sources whose text holds the stem of one of the scripts as a whole word."""
+    # ponytail: textual, a comment counts too (over-selects); a name built from parts is not seen.
+    stems = {Path(rel).stem.encode() for rel in scripts}
+    return {rel for rel, src in sources.items() if not stems.isdisjoint(re.findall(rb"\w+", src))}
+
+
 def select(root: Path, changed: list[str]) -> tuple[list[str], str]:
     """Return (sorted test ids, reason). reason starts with "ALL:" when it failed safe."""
     try:
@@ -105,7 +130,8 @@ def _select(root: Path, changed: list[str]) -> tuple[list[str], str]:
         seeds.add(rel)
     if not seeds:
         return [], "no changed paths"
-    opaque = {r for r in modules if _opaque(r, (root / r).read_bytes())}
+    sources = {r: (root / r).read_bytes() for r in modules}
+    opaque = {r for r in modules if _opaque(r, sources[r])}
     if dyn := sorted(r for r in seeds & opaque if not _is_test(r)):
         return tests, f"ALL: dynamic-load module changed {dyn[0]}"
     importers: dict[str, set[str]] = {r: set() for r in modules}
@@ -114,15 +140,17 @@ def _select(root: Path, changed: list[str]) -> tuple[list[str], str]:
             importers[dep].add(rel)
     # An opaque test module is selected itself; its importers reuse its helpers (pump, UiTestCase),
     # not its test methods, so they keep their own edges. An opaque non-test module seeds the walk.
+    # Exception: an opaque test that names a changed script (see _naming), whose importers are walked too.
     # ponytail: a test subclassing another test module's spawning TestCase is missed; mark it opaque too.
-    hit, todo = set(), list(seeds | {r for r in opaque if not _is_test(r)})
-    while todo:
-        rel = todo.pop()
-        if rel not in hit:
-            hit.add(rel)
-            todo.extend(importers[rel])
-    picked = sorted(_test_id(r) for r in hit | opaque if _is_test(r))
-    return picked, f"{len(seeds)} changed module(s), {len(opaque)} dynamic-load module(s) always affected"
+    hit = _walk(importers, seeds | {r for r in opaque if not _is_test(r)}) | opaque
+    scripts = {r for r in _walk(importers, {r for r in seeds if _is_script(r)}) if _is_script(r)}
+    extra = _walk(importers, _naming(scripts, {r: sources[r] for r in opaque})) - hit
+    picked = sorted(_test_id(r) for r in hit | extra if _is_test(r))
+    reason = f"{len(seeds)} changed module(s), {len(opaque)} dynamic-load module(s) always affected"
+    if extra:
+        reason += (f"; {len(extra)} module(s) in because they import a dynamic-load test of a changed script: "
+                   + ", ".join(sorted(map(_test_id, extra))))
+    return picked, reason
 
 
 def _diff_paths(root: Path, spec: str) -> list[str]:
