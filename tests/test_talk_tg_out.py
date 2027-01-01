@@ -1306,6 +1306,7 @@ def old_read_tables(text, *_):
 
 
 ODD = "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+UNSEEN = "\u200b\u200d\ufe0f\u2060\xad"  # in a reply with one of these no two refused tables stay apart
 ONE, TWO = "| zqa | zqb |\n| - | - |\n| zq1 |", "| zqc | zqd |\n| - | - |\n| x.com |"  # refused as tables
 
 
@@ -1353,10 +1354,16 @@ def made_up(rng):
                                           ["", "```v```", next(words)]))
     def chart():
         return CHART.replace("chart", rng.choice(("chart",) * 9 + ("chart \u200b",))).split("\n")
+    hide = rng.random() < 0.3  # then each made-up piece holds an unseen character
+    def piece(make):
+        part = "\n".join(make())
+        at = rng.randint(0, len(part))
+        return (part[:at] + rng.choice(UNSEEN) + part[at:] if hide else part).split("\n")
     lines = []
     for _ in range(rng.randint(1, 4)):
-        lines += rng.choice((*(lambda: table() + block() + table(),) * 3, table, table, block, lambda: [""],
-                             lambda: [f"söz {next(words)}"], lambda: [f"bak https://x.com/{next(words)}"], chart))()
+        for make in rng.choice(((table, block, table),) * 3 + ((table,), (table,), (block,), (lambda: [""],),
+                               (lambda: [f"söz {next(words)}"],), (lambda: [f"bak https://x.com/{next(words)}"],), (chart,))):
+            lines += piece(make)
     odd = rng.random() < 0.4
     text = lines[0]
     for line in lines[1:]:
@@ -1665,6 +1672,34 @@ class LinkMarkTest(unittest.TestCase):
         self.assertEqual(out._links(f"{hidden}\n\u2060\nzqkod\n```\nk\n```\n{ONE}"), out.LINK_MARK)
         self.assertNotIn("zqkod", out._links(f"\u2060\n{TWO}\n```\nzqkod\n```\n{ONE}"))  # anywhere in the reply
 
+    def test_neg_an_unseen_character_anywhere_joins_the_tables(self):
+        """PK4TGOUT2FIX3: the reply is read as before row 72; without the character its tables stay apart."""
+        parts = ("söz zqs\n\n", "| zqa | zqb |\n", "| - | - |\n", "| x.com |\n", "```\n", "zqkod\n", "```\n",
+                 "| zqc | zqd |\n", "| - | - |\n", "| zq1 |\n", "\nson")
+        plain = "".join(parts)
+        self.assertEqual(out._links(plain), f"söz zqs\n\n{out.LINK_MARK}\n```\nzqkod\n```\n{''.join(parts[7:])}")
+        self.assertIn("zq1", self.sent(plain, clean)[0]["text"])
+        for char in UNSEEN:
+            for n, part in enumerate(parts):
+                for at in range(len(part)):
+                    text = "".join((*parts[:n], part[:at], char, part[at:], *parts[n + 1:]))
+                    for form in (text, text.replace("\n", "\r\n")):
+                        with self.subTest(text=ascii(form)):
+                            new = [body["text"] for body in self.sent(form, clean)]
+                            if char != "\ufe0f":  # the guard keeps it: main itself reads another table with it
+                                self.assertNotRegex("".join(new), r"zq[abcd1]|zqkod|x\.com")
+                            if char == "\ufe0f" or n not in (2, 4, 6, 8):  # there rows 70 and 73 hold more than main
+                                with mock.patch.object(out, "_read_tables", old_read_tables):
+                                    self.assertEqual(new, [body["text"] for body in self.sent(form, clean)])
+
+    def test_neg_a_header_row_only_as_written_sends_no_row(self):
+        """CDX-PK4TGOUT2FIX2 F1, word for word: the row under the block is no header row for who does not see Z."""
+        first, second = "| A | B |\n| - | - |\n| x.com | 1 |", "| zq |{}\n| - | - |\n| secret |"
+        for char in UNSEEN:
+            text = f"{first}{char}\n```\nk\n```\n{second.format(char)}"
+            with self.subTest(text=ascii(text)):
+                self.assertEqual([body["text"] for body in self.sent(text, clean)], [out.LINK_MARK])
+
     def test_what_a_header_row_is(self):
         for pair, headed in (("| a | b |\n| - | - |", True), ("a | b\n- | -", False), ("| a | b |\n- | -", False),
                              ("# a | b\n| - | - |", False), ("   | a |\n  |-|", True), ("| a | b |\n| c | d |", False),
@@ -1741,7 +1776,7 @@ class LinkMarkTest(unittest.TestCase):
         def words(text):
             requests = out._requests(text, "reply:r1", 4242, clean)
             return set(re.findall(r"zq\d+", "\n".join(request.body["text"] for request in requests)))
-        for n in range(5000):
+        for n in range(6500):
             text = made_up(rng)
             new = words(text)
             with mock.patch.object(out, "_read_tables", old_read_tables):
@@ -1753,11 +1788,11 @@ class LinkMarkTest(unittest.TestCase):
             lines = text.replace("\r\n", "\n").split("\n")
             with self.subTest(n=n, text=ascii(text)[:400]):
                 self.assertFalse(set(text.replace("\r\n", "\n")) & set(ODD))
-                self.assertFalse([line for line in lines if "```" in out._visible(line) != line])
+                self.assertFalse(set(text) & set(UNSEEN))
+                self.assertEqual(out._visible(text), text.replace("\r\n", "\n"))
                 self.assertNotIn(out._CARD_LINE, text)
-                self.assertNotIn("~~~", out._visible(text))
+                self.assertNotIn("~~~", text)
                 self.assertLessEqual(new - old, allowed)
-                lines = [out._visible(line) for line in lines]  # as the phone shows them
                 for word in new - old:
                     at, = [i for i, line in enumerate(lines) if re.search(rf"{word}(?!\d)", line)]
                     rows = [at]

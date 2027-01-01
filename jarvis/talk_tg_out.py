@@ -292,14 +292,12 @@ def _outside(lines):
 
 def _plain(text):
     """True when a code block in text, a reply as it arrived, may keep two tables apart: each line end is LF or CRLF, no
-    line with "```", blank line or delimiter row holds a character that the guard does not see, each block is sure
-    (_outside), and there is no "~~~", which the phone does not know as a fence, and no card line, which holds the reply
-    with the table it is in."""
+    character is unseen (PK4TGOUT2FIX3), each block is sure (_outside), and there is no "~~~", which the phone does not
+    know as a fence, and no card line, which holds the reply with the table it is in."""
     text = text.replace("\r\n", "\n")
-    lines, seen = text.split("\n"), _visible(text)
-    return (_flat(text) == text and "~~~" not in seen and not _card_lines(text) and _outside(lines) is not None
-            and not any(shown != line and ("```" in shown or not shown.strip(" \t") or "|" in shown and _is_rule(shown))
-                        for line, shown in zip(lines, seen.split("\n"))))
+    # an emoji with a variation selector (U+FE0F, which the guard keeps) or a joiner counts: only the relaxation is lost
+    return (_visible(text) == text == _flat(text) and "\ufe0f" not in text and "~~~" not in text
+            and not _card_lines(text) and _outside(text.split("\n")) is not None)
 
 
 def _apart(gap):
