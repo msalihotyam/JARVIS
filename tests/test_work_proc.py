@@ -63,7 +63,7 @@ except ImportError:  # not Windows: ChildProcessTest is skipped there
 SYNCHRONIZE = 0x00100000  # the process access right WaitForSingleObject needs
 
 
-def seed(db, run_id="r"):
+def seed(db, run_id="r", **more):
     """One approved project run last touched by boot "old", in a TEMP ledger (never data/jarvis.db)."""
     db.parent.mkdir(parents=True, exist_ok=True)
     memory = SQLiteMemoryStore(db)
@@ -74,7 +74,7 @@ def seed(db, run_id="r"):
                 checks=(PlanCheck("c1", ("python", "-m", "unittest", "tests.test_a"), 60, 4096, ()),),
                 budgets=PlanBudget(10, 5, 3, 7200, 50), child_count=1, expires_at=4102444800, new_dependencies=())
     core.create_project_run(run_id, plan, project_root="C:/PM26W1-project", jarvis_repo=False,
-                            size=RunSize.LARGE, boot_id="old", at=NOW)
+                            size=RunSize.LARGE, boot_id="old", at=NOW, **more)
     core.advance_project_run(run_id, RunState.AWAITING_APPROVAL, boot_id="old", at=NOW)
     core.approve_project_plan(run_id, plan.plan_hash, approver="operator", boot_id="old", at=NOW,
                               expires_at=NOW + timedelta(days=36500))
@@ -1237,13 +1237,13 @@ class FinishRestartTest(twf.HaltTests.__base__):  # its FinishCase: that module 
         self.box.setUp()
         self.addCleanup(self.box.doCleanups)
 
-    def child(self, *acts, answer=None):
+    def child(self, *acts, answer=None, door=False):
         """The report of a child whose finish step is work_finish.finish_run."""
         def finish(core, run_id, halt, **told):
             self.assertEqual(run_id, "r")
             return self.finish(halt=halt, **told)
         more = {} if answer is None else {"answer": answer}
-        argv = self.box.argv(db=self.scratch / "finish.sqlite")
+        argv = [*self.box.argv(db=self.scratch / "finish.sqlite"), *(("--finish-only", "1") if door else ())]
         work_proc.main(argv, drive=lambda *_a: {}, steps=lambda _c, _r: list(acts), finish=finish, **more)
         return job_sources.read_work_report(self.box.report)
 
@@ -1319,6 +1319,74 @@ class FinishRestartTest(twf.HaltTests.__base__):  # its FinishCase: that module 
                     self.assertEqual(self.child(lambda: None), {"end": end, "runs": []})
                 self.assertIs(self.state(), RunState.INTERRUPTED)
                 self.assertEqual(self.deliveries, [])
+
+    def at_the_door(self, *acts):
+        with mock.patch.object(work_proc, "datetime", NS(now=lambda _tz: twf.NOW + 3 * twf.HOUR)):  # still approved
+            return self.child(*acts, door=True)
+
+    def test_neg_the_finish_door_with_unreadable_marks_ends(self):
+        """AC7ACCEPT4FIX4: so does a stop of any job of this run, in each state the door takes. Nothing is written."""
+        def stop():
+            self.assertIsNone(jr.FileStopMarkStore(self.box.state).append(job_sources.run_job_prefix("r") + "0" * 16))
+
+        def torn():  # a folder where the file belongs
+            (self.box.state / jr.STOPS_FILE).mkdir()
+            self.assertIsInstance(jr.FileStopMarkStore(self.box.state).load(), jr.Refused)
+
+        def integrating():
+            self.finish(deliver=mock.Mock(side_effect=OSError("gone")), delivered=lambda *_a: None)
+            self.assertIs(self.state(), RunState.INTEGRATING)
+
+        for marks, to in itertools.product((stop, torn), (lambda: None, self.interrupt, integrating)):
+            with self.subTest(marks=marks.__name__, to=to.__name__):
+                self.setUp()
+                self.ready()
+                to()
+                self.box.state.mkdir(parents=True)
+                marks()
+                before, built = self.payloads(), []
+                self.assertEqual(self.at_the_door(lambda: built.append(1)), {"end": "stopped", "runs": []})
+                self.assertEqual((self.payloads(), self.deliveries, built), (before, [], []))
+
+    def test_neg_a_stop_that_comes_behind_the_door_holds_too(self):
+        self.ready()
+        with mock.patch.object(work_proc, "_not_stopped", side_effect=itertools.chain([True], itertools.repeat(False))):
+            self.assertEqual(self.at_the_door()["end"], "interrupted")
+        self.assertEqual((self.state(), self.deliveries), (RunState.INTERRUPTED, []))
+
+    def test_neg_a_stop_behind_the_door_holds_a_swept_run_too(self):
+        self.ready()
+        self.interrupt()
+        before = self.payloads()  # it is interrupted already, so there is nothing to write
+        with mock.patch.object(work_proc, "_not_stopped", side_effect=itertools.chain([True] * 2, itertools.repeat(False))):
+            self.assertEqual(self.at_the_door()["end"], "interrupted")
+        self.assertEqual((self.payloads(), self.deliveries), (before, []))
+
+    def test_neg_the_finish_door_takes_only_a_run_that_waits(self):
+        for name in ("building", "done"):
+            with self.subTest(name):
+                self.setUp()
+                self.ready(to=RunState.BUILDING if name == "building" else RunState.ACCEPTING)
+                if name == "done":
+                    self.finish()
+                before, sent, built = self.payloads(), list(self.deliveries), []
+                self.assertEqual(self.at_the_door(lambda: built.append(1)), {"end": "not_waiting", "runs": []})
+                self.assertEqual((self.payloads(), self.deliveries, built), (before, sent, []))
+
+    def test_a_swept_run_goes_on_through_the_door_without_a_slice(self):
+        self.ready()
+        self.interrupt()
+        built = []
+        self.assertEqual(self.at_the_door(lambda: built.append(1)), {"end": "done", "runs": []})
+        self.assertEqual((self.state(), self.deliveries, built), (RunState.DONE, [("r", self.commit)], []))
+
+    def test_neg_a_brief_that_is_not_the_runs_shows_no_card(self):
+        """AC7ACCEPT4FIX4 (F4): the brief in the folder was replaced after the run was made."""
+        self.ready()
+        self.interrupt()
+        self.assertEqual([run["run"] for run in self.waiting()[1]["runs"]], ["r"])
+        self.brief = dataclasses.replace(self.brief, goal="something else")
+        self.assertEqual(self.waiting(), (0, {"end": "done", "runs": []}))
 
     def restarted(self, stop=None, torn=False):
         """A child whose delivery ended with nobody knowing how (``stop``: he stopped its job in that moment), a
@@ -5374,7 +5442,7 @@ class WaitingRunsTest(Tmp):
         """That many runs which wait for his acceptance, by id."""
         runs = [f"item-{n:016x}" for n in range(1, count + 1)]
         for run in runs:
-            seed(self.db, run)
+            seed(self.db, run, brief_hash=self.FACTS["brief_hash"])
             core = AgentCore(ToolRegistry(), SQLiteMemoryStore(self.db))
             for state in (RunState.BUILDING, RunState.ACCEPTING):
                 if core.memory.latest_work_run(run).state is not state:
@@ -5439,6 +5507,17 @@ class WaitingRunsTest(Tmp):
         for mode in ("recover", "cut", "run", "resume", "stop", "again"):
             with self.subTest(mode):
                 self.assertIsNone(work_proc._pairs([*self.argv(mode=mode), "--first", run]))
+
+    def test_neg_the_flag_of_the_finish_door_has_one_form(self):
+        good = self.argv()
+        def taken(value):
+            pairs = work_proc._pairs([*good, "--finish-only", value])
+            return pairs is not None and work_proc._values_ok(pairs)
+        self.assertEqual([taken(value) for value in ("1", "0", "", "true", "1\n")], [True, False, False, False, False])
+        self.assertIsNone(work_proc._pairs([*good, "--finish-only", "1", "--finish-only", "1"]))
+        for mode in ("recover", "cut", "waiting", "resume", "stop", "again"):
+            with self.subTest(mode):
+                self.assertIsNone(work_proc._pairs([*self.argv(mode=mode), "--finish-only", "1"]))
 
     def test_neg_a_torn_run_hides_no_other(self):
         torn, *others = self.waiting(3)

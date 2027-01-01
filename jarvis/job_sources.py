@@ -802,7 +802,8 @@ _TRUSTED_ROOT = str(Path(__file__).resolve().parent.parent)
 WORK_CODE = (f"import runpy,sys;sys.path.insert(0,{_TRUSTED_ROOT!r});"
              f"runpy.run_module({WORK_MODULE!r},run_name='__main__',alter_sys=True)")
 WORK_DB = ("data", "jarvis.db")  # under the service root; the child opens it, never this process
-WORK_ENDS = ("done", "interrupted", "busy", "failed", "unknown_run", "no_db", "bad_args", "no_drive")  # == work_proc.ENDS
+WORK_ENDS = ("done", "interrupted", "busy", "failed", "unknown_run", "no_db", "bad_args", "no_drive",
+             "not_waiting", "stopped")  # == work_proc.ENDS
 INTAKE_MODULE = "jarvis.work_intake"  # AC2WIRE1: the plan and approve children; same launch form as WORK_CODE
 INTAKE_CODE = (f"import runpy,sys;sys.path.insert(0,{_TRUSTED_ROOT!r});"
                f"runpy.run_module({INTAKE_MODULE!r},run_name='__main__',alter_sys=True)")
@@ -1029,6 +1030,7 @@ LIVE_WHY = {
     "not_delivered": "İş teslim edilemedi",
     "destination_exists": "Teslim klasörü zaten var",
     "stopped": "İş durduruldu",
+    "not_waiting": "Bu işin bekleyen bir sonucu yok",
     "plan_invalid": "Plan gerçek çalıştırmaya uymuyor",
     "stuck_twice": "İkinci kez takıldı, iş durdu",
 }
@@ -1345,7 +1347,7 @@ class Accepts:
 
 def keep_page(delivery_root, name, run_id, out_root):
     """Copy the summary page of a finished delivery to the folder "Aç" reads; the file name there, else None."""
-    if type(name) is not str or not _DELIVERY.fullmatch(name) or not name.endswith(DELIVERY + run_id):
+    if type(run_id) is not str or type(name) is not str or not _DELIVERY.fullmatch(name) or not name.endswith(DELIVERY + run_id):
         return None
     part = None
     try:
@@ -1604,28 +1606,41 @@ class WorkRuns:
         answered: he has said on the accept cards all that this run asked; the child reads it from the store."""
         return self._start(run_id, shown, None, answered)
 
-    def _start(self, run_id, shown, resuming, answered=False):
-        """start(), or with ``resuming`` the last step of the resume_trial() of that run, which alone may pass it."""
+    def finish(self, run_id, shown=None, answered=False):
+        """The service's own going on with a run whose result waits, without a click: no trial mark and no size gate. Its
+        child (--finish-only) takes no slice and asks the ledger and the stop marks itself."""
+        return self._start(run_id, shown, None, answered, only=True) if self.live else Refused("closed")
+
+    def _start(self, run_id, shown, resuming, answered=False, only=False):
+        """start(), or with ``resuming`` the last step of the resume_trial() of that run, which alone may pass it, or
+        with ``only`` finish(), which never ends the mark of his own click."""
         if type(run_id) is not str or not _RUN_ID.fullmatch(run_id):
             return Refused("bad run id")
         if self._bad is not None and self._bad != "no_jobs":
             return Refused(self._bad)
         if self._bad is not None or not self._ready():
             with self._lock:
-                self._not_begun(run_id)
+                only or self._not_begun(run_id)
             return Refused("not_available" if self._bad is None else self._bad)
         with self._lock, self._launching(run_id):
             if self._closed:
-                self._not_begun(run_id)
+                only or self._not_begun(run_id)
                 return Refused("closed")
-            if run_id in self._live or self._resuming != resuming:
+            if run_id in self._live or self._resuming != resuming or only and self._live:
                 return Refused("busy")
+            if only:
+                try:
+                    mark = _trial(self._state)
+                except (OSError, TypeError, ValueError):
+                    return Refused("io")
+                if mark is not None and mark["boot"] == self._boot and mark["run"] not in self._marked:
+                    return Refused("trial_taken")  # his own click is on its way: it goes first
             try:
                 job_id = self._sources.begin("work_run", run_id, stoppable=True, shown=shown)
             except Exception:  # noqa: BLE001 - as a begin that gives no job id
                 job_id = None
             if type(job_id) is not str:
-                self._not_begun(run_id)
+                only or self._not_begun(run_id)
                 return Refused("no_jobs")
             if self._roots and run_id in self._marked and not self._end_mark(run_id):
                 self._sources.end(job_id, False, live_why(LIVE + "trial_left"))  # the old mark would open this job
@@ -1641,7 +1656,7 @@ class WorkRuns:
             proc = self._spawn("run", report, ("--run", run_id, "--job", job_id, "--inbox", str(self._reports),
                                                "--snapshot", str(snapshot_path(self._reports, job_id)), *self._usage,
                                                *(("--answers", str(answers_path(self._state, run_id))) if answered else ()),
-                                               *self._roots))
+                                               *(("--finish-only", "1") if only else ()), *self._roots))
             if type(proc) is Refused:
                 self._end_mark(run_id)
                 self._sources.end(job_id, False)
@@ -1694,7 +1709,7 @@ class WorkRuns:
 
     def _why(self, run_id, got):
         """What the row says about an end; a live job that did not finish never ends without a sentence."""
-        reason = None if got is None else got.get("reason")
+        reason = None if got is None else LIVE + got["end"] if got["end"] in ("not_waiting", "stopped") else got.get("reason")
         if not self._roots or got is not None and got["end"] == "done":
             return live_why(reason)
         step = read_step(self._work_root, run_id)

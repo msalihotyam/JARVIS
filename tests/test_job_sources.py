@@ -1175,6 +1175,26 @@ class TrialMarkTest(Base):
         self.assertFalse(self.mark.exists())  # its own job ended
         self.assertIsNone(self.write(self.OTHER))
 
+    def test_neg_the_finish_door_waits_for_his_own_click(self):
+        """AC7ACCEPT4FIX4: finish() goes behind every live run and behind his click, and never ends his mark."""
+        ready = [True]
+        runs = self.live_runs(available=lambda: ready[0])
+        self.assertIs(type(runs.start(self.OTHER)), str)
+        self.assertEqual(runs.finish(self.RUN), src.Refused("busy"))
+        self.children[-1].live = False
+        join_watchers()
+        self.assertIsNone(self.write())  # his click on this very run is on its way
+        self.assertEqual(runs.finish(self.RUN), src.Refused("trial_taken"))
+        with mock.patch.object(src, "_trial", side_effect=PermissionError("held")):
+            self.assertEqual(runs.finish(self.RUN), src.Refused("io"))
+        ready[0] = False
+        self.assertEqual(runs.finish(self.RUN), src.Refused("not_available"))
+        ready[0] = True
+        runs.close_all()
+        self.assertEqual(runs.finish(self.RUN), src.Refused("closed"))
+        self.assertTrue(self.mark.exists())
+        self.assertEqual(len(self.sent), 1)
+
     def test_a_mark_of_an_older_boot_is_replaced(self):
         self.assertIsNone(self.write(self.OTHER, boot="f" * 16))
         self.assertIsNone(self.write())
@@ -3376,6 +3396,13 @@ class KeepPageTest(unittest.TestCase):
 
     def refused(self):
         self.assertIsNone(self.keep())
+        self.assertFalse(self.out.exists())
+
+    def test_neg_a_run_id_of_another_type_keeps_no_page(self):
+        self.page(self.deliveries / self.NAME)
+        for odd in (None, 7, b"x", ["x"]):
+            with self.subTest(odd):
+                self.assertIsNone(src.keep_page(self.deliveries, self.NAME, odd, self.out))
         self.assertFalse(self.out.exists())
 
     def test_neg_a_page_over_the_cap_is_not_kept(self):
