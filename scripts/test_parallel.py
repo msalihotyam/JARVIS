@@ -69,6 +69,7 @@ The serial run stays the reference when a result is disputed.
   own running, the holder gives it back and joins the line again when a run of better prio (a train) waits, or
   when it has held it for ``UI_SHARE_S`` and anyone waits. It keeps its results and its processes and goes on with
   the units that are left. ``waits.jsonl`` sums the pieces and counts the yields (``ui_yields``).
+  UILOCKYIELD1FIX: only a waiter that may take it counts: a live ``suite.json`` refuses every run of another session.
 
     python scripts/test_parallel.py [--workers N] [--ui-workers K] [--ui-split first|share] [--durations N] [--no-rerun]
                                     [--python PATH] [--shard I/N] [--report PATH] [--no-ui-lock]
@@ -662,6 +663,8 @@ _CAS_OFFSET = 1 << 20
 _SUITE_STALE = 45 * 60
 _FUTURE_SKEW = 5 * 60
 _SUITE_FIELDS = ("lane", "session", "started_at", "command", "heartbeat")
+#: A longer suite.json is garbage: another process writes it, so it is read only up to here.
+_SUITE_BYTES = 1 << 16
 
 
 def lock_dir() -> Path:
@@ -1004,7 +1007,7 @@ class UiLock:
         pid, created = os.getpid(), _created(os.getpid())
         prio = -1 if is_train(ROOT) else 0 if lane.upper().startswith(("INT", "DRY")) else 1
         self.entry = {"id": f"{pid}-{id(self)}", "prio": prio,
-                      "pid": pid, "created": created, "lane": lane}
+                      "pid": pid, "created": created, "lane": lane, "session": self.session}
         self.record = json.dumps({"lane": lane, "session": self.session, "pid": pid, "created": created,
                                   "id": self.entry["id"], "started_at": stamp, "command": command[:200], "heartbeat": stamp})
         self.held = False
@@ -1016,16 +1019,28 @@ class UiLock:
         self.waited = self.held_for = 0.0
         self.yields = 0
 
-    def _suite_holder(self) -> str | None:
-        """Another session's live full suite (A1 rules: fresh heartbeat, all fields)."""
+    def _live_suite(self) -> dict | None:
+        """The live full suite of any session, ours too (A1 rules: fresh heartbeat, all fields)."""
         try:
-            rec = json.loads(self.suite.read_text(encoding="utf-8"))
-            if not all(isinstance(rec.get(k), str) for k in _SUITE_FIELDS) or (self.session and rec["session"] == self.session):
+            with open(self.suite, "rb") as file:
+                raw = file.read(_SUITE_BYTES + 1)
+            if len(raw) > _SUITE_BYTES:
+                return None
+            rec = json.loads(raw.decode("utf-8"))
+            if not all(isinstance(rec.get(k), str) for k in _SUITE_FIELDS):
                 return None
             age = _now().timestamp() - datetime.fromisoformat(rec["heartbeat"].replace("Z", "+00:00")).timestamp()
-        except (OSError, ValueError, AttributeError):
+        except (OSError, ValueError, AttributeError, RecursionError):
             return None  # no file, free (empty), mid-write or garbage: not a holder
-        if not -_FUTURE_SKEW <= age <= _SUITE_STALE:
+        return rec if -_FUTURE_SKEW <= age <= _SUITE_STALE else None
+
+    def _ours(self, suite: dict) -> bool:
+        return bool(self.session) and suite["session"] == self.session
+
+    def _suite_holder(self) -> str | None:
+        """Another session's live full suite: it refuses us."""
+        rec = self._live_suite()
+        if rec is None or self._ours(rec):
             return None
         return f"{_plain(rec['lane'])} (full suite) since {_plain(rec['started_at'])}{_held_for(rec['started_at'])}"
 
@@ -1067,6 +1082,8 @@ class UiLock:
             self.record = json.dumps({**json.loads(self.record), "started_at": stamp, "heartbeat": stamp})
         suite = self._suite_holder()
         ahead = _cas(self.queue, self._enqueue)
+        if ahead and (live := self._live_suite()) and self._ours(live):
+            ahead = None  # UILOCKYIELD1FIX: our suite refuses those ahead of us, so to wait for them is to wait for ever
         holder = suite or (None if ahead else _cas(self.path, self._take))
         if holder is None and ahead is None:
             _cas(self.queue, self._dequeue)
@@ -1088,18 +1105,24 @@ class UiLock:
         while not self.try_acquire():
             self.wait()
 
-    def _best_waiting(self, text: str):
-        """The best prio among the live runs in the line, or None (nobody, or a line that the next poll renews)."""
+    def _best_waiting(self, text: str, suite: dict | None):
+        """The best prio among the live runs in the line that ``suite`` does not refuse, or None (nobody, or a line
+        that the next poll renews). An entry without a session is of a run with older code: it counts."""
         try:
             others = [int(e["prio"]) for e in json.loads(text)
-                      if e["id"] != self.entry["id"] and _same_process(int(e["pid"]), e.get("created"))]
+                      if e["id"] != self.entry["id"] and _same_process(int(e["pid"]), e.get("created"))
+                      and (suite is None or e.get("session", suite["session"]) == suite["session"] != "")]
             return min(others, default=None), None
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
             return None, None
 
     def due(self) -> bool:
-        """UILOCKYIELD1: the holder has to let others in: a better prio waits, or anyone does after UI_SHARE_S."""
-        best = _cas(self.queue, self._best_waiting)
+        """UILOCKYIELD1: the holder has to let others in: a better prio waits, or anyone does after UI_SHARE_S.
+        UILOCKYIELD1FIX: never while our session's full suite is live, which refuses the others."""
+        suite = self._live_suite()
+        if suite is not None and self._ours(suite):
+            return False
+        best = _cas(self.queue, lambda text: self._best_waiting(text, suite))
         if best is None:
             return False
         return best < self.entry["prio"] or time.monotonic() - (self.taken or 0.0) >= UI_SHARE_S

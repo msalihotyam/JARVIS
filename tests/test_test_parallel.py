@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -1395,11 +1396,19 @@ class UiYieldTests(unittest.TestCase):
             self.events.append(f"-{unit.module}")
         return tp.Result(unit, [], 0, "", 0.0)
 
-    def lock(self, lane="LANEX", prio=1):
-        with mock.patch.dict(os.environ, {"CONV_LANE": lane}):
+    def lock(self, lane="LANEX", prio=1, session=None):
+        """A run of the session named as its lane, or of ``session``."""
+        with mock.patch.dict(os.environ, {"CONV_LANE": lane, "CLAUDE_CODE_SESSION_ID": lane if session is None else session}):
             lock = tp.UiLock(self.dir, "test")
         lock.entry["prio"] = prio
         return lock
+
+    def suite(self, session, age=0.0, **fields):
+        """UILOCKYIELD1FIX: a suite.json of that session, its heartbeat ``age`` seconds old on the test's clock."""
+        self.patch("_now", lambda: datetime(2026, 12, 31, tzinfo=timezone.utc) + timedelta(seconds=self.now))
+        beat = (tp._now() - timedelta(seconds=age)).isoformat()
+        (self.dir / "suite.json").write_text(json.dumps({"lane": "FULL", "session": session, "started_at": beat, "command": "x",
+                                                         "heartbeat": beat, **fields}), encoding="utf-8")
 
     def units(self, names, ui=True):
         return [tp.Unit(name, [""], [f"tests.{name}.T.test"], 1.0, ui) for name in names]
@@ -1680,6 +1689,149 @@ class UiYieldTests(unittest.TestCase):
                     self.assertEqual(names, [name for name in ran if name in names])
                 self.assertEqual((3, False, ""), (lock.yields, lock.held, self.holder()))
                 self.assertEqual([], self.line())
+
+    def four_units(self, lock, waiter, seconds):
+        """Four units of that length, the waiter in line from the first one on; what ran, in its order."""
+        self.events.clear()
+        self.serve(lock, waiter)
+
+        def in_unit(name):
+            self.now += seconds
+            if name == "u1":
+                self.assertFalse(waiter.try_acquire())
+        self.in_unit = in_unit
+        self.assertEqual(["u1", "u2", "u3", "u4"], self.execute(lock, self.units(["u1", "u2", "u3", "u4"])))
+        waiter.release()
+        return self.started()
+
+    def test_neg_a_run_of_its_sessions_full_suite_keeps_the_lock(self):
+        """UILOCKYIELD1FIX F1: the live suite.json of our session refuses every waiter, so neither reason to yield counts."""
+        for prio, seconds in ((1, 700.0), (0, 1.0), (-1, 1.0), (-1, 700.0)):
+            with self.subTest(prio=prio, seconds=seconds):
+                self.suite("OURS")
+                lock = self.lock(session="OURS")
+                self.assertEqual(["u1", "u2", "u3", "u4"], self.four_units(lock, self.lock("W", prio=prio), seconds))
+                self.assertEqual((0, ""), (lock.yields, self.holder()))
+
+    def test_neg_a_waiter_that_another_sessions_suite_refuses_gets_no_yield(self):
+        """The suite of a third session: the waiter could not take the lock, and neither could we again."""
+        for prio, session in ((1, "W"), (-1, "W"), (-1, "")):
+            with self.subTest(prio=prio, session=session):
+                lock, waiter = self.lock(), self.lock("W", prio=prio, session=session)
+                (self.dir / "suite.json").unlink(missing_ok=True)
+                self.assertTrue(lock.try_acquire())
+                self.suite("THIRD")
+                self.assertFalse(waiter.try_acquire())
+                self.now += 700.0
+                self.assertFalse(lock.due())
+                suite_run = self.lock("FULL", session="THIRD")
+                self.assertFalse(suite_run.try_acquire())
+                self.assertTrue(lock.due())  # that one may take it
+                lock.give_way()
+                self.assertFalse(waiter.try_acquire())
+                self.assertFalse(lock.try_acquire())
+                self.assertTrue(suite_run.try_acquire())  # though the waiter stands before it
+                for run in (suite_run, waiter, lock):
+                    run.release()
+
+    def test_neg_a_suite_run_keeps_the_lock_from_its_own_session_too(self):
+        """A second run of the same suite may take the lock, but the suite's runs go one after the other."""
+        self.suite("OURS")
+        lock, second = self.lock(session="OURS"), self.lock("SECOND", prio=-1, session="OURS")
+        self.assertEqual(["u1", "u2", "u3", "u4"], self.four_units(lock, second, 1.0))
+        self.assertEqual(0, lock.yields)
+
+    def test_neg_a_suite_without_a_session_is_nobodys(self):
+        """Two runs without a session are not one session: that suite refuses both, so no yield and no way in."""
+        lock, waiter = self.lock(session=""), self.lock("W", prio=-1, session="")
+        self.assertTrue(lock.try_acquire())
+        self.suite("")
+        self.assertFalse(waiter.try_acquire())
+        self.assertFalse(lock.due())
+        lock.release()
+        self.assertFalse(waiter.try_acquire())
+        waiter.release()
+
+    def test_a_waiter_with_older_code_still_counts_beside_another_sessions_suite(self):
+        """Its entry names no session: it may be the suite's own run."""
+        lock, waiter = self.lock(), self.lock("OLD", prio=-1)
+        del waiter.entry["session"]
+        self.assertTrue(lock.try_acquire())
+        self.suite("THIRD")
+        self.assertFalse(waiter.try_acquire())
+        self.assertTrue(lock.due())
+        waiter.release()
+        lock.release()
+
+    def test_neg_a_suite_run_passes_the_waiters_it_refuses(self):
+        """They stood in line before its first turn, or its suite.json came between the look at the line and the yield."""
+        for late in (False, True):
+            with self.subTest(late=late):
+                (self.dir / "suite.json").unlink(missing_ok=True)
+                lock, train, second = self.lock(session="OURS"), self.lock("TRAIN", prio=-1), self.lock("SECOND", session="OURS")
+                if late:
+                    self.assertTrue(lock.try_acquire())
+                    self.assertFalse(train.try_acquire())
+                    self.assertTrue(lock.due())
+                    self.suite("OURS")
+                    lock.give_way()
+                else:
+                    self.suite("OURS")
+                    self.assertFalse(train.try_acquire())
+                self.assertFalse(train.try_acquire())
+                self.assertTrue(lock.try_acquire())
+                self.assertFalse(second.try_acquire())  # of the same suite, but the lock is held
+                self.assertEqual(lock.record, self.holder())
+                self.assertEqual(["TRAIN", "SECOND"], self.line())
+                lock.release()
+                self.assertTrue(second.try_acquire())
+                second.release()
+                (self.dir / "suite.json").write_text("", encoding="utf-8")
+                self.assertTrue(train.try_acquire())
+                train.release()
+
+    def test_neg_a_suite_record_that_is_not_live_changes_nothing(self):
+        """Ended, old, from the future, of no session, damaged or too long: the lock is given back as without it."""
+        self.suite("OURS")
+        live = (self.dir / "suite.json").read_bytes()
+        rec = json.loads(live)
+        texts = {"gone": None, "empty": b"", "cut": live[:-9], "not utf-8": live.replace(b"FULL", b"\xff"), "list": b"[7]",
+                 "deep": b"[" * 60000, "no heartbeat": json.dumps({**rec, "heartbeat": None}).encode(),
+                 "no date": json.dumps({**rec, "heartbeat": "soon"}).encode(),
+                 "first year": json.dumps({**rec, "heartbeat": "0001-01-01T00:00:00+23:59"}).encode(),
+                 "too long": live + b" " * tp._SUITE_BYTES,
+                 "old": json.dumps({**rec, "heartbeat": "2026-12-30T23:00:00+00:00"}).encode(),
+                 "future": json.dumps({**rec, "heartbeat": "2026-12-31T09:00:00+00:00"}).encode()}
+        for name, data in texts.items():
+            with self.subTest(name):
+                self.now = 100.0
+                (self.dir / "suite.json").unlink(missing_ok=True)
+                if data is not None:
+                    (self.dir / "suite.json").write_bytes(data)
+                lock = self.lock(session="OURS")
+                self.assertEqual(["u1", "TRAIN", "u2", "u3", "u4"], self.four_units(lock, self.lock("TRAIN", prio=-1), 1.0))
+
+    def test_a_suite_that_ends_lets_the_waiter_in(self):
+        """A live suite of ours for two units, then its file is emptied; and one whose heartbeat stops."""
+        for emptied in (True, False):
+            with self.subTest(emptied=emptied):
+                self.now = 100.0
+                self.events.clear()
+                self.suite("OURS")
+                lock, lane = self.lock(session="OURS"), self.lock("LANE")
+                self.serve(lock, lane)
+
+                def in_unit(name):
+                    self.now += 1000.0
+                    if name == "u1":
+                        self.assertFalse(lane.try_acquire())
+                    if name == "u2" and emptied:
+                        (self.dir / "suite.json").write_text("", encoding="utf-8")
+                self.in_unit = in_unit
+                names = ["u1", "u2", "u3", "u4"]
+                self.assertEqual(names, self.execute(lock, self.units(names)))
+                names.insert(2 if emptied else 3, "LANE")  # 3000 s without a heartbeat are more than 45 minutes
+                self.assertEqual(names, self.started())
 
 
 if __name__ == "__main__":
