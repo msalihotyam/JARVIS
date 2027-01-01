@@ -40,8 +40,9 @@ Popup {
         copyEntry.forceActiveFocus()
         rise.play()
     }
-    function refresh() {                                // its row left the shown list
-        if (visible && face.shownBlock(entryId, blockIndex).t !== block.t)
+    function refresh() {                                // its row left the shown list, or its picture went with a new text
+        if (visible && (face.shownBlock(entryId, blockIndex).t !== block.t
+                        || (face.stillOf(entryId, blockIndex).url !== "") !== still))
             close()
     }
     onCanPictureChanged: copyEntry.forceActiveFocus(Qt.TabFocusReason)   // PK5QML1: the other entries go or come together; this one always works

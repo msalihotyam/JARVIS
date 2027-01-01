@@ -1327,6 +1327,17 @@ class StillTests(PictureCase):
         self.face.showLive("2", 1)
         self.until(lambda: not self.menu.property("visible"), "the menu of a picture stands over a live table")
 
+    def test_neg_the_menu_closes_when_its_still_is_gone(self):
+        self.asked()
+        self.open_menu(0)
+        self.push(self.rows[0], self.turn(), row(4, text="yeni"))             # its picture is still there: this menu stays
+        self.settle()
+        self.assertTrue(self.menu.property("visible"))
+        with mock.patch.object(type(self.face), "_still_shot"):               # no new picture, so no stillMade either
+            self.push(self.rows[0], self.turn(text=self.TEXT.replace("elma", "nar")), row(4, text="yeni"))
+            self.assertEqual(self.face.stillOf("2", 1)["url"], "")
+            self.until(lambda: not self.menu.property("visible"), "the menu of a picture stands over a live table")
+
     def test_a_click_on_the_picture_opens_the_live_large_view(self):
         self.asked()
         self.open_view(0)

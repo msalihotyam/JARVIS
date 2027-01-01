@@ -240,10 +240,11 @@ IMAGE_PLACE = ("shell.py", "copy_still")                     # the one function 
 
 def refused_clipboard(sources):
     """The clipboard uses of {path under jarvis/face: text} that are not allowed: all but clipboard().setText( and ONE
-    clipboard().setImage( in the function IMAGE_PLACE. A use is any .clipboard or clipboard( , called or not."""
+    clipboard().setImage( in the function IMAGE_PLACE. A use is any .clipboard, called or not, and any call of a
+    name that ends in clipboard (grabclipboard(, get_clipboard( ), in any case."""
     bad, images = [], 0
     for name, text in sources.items():
-        for use in re.finditer(r"\.\s*clipboard\b|\bclipboard\s*\(", text):
+        for use in re.finditer(r"(?i)\.\s*clipboard\b|\w*clipboard\s*\(", text):
             call = re.match(r"\.?clipboard\(\)\.(setText|setImage)\(", text[use.start():])
             line = text.count("\n", 0, use.start()) + 1
             if call and call[1] == "setImage" and name == IMAGE_PLACE[0]:
@@ -282,6 +283,20 @@ class CopyStaticTests(unittest.TestCase):
             with self.subTest(call):
                 text = self.GOOD.replace(self.SET, f"{self.SET}\n    x = QApplication.{call}")
                 self.assertEqual(refused_clipboard({"shell.py": text}), ["shell.py:3"])
+
+    def test_neg_a_reader_whose_name_ends_in_clipboard_is_refused(self):
+        for call in ("ImageGrab.grabclipboard()", "win.get_clipboard()", "face.read_clipboard()", "grabclipboard()",
+                     "face.readClipboard()", "win.GETCLIPBOARD ()", "QClipboard()", "app.Clipboard",
+                     "my_clipboard().setText(t)", "grabclipboard().setImage(image)"):
+            with self.subTest(call):
+                text = self.GOOD.replace(self.SET, f"{self.SET}\n    x = {call}")
+                self.assertEqual(refused_clipboard({"shell.py": text}), ["shell.py:3"])
+
+    def test_neg_an_image_set_above_copy_still_is_refused(self):
+        for name, above, bad in (("function", f"def other(image):\n    {self.SET}\n\n\n", ["shell.py:2"]),
+                                 ("module level", f"{self.SET}\n", ["shell.py:1"])):
+            with self.subTest(name):
+                self.assertEqual(refused_clipboard({"shell.py": above + self.GOOD}), bad)
 
     def test_the_clipboard_is_only_written_and_no_timer(self):
         face = QML.parent
