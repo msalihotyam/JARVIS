@@ -65,6 +65,7 @@ _OPENING, _CLOSING = "([{“‘«", ".,;:!?…)]}\"'”’»"  # between the mar
 _SENTENCE = ".,;:!?)"  # what may stand between a closing star with a dot or question mark after it and the space
 _INNER_FIRST, _INNER_LAST = "([\"'`%$#@", ".,;:!?)]\"'`%"  # ASCII signs next to the mark, inside
 _STAND_IN = {"*": "⧆", "_": "⧇"}  # one column wide, no markup, never in a real reply
+_TICKS_RE = re.compile("`+")
 _BREAKS = dict.fromkeys(map(ord, "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"), "\n")  # line ends too
 
 # TGLINKMARK1: the endings shown as "a (.py)"
@@ -266,31 +267,55 @@ def _stays(line):
     return bool(_card_lines(line) or _KEY_RE.search(folded))
 
 
+def _outside(lines):
+    """The lines that are in no code block, each opening line too, or None when a "```" line does not open or close one
+    on a line of its own by the rules of the PC and of the phone, or a block stays open (PK4TGOUT2FIX)."""
+    out, fence = [], ""  # of the open block
+    for line in lines:
+        if fence:
+            if "```" in line:
+                if line.strip() != fence:
+                    return None
+                fence = ""
+            continue
+        out.append(line)
+        if "```" in line:
+            opens = _fence(line)
+            if opens is None:
+                return None
+            fence = "`" * opens[1]
+    return None if fence else out
+
+
 def _plain(text):
-    """True when a code block in text may keep two tables apart: each line end is LF or CRLF, no fence line holds a
-    character that the guard does not see, and there is no card line, which holds the reply with the table it is in."""
+    """True when a code block in text, a reply as it arrived, may keep two tables apart: each line end is LF or CRLF, no
+    line with "```" holds a character that the guard does not see, each block is sure (_outside), and there is no "~~~",
+    which the phone does not know as a fence, and no card line, which holds the reply with the table it is in."""
     text = text.replace("\r\n", "\n")
-    return _flat(text) == text and not _card_lines(text) and not any(
-        "```" in seen and seen != line for line, seen in zip(text.split("\n"), _visible(text).split("\n")))
+    lines, seen = text.split("\n"), _visible(text)
+    return (_flat(text) == text and "~~~" not in seen and not _card_lines(text) and _outside(lines) is not None
+            and not any("```" in shown and shown != line for line, shown in zip(lines, seen.split("\n"))))
 
 
-def _cut(gap):
-    """True when the code block in gap, the text between two tables, cut one table in two. A block that opens on a line
-    of its own, with no cell on it, comes after a table that ended: the two stay two tables (PK4TGOUT2)."""
-    rest = gap.removeprefix("\r")
-    return not rest.startswith("\n") or "|" in rest[1:].split("\n", 1)[0]
+def _apart(gap):
+    """True when gap, the text between two tables, is whole lines with sure code blocks and no cell outside them. Text
+    right under the first table is a row of it on the PC."""
+    first, *lines, last = gap.replace("\r\n", "\n").split("\n") if "\n" in gap else (gap, "-")
+    lines = _outside(lines)
+    return bool(not first and not last and lines and (not lines[0].strip() or "```" in lines[0])
+                and not any("|" in line for line in lines))
 
 
 def _table_lines(text, plain):
-    """[(first line, line after the last)] of each table in text; the parts of one cut by a code block are one. When the
-    reply is not _plain, a code block between two refused tables always makes them one."""
+    """[(first line, line after the last)] of each table in text; the parts of one cut by a code block are one. A code
+    block between two refused tables makes them one too, unless the reply is _plain and the block keeps them _apart."""
     out, line, at, was = [], 0, 0, False
     for start, (end, pre) in sorted(_tables(text).items()):
         gap = text[at:start]
         first = line + gap.count("\n")
         line = first + text.count("\n", start, end)
         if out and (first < out[-1][1] or was and pre is None and (
-                first == out[-1][1] or (_cut(gap) if plain else "```" in gap))):
+                first == out[-1][1] or "```" in gap and not (plain and _apart(gap)))):
             out[-1] = (out[-1][0], line + 1)
         else:
             out.append((first, line + 1))
@@ -298,16 +323,23 @@ def _table_lines(text, plain):
     return out
 
 
-def _read_tables(text):
+def _read_tables(text, plain):
     """[(first, end)] of _table_lines in the lines of text as written, for each way a line end is read: as written (the
     pictures), a lone CR as LF (the formatter) and each line end as LF (the phone). Tables that share a line are one. The
-    tables of text without the characters that the guard does not see are added: a zero-width space hides a delimiter."""
-    plain, found = _plain(text), []
+    tables of text without the characters that the guard does not see are added: a zero-width space hides a delimiter.
+    When one stands inside a run of backticks, the two readings can differ on what is code: the whole text is one table."""
     bare = "".join(c for c in text if c in "\n\t" or ord(c) in _BREAKS or not _invisible(c))  # as many lines
+    found, lines = [], text.split("\n")
+    if bare != text and any("```" in seen and _TICKS_RE.findall(line) != _TICKS_RE.findall(seen)
+                            for line, seen in zip(lines, bare.split("\n"))):
+        found.append((0, len(lines)))
     for text in dict.fromkeys((text, bare)):
-        found += _table_lines(text, plain)  # with its CRLF too: a "\r" left after a closing fence joins block and table
+        whole = text  # with its CRLF too: a "\r" left after a closing fence joins block and table
         text = text.replace("\r\n", "\n")  # as many lines
-        for reading in {text.replace("\r", "\n"), _flat(text)}:
+        for reading in {whole, text.replace("\r", "\n"), _flat(text)}:
+            if reading == whole:
+                found += _table_lines(whole, plain)
+                continue
             at, owner = 0, []  # owner[n]: the line of text that line n of this reading is a part of
             for i, line in enumerate(text.split("\n")):
                 owner += [i] * (reading.count("\n", at, at + len(line)) + 1)
@@ -322,9 +354,10 @@ def _read_tables(text):
     return out
 
 
-def _links(text):
+def _links(text, source=None):
     """TGLINKMARK1: text with "a (.py)" for a file name and LINK_MARK for each line, and each whole table, that the
-    outbound guard still refuses (pure). Nothing inside a refused line is read; marks in a row are one."""
+    outbound guard still refuses (pure). Nothing inside a refused line is read; marks in a row are one. source: the reply
+    as it arrived, when text is not that: a chart's fence is gone from text."""
     lines = text.split("\n")
     refused = [_refused(line) for line in lines]
     if any(bad and _stays(line) for bad, line in zip(refused, lines)):
@@ -333,7 +366,7 @@ def _links(text):
         if refused[i]:
             lines[i] = _NAME_RE.sub(r"\1\2 (.\3)\4", line)
             refused[i] = _refused(lines[i])
-    for first, end in _read_tables(text):
+    for first, end in _read_tables(text, _plain(text if source is None else source)):
         if any(refused[first:end]):
             if any(_card_lines(line) for line in lines[first:end]):
                 return text
@@ -382,7 +415,7 @@ def _requests(text, key, chat_id, redact):
     written = _call(lambda: _charts(text, _chart_text))
     clean = _clean(written, redact)
     if clean:
-        text = _call(lambda: GUARD_LINE if written is not text and _torn(text) else _links(written))
+        text = _call(lambda: GUARD_LINE if written is not text and _torn(text) else _links(written, text))
     else:
         text = written
     if text != written:  # a name written another way can show a secret the filter did not see
@@ -593,7 +626,7 @@ def _formatted(key, text, tails, plain, run):
     """The formatted requests, or None on any doubt; the filter has already passed the text as written.
 
     tails[0] is the "Dosya:" line that is shown ("" for none); the text must pass the filter beside every one."""
-    text = _links(_charts(text, _chart_text)).replace("\r\n", "\n").replace("\r", "\n")  # as the plain copy
+    text = _links(_charts(text, _chart_text), text).replace("\r\n", "\n").replace("\r", "\n")  # as the plain copy
     if any((_fence(line) or "`")[0] == "~" for line in _flat(text).split("\n")):
         return None  # the formatter does not know "~~~" fences and would read their code as markup
     shown, entities = to_entities(text)
@@ -682,7 +715,7 @@ def _swap(text, put):
     """text with put(word, source, today's text) in place of each chart and of each table too large for text (pure).
 
     The order is the same on every call: charts first, then tables."""
-    text = _links(_charts(text, lambda source: _chart_text(source, put)))  # no table with a link is left
+    text = _links(_charts(text, lambda source: _chart_text(source, put)), text)  # no table with a link is left
     if any((_fence(line) or "`")[0] == "~" for line in _flat(text).split("\n")):
         return text  # the table scan does not know "~~~" fences and would take their code for a table
     out, at = [], 0

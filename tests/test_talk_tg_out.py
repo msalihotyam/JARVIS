@@ -1,6 +1,7 @@
 """TALKDLV1: Telegram text out sends the phone copy of each reply at most once (fake ports only)."""
 
 import ast
+import ntpath
 import random
 import re
 import threading
@@ -1108,7 +1109,8 @@ class DocumentTest(unittest.TestCase):
 
     def test_same_file_in_other_case_is_sent_once(self):
         docs = Docs()
-        got, texts, _ = self.go(docs, ("Rapor.xlsx", "rapor.xlsx", "ŞUBAT.xlsx", "RAPOR.XLSX", "şubat.xlsx"))
+        with mock.patch.object(out, "normcase", ntpath.normcase):  # as on Windows, wherever the test runs
+            got, texts, _ = self.go(docs, ("Rapor.xlsx", "rapor.xlsx", "ŞUBAT.xlsx", "RAPOR.XLSX", "şubat.xlsx"))
         self.assertEqual(got.outcomes, (("reply:r1", "sent"),))
         self.assertEqual(docs.sent, [("Rapor.xlsx", 4242), ("ŞUBAT.xlsx", 4242)])
         self.assertEqual(texts, ["cevap\nDosya: Rapor[.]xlsx, rapor[.]xlsx, ŞUBAT[.]xlsx, RAPOR[.]XLSX, şubat[.]xlsx"])
@@ -1272,7 +1274,7 @@ class DocumentTest(unittest.TestCase):
                          (["bir\nDosya: rapor[.]docx, tablo[.]xlsx", "iki\nDosya: rapor[.]docx, tablo[.]xlsx"], 0))
 
 
-def old_read_tables(text):
+def old_read_tables(text, *_):
     """out._read_tables as it was before PK4TGOUT2 (340a19ae), word for word: what main marked and held."""
     def table_lines(text):
         found, line, at, was = [], 0, 0, False
@@ -1321,11 +1323,15 @@ def made_up(rng):
         body = [rng.choice((f"{next(words)} = 1", f"x.com {next(words)}", "", "", f"{next(words)} | 2"))]
         if rng.random() < 0.05:
             body.append(f"{out._CARD_LINE} {next(words)}")
-        return [fence, *body, rng.choice(("```", "```", "```", f"``` {next(words)}"))]
+        lines = [fence, *body, rng.choice(("```", "```", "```", f"``` {next(words)}"))]
+        return rng.choice((lines,) * 30 + (["~~~\u200b", *lines, "~~~"], [f"{next(words)} ```v```"], [f"{next(words)} ```"],
+                                          ["", "```v```", next(words)]))
+    def chart():
+        return CHART.replace("chart", rng.choice(("chart",) * 9 + ("chart \u200b",))).split("\n")
     lines = []
     for _ in range(rng.randint(1, 4)):
-        lines += rng.choice((lambda: table() + block() + table(), table, table, block, lambda: [""], lambda: [f"söz {next(words)}"],
-                             lambda: [f"bak https://x.com/{next(words)}"], lambda: CHART.split("\n")))()
+        lines += rng.choice((*(lambda: table() + block() + table(),) * 3, table, table, block, lambda: [""],
+                             lambda: [f"söz {next(words)}"], lambda: [f"bak https://x.com/{next(words)}"], chart))()
     odd = rng.random() < 0.4
     text = lines[0]
     for line in lines[1:]:
@@ -1334,6 +1340,22 @@ def made_up(rng):
         at = rng.randint(0, len(text))
         text = text[:at] + rng.choice("\u200b\u200d\ufeff\xad") + text[at:]
     return text
+
+
+def without_clean_fences(text):
+    """text where each code block that opens and closes on lines of its own is plain lines with no cell: what main sends of
+    that is what row 72 lets go. A fence line that is not sure takes the next one with it, as the phone pairs them."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    ticks = [i for i, line in enumerate(lines) if "```" in line]
+    while ticks:
+        at = ticks.pop(0)
+        opens = re.fullmatch(r" *(`{3,})[^`|]*", lines[at])
+        if opens and ticks and lines[ticks[0]].strip() == opens[1]:
+            end = ticks.pop(0)
+            lines[at:end + 1] = ["", *(line.replace("|", "/") for line in lines[at + 1:end]), ""]
+        elif lines[at].count("```") % 2 and ticks:
+            ticks.pop(0)
+    return "\n".join(lines)
 
 
 class LinkMarkTest(unittest.TestCase):
@@ -1557,6 +1579,65 @@ class LinkMarkTest(unittest.TestCase):
                 with self.subTest(gap=gap):
                     self.assertEqual(out._links(f"{ONE}{gap}{TWO}"), out.LINK_MARK)
 
+    def test_neg_backticks_that_are_no_closed_fence_keep_two_tables_one(self):
+        """PK4TGOUT2FIX F1: inline, unmatched, quoted, in a list, closed by another length or by a line with more on it."""
+        for gap in ("zqkod ```v```", "zqkod ```", "\n```v```\nzqkod", "```\nzqkod", "> ```\nzqkod\n> ```", "- ```\nzqkod\n```",
+                    "```\nzqkod\n````", "````\nzqkod\n```", "```\nk\n``` zqkod", "```\nk\n```\nzqkod ```v```",
+                    "```\nk\n```\n```\nzqkod", "\nzqkod | 1\n```\nk\n```", "```\nk\n```\nzqkod | 1", "```p`y\nzqkod\n```",
+                    "zqkod\n```\nk\n```"):
+            for text in (f"{ONE}\n{gap}\n{TWO}", f"{TWO}\n{gap}\n{ONE}"):
+                for form in (text, text.replace("\n", "\r\n")):
+                    with self.subTest(text=form):
+                        self.assertEqual(out._links(form), out.LINK_MARK)
+                        self.assertEqual([body["text"] for body in self.sent(form, clean)], [out.LINK_MARK])
+        self.assertTrue(out._apart("\n```\nk\n```\n"))
+        for gap in ("k\n```\nk\n```\n", "\n```\nk\n```\nk", "```k```", "\n"):  # text on a line of a table, or no line
+            self.assertFalse(out._apart(gap), gap)
+
+    def test_neg_a_fence_that_is_not_sure_elsewhere_keeps_two_tables_one(self):
+        """PK4TGOUT2FIX: a block opened before the first table is code to its end on the PC; the phone sees the tables."""
+        for front, back in (("````\n", ""), ("````\n", "\n\n```"), ("söz ``` k ```\n\n", ""), ("", "\n\n```\nk")):
+            for one, two in ((ONE, TWO), (TWO, ONE)):
+                for end in ("\n", "\r\n"):
+                    text = f"{front}{one}\n```\nzqkod\n```\n{two}{back}".replace("\n", end)
+                    with self.subTest(text=text):
+                        for body in self.sent(text, clean):
+                            self.assertNotRegex(body["text"], "zq|x.com")
+
+    def test_neg_a_tilde_line_keeps_two_tables_one(self):
+        """PK4TGOUT2FIX F2: the phone knows no tilde fence; with and without a character that the guard does not see."""
+        for opens, ends in (("~~~\u200b", "~~~"), ("~~~", "\u2060~~~"), ("~\u200b~~", "~~~"), ("~~~", "~~~"), ("~~~~py", "~~~~"),
+                            ("> ~~~\xad", "> ~~~")):
+            for gap in (f"{opens}\n```\nzqkod\n```\n{ends}", f"{opens}\nk\n{ends}\n```\nzqkod\n```"):
+                for end in ("\n", "\r\n"):
+                    text = f"{ONE}\n{gap}\n{TWO}".replace("\n", end)
+                    with self.subTest(text=text):
+                        self.assertEqual(out._links(text), out.LINK_MARK)
+
+    def test_neg_a_hidden_character_on_a_chart_fence_keeps_two_tables_one(self):
+        """PK4TGOUT2FIX F3: the chart is a line of its own by then, so the reply as it arrived is asked, on each way out."""
+        tables = f"{ONE}\n```\nzqkod\n```\n{TWO}"
+        for chart in ("```chart \u200b\n{}\n```", "```chart\n{}\n```\u2060", "```\u200bchart\n{}\n```", "~~~chart\xad\n{}\n~~~",
+                      "~~~chart\n{}\n~~~"):
+            for text in (f"{chart}\n{tables}", f"{tables}\n\n{chart}"):
+                if text.startswith("```chart\n{}\n```\u2060"):
+                    continue  # that line closes nothing: the first table is the chart's own text
+                with self.subTest(text=text):
+                    for body in self.sent(text, clean):
+                        self.assertNotRegex(body["text"], "zq|x.com")
+                    self.assertNotRegex(out._swap(text, lambda *_: "resim"), "zq|x.com")
+        self.assertIn("zqkod", self.sent(f"```chart\n{{}}\n```\n{tables}", clean)[0]["text"])  # a plain one frees them
+
+    def test_neg_a_hidden_character_in_a_run_of_backticks_marks_the_reply(self):
+        """PK4TGOUT2FIX F4: with and without it the code is not the same, so nobody knows which row is a table's."""
+        rows = "| A | B |\n| -\u200b | - |\n| x.com | 1 |\n| zqrow | 2 |"
+        for fence in ("`\u200b``", "``\u2060`", "`\xad`\ufeff`", "`\x7f```"):
+            for text in (f"{fence}\n{rows}\n```", f"```\n{rows}\n{fence}", f"söz {fence}\n{rows}\n```", f"{fence}\n{rows}"):
+                with self.subTest(text=text):
+                    self.assertEqual(out._links(text), out.LINK_MARK)
+        self.assertEqual(out._links("`a`\u200b`b` zq\n\nx.com"), f"`a`\u200b`b` zq\n\n{out.LINK_MARK}")  # no code block
+        self.assertEqual(out._links("`\u200b``\nzq\n```"), "`\u200b``\nzq\n```")  # nothing refused
+
     def test_neg_a_block_that_cuts_a_table_frees_no_row(self):
         for text in ("| A | B |\n| - | - |\n| 1 | 2 |\n```| c\nk\n```\n| zq | x.com |",  # a cell on the fence line
                      "| A | B |\n| - | - |\n| 1 | ```\nk\n``` |\n| zq | x.com |"):  # the block opens in a row
@@ -1570,14 +1651,14 @@ class LinkMarkTest(unittest.TestCase):
 
     def test_neg_the_new_copy_never_sends_what_the_old_one_held(self):
         rng, fewer, more = random.Random(20270101), 0, 0
-        def words():
+        def words(text):
             requests = out._requests(text, "reply:r1", 4242, clean)
             return set(re.findall(r"zq\d+", "\n".join(request.body["text"] for request in requests)))
         for n in range(5000):
             text = made_up(rng)
-            new = words()
+            new = words(text)
             with mock.patch.object(out, "_read_tables", old_read_tables):
-                old = words()
+                old, allowed = words(text), words(without_clean_fences(text))
             fewer += bool(old - new)
             if not new - old:
                 continue
@@ -1587,6 +1668,8 @@ class LinkMarkTest(unittest.TestCase):
                 self.assertFalse(set(text.replace("\r\n", "\n")) & set(ODD))
                 self.assertFalse([line for line in lines if "```" in out._visible(line) != line])
                 self.assertNotIn(out._CARD_LINE, text)
+                self.assertNotIn("~~~", out._visible(text))
+                self.assertLessEqual(new - old, allowed)
                 lines = [out._visible(line) for line in lines]  # as the phone shows them
                 for word in new - old:
                     at, = [i for i, line in enumerate(lines) if re.search(rf"{word}(?!\d)", line)]
@@ -1611,7 +1694,8 @@ class LinkMarkTest(unittest.TestCase):
         self.assertNotIn(out.LINK_MARK, self.sent(clean_table)[0]["text"])
 
     def test_tables_around_a_fence_stay_apart(self):
-        for gap in ("\n\n```\nzqkod\n```\n\n", "\n```\nzqkod\n```\n", "\n```\nzq | kod\n```\n"):
+        for gap in ("\n\n```\nzqkod\n```\n\n", "\n```\nzqkod\n```\n", "\n```\nzq | kod\n```\n",
+                    "\n\nsöz:\n```py\nzqkod\n```\nsöz\n", "\n````\nzqkod\n````\n```\nk\n```\n"):
             for end in ("\n", "\r\n"):
                 for text, shown in ((f"{ONE}{gap}{TWO}", f"{ONE}{gap}{out.LINK_MARK}"),
                                     (f"{TWO}{gap}{ONE}", f"{out.LINK_MARK}{gap}{ONE}")):
@@ -1622,7 +1706,10 @@ class LinkMarkTest(unittest.TestCase):
                                          [1, 1, 0, 1])
 
     def test_a_long_reply_is_read_in_one_pass(self):
-        """Six table scans at most, whatever the reply holds: the work grows as the text does."""
+        """One table scan of an ordinary reply, six at most whatever it holds: the work grows as the text does."""
+        with mock.patch.object(out, "_tables", side_effect=out._tables) as scan:
+            out._links(f"{ONE}\n```\nzqkod\n```\n{TWO}")
+        self.assertEqual(scan.call_count, 1)
         for part in (f"{ONE}\n```\nzqkod\n```\n{TWO}\n\n", "| a | b |\n| -\u200b | - |\n| x.com | c |\n", "```\n| a\n",
                      "a\r| b |\x85| - |\n```\u200b\n", "| - | - |\n", "x.com \u200b"):
             text = (part * 8000)[:8000]
