@@ -95,6 +95,24 @@ def _imports(source: str):
             yield node.module, {a.name for a in node.names}
 
 
+def _msvcrt_uses(source: str) -> set[str]:
+    """The msvcrt names the source calls; any other mention of msvcrt (alias, getattr, text) comes back as its code."""
+    tree = ast.parse(source)
+    fine, uses = set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            fine |= {id(a) for a in node.names if a.name == "msvcrt" and a.asname is None}
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+              and isinstance(node.func.value, ast.Name) and node.func.value.id == "msvcrt"):
+            fine.add(id(node.func.value))
+            uses.add(node.func.attr)
+    for node in ast.walk(tree):
+        texts = [value for _field, value in ast.iter_fields(node) if isinstance(value, (str, bytes))]
+        if id(node) not in fine and any("msvcrt" in str(text).lower() for text in texts):
+            uses.add(ast.unparse(node))
+    return uses
+
+
 # FACEKEY1 key store only: the stdlib it uses (DPAPI through plain "import ctypes"); no network, no process.
 KEYSTORE_IMPORTS = {"__future__", "ipaddress", "json", "os", "sys", "tempfile", "dataclasses", "ctypes"}
 BOARD_IMPORTS = {"dataclasses", "datetime", "json", "pathlib", "re", "stat"}
@@ -775,10 +793,23 @@ class StaticTests(unittest.TestCase):
             for module in ("msvcrt", "fcntl"):
                 with self.subTest(file=path.name, module=module):
                     self.assertEqual(_import_ok(path.name, module, {module}),
-                                     path.name in {"devices.py", "local_service.py"})
+                                     path.name in {"devices.py", "local_service.py"}
+                                     or (path.name, module) == ("checked_open.py", "msvcrt"))
         source = (FACE / "devices.py").read_text(encoding="utf-8")  # a byte lock, never console or handle calls
         self.assertEqual(set(re.findall(r"\bmsvcrt\.(\w+)", source)), {"locking", "LK_NBLCK", "LK_UNLCK"})
         self.assertEqual(set(re.findall(r"\bfcntl\.(\w+)", source)), {"flock", "LOCK_EX", "LOCK_NB", "LOCK_UN"})
+        # PPSHELL2RLFIX: checked_open.py asks for the handle of the file it has open, never a lock or the console
+        source = (FACE / "checked_open.py").read_text(encoding="utf-8")
+        self.assertEqual(_msvcrt_uses(source), {"get_osfhandle"})
+        for more in ("msvcrt.locking(3, 1, 1)", "msvcrt.open_osfhandle(3, 0)", "ask = msvcrt.locking",
+                     "ask = msvcrt.get_osfhandle", "msvcrt.get_osfhandle.__self__.locking(3, 1, 1)",
+                     "msvcrt.get_osfhandle = print", "import msvcrt as m", "import ntpath as msvcrt",
+                     "from msvcrt import locking", "from msvcrt import get_osfhandle", "from msvcrt import *",
+                     "m = msvcrt", "getattr(msvcrt, 'locking')", "getattr(msvcrt, 'get_osfhandle')", "vars(msvcrt)",
+                     "__import__('msvcrt')", "globals()['msvcrt']", "ctypes.cdll.msvcrt._locking(3, 1, 1)",
+                     "ctypes.CDLL('MSVCRT.dll')", "def ask(msvcrt): pass"):
+            with self.subTest(more=more):
+                self.assertGreater(_msvcrt_uses(f"{source}\n{more}\n"), {"get_osfhandle"})
 
     def test_the_import_guard_rejects_io_and_the_old_window(self) -> None:
         banned = ["socket", "subprocess", "urllib", "urllib.request", "http.client", "sqlite3", "winreg", "shutil",
