@@ -17,9 +17,11 @@ from tests import test_start_chain as start
 COUNT = 10
 REVISED, RESTARTED, PAUSED = 3, 6, 8  # the slices something happens to
 DEMO = "ekran okunaklı"
-SYNCHRONIZE, PROCESS_TERMINATE = 0x00100000, 0x0001  # the rights to wait for a process and to end it
+RIGHT, DRAFT, WRONG = "1", "1  # draft", "2"  # what a try adds in its slice: the last one, one to be refused, a wrong one
 
 # Both programs know the slice by "<<parca NN>>" in the line of its goal, and count its tries in their own log.
+# The writer holds the file "writing" open until its process ends: Windows lets nobody remove it before that.
+# The reviewer logs what the diff it was given adds, so the log tells which try of a slice it read.
 WRITER = '''import json, os, pathlib, re, sys, time
 here = pathlib.Path(__file__).parent
 task = sys.stdin.read()
@@ -27,13 +29,14 @@ number = re.search(r"Goal of this slice: .*<<parca (\\d\\d)>>", task)[1]
 log = here / "claude.log"
 tries = [json.loads(line)["slice"] for line in log.read_text("utf-8").splitlines()] if log.exists() else []
 todo = json.loads((here / "scenario.json").read_text("utf-8"))
-wrong = number in todo["wrong"] and number not in tries
+held = os.open(here / "writing", os.O_CREAT | os.O_WRONLY)
+adds = todo["first"].get(number, "1") if number not in tries else "1"
 for name, text in todo["files"][number].items():
     path = pathlib.Path.cwd() / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text.replace("+ 1", "+ 2") if wrong else text, "utf-8", newline="")
+    path.write_text(text.replace("+ 1", "+ " + adds), "utf-8", newline="")
 with open(log, "a", encoding="utf-8") as out:
-    out.write(json.dumps({"slice": number, "task": task, "pid": os.getpid()}) + "\\n")
+    out.write(json.dumps({"slice": number, "task": task}) + "\\n")
 for _ in range(1200):
     if number not in json.loads((here / "scenario.json").read_text("utf-8"))["hang"]:
         break
@@ -48,8 +51,9 @@ log = here / "codex.log"
 tries = [json.loads(line)["slice"] for line in log.read_text("utf-8").splitlines()] if log.exists() else []
 todo = json.loads((here / "scenario.json").read_text("utf-8"))
 review = todo["no" if number in todo["refused"] and number not in tries else "yes"]
+adds = re.findall(r"^\\+    return \\S+ \\+ (.*)$", prompt, re.M)
 with open(log, "a", encoding="utf-8") as out:
-    out.write(json.dumps({"slice": number, "task": prompt}) + "\\n")
+    out.write(json.dumps({"slice": number, "task": prompt, "adds": adds}) + "\\n")
 print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(review)}}))
 '''
 
@@ -98,10 +102,12 @@ class TenSlicesCase(own_window.WindowCase, start.RealChildTest):
         self.plan = self.ten(sessions=24)
 
     def scenario(self, **more):
-        """What the two programs do: wrong and refused count for the first try of a slice only."""
+        """What the two programs do: wrong and refused count for the first try of a slice only, and each such try
+        has a text of its own."""
         finding = {**chain.BLOCKER["findings"][0], "file": f"part_{name(REVISED)}.py"}
-        told = {"files": {name(n): FILES[n] for n in NUMBERS}, "wrong": [], "refused": [], "hang": [],
+        told = {"files": {name(n): FILES[n] for n in NUMBERS}, "refused": [], "hang": [],
                 "yes": chain.PASS, "no": {**chain.BLOCKER, "findings": [finding]}, **more}
+        told["first"] = {**dict.fromkeys(told["refused"], DRAFT), **dict.fromkeys(told.pop("wrong", ()), WRONG)}
         part = self.fakes / "scenario.part"
         part.write_text(json.dumps(told), encoding="utf-8")
         part.replace(self.fakes / "scenario.json")  # a program that reads meanwhile sees the old or the new one
@@ -158,7 +164,9 @@ class TenSlicesCase(own_window.WindowCase, start.RealChildTest):
         item = self.waits(lambda: self.window._vm.remaining_ids, "the row in Kalanlar")[0]
         work_brief_store.write_brief(self.state, item, self.brief, clarify.brief_hash(self.brief))
         self.window.startRemaining(item)
-        self.says_yes(self.card())
+        plan = self.card()
+        self.assertEqual((self.written(), self.judged()), ([], []))
+        self.says_yes(plan)
         self.go("item-" + item)
         return "item-" + item
 
@@ -177,6 +185,10 @@ class TenSlicesCase(own_window.WindowCase, start.RealChildTest):
     def reviewed(self):
         return [int(entry["slice"]) for entry in self.log("codex")]
 
+    def judged(self):
+        """Each review, by its slice and what the text it was given adds."""
+        return [(int(entry["slice"]), *entry["adds"]) for entry in self.log("codex")]
+
     def modes(self):
         return [call[call.index("--mode") + 1] for call in self.real.calls]
 
@@ -189,9 +201,11 @@ class TenSlicesCase(own_window.WindowCase, start.RealChildTest):
     def deliveries(self):
         return list(Path(self.folders["live_delivery_root"]).iterdir())
 
-    def delivered(self, run):
-        """He accepts the result -> one folder with all ten parts as they were written, and its page."""
+    def delivered(self, run, judged):
+        """He accepts the result, which these reviews stand behind -> one folder with all ten parts as they were
+        written, and its page."""
         card = self.card(DEMO)
+        self.assertEqual(self.judged(), judged)
         self.assertEqual(self.deliveries, [])  # nothing before his word
         self.says_yes(card)
         self.says("teslim edildi")
@@ -214,6 +228,11 @@ class TenSlicesCase(own_window.WindowCase, start.RealChildTest):
         """The writer's sessions before this slice."""
         return [n for n in range(1, number) for _ in range(2 if n == REVISED else 1)]
 
+    @staticmethod
+    def reviews(number):
+        """The reviews before this slice: the refused try of slice 3, and of every slice the text that is right."""
+        return [(n, adds) for n in range(1, number) for adds in ((DRAFT, RIGHT) if n == REVISED else (RIGHT,))]
+
 
 class LogTest(unittest.TestCase):
     def test_neg_a_line_still_being_written_is_not_read(self):
@@ -228,11 +247,14 @@ class SessionLimitTest(TenSlicesCase):  # one class for each test: the runner sh
         self.assertEqual(self.refusals(), [])
         self.scenario(refused=[name(REVISED)])
         run = self.begun()
-        self.says_yes(self.card(f"{REVISED}/{COUNT}. parça", "bir daha dene"))
+        card = self.card(f"{REVISED}/{COUNT}. parça", "bir daha dene")
+        self.assertEqual(self.judged(), [*self.reviews(REVISED), (REVISED, DRAFT)])
+        self.says_yes(card)
         self.waits(lambda: self.live(self.window, "done").get("title", "").endswith(" · İş duraklatıldı"),
                    "the run stands, and not at a slice")
         self.assertEqual(self.written(), self.tries(COUNT))
         self.assertEqual(self.reviewed(), self.tries(COUNT))
+        self.assertEqual(self.judged(), self.reviews(COUNT))
         self.assertEqual(len(self.log("claude")) + len(self.log("codex")), 2 * COUNT)
         self.assertEqual(self.ended(run), "blocked:budget")
         self.assertFalse(self.window._vm.open_cards)
@@ -246,11 +268,12 @@ class DeliveryTest(TenSlicesCase):
         self.assertEqual(self.refusals(), [])
         self.scenario(refused=[name(REVISED)], wrong=[name(PAUSED)])
         run = self.begun()
-        for number in (REVISED, PAUSED):
+        for number, its_own in ((REVISED, [(REVISED, DRAFT)]), (PAUSED, [])):  # a failed check has no review
             card = self.card(f"{number}/{COUNT}. parça", "bir daha dene")
             self.assertEqual(self.written(), [*self.tries(number), number])  # it waits for him, no later slice began
+            self.assertEqual(self.judged(), [*self.reviews(number), *its_own])
             self.says_yes(card)
-        self.delivered(run)
+        self.delivered(run, self.reviews(COUNT + 1))  # of 3 and 8 the accepted review is that of the corrected try
         self.assertEqual(self.written(), [1, 2, 3, 3, 4, 5, 6, 7, 8, 8, 9, 10])
         self.assertEqual(self.reviewed(), [1, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10])  # the failed check of 8 had no review
         self.assertEqual(self.modes().count("again"), 2)
@@ -258,13 +281,18 @@ class DeliveryTest(TenSlicesCase):
 
 class RestartTest(TenSlicesCase):
     def cut(self):
-        """Ends the driver and then its writer, which no job object ends with it and which reads the scenario."""
-        import _winapi  # Windows only, as the product's own child processes
-        writer = _winapi.OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, False, self.log("claude")[-1]["pid"])
-        self.addCleanup(_winapi.CloseHandle, writer)
+        """Ends the driver; its writer, which no job object ends with it, ends by itself at the word of the scenario."""
         self.end_children()
-        _winapi.TerminateProcess(writer, 1)
-        self.assertEqual(_winapi.WaitForSingleObject(writer, 30_000), _winapi.WAIT_OBJECT_0, "the writer lives on")
+        self.assertFalse(self.writer_ended(), "no writer was left to write")
+        self.scenario()
+        self.assertTrue(self.pump(self.window, self.writer_ended, 60.0), "the writer lives on")
+
+    def writer_ended(self):
+        try:
+            (self.fakes / "writing").unlink()
+        except PermissionError:  # its process still holds it
+            return False
+        return True
 
     def test_a_restart_in_slice_six_loses_no_slice(self):
         """The PC goes down while slice 6 is written; "Devam et" goes on there."""
@@ -273,12 +301,11 @@ class RestartTest(TenSlicesCase):
         self.waits(lambda: RESTARTED in self.written(), "slice 6 is being written")
         self.cut()
         self.host.stop(5.0)
-        self.scenario()
         self.serve(root=self.root)
         self.assertEqual(self.waits(lambda: self.shown(self.window, run).get("go"), "the cut run"), tlr.CUT_ASK)
         self.assertEqual(self.written(), [1, 2, 3, 4, 5, 6])  # nothing goes on by itself
         self.go(run)
-        self.delivered(run)
+        self.delivered(run, [(number, RIGHT) for number in NUMBERS])
         self.assertEqual(self.written(), [1, 2, 3, 4, 5, 6, 6, 7, 8, 9, 10])
         self.assertEqual(self.reviewed(), list(NUMBERS))
         self.assertEqual(self.modes().count("resume"), 1)
