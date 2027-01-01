@@ -2493,7 +2493,7 @@ class WorkStartsTest(StartCase):
         starts = self.make()
         self.runs.answer = job_sources.Refused("spawn_failed")
         self.approved(starts)
-        self.assertTrue(until(lambda: starts._kept.get(ITEM) and not starts._busy), self.said)
+        self.assertTrue(until(lambda: starts._kept.get(ITEM) and not starts._busy and not starts._tapping), self.said)
         run, tries = starts._kept[ITEM], len(self.runs.started)
         self.runs.answer = "work_run-2"
         with self.failing_thread():
@@ -2779,12 +2779,16 @@ class WorkStartsEndsTest(StartCase):
             self.told(starts, "“Tarif defteri” onaylandı ama sıraya alınamadı: sıra dolu.")
 
     def test_a_kept_run_goes_to_the_queue_again_and_a_queued_or_live_one_is_never_kept(self):
+        gone = False  # V2RESTARTKEEP1: whether the run before ended with an open card, which the next one says first
         for word, modes in (("start_failed", ["intake", "approve"]), ("queue_full", ["intake", "approve"]),
                             ("waiting", ["intake", "approve", "intake"]), ("started", ["intake", "approve", "intake"]),
                             ("busy", ["intake", "approve", "intake"])):
             with self.subTest(word=word):
                 self.said.clear()
                 starts = self.make()
+                if gone:
+                    self.told(starts, service_host._gone_line(["Tarif defteri"], 1))
+                    self.said.clear()
                 with mock.patch.object(service_host.work_queue.WorkQueue, "submit", return_value=job_sources.Refused(word)):
                     self.assertIsNone(starts.tap(self.card(starts), "approve"))
                     self.told(starts, f"“Tarif defteri” onaylandı ama sıraya alınamadı: {service_host._WHY[word]}.")
@@ -2792,6 +2796,7 @@ class WorkStartsEndsTest(StartCase):
                 self.assertIsNone(starts.start(ITEM, "Tarif defteri"))
                 self.assertTrue(until(lambda: not starts._busy))
                 self.assertEqual([c["--mode"] for c in self.intake.calls], modes)
+                gone = modes[-1] == "intake"
                 starts.close()
 
     def test_a_cancel_of_a_run_that_waits_no_more_is_refused_and_keeps_nothing(self):

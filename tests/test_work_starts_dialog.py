@@ -38,7 +38,7 @@ class DialogCase(host.StartCase):
 
     def doubt(self, starts, text=MAYBE):
         before = self.told(DOUBT)
-        self.assertIsNone(self.say(starts, text))
+        self.assertEqual(self.say(starts, text), "held")  # V2RESTARTKEEP1: the chat gets it only after a "hayır"
         self.assertEqual((self.told(DOUBT), starts._talk.doubts[-1]), (before + 1, text))  # asked before answer() came back
 
     def lapse(self, stage="questions", *more, **kw):

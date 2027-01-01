@@ -921,7 +921,7 @@ def _checked_report(got):
 TRIAL_FILE = "work_trial.json"
 _TRIAL_FACTS = {"boot": _BOOT, "run": _INTAKE_FACTS["run"], "plan_hash": _INTAKE_FACTS["plan_hash"],
                 "size": _INTAKE_FACTS["plan_size"],  # what the intake read, before the project folder was there
-                # the moment of the click, UTC: the time of the job counts from here
+                # the moment of the click, and from the start on that of the start, UTC: the time of the job counts from here
                 "at": re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\+00:00")}
 _TRIAL_LOCK = threading.Lock()  # one writer: reading the mark and replacing or removing it are one step
 
@@ -994,6 +994,58 @@ def _put_trial(state, mark):
     except OSError:
         return Refused("io")
     return None
+
+
+WAIT_CAP = 1024  # bytes of one kept yes
+
+
+def waiting_yes(path):
+    """What keep_yes wrote for the row that names this file, or None: absent, empty, too long, or not exactly such a record."""
+    try:
+        with open(path, "rb") as file:
+            raw = file.read(WAIT_CAP + 1)
+        got = json.loads(raw.decode("utf-8")) if len(raw) <= WAIT_CAP else None
+    except (OSError, ValueError, RecursionError):
+        return None
+    if type(got) is not dict or set(got) != {"run", "plan_hash", "size", "until", "told"} or type(got["told"]) is not bool:
+        return None
+    facts = {"run": got["run"], "plan_hash": got["plan_hash"], "until": got["until"],
+             **({} if got["size"] is None else {"plan_size": got["size"]})}
+    if any(type(value) is not str or not _INTAKE_FACTS[key].fullmatch(value) for key, value in facts.items()):
+        return None
+    return got if got["run"][5:21] == Path(path).name else None
+
+
+def keep_yes(path, record):
+    """Write the record of an approved run that waits, whole or not at all. A file that cannot be written costs only its line."""
+    path = Path(path)
+    part = path.with_name(f"{path.name}.{secrets.token_hex(4)}.part")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            part.write_text(json.dumps(record), encoding="utf-8")
+            os.replace(part, path)
+        finally:
+            part.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
+
+
+def _start_trial(state, run_id, boot, now):
+    """The run starts now: its mark takes this moment for that of the click, so the time in the queue is none of the job.
+    None, also for a file that is no mark of this run and boot or cannot be read (it stays, and the child, which reads it
+    itself, refuses it); a Refused: the mark still says the click."""
+    with _TRIAL_LOCK:
+        try:
+            got = _trial(state)
+        except (OSError, TypeError, ValueError):
+            return None
+        if got is None or got["run"] != run_id or got["boot"] != boot:
+            return None
+        try:
+            return _put_trial(state, {**got, "at": now().astimezone(timezone.utc).isoformat(timespec="seconds")})
+        except Exception:  # noqa: BLE001 - the clock is injected
+            return Refused("io")
 
 
 def end_trial(state, run_id, boot):
@@ -1494,10 +1546,10 @@ class WorkRuns:
 
     def __init__(self, sources, root, state, boot, *, code=WORK_CODE, launch=None, available=None,
                  clock=time.monotonic, wait=WORK_WAIT, poll=0.05, redact=None, now=_utcnow,
-                 detail_age=DETAIL_AGE, usage=None, live=None):
+                 detail_age=DETAIL_AGE, usage=None, live=None, start_now=_utcnow):
         # AC2WIRE2: the queue's own (status file, ledger file); a child without them never has quota
         self._usage = () if usage is None else ("--usage-status", str(usage[0]), "--usage-ledger", str(usage[1]))
-        self._redact, self._now, self._detail_age = redact, now, detail_age
+        self._redact, self._now, self._detail_age, self._start_now = redact, now, detail_age, start_now
         self._sources, self._code, self._launch, self._available = sources, code, launch, available
         self._clock, self._wait, self._poll, self._boot = clock, wait, poll, boot
         self._lock, self._halt, self._live, self._closed, self._bad = threading.Lock(), threading.Event(), {}, False, None
@@ -1677,6 +1729,10 @@ class WorkRuns:
                 with contextlib.suppress(OSError):
                     part_path(self._work_root, run_id).unlink(missing_ok=True)
                 self._paused.pop(run_id, None)
+            if self._roots and resuming is None and _start_trial(self._state, run_id, self._boot, self._start_now) is not None:
+                self._end_mark(run_id)  # with the click's moment it would start with its time half gone: a new click is better
+                self._sources.end(job_id, False)
+                return Refused("spawn_failed")
             report = self._reports / f"{job_id}.json"
             # the folder correct() writes to and the file detail() reads; work_proc refuses any other pair
             proc = self._spawn("run", report, ("--run", run_id, "--job", job_id, "--inbox", str(self._reports),

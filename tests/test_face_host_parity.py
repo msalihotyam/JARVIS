@@ -26,7 +26,7 @@ from PySide6.QtGui import QGuiApplication
 from jarvis import brain_choice, brain_port, brain_runtime, talk_redact, talk_tg_wire, telegram_client
 from jarvis.face import holo_view, keystore, local_service, md_blocks, net_client, net_server, port, service_config, service_host, wire
 from jarvis.face.port import Command
-from jarvis.face.local_service import LocalService
+from jarvis.face.local_service import _PHONE_OFF_AGAIN, LocalService
 from jarvis.face.view import FaceView, chip_dict
 from tests.test_brain_menu import ROWS as MENU_ROWS, catalog_file
 from tests.test_brain_runtime import FIXED_NOW
@@ -1564,6 +1564,38 @@ class OwnWindowSetupTests(unittest.TestCase):
                 self.assertEqual(run.ask(raw, TAIL, 1)[0], 401)
         self.assertEqual(service.view(port.LOCAL_DEVICE).rows, ())
         self.assertIs(self.said(run, own), True)
+
+
+class RestartKeepSetupTests(unittest.TestCase):
+    """V2RESTARTKEEP1: after a restart every window reads one kept line on the phone switch, which is off."""
+
+    boot = LocalWindowPinTests.boot
+
+    def setUp(self):
+        self.root, self.saved, self.ticks = make_root(self), {}, itertools.count(1000, 10)
+
+    def test_neg_the_switch_is_off_and_named_once_directly_and_over_the_gate(self):
+        first = self.boot(self.root, self.saved, self.ticks)
+        self.assertNotIsInstance(first.host._service.send({"name": "phone_approve_on"}, port.LOCAL_DEVICE), port.Refusal)
+        before = [r.text for r in first.host._service.view(port.LOCAL_DEVICE).rows]
+        first.host.stop(5.0)
+        run = self.boot(self.root, self.saved, self.ticks)
+        svc, line = run.host._service, _PHONE_OFF_AGAIN
+
+        def seen(service):
+            return [r.text for r in service.view(port.LOCAL_DEVICE).rows].count(line)
+        self.assertTrue(until(lambda: seen(svc)))  # the first publish after the start draws it
+        self.assertEqual((0, 1), (before.count(line), seen(svc)))
+        registry = run.host._registry
+        phone = registry.pair(registry.issue_code(NOW), "phone", NOW).key
+        for key, peer in ((self.saved["key"], net_server.LOOPBACK), (phone, TAIL)):
+            status, body = run.ask(req("GET", "/view?since=0", key=key), peer)
+            self.assertEqual((200, 1), (status, [r.text for r in wire.decode_view(body)[2].rows].count(line)))
+        self.assertFalse(svc._inner._phone_approve)
+        run.host.stop(5.0)
+        third = self.boot(self.root, self.saved, self.ticks).host._service
+        self.assertTrue(until(lambda: seen(third)))
+        self.assertEqual(1, seen(third))  # the kept receipt, not a second one
 
 
 if __name__ == "__main__":

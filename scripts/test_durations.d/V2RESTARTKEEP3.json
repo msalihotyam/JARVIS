@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_restart_keep.OwnWindowHeldTests": 4.0,
+    "tests.test_face_restart_keep.WaitingYesTests": 13.5,
+    "tests.test_job_sources.WaitingYesTest": 0.2
+  }
+}

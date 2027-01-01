@@ -196,14 +196,15 @@ def _usage_paths(root):
     return root / "build" / "conveyor" / "status.json", root / "build" / "ledger" / "slices.jsonl"
 
 
-def _work_runs(jobs, root, state, boot, live=None):
+def _work_runs(jobs, root, state, boot, live=None, start_now=job_sources._utcnow):
     """AC3WIRE1: the WorkRuns with the real redactor; without one it shows no detail (no_redactor).
-    live: the three folders of a real run (VXMARK1), or None = no real run."""
+    live: the three folders of a real run (VXMARK1), or None = no real run. start_now: the clock of the click, so the start in its mark is told by the same one."""
     try:
         redact = talk_tg_wire.speech_redactor()
     except Exception:  # noqa: BLE001
         redact = None
-    return job_sources.WorkRuns(jobs, root, state, boot, redact=redact, usage=_usage_paths(root), live=live)
+    return job_sources.WorkRuns(jobs, root, state, boot, redact=redact, usage=_usage_paths(root), live=live,
+                                start_now=start_now)
 
 
 def _live_roots(config):
@@ -339,6 +340,9 @@ ANSWER_WAIT_S = 1800  # an open question ends then: a message much later is no a
 DOUBT_ASK = "Bu, iş sorusunun yanıtı mı?"  # V2DIALOGTEXT1: asked once for a text that may be another subject; it is held meanwhile
 LAPSED_NOTE = ("Açık proje sorusu yanıt beklerken süresi dolduğu için kapandı; bu mesaj ona yanıt olarak alınmadı. "
                "İstersen işi Kalanlar'dan yeniden başlat.")  # said once, on the first text after a question ran out of time
+HELD_LOST = "Beklettiğim mesajın sohbete gitmedi, çünkü iş sorusu kapandı. İstersen yeniden yaz."  # no quote: it may be private
+GONE_NAMES = 3  # V2RESTARTKEEP1: so many rows are named in the one line of a restart, the others are counted
+GONE_TRIES = 5  # the rows' texts come with the first feed: so many rounds are waited for them, then the line goes out without
 _ASKING = frozenset("mı mi mu mü mısın misin musun müsün mıyım miyim muyum müyüm mıyız miyiz nasıl neden niye niçin kim kime "
                     "nerede nereye kaç hangi".split())  # a word of these without a "?" at the end: maybe his own question
 _MARKS = {**dict.fromkeys(map(ord, "？﹖❓❔؟"), "?"), 0xFE0F: None}  # V2DIALOGTEXT1FIX F6: every question mark reads as "?"
@@ -420,6 +424,31 @@ def _phone_title(title_of, card_id):
     return title if type(title) is str else None
 
 
+def _names(titles, count):
+    """The jobs a line after a restart is about. titles: the texts of those that are known."""
+    names = [f"“{title}”" for title in titles[:GONE_NAMES]]
+    more = count - len(names)
+    return ", ".join(names) + (f" ve {more} iş daha" if names and more else "" if names else f"{more} iş")
+
+
+def _waited_line(titles, count):
+    """The one line about the approved runs that waited for the real run when the service ended."""
+    return (f"Jarvis yeniden başladı; onayladığın ama henüz çalışmayan iş listeden düştü: {_names(titles, count)}. Onayın süresi "
+            "dolana kadar duruyor: Kalanlar'da aynı satırda “Başlat” onu geri getirir, sonra yine “Gerçekten çalıştır” gerekir.")
+
+
+def _lapsed_line(titles, count):
+    """The same for those whose yes has run out since."""
+    return (f"Jarvis yeniden başladı; onayladığın iş çalışmadan onayının süresi doldu: {_names(titles, count)}. "
+            "İstersen işi Kalanlar'a başka sözlerle yeniden ekle.")
+
+
+def _gone_line(titles, count):
+    """V2RESTARTKEEP1: the one line about the cards and questions a restart closed. titles: the texts of those that are known."""
+    return (f"Jarvis yeniden başladı; yanıtını bekleyen plan kartı ya da proje sorusu kapandı: {_names(titles, count)}. "
+            "Beklettiğim mesaj varsa o da gitmedi. Kalanlar'da “Başlat” onu yeniden sorar.")
+
+
 def _reason(got):
     return got if type(got) is str else getattr(got, "reason", "") or "bilinmeyen"
 
@@ -444,7 +473,9 @@ def _stands(folder):
 
 class WorkStarts:
     """AC2WIRE1: Kalanlar "Başlat" -> intake child -> plan card -> approve child -> queue -> work run.
-    Everything waits in memory only: after a restart nothing starts by itself. No public call raises."""
+    Everything waits in memory only: after a restart nothing starts by itself. A row whose card or question waits for him has
+    an empty file start_waits/<row id>, so the next run can say that it is gone. For an approved run that waits for the real run
+    that file holds which yes it was: "Başlat" asks the ledger about it again. No public call raises."""
 
     def __init__(self, runs, folder, db, boot, usage, *, wall, clock, cards, redact, spawn=local_service.start_owned,
                  sense=n6_sensors.sense, every=PUMP_S, commands=None, command_every=COMMAND_POLL_S,
@@ -466,6 +497,9 @@ class WorkStarts:
         self._unsure = {}  # row id -> (run, plan hash) whose yes may stand in the ledger though no answer said so: asked again
         self._talk = None  # the one open dialog of a row without a brief
         self._lapsed = False  # V2DIALOGTEXT1: a question ran out of time and the next text has not been told so yet
+        self._freed = []  # V2RESTARTKEEP1: held texts that were another subject, until the service takes them for the chat
+        self._doubted = None  # the dialog whose DOUBT_ASK was said last
+        self._mark_lock, self._dialogs = threading.Lock(), set()  # taken before _lock, never inside it; the rows in a dialog
         self._texts = {}  # run -> the text of its plan card, for a fresh card of the same plan
         self._rows = {}  # card id -> the row of a card that is shown and open: what the phone may see
         self._ok_since, self._held = None, False  # only _memory uses them, under the queue's lock
@@ -495,6 +529,7 @@ class WorkStarts:
         self._live = None if roots is None else roots()  # None, the word of a bad folder, or the three folders
         # VYSIZE1: the sizes a click may start, fixed for the life of this service; only the plain True opens the other two
         self._go_sizes = ("small", "medium", "large") if trial_passed is True else ("small",)
+        self._yes = {}  # row id -> what its file in start_waits keeps of an approved run that did not start
         self._sizes = {}  # run -> (plan hash, size word), as read before its project folder existed
         self._facts = {}  # approved run -> plan_hash, size and what the question names (job_sources.INTAKE_MORE)
         self._waits = {}  # approved run that waits for the click -> why its last click started nothing, or ""
@@ -510,6 +545,25 @@ class WorkStarts:
 
     def bind(self, say, show_card, changed, row_text):
         self._ui = (say, show_card, changed, row_text)
+        gone, waited, lapsed = [], {}, []
+        for item_id in self._marks():  # read before anything of this run can wait
+            rec = None if self._live is None else job_sources.waiting_yes(self._folder / "start_waits" / item_id)
+            if rec is None:
+                gone.append(item_id)
+            elif self._wall() >= int(rec["until"]):
+                lapsed.append(item_id)
+            else:  # nothing waits again by itself: "Başlat" asks the ledger for this yes, as for one whose answer was lost
+                self._yes[item_id] = rec
+                self._unsure[item_id] = (rec["run"], rec["plan_hash"])
+                self._sizes[rec["run"]] = (rec["plan_hash"], rec["size"])
+                if not rec["told"]:
+                    waited[item_id] = rec
+        if gone:
+            self._spawn(self._tell_gone, gone)
+        if waited:
+            self._spawn(self._tell_gone, waited, _waited_line)
+        if lapsed:
+            self._spawn(self._tell_gone, lapsed, _lapsed_line)
         if self._spawn(self._pumps) is not None:
             self.can_start = False  # without the pump a queued run would wait for ever
         if self._commands is not None:
@@ -584,7 +638,8 @@ class WorkStarts:
 
     def answer(self, text, word, screen):
         """What the open dialog does with a message typed at this computer: None (not for it), "taken", "wait" (a turn runs:
-        its question was not seen yet) or "screened" (never sent to a model). word: only a yes, a no or a cancel is offered."""
+        its question was not seen yet), "screened" (never sent to a model) or "held" (DOUBT_ASK was said: it goes nowhere until
+        that is answered; released() then has it when it was another subject). word: only a yes, a no or a cancel is offered."""
         if type(text) is not str or not callable(screen):
             return None
         stuck = None if word else self.answer_stuck(text, screen)
@@ -593,11 +648,22 @@ class WorkStarts:
         yes, stop = clarify.parse_yes_no(text), clarify.parse_cancel(text)
         note = self._taken(text, word, screen, yes, stop)
         if note in (DOUBT_ASK, LAPSED_NOTE):  # said here, before the next text can come, and outside the lock of this class
-            if self._tell(0, note) is not True and note == LAPSED_NOTE:
-                with self._lock:  # not shown: it is still owed, unless a new dialog is what a text means now
+            shown = self._tell(0, note) is True
+            with self._lock:
+                if note == DOUBT_ASK:
+                    if shown or not any(held is text for held in self._doubted.doubts):
+                        return "held"  # not there: its dialog just ended and said that this text is lost
+                    self._doubted.doubts = [held for held in self._doubted.doubts if held is not text]  # nobody saw the
+                    # question: the text goes to the chat
+                elif not shown:  # it is still owed, unless a new dialog is what a text means now
                     self._lapsed = self._talk is None and not self._closed
             return None
         return note
+
+    def released(self):
+        """V2RESTARTKEEP1: a held text he said is no answer, given out once for the chat; else None."""
+        with self._lock:
+            return self._freed.pop(0) if self._freed else None
 
     def _taken(self, text, word, screen, yes, stop):
         """answer() under the lock; DOUBT_ASK or LAPSED_NOTE: not taken, and this line is to be said."""
@@ -625,6 +691,7 @@ class WorkStarts:
             if talk.doubts and yes is not None and not asks and not stop:  # the answer to the oldest DOUBT_ASK, never to
                 held = talk.doubts.pop(0)  # the read-back: while a text is held, an "evet" approves nothing
                 if yes == "no":
+                    self._freed.append(held)
                     return "taken"  # it was another subject: the question stays open
                 text, yes = held, None
                 # V2DIALOGTEXT1FIX2: the dialog would read a held "evet?" as the yes to the read-back; it never gets it
@@ -635,6 +702,7 @@ class WorkStarts:
                     return None
                 if kind == "doubt":
                     talk.doubts.append(text)  # another text never answers or replaces it
+                    self._doubted = talk
                     return DOUBT_ASK
             if screen(text) is not True:
                 if talk.stage == "readback":  # it was meant to change the shown brief: a later "evet" must not approve that one
@@ -774,6 +842,7 @@ class WorkStarts:
             return job_sources.Refused(_reason(no))
         if self._live is not None:
             self._runs.drop_trial(run_id)  # the next "Başlat" waits for a new click
+            self._yes_now(run_id)  # he took it out himself: no restart names it
         if not over:  # a yes that ran out is worth nothing more
             self._keep(run_id)
         self._refresh()
@@ -847,6 +916,17 @@ class WorkStarts:
 
     def _dialog(self, item_id, brief, talk, work):
         """The dialog of a row without a brief, then its intake. This thread is the only writer of the conversation."""
+        with self._lock:
+            self._dialogs.add(item_id)
+        self._keep_mark(item_id)
+        try:
+            self._talk_through(item_id, brief, talk, work)
+        finally:  # after the intake: an approved brief whose card is not up yet waits too
+            with self._lock:
+                self._dialogs.discard(item_id)
+            self._keep_mark(item_id)
+
+    def _talk_through(self, item_id, brief, talk, work):
         why = "failed"
         try:
             why = self._turns(item_id, brief, talk, work)
@@ -856,9 +936,74 @@ class WorkStarts:
                     self._talk = None
                 if why is not None:
                     self._busy.discard(item_id)
+                left, talk.doubts = talk.doubts, []
+            if left:
+                self._tell(0, HELD_LOST)
             if why:
                 self._tell(0, f"“{self._titles[f'item-{item_id}']}” başlatılamadı: {_why(why)}.")
         self._intake(item_id, str(brief)) if why is None else None
+
+    def _marks(self):
+        """The rows whose card or question waited when the last run ended, sorted; [] when that cannot be read."""
+        try:
+            return sorted(p.name for p in (self._folder / "start_waits").iterdir() if _is_item(p.name) and p.is_file())
+        except (OSError, ValueError):  # not there, or unreadable: then the files stay for the next start
+            return []
+
+    def _keep_mark(self, item_id):
+        """Make the file of this row say whether something of it waits for him now. A closed service changes no file: what
+        waited when it ended is what the next one names. A file that cannot be written costs only that line."""
+        with self._mark_lock:
+            with self._lock:
+                if self._closed or item_id in self._yes:  # the file of a kept yes is _yes_now's
+                    return
+                waits = item_id in self._dialogs or any(
+                    card in self._open and asked[0][5:21] == item_id for card, asked in self._asked.items())
+            mark = self._folder / "start_waits" / item_id
+            try:
+                if waits:
+                    mark.parent.mkdir(parents=True, exist_ok=True)
+                    mark.touch()
+                else:
+                    mark.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                pass
+
+    def _yes_now(self, run, rec=None, was=None):
+        """The file of this run's row keeps rec, or no yes any more; was: only when the row still has that one. Also when closed:
+        a run that started leaves no yes behind."""
+        item_id = run[5:21]
+        path = self._folder / "start_waits" / item_id
+        with self._mark_lock:
+            with self._lock:
+                if was is not None and self._yes.get(item_id) is not was:
+                    return
+                if rec is not None:
+                    self._yes[item_id] = rec
+                elif self._yes.pop(item_id, None) is None:
+                    return
+            if rec is not None:
+                return job_sources.keep_yes(path, rec)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._keep_mark(item_id)  # a card of this row may wait
+
+    def _tell_gone(self, gone, line=_gone_line):
+        """V2RESTARTKEEP1: one line for all rows of _marks, tried once: each failed try would add another row to the chat.
+        Not shown: the files stay, and the next start says it. gone: the row ids; for _waited_line with the record of each."""
+        for _try in range(GONE_TRIES):
+            texts = [self._tell(3, item_id) for item_id in gone]
+            known = [" ".join(text.split())[:80] for text in texts if type(text) is str and text.strip()]
+            if len(known) == len(gone) or self._halt.wait(self._every):  # once closed _tell says nothing more
+                break
+        if self._tell(0, line(known, len(gone))) is True:
+            for item_id in gone:
+                if line is _waited_line:  # the yes stays for "Başlat", the line is said once
+                    self._yes_now(gone[item_id]["run"], {**gone[item_id], "told": True}, gone[item_id])
+                else:
+                    self._keep_mark(item_id)  # stays when this run asks the row again
 
     def _turns(self, item_id, brief, talk, work):
         """None: the approved brief is in its file. "": it ended and that was said. Else the reason it ended."""
@@ -1151,6 +1296,9 @@ class WorkStarts:
             else:
                 self._rows.pop(row["card_id"], None)
             (self._open.add if pending else self._open.discard)(row["card_id"])  # before it is shown: a tap may follow at once
+        item_id = head[0].partition(" ")[2][5:21]
+        if command is None and _is_item(item_id):
+            self._keep_mark(item_id)
         own = {"own_only": True} if accept or stuck else {}  # AC7ACCEPT4: another paired window never sees the card of a result
         shown = self._tell(1, {**row, "secret": secret, **own}) is True
         if pending:
@@ -1162,6 +1310,8 @@ class WorkStarts:
                     self._stuck.pop(row["card_id"], None)
                 elif row["card_id"] in self._open and not accept and not stuck:  # not answered while it was being shown
                     self._rows[row["card_id"]] = {**row, "secret": secret}
+            if not shown and command is None and _is_item(item_id):
+                self._keep_mark(item_id)
         return shown
 
     def card_rows(self):
@@ -1405,12 +1555,18 @@ class WorkStarts:
         if said in ("approved", "rejected") or refused:
             with self._lock:
                 self._unsure.pop(run[5:21], None)  # before it is queued: this yes is used once
+        if said in ("rejected", "still_waiting"):
+            self._yes_now(run)  # the ledger has no such yes
         if said == "approved":
             self._ready(run, got)
         elif refused:
             self._tell(0, f"“{title}” onayı işlenemedi: {_why(why)}.")
-        elif said == "still_waiting":
+        elif said == "still_waiting" and run in self._texts:
             self._reopen(run, plan_hash)
+        elif said == "still_waiting":  # a yes kept over a restart: this process has no card to show again, _check asks for it
+            with self._lock:
+                self._unsure.pop(run[5:21], None)
+            said = "no_card"
         elif said != "rejected":
             self._tell(0, f"“{title}” başlatılmadı: {_why('not_known')}. “Başlat” iş kaydına yeniden sorar.")
         return said
@@ -1422,10 +1578,10 @@ class WorkStarts:
             self._titles[run] = self._titles[f"item-{item_id}"]
             said = self._ask(run, plan_hash)
         finally:
-            if said != "rejected":
+            if said not in ("rejected", "no_card"):
                 with self._lock:
                     self._busy.discard(item_id)
-        if said == "rejected":  # the row is free for a new plan; _intake drops the busy mark
+        if said in ("rejected", "no_card"):  # a new plan, or the card of the waiting one; _intake drops the busy mark
             self._intake(item_id, brief)
 
     def _again(self, item_id, run):
@@ -1455,6 +1611,9 @@ class WorkStarts:
                 self._facts[run] = {"plan_hash": plan_hash, "size": size if known == plan_hash else None,
                                     **{name: asked[name] for name in job_sources.INTAKE_MORE if name in asked}}
         self._since[run] = int(self._wall())
+        facts = self._facts[run]
+        if "until" in facts:  # without it there is no button, and nothing to get back
+            self._yes_now(run, {**{key: facts[key] for key in ("plan_hash", "size", "until")}, "run": run, "told": False})
         self._wait(run)
         if run in self._offers:
             self._tell(0, f"“{self._titles.get(run, run)}” onaylandı; “Gerçekten çalıştır” ile başlar.")
@@ -1517,6 +1676,7 @@ class WorkStarts:
             except Exception:  # noqa: BLE001 - it may have begun: never a second time in this service
                 with self._lock:
                     self._clicked[run] = job_sources.LIVE_OTHER
+                self._yes_now(run)  # nor in the next one
                 return self._wait(run)
         with self._lock:
             self._clicked.pop(run, None)
@@ -1524,6 +1684,10 @@ class WorkStarts:
                 self._waits[run] = note
         self._refresh()
         self._tell(2)
+        for item in self._queue.waiting():
+            if item.run_id == run:  # the gate was asked just now and did not let it start
+                self._tell(0, f"“{self._titles.get(run, run)}” şimdi başlayamıyor: {self._why_waits(item)}. Jarvis açık kaldıkça ve "
+                              "onayın geçerli oldukça sırası gelince kendiliğinden başlar.")
 
     # -- VZPACK1: a run that a restart cut, and a run that stands at a stuck step -------------------------------
 
@@ -1774,6 +1938,8 @@ class WorkStarts:
         for run, got in done:
             if type(got) is not str:
                 self._not_started(run, _reason(got), "başlatılamadı")
+            else:
+                self._yes_now(run)  # it started: this yes is used
         if changed or done:
             self._tell(2)
 
@@ -1795,10 +1961,12 @@ class WorkStarts:
             self._shown, self._offers = tuple(rows), offers
             return (self._shown, self._offers) != before
 
-    def _line(self, item):
+    def _why_waits(self, item):
         why = item.reason or ""
-        text = "bellek ya da disk boşluğu bekleniyor" if why.startswith("mem.") else _HOLD.get(why, "boş yer bekleniyor")
-        return f"{self._titles.get(item.run_id, item.run_id)} · {text}"
+        return "bellek ya da disk boşluğu bekleniyor" if why.startswith("mem.") else _HOLD.get(why, "boş yer bekleniyor")
+
+    def _line(self, item):
+        return f"{self._titles.get(item.run_id, item.run_id)} · {self._why_waits(item)}"
 
     def _gate(self):
         if self._halt.is_set():
@@ -2305,7 +2473,8 @@ class Host:
             if jobs is not None and p.get("work") is not None:  # JOBPROC1: once, after recover_at_start
                 try:  # a failed work recovery is said and skipped, never the start
                     live = p["live_roots"](self._config) if p.get("live_roots") is not None else None  # VXMARK1
-                    self._work = p["work"](jobs, root, talk / "state", self._boot, **({"live": live} if type(live) is tuple else {}))
+                    self._work = p["work"](jobs, root, talk / "state", self._boot, **({} if type(live) is not tuple else {
+                        "live": live, "start_now": lambda: datetime.fromtimestamp(p["wall"](), timezone.utc)}))
                     got = self._work.recover()
                 except Exception:  # noqa: BLE001
                     got = None

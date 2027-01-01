@@ -571,6 +571,36 @@ def _notes(log):
         return {}
 
 
+def _kept(log):
+    """V2RESTARTKEEP1: (rows, last, owed) of the record: its fixed receipts as voice rows, oldest first; the key of its last
+    turn line; whether the phone approval was on when the last run ended and no line has said so since. Other lines are left out."""
+    rows, last, owed = [], "", False
+    try:
+        for line in log.read():
+            if type(line) is not dict:
+                continue
+            note, text, key, after = (line.get(name) for name in ("note", "text", "key", "after"))
+            if note == "phone":
+                owed = line.get("on") is True
+            elif note == "voice":
+                if type(text) is str and text in _KEPT_LINES:  # a closed list: nothing he typed can come in here
+                    rows.append({"kind": "text", "after": after if type(after) is str and after else last, "who": "system",
+                                 "text": text, "kept": True, "loaded": True})
+                    owed = owed and text != _PHONE_OFF_AGAIN
+            elif type(key) is str and key.startswith(("in:pc:", "reply:")):
+                last = key
+    except Exception:  # noqa: BLE001 - an unreadable record costs these rows, never the window
+        return [], "", False
+    return [{"id": f"voice:{n}", **row} for n, row in enumerate(rows[-_KEPT_ROWS:], 1)], last, owed
+
+
+def _trimmed(rows):
+    """The last _KEPT_ROWS rows that stand in the record and the last _VOICE_ROWS others, in their order."""
+    kept = [row["id"] for row in rows if row.get("kept")][-_KEPT_ROWS:]
+    rest = [row["id"] for row in rows if not row.get("kept")][-_VOICE_ROWS:]
+    return [row for row in rows if row["id"] in kept or row["id"] in rest]
+
+
 def _anchor_end(anchor, entries):
     """F5: the end index just past the anchored entry id; a note gone with its reply anchors on the reply, then the turn; None if gone."""
     pos = {e["id"]: i for i, e in enumerate(entries)}
@@ -654,6 +684,7 @@ class LocalService:
         self._head = None  # POLISHB-TURNLANE1RB2 F1: first id of the worker's newest take, until acked
         self._running = None  # TURNLANE1: (in key, "typed" | "phone" | "recovered") of the turn being asked
         self._queued = set()  # TURNQUEUE1R: typed ids sent and not yet acked
+        self._owed, self._owed_lock = [], threading.Lock()  # V2RESTARTKEEP3: freed texts the inbox has not accepted yet
         self._tz = tz  # E1LOCALWIRE1: wall time -> local offset in minutes; None: no turn is answered locally
         self._day_text = day_text  # AC9ASK1: wall -> the host's screened day summary; None: the question stays chat
         self._brain_choice = brain_choice  # BRAINPICK3A: (family, effort) -> tuple saved, or a Refused; None: no catalog
@@ -673,9 +704,13 @@ class LocalService:
         self._record, self._card_lines = log, {}  # AC2WIRE2: card id -> the short line written before its card (reply_to)
         self._notes = _notes(log)  # RECOVERWIRE1R: written before the service exists, so read once
         self._fail_codes = {}  # FAILCODE1: entry ("in:pc:<id>") -> brain failure code, memory only
-        self._voice_pending, self._voice_rows, self._voice_n = {}, [], 0  # VOICECMD3: device -> pending confirm; reply rows
+        self._voice_rows, last, owed = _kept(log)  # V2RESTARTKEEP1: the receipts of earlier runs
+        self._voice_pending, self._voice_n, self._phone_n = {}, len(self._voice_rows), 0  # VOICECMD3: device -> pending confirm
         self._work_pages = {}  # AC7ACCEPT2: done row of a job -> (its summary page,); only rows _voice_rows still holds
+        if owed:  # the approval itself is off, as at every start; only this one line says so, and it closes the debt
+            self._voice_rows = _trimmed(self._voice_rows + [self._voice_row(_PHONE_OFF_AGAIN, last)])
         # lock order: _voice_lock first, then _send_lock -> _speak_lock, or _vlock; never the other way round
+        # V2RESTARTKEEP3: _owed_lock stands between _voice_lock and _send_lock
         self._voice_lock = threading.Lock()  # VOICECMD3RBFIX: one voice command at a time; it also guards _voice_pending
         # AC3WIRE1: runs is the host's work-run source (detail(), correct()); None: no detail, and a correction is plain text
         self._runs, self._detail, self._fixer = _run_source(runs), (), None
@@ -954,7 +989,10 @@ class LocalService:
         if result.name in _START_COMMANDS:
             return self._start_or_tap(result)
         if result.name in ("phone_approve_on", "phone_approve_off"):  # PHONETOGGLESW1: a phone is stopped before
-            self._phone_approve = result.name == "phone_approve_on"  # send: net_server's list, port's local_only
+            with self._vlock:
+                was, self._phone_approve = self._phone_approve, result.name == "phone_approve_on"  # send: net_server's
+                if was is not self._phone_approve:  # list, port's local_only
+                    self._phone_note()
             return result
         if result.name == "brain_choice":
             return self._choose_brain(result)
@@ -1736,18 +1774,39 @@ class LocalService:
             return None
         return {"id": key, "kind": "text", "after": self._newest(), "who": "system", "text": _CARD_LINE}
 
+    def _phone_note(self):
+        """V2RESTARTKEEP1, under _vlock: the record names the switch only so that the next start can say it is off again.
+        Nothing ever sets the switch from it, and a note that cannot be written never changes the switch."""
+        self._phone_n += 1
+        key = f"phone-line:{self._boot}:{self._phone_n}"
+        try:
+            self._record.append(key, {"key": key, "who": "system", "note": "phone", "on": self._phone_approve})
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _voice_row(self, text, after, page=None):
+        """Under _vlock: a new system row after that entry. A fixed receipt also goes into the record; any other text may be
+        private or a question and stays in memory. A receipt that cannot be written is still shown."""
+        self._voice_n += 1
+        row_id = f"voice:{self._voice_n}" if page is None else f"reply:work-{self._voice_n}"  # port: only a reply has files
+        row = {"id": row_id, "kind": "text", "after": after, "who": "system" if page is None else "jarvis", "text": text}
+        if text in _KEPT_LINES:
+            row["kept"], key = True, f"voice-line:{self._boot}:{self._voice_n}"
+            try:
+                self._record.append(key, {"key": key, "who": "system", "note": "voice", "text": text, "after": after})
+            except Exception:  # noqa: BLE001
+                pass
+        return row
+
     def _say_row(self, text, pending=None, key=None, page=None):
         """page (AC7ACCEPT2): the file name in the output folder that this row's "Aç" opens; None: no open action.
         AC7WIRE1: True only when the view this window draws now holds the new row with its whole text."""
         with self._vlock:
             if pending is not None:
                 self._voice_pending[key] = pending
-            self._voice_n += 1
-            row_id = f"voice:{self._voice_n}" if page is None else f"reply:work-{self._voice_n}"  # port: only a reply has files
-            self._voice_rows = (self._voice_rows + [{"id": row_id, "kind": "text",
-                                                      "after": self._newest(),
-                                                      "who": "system" if page is None else "jarvis",  # port: and only his
-                                                      "text": text}])[-_VOICE_ROWS:]
+            new = self._voice_row(text, self._newest(), page)
+            row_id = new["id"]
+            self._voice_rows = _trimmed(self._voice_rows + [new])
             if page is not None:
                 held = {row["id"] for row in self._voice_rows}
                 self._work_pages = {**{k: v for k, v in self._work_pages.items() if k in held}, row_id: (page,)}
@@ -1780,7 +1839,62 @@ class LocalService:
             text = {"taken": _ANSWER_TAKEN, "wait": _ANSWER_WAIT, "screened": DORA_NOTE}.get(got)
         except Exception:  # noqa: BLE001 - a start object without answer, or a broken one, never blocks the chat
             return None
+        if got == "held":  # V2RESTARTKEEP1: its question is on the screen; until that is answered no chat turn runs from it
+            with self._send_lock:
+                self._barge()
+            return Command(**{**{s: getattr(command, s) for s in Command.__slots__}, "entry_id": None})
+        freed = self._freed() if got == "taken" else None
+        if freed is not None:
+            return self._send_freed(command, key, freed)
         return None if text is None else self._voice_say(command, text)
+
+    def _freed(self):
+        """V2RESTARTKEEP1: the held text that this "hayır" sent back to the chat, or None."""
+        try:
+            text = self._starts.released()
+        except Exception:  # noqa: BLE001 - a start object without it holds no text
+            return None
+        return text if type(text) is str else None
+
+    def _send_freed(self, command, key, text):
+        """Send the held text to the chat; the receipt names its turn, so the window waits for that answer. While the inbox is
+        full the text stays held (_send_owed) and the receipt names no turn."""
+        fields = {s: getattr(command, s) for s in Command.__slots__}
+        held = {"command": Command(**{**fields, "text": text}), "device": key, "entry_id": None}
+        with self._owed_lock:
+            self._owed.append(held)
+        self._send_owed()
+        with self._owed_lock:
+            waits = any(one is held for one in self._owed)
+        if waits:
+            self._say_row(_HELD_WAITS)
+        if held["entry_id"] is None:
+            with self._send_lock:
+                self._barge()
+        return Command(**{**fields, "entry_id": held["entry_id"]})
+
+    def _send_owed(self):
+        """V2RESTARTKEEP3: give the inbox every freed text in order, each at most once, and say what became of it. Only a full
+        inbox leaves a text held. The lock is held over the attempt, so a sender, the worker and stop() never take the same one."""
+        lines = []
+        with self._owed_lock:
+            while self._owed:
+                held = self._owed.pop(0)
+                try:
+                    got = self._put(held["command"], held["device"], False)
+                except Exception as exc:  # noqa: BLE001 - nobody knows whether it went in: never sent a second time
+                    self._count("errors", exc)
+                    got = None
+                if type(got) is Command:
+                    held["entry_id"] = got.entry_id
+                    lines.append(_HELD_SENT)
+                elif type(got) is Refusal and got.reason == "busy":
+                    self._owed.insert(0, held)
+                    break
+                else:
+                    lines.append(_HELD_CLOSED if self._stop.is_set() else _HELD_NOT_SENT)
+        for line in lines:
+            self._say_row(line)
 
     def _send_once(self, command, device):
         """NITROONCE1: _send_text at most once per device and send id; a send without an id is handled as before.
@@ -1830,6 +1944,10 @@ class LocalService:
         handled = self._voice(command, device)  # VOICECMD3: an L0 command acts here only
         if handled is not None:
             return handled
+        return self._put(command, device, waited)
+
+    def _put(self, command, device, waited):
+        """One text into the inbox: the receipt with its turn, or a Refusal."""
         with self._send_lock:  # stop() sets its flag under this lock: never between the check and the put
             if self._stop.is_set():
                 return self._refuse(Refusal("stopped"))
@@ -2132,6 +2250,7 @@ class LocalService:
         """
         with self._send_lock:  # a send in progress finishes its put first; later sends see the flag
             self._stop.set()
+        self._send_owed()  # V2RESTARTKEEP3: every send is refused now, so a text still held is named as lost
         with self._vlock:
             self._rebuild()  # the link is "unknown" from now on
         self._wake.set()
@@ -2194,6 +2313,8 @@ class LocalService:
                     failed = True
                 if self._stop.is_set():
                     break
+                if self._owed and self._waiting() < QUEUE_DEPTH:  # V2RESTARTKEEP3: a turn ended, so a held text goes now
+                    self._send_owed()
                 self._wake.wait(BACKOFF_SECONDS if failed else POLL_SECONDS if self._writer.fresh else IDLE_SECONDS)
         finally:
             if self._lane is not None:  # TURNLANE1: the instance lock is held until the asked turn is done
@@ -2360,7 +2481,8 @@ class LocalService:
             if self._unread and self._writer.now:  # the first read log: rows said before it follow its old turns
                 self._unread = False
                 for row in (*self._voice_rows, *self._card_lines.values()):
-                    row["after"] = self._newest()
+                    if not row.get("loaded"):  # V2RESTARTKEEP1: a receipt of an earlier run has its place
+                        row["after"] = self._newest()
             # LONGFAST1: nothing changed: the kept view is shown again (the host's phone loop wakes on it), none is built
             same = self._built == (*self._sources(), self._bound(self._view))
             vm = self._view if same else self._rebuild()
@@ -2435,7 +2557,13 @@ _START_TEXTS = {"unknown_item": "Bu iş Kalanlar listesinde artık yok; başlat�
                 "not_offered": "Bu iş şu an gerçekten çalıştırılamaz; hiçbir şey başlatılmadı."}
 _ANSWER_TAKEN = "Yanıtın alındı."
 _ANSWER_WAIT = "Bir proje sorusu hazırlanıyor; mesajın alınmadı. Soru ekrana gelince yeniden yaz."
-_VOICE_ROWS = 6  # shortcut: memory-only, last 6 replies; persist them if a restart must keep them
+_VOICE_ROWS = 6  # questions and lines with his words: memory only, the last 6
+_KEPT_ROWS = 50  # V2RESTARTKEEP1: the last receipts of _KEPT_LINES, which the record keeps over a restart
+_PHONE_OFF_AGAIN = "Telefondan onay yeniden başlatmadan sonra yine kapalı; istersen yeniden aç."
+_HELD_SENT = "Tamam, mesajını sohbete gönderdim; iş sorusu açık duruyor."
+_HELD_NOT_SENT = "Beklettiğim mesajı sohbete gönderemedim; onu yeniden yaz. İş sorusu açık duruyor."
+_HELD_WAITS = "Mesajın bekliyor: sohbet sırası dolu, yer açılınca gönderirim. İş sorusu açık duruyor."  # no result: not kept
+_HELD_CLOSED = "Beklettiğim mesaj sohbete gitmedi, çünkü JARVIS kapandı. İstersen yeniden yaz."
 _VOICE_ASK_STOP = "Çalışan işi durdurayım mı? Onay için: evet durdur"
 _VOICE_ASK_RESUME = "Konveyöre devam edeyim mi? Onay için: evet devam"
 _VOICE_NO_PENDING = "Bekleyen bir onay yok; hiçbir şey yapılmadı."
@@ -2464,6 +2592,14 @@ _FIX_FULL = "İşin düzeltme kutusu dolu; düzeltme iletilmedi."
 _FIX_UNSURE = "Düzeltmenin işe ulaştığı doğrulanamadı."
 _FIX_ASK = "Birden çok iş çalışıyor: {}. Düzeltme hangisi için? İşin adını yaz."
 _FIX_NO_MATCH = "Düzeltmenin hangi iş için olduğu anlaşılmadı; hiçbir şey değiştirilmedi."  # VOICEUSE1
+# V2RESTARTKEEP1: the only texts written to and read from the record as voice receipts. Every one is a fixed sentence without a
+# name or his words; a question is never here, because after a restart nothing waits for its answer,
+# and neither is _FIX_SENDING: it is no result, and after a restart nothing is being sent.
+_KEPT_LINES = frozenset((
+    _VOICE_NO_PENDING, _VOICE_GONE, _VOICE_STOPPED, _VOICE_PAUSED, _VOICE_RESUMED, _VOICE_TOPIC, _VOICE_FAILED,
+    _VOICE_NO_TOPIC, _VOICE_NOT_OPENED, _VOICE_BAD_TEXT, _START_LISTED, _FIX_NO_JOB, _FIX_LOST, _FIX_NOT_STOPPED, _FIX_LISTED,
+    _FIX_NOT_LISTED, _FIX_STORED, _FIX_GONE, _FIX_FULL, _FIX_UNSURE, _FIX_NO_MATCH, _ANSWER_TAKEN, _ANSWER_WAIT,
+    *_START_TEXTS.values(), _PHONE_OFF_AGAIN, _HELD_SENT, _HELD_NOT_SENT, _HELD_CLOSED, DORA_NOTE))
 _WHICH = ("fix_which", "correct")  # the pending kinds of _FIX_ASK
 _WHICH_REPEATS = 2
 _ORDER = ("ilki", "ikincisi")  # shortcut: two jobs of one name; a third one has no word and cannot be named

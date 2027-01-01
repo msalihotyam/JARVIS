@@ -321,14 +321,14 @@ class ClickTest(LiveCase):
         self.starts._pump()
         self.assertEqual((len(self.runs()), self.mark()["run"]), (1, run))
 
-    def test_the_mark_holds_the_moment_of_the_click(self):
+    def test_the_mark_holds_the_moment_of_the_start(self):  # V2RESTARTKEEP3: not that of the click, which waits for it
         def programs():
             self.now = START_NOW + 900  # the checks after the click took their time
         self.boot(live_programs=programs)
         self.now = START_NOW + 60
         self.click(self.offered())
         self.assertTrue(until(self.runs))
-        self.assertEqual(datetime.fromisoformat(self.mark()["at"]).timestamp(), START_NOW + 60)
+        self.assertEqual(datetime.fromisoformat(self.mark()["at"]).timestamp(), START_NOW + 900)
 
     def test_neg_a_cancel_in_the_queue_drops_the_mark(self):
         self.boot()
@@ -419,6 +419,7 @@ class ClickTest(LiveCase):
         self.boot()
         run = self.offered()
         self.host.stop(5.0)
+        self.now += 7200  # V2RESTARTKEEP3: his yes ran out meanwhile; a good one comes back (test_face_restart_keep)
         self.boot(root=self.root, intake=LiveIntake(
             lambda mode, facts: {"end": "already_taken"} if mode in ("intake", "show") else facts))
         self.refused(run, "not_offered")

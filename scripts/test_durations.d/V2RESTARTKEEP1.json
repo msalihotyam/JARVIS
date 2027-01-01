@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_restart_keep.PhoneLineTests": 2.0,
+    "tests.test_face_restart_keep.ReceiptTests": 2.0,
+    "tests.test_face_restart_keep.CardGoneTests": 2.0,
+    "tests.test_face_restart_keep.GoneLineTests": 2.0,
+    "tests.test_face_restart_keep.DialogGoneTests": 2.0,
+    "tests.test_face_restart_keep.HeldChatTests": 2.0,
+    "tests.test_face_restart_keep.WindowRestartTests": 2.0,
+    "tests.test_face_restart_keep.CardRestartTests": 2.0,
+    "tests.test_face_host_parity.RestartKeepSetupTests": 1.0
+  }
+}

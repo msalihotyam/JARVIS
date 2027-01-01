@@ -402,6 +402,51 @@ class StaticTest(unittest.TestCase):
         self.assertEqual(host.count("job_sources.PhoneSends("), 1)
 
 
+class WaitingYesTest(unittest.TestCase):
+    """V2RESTARTKEEP3 4: the record of an approved run that did not start, read back as bytes that anyone may have written."""
+    GOOD = {"run": "item-" + "ab" * 8, "plan_hash": "cd" * 32, "size": "small", "until": "1800000000", "told": False}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = pathlib.Path(tmp.name) / "start_waits" / ("ab" * 8)
+
+    def read(self, raw):
+        self.path.parent.mkdir(exist_ok=True)
+        self.path.write_bytes(raw if type(raw) is bytes else json.dumps(raw).encode())
+        return src.waiting_yes(self.path)
+
+    def test_neg_bytes_that_are_no_record_are_none(self):
+        self.assertIsNone(src.waiting_yes(self.path))  # no file
+        good = json.dumps(self.GOOD).encode()
+        for name, raw in (("empty", b""), ("text", b"evet"), ("not utf-8", b"\xff\xfe"), ("deep", b"[" * 1000),
+                          ("list", b"[]"), ("too long", good + b" " * src.WAIT_CAP)):
+            with self.subTest(name):
+                self.assertIsNone(self.read(raw))
+
+    def test_neg_a_record_with_a_wrong_field_is_none(self):
+        for name, change in (("more", {"ok": 1}), ("told", {"told": 1}), ("until", {"until": "morgen"}), ("until number", {"until": 1800000000}),
+                             ("hash", {"plan_hash": "x"}), ("size", {"size": "huge"}), ("run", {"run": "item-../x"}),
+                             ("another row", {"run": "item-" + "ef" * 8})):
+            with self.subTest(name):
+                self.assertIsNone(self.read({**self.GOOD, **change}))
+        for key in self.GOOD:
+            with self.subTest(missing=key):
+                self.assertIsNone(self.read({k: v for k, v in self.GOOD.items() if k != key}))
+
+    def test_neg_a_record_that_cannot_be_written_raises_nothing(self):
+        self.path.mkdir(parents=True)
+        src.keep_yes(self.path, self.GOOD)
+        self.assertTrue(self.path.is_dir())
+
+    def test_a_kept_record_comes_back_as_it_was(self):
+        for record in (self.GOOD, {**self.GOOD, "size": None, "told": True}):
+            with self.subTest(size=record["size"]):
+                src.keep_yes(self.path, record)
+                self.assertEqual(record, src.waiting_yes(self.path))
+                self.assertEqual([self.path], list(self.path.parent.iterdir()))
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -1308,6 +1353,48 @@ class TrialMarkTest(Base):
         self.assertIs(runs.drop_trial(self.RUN), True)
         self.assertTrue(self.mark.exists())  # a job that runs keeps its mark until it ends
 
+    def test_five_hours_in_the_queue_leave_the_job_its_whole_time(self):
+        """V2RESTARTKEEP3: he clicked at 17:16, the queue let it go at 22:16. The time of the job counts from there."""
+        click = datetime(2026, 12, 31, 14, 16, tzinfo=timezone.utc)
+        times = [click + timedelta(hours=5), click + timedelta(hours=6)]
+        runs = self.live_runs(start_now=lambda: times.pop(0))
+        self.assertIsNone(runs.open_trial(self.RUN, self.HASH, "small", click))
+        opened = json.loads(self.mark.read_bytes())
+        self.assertIs(type(runs.start(self.RUN, "x")), str)
+        self.assertEqual(json.loads(self.mark.read_bytes()), {**opened, "at": "2026-12-31T19:16:00+00:00"})
+        self.assertEqual(runs.start(self.RUN, "x"), src.Refused("busy"))  # once: the job has begun
+        self.assertEqual(json.loads(self.mark.read_bytes())["at"], "2026-12-31T19:16:00+00:00")
+        self.assertEqual(len(self.children), 1)
+
+    def test_neg_a_start_moves_no_mark_but_its_own(self):
+        later = self.AT + timedelta(hours=5)
+        for name, boot, run in (("another boot", "f" * 16, self.RUN), ("another run", self.BOOT, self.OTHER)):
+            with self.subTest(name):
+                self.assertIsNone(self.write(run, boot))
+                was = self.mark.read_bytes()
+                runs = self.live_runs(start_now=lambda: later)
+                self.assertIs(type(runs.start(self.RUN, "x")), str)
+                self.assertEqual(self.mark.read_bytes(), was)
+                self.children[-1].live = False
+                join_watchers()
+                self.mark.unlink()
+
+    def test_neg_a_mark_that_cannot_take_the_start_starts_nothing(self):
+        for name, where, broken in (("refused", "src", {"return_value": src.Refused("io")}),
+                                    ("raises", "src", {"side_effect": OSError("disk")}),
+                                    ("no clock", "runs", {"side_effect": OverflowError("clock")})):
+            with self.subTest(name):
+                runs = self.live_runs()
+                self.assertIsNone(runs.open_trial(self.RUN, self.HASH, "small", self.AT))
+                with mock.patch.object(*((src, "_put_trial") if where == "src" else (runs, "_start_now")), **broken):
+                    self.assertEqual(runs.start(self.RUN, "x"), src.Refused("spawn_failed"))
+                self.assertEqual(self.children, [])
+                self.assertFalse(self.mark.exists())  # a new click may open it again
+                self.assertIsNone(runs.open_trial(self.RUN, self.HASH, "small", self.AT))
+                self.assertIs(type(runs.start(self.RUN, "x")), str)
+                self.children.pop().live = False
+                join_watchers()
+
     def test_the_row_says_in_which_step_the_job_ended(self):
         runs, path = self.live_runs(), src.step_path(self.dir / "w", self.RUN)
         path.parent.mkdir(parents=True)
@@ -1649,6 +1736,15 @@ class ResumeClickTest(Base):
         self.assertIs(type(runs.resume_trial(self.RUN)), str)
         self.assertEqual(self.modes, ["cut", "resume", "run"])
         self.assertEqual(json.loads(self.mark.read_bytes())["size"], "medium")
+
+    def test_neg_a_cut_run_keeps_its_first_start(self):
+        """V2RESTARTKEEP3: "Devam et" is no first start. Its mark keeps the click, and the child counts from the first
+        start in the run's own record (test_work_proc: test_neg_a_resume_after_the_clock_ran_out_starts_nothing)."""
+        click = datetime(2026, 12, 31, 14, 16, tzinfo=timezone.utc)
+        runs = self.click_runs(start_now=lambda: click + timedelta(hours=5))
+        self.assertIs(type(runs.resume_trial(self.RUN, click)), str)
+        self.assertEqual(json.loads(self.mark.read_bytes())["at"], "2026-12-31T14:16:00+00:00")
+        self.assertEqual(self.modes, ["cut", "resume", "run"])
 
     def test_neg_the_claim_stays_when_nobody_knows_how_far_it_came(self):
         for name, change in (("no report", lambda: self.reports.update(resume=None)),
