@@ -1579,6 +1579,32 @@ class WorkRuns:
         self._marked.add(run_id)
         return False
 
+    def _tell_end(self, run_id, report):
+        """The host hears that a place is free: a run ended (its report) or the slot was given back (None)."""
+        if self._ended is not None:
+            try:
+                self._ended(run_id, report)
+            except Exception:  # noqa: BLE001 - the end is recorded; only its card or row is missing
+                _log.warning("the end of a run was not shown")
+
+    def _give_back(self, run_id, job=None, claims=None, wrote=False):
+        """The ONE place that frees the slot _resuming, after any use and after an error; the host hears it once.
+
+        job: the job the use started; its own end tells then, so nothing is said here unless it ended already, while
+        the slot was still taken. claims: the set that lets go of the run. wrote: the mark is of this use and ends
+        with it when no job began."""
+        began = type(job) is str
+        with self._lock:
+            self._resuming = None
+            if claims is not None:
+                claims.discard(run_id)
+            if (wrote or self._dropped) and not began:
+                self._not_begun(run_id)
+            self._dropped = False  # it was of this use
+            tells = not began or run_id not in self._live
+        if tells:
+            self._tell_end(run_id, None)
+
     def _not_begun(self, run_id):
         """Under _lock: a start in which no job began ends its mark too, but never that of a live run, or of one
         that is being resumed: resume_trial ends its own."""
@@ -1701,11 +1727,7 @@ class WorkRuns:
             finally:
                 self._live.pop(run_id, None)
                 self._first = (run_id, *(run for run in self._first if run != run_id))[:WAITING_CAP]
-        if self._ended is not None:
-            try:
-                self._ended(run_id, got)
-            except Exception:  # noqa: BLE001 - the end is recorded; only its card or row is missing
-                _log.warning("the end of a run was not shown")
+        self._tell_end(run_id, got)
 
     def _why(self, run_id, got):
         """What the row says about an end; a live job that did not finish never ends without a sentence."""
@@ -1775,7 +1797,12 @@ class WorkRuns:
             if run_id == self._resuming:
                 self._dropped = True  # resume_trial ends the mark when it starts no job
                 return True
-            return run_id in self._live or self._end_mark(run_id)
+            if run_id in self._live:
+                return True
+            gone = self._end_mark(run_id)
+        if gone:
+            self._tell_end(run_id, None)  # no child ends here, and another run may wait for this mark
+        return gone
 
     def cut_runs(self):
         """Which runs that a restart cut can go on now, newest last: [{"run", "plan_hash", "size"}], or a Refused.
@@ -1860,12 +1887,7 @@ class WorkRuns:
         except Exception:  # noqa: BLE001 - nobody knows how far it came: the claim stays
             return Refused("resume_failed")
         finally:
-            with self._lock:
-                self._resuming = None
-                if sure:
-                    self._resumed.discard(run_id)
-                if (wrote or self._dropped) and type(job) is not str:
-                    self._not_begun(run_id)
+            self._give_back(run_id, job, self._resumed if sure else None, wrote)
 
     def stop_paused(self, run_id):
         """His "durdur" on a run that stands at a stuck step: one child ends it. The run id, or a typed refusal.
@@ -1887,8 +1909,7 @@ class WorkRuns:
         except Exception:  # noqa: BLE001 - nobody knows how far it came
             got = None
         finally:
-            with self._lock:
-                self._resuming = None
+            self._give_back(run_id)
         if type(got) is Refused:
             return got
         if got is None or got["end"] != "done" or got["runs"] != [run_id]:
@@ -1947,12 +1968,7 @@ class WorkRuns:
         finally:
             if sure and noted is not None:
                 work_inbox.ack(self._reports, run_id, noted)
-            with self._lock:
-                self._resuming = None
-                if sure or type(job) is str:
-                    self._again.discard(run_id)
-                if (wrote or self._dropped) and type(job) is not str:
-                    self._not_begun(run_id)
+            self._give_back(run_id, job, self._again if sure or type(job) is str else None, wrote)
 
     def lives(self, run_id):
         """Has this work-run a live child now?"""
@@ -2081,8 +2097,7 @@ class WorkRuns:
         try:
             got = self._resume_child(run_id)
         finally:
-            with self._lock:
-                self._resuming = None
+            self._give_back(run_id)
         if type(got) is Refused:
             return got
         if got is None or got["end"] != "done" or got["runs"] != [run_id]:

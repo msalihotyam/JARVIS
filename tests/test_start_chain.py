@@ -786,6 +786,130 @@ class ResultTest(live.LiveCase):
         self.assertTrue(until(lambda: self.answered() == [False, True]))
         self.assertEqual((seen, [c for c in self.starts._answers if c != card]), ([], []))
 
+    def test_neg_a_stop_child_leaves_no_waiting_run_behind(self):
+        """CDX F15, the whole path: the child that stops another run holds the one place, his yes comes meanwhile, and
+        the run goes on by itself when that child has ended."""
+        run = self.begun("ekran okunaklı")
+        card, runs = self.card(), self.starts._runs
+        other, hold, at_work, got = "item-" + "f" * 16, threading.Event(), threading.Event(), []
+        self.addCleanup(hold.set)
+        real = runs._ask
+
+        def ask(mode, *a, **k):
+            if mode != "stop":
+                return real(mode, *a, **k)
+            at_work.set()
+            hold.wait(30)
+            return {"end": "done", "runs": [other]}
+        self.patch(runs, "_ask", ask)
+        stop = threading.Thread(target=lambda: got.append(runs.stop_paused(other)))
+        stop.start()
+        self.assertTrue(at_work.wait(30))
+        self.tap(card)
+        self.said_row("başka bir işin bitmesini bekliyor")
+        self.assertEqual((self.answered(), self.starts._later), ([False], {run}))
+        self.quiet()
+        self.assertEqual(self.answered(), [False])  # nothing starts beside the other child
+        hold.set()
+        stop.join(30)
+        self.said_row("teslim edildi")
+        self.assertEqual((got, self.answered(), self.starts._later), ([other], [False, True], set()))
+
+    def test_neg_a_failed_scan_is_remembered(self):
+        """CDX F16: after a scan that failed no later end drains the runs that were put off from the old facts."""
+        run = self.begun("ekran okunaklı")
+        self.card()
+        gone_on, old = [], dict(self.starts._results)
+        self.patch(self.starts, "_next", lambda one: gone_on.append((one, self.starts._results.get(one))))
+        ended = {"end": "failed", "runs": [], "reason": "live: needs_input", "waiting": [2]}
+        with self.starts._lock:
+            self.starts._later |= {run, "gone"}
+            self.starts._results["gone"] = old[run]
+        self.kids.torn = True
+        self.starts._after_run("another", ended)
+        for end in (None, ended):  # the next end asks again, also one without a report
+            self.starts._after_run("another", end)
+            self.assertEqual((self.starts._later, gone_on), ({run, "gone"}, []))
+        self.kids.torn, reads = False, self.kids.reads
+        new = {**self.kids.waits[run], "state": "integrating"}
+        self.kids.waits[run] = new
+        self.starts._after_run("another", None)
+        self.assertEqual((self.kids.reads - reads, self.starts._later), (1, set()))
+        self.assertEqual(gone_on, [("gone", None), (run, self.starts._results[run])])  # the new facts, and none
+        self.assertEqual(self.starts._results[run]["state"], "integrating")
+        self.starts._after_run("another", None)
+        self.assertEqual(self.kids.reads - reads, 1)  # it is asked once more, not for ever
+
+    def test_neg_a_scan_that_fails_meanwhile_keeps_the_runs(self):
+        run = self.begun("ekran okunaklı")
+        self.card()
+        gone_on, real = [], self.starts._report
+        self.patch(self.starts, "_next", gone_on.append)
+        self.starts._later.add(run)
+        self.starts._unread = object()
+
+        def newer(*a):  # while this good answer is on its way, a later scan fails
+            got = real(*a)
+            self.starts._unread = object()
+            return got
+        self.patch(self.starts, "_report", newer)
+        self.starts._after_run("another", None)
+        self.assertEqual((self.starts._later, gone_on), ({run}, []))
+
+    def test_neg_a_scan_goes_on_with_no_run_that_works_already(self):
+        run = self.begun("ekran okunaklı")
+        self.card()
+        gone_on = []
+        self.patch(self.starts, "_next", gone_on.append)
+        self.patch(self.starts._runs, "lives", lambda _run: True)
+        self.starts._later.add(run)
+        self.starts._unread = object()
+        self.starts._after_run("another", None)
+        self.assertEqual((self.starts._later, gone_on), (set(), []))
+
+    def test_neg_a_good_report_without_a_run_is_no_failed_scan(self):
+        run = self.begun("ekran okunaklı")
+        self.card()
+        self.kids.waits.clear()
+        self.starts._later.add(run)
+        self.starts._unread = object()
+        self.starts._after_run("another", None)
+        self.assertEqual((self.starts._unread, self.starts._later, run in self.starts._results), (None, set(), False))
+
+    def test_neg_an_answer_older_than_the_last_child_starts_no_second_one(self):
+        """Two scans cross: the run of the first answer was delivered before the second answer was there."""
+        run = self.begun("ekran okunaklı")
+        self.card()
+        gone_on, real, began = [], self.starts._report, [1]
+        self.patch(self.starts, "_next", gone_on.append)
+
+        def crossed(*a):
+            got = real(*a)
+            self.starts._resumed[run] = began[0]
+            return got
+        self.patch(self.starts, "_report", crossed)
+        ended = {"end": "failed", "runs": [], "reason": "live: needs_input", "waiting": [2]}
+        self.starts._after_run(run, ended)
+        self.assertEqual(gone_on, [])
+        self.starts._after_run(run, ended)  # no child began since this question
+        self.assertEqual(gone_on, [run])
+
+    def test_neg_a_full_report_drops_no_run_it_does_not_name(self):
+        run = self.begun("ekran okunaklı")
+        self.card()
+        gone_on, old = [], self.starts._results[run]
+        self.patch(self.starts, "_next", lambda one: gone_on.append((one, self.starts._results.get(one))))
+        for count, facts in ((job_sources.WAITING_CAP, old), (job_sources.WAITING_CAP - 1, None)):
+            with self.subTest(count):
+                names = ["item-" + f"{n:016x}" for n in range(count)]
+                self.kids.waits = {name: {**old, "run": name} for name in names}
+                gone_on.clear()
+                self.starts._results = {run: old, **self.kids.waits}
+                self.starts._later = {run}
+                self.starts._unread = object()
+                self.starts._after_run("another", None)
+                self.assertEqual((gone_on, self.starts._later), ([(run, facts)], set()))
+
 
 def at_the_door(calls):
     return ["--finish-only" in call for call in calls]
