@@ -698,6 +698,45 @@ class WorkReportTest(unittest.TestCase):
                 self.assertIsNone(self.read({"end": "failed", "runs": [], **extra}))
 
 
+class WaitsTest(unittest.TestCase):
+    """E3FACTS1: what a report says of the runs that stand still."""
+
+    LOST = {"r": ("unknown", 0), "s": ("unknown", 0)}
+
+    def test_the_closed_words_are_read(self):
+        for word, at in (("blocked", 0), ("decision", 5), ("acceptance", src._WAIT_MS_MAX), ("unknown", 0)):
+            self.assertEqual({"s": (word, at)}, src._read_waits([["s", word, at]], ("r", "s")))
+        full = [[f"r{n}", "blocked", n] for n in range(src.RUNS_CAP)]
+        self.assertEqual(src.RUNS_CAP, len(src._read_waits(full, [row[0] for row in full])))
+
+    def test_neg_one_damaged_entry_makes_every_run_unknown(self):
+        good = ["r", "blocked", 5]
+        for bad in (None, {}, "r", 7, [], [good, None], [good, "abc"], [good, ["s", "blocked"]],
+                    [good, ["s", "blocked", 5, "why"]], [good, ("s", "blocked", 5)], [good, [7, "blocked", 5]],
+                    [good, [["s"], "blocked", 5]], [good, ["s", ["blocked"], 5]], [good, ["s", None, 5]],
+                    [good, ["x", "blocked", 5]], [good, good], [good, ["s", "over", 5]], [good, ["s", "Blocked", 5]],
+                    [good, ["s", "a worker wrote this", 5]], [good, ["s", "blocked", True]],
+                    [good, ["s", "blocked", 5.0]], [good, ["s", "blocked", "5"]], [good, ["s", "blocked", -1]],
+                    [good, ["s", "blocked", src._WAIT_MS_MAX + 1]]):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.LOST, src._read_waits(bad, ("r", "s")))
+
+    def test_neg_a_list_over_the_cap_is_not_read(self):
+        rows = [[f"r{n}", "blocked", n] for n in range(src.RUNS_CAP + 1)]
+        got = src._read_waits(rows, [row[0] for row in rows])
+        self.assertEqual({("unknown", 0)}, set(got.values()))
+
+    def test_neg_hostile_values_never_raise(self):
+        def check(value):
+            for waits in (value, [value], [["r", value, 5]], [[value, "blocked", 5]], [["r", "blocked", value]]):
+                got = src._read_waits(waits, ("r",))
+                self.assertEqual(["r"], list(got))
+                self.assertIn(got["r"][0], ("blocked", "unknown"))
+        for value in (*HOSTILE_NUMBERS, *HOSTILE_TEXT):
+            with self.subTest(value=repr(value)[:60]):
+                check(value)
+
+
 TEXT_REPORT = {"end": "text", "run": "item-" + "0a" * 8, "plan_hash": "b" * 64, "text": "Amaç: tarif"}
 
 
@@ -971,6 +1010,120 @@ class WorkDetailTest(Base):
             self.assertEqual([j.title for j in self.sources.jobs() if j.id == job_id], [title])
             self.assertIn(run_id, self.runs._live)  # the title never names the run
             self.assertEqual(self.runs.start(run_id, "başka"), src.Refused("busy"))
+
+    def end(self, runs, report, shown="Tarif defteri", run_id="item-" + "1" * 16):
+        """One child of run_id that leaves this report and exits. Its job id."""
+        argvs = []
+
+        def launch(argv):
+            argvs.append(argv)
+            self.children.append(Child())
+            return self.children[-1]
+        runs._launch = launch
+        job_id = runs.start(run_id, shown)
+        self.assertIsInstance(job_id, str)
+        pathlib.Path(argvs[0][argvs[0].index("--report") + 1]).write_text(json.dumps(report), encoding="utf-8")
+        self.children[-1].live = False
+        join_watchers()
+        return job_id
+
+    def test_a_wait_is_kept_with_the_title_of_the_row_and_ends_with_the_run(self):
+        run_id = "item-" + "1" * 16
+        for word, state, resume, asks in (("blocked", RunState.BLOCKED_BUDGET, RunState.BUILDING, ()),
+                                          ("decision", RunState.NEEDS_INPUT, RunState.BUILDING, ()),
+                                          ("acceptance", RunState.ACCEPTING, None, (run_id,))):
+            with self.subTest(word=word):
+                runs = self.make(poll=0.01)
+                waits = {"end": "done", "runs": [], "waits": [[run_id, word, 1500]]}
+                job_id = self.end(runs, waits)
+                self.assertEqual((src.RunFact(run_id, "Tarif defteri", word, 1500),), runs.facts())
+                (row,), waiting, quiet = runs.attention()
+                self.assertEqual((row.run_id, row.state, row.resume_state), (run_id, state, resume))
+                self.assertEqual(datetime(1970, 1, 1, 0, 0, 1, 500000, tzinfo=timezone.utc), row.updated_at)
+                self.assertEqual((waiting, quiet), (asks, frozenset({job_id})))
+                for end in sorted({*src.WORK_ENDS} - {"done", "failed"}):  # these say nothing about the wait
+                    self.end(runs, {"end": end, "runs": []})
+                    self.assertEqual(word, runs.facts()[0].word, end)
+                self.end(runs, {"end": "done", "runs": []})  # it went on: the wait is over, its last job is told
+                (row,), waiting, now_quiet = runs.attention()
+                self.assertEqual((row.state, waiting, now_quiet), (RunState.DONE, (), quiet))
+                runs.close_all()
+
+    def test_neg_an_unknown_wait_is_a_none_row_and_a_run_without_one_waits_for_nothing(self):
+        run_id = "item-" + "1" * 16
+        runs = self.make(poll=0.01)
+        self.end(runs, {"end": "done", "runs": []})
+        (row,), waiting, quiet = runs.attention()  # E3FACTS1FIX: an ended run is a DONE row, it raises nothing
+        self.assertEqual((row.run_id, row.state, row.resume_state, waiting, quiet), (run_id, RunState.DONE, None, (), frozenset()))
+        job_id = self.end(runs, {"end": "done", "runs": [], "waits": [[run_id, "a worker wrote this", 5]]}, shown=None)
+        self.assertEqual((src.RunFact(run_id, run_id, "unknown", 0),), runs.facts())
+        self.assertEqual(((None,), (), frozenset({job_id})), runs.attention())
+
+    def test_an_end_without_a_wait_is_over_also_with_no_earlier_fact(self):
+        # E3FACTS1FIX F1: after a restart the wait is known only to the ladder; the row of the ended run closes it
+        run_id = "item-" + "1" * 16
+        for end in ("done", "failed"):
+            with self.subTest(end=end):
+                runs = self.make(poll=0.01)
+                self.end(runs, {"end": end, "runs": []})
+                self.assertEqual((src.RunFact(run_id, "Tarif defteri", "over", 0),), runs.facts())
+                (row,), waiting, quiet = runs.attention()
+                self.assertEqual((row.run_id, row.state, waiting, quiet), (run_id, RunState.DONE, (), frozenset()))
+                runs.close_all()
+
+    def test_neg_an_end_that_says_nothing_of_the_wait_keeps_no_fact(self):
+        for end in sorted({*src.WORK_ENDS} - {"done", "failed"}):
+            with self.subTest(end=end):
+                runs = self.make(poll=0.01)
+                self.end(runs, {"end": end, "runs": []})
+                self.assertEqual(((), ((), (), frozenset())), (runs.facts(), runs.attention()))
+                runs.close_all()
+
+    def test_neg_the_ended_runs_kept_are_bounded_and_a_waiting_run_is_never_dropped(self):
+        runs = self.make()
+        ids = ["item-%016d" % n for n in range(src.OVER_CAP + 3)]
+        runs._learn(ids[0], None, {"end": "done", "waits": [[ids[0], "decision", 5]]}, ())
+        for run_id in ids[1:]:
+            runs._learn(run_id, None, {"end": "done"}, ())
+        self.assertEqual([ids[0], *ids[3:]], [fact.run_id for fact in runs.facts()])  # the two oldest ended ones went
+        runs._learn(ids[3], None, {"end": "failed"}, ())  # ended again: now the newest
+        runs._learn(ids[1], None, {"end": "done"}, ())
+        self.assertEqual([ids[0], *ids[5:], ids[3], ids[1]], [fact.run_id for fact in runs.facts()])
+        self.assertEqual("decision", runs.facts()[0].word)
+
+    def test_race_an_ended_job_is_never_seen_without_its_wait(self):
+        run_id, seen = "item-" + "1" * 16, []
+        runs = self.make(poll=0.01)
+        real = self.sources.end
+
+        def ended(job_id, *args, **more):
+            seen.append((runs.attention()[2], job_id))  # a pass that reads just before the job ends
+            return real(job_id, *args, **more)
+        with mock.patch.object(self.sources, "end", ended):
+            job_id = self.end(runs, {"end": "done", "runs": [], "waits": [[run_id, "acceptance", 5]]})
+        self.assertEqual([(frozenset({job_id}), job_id)], seen)
+
+    def test_the_waits_of_a_recovery_are_kept_and_a_damaged_one_is_unknown(self):
+        ids = ["item-" + "1" * 16, "item-" + "2" * 16]
+        for waits, words in (([[ids[0], "decision", 5]], {ids[0]: "decision"}),
+                             ([[ids[0], "decision", 5], ["x", "decision", 5]], dict.fromkeys(ids, "unknown"))):
+            def launch(argv, waits=waits):
+                pathlib.Path(argv[argv.index("--report") + 1]).write_text(
+                    json.dumps({"end": "done", "runs": ids, "waits": waits}), encoding="utf-8")
+                child = Child()
+                child.live = False
+                return child
+            with self.subTest(words=words):
+                sources = src.make(self.dir / f"state{len(words)}")
+                runs = self.make(sources, launch=launch)
+                runs._db = self.dir / "ledger-of-the-test"  # there is a ledger: the child runs
+                runs._db.touch()
+                self.assertEqual(ids, runs.recover())
+                self.assertEqual(words, {fact.run_id: fact.word for fact in runs.facts()})
+                self.assertEqual({fact.run_id for fact in runs.facts()}, {fact.title for fact in runs.facts()})
+                jobs = [job.id for job in sources.jobs()]
+                self.assertEqual((2, len(words)), (len(jobs), len(runs.attention()[2])))
+                self.assertLessEqual(runs.attention()[2], set(jobs))
 
     def test_live_count_is_the_number_of_owned_runs(self):
         self.assertEqual(self.runs.live_count(), 0)

@@ -1567,6 +1567,11 @@ class VoiceCmdTests(Case):
         svc, _ = self.voice()
         self.chat(svc, "bugün ne yaptın")
 
+    def test_neg_warm_words_without_a_brain_port_stay_chat(self):
+        svc, _ = self.voice()  # E1WIRE2: no warm state, so no answer may claim a kept session
+        self.chat(svc, "sıcak tut")
+        self.chat(svc, "sıcak tutma")
+
     def test_neg_other_words_never_ask_for_the_day_text(self):
         asked = []
         svc, _ = self.voice(day_text=lambda wall: asked.append(wall) or "x")
@@ -3400,7 +3405,8 @@ class IdleRuleTests(Case):
         return made.call_count
 
     def test_neg_a_change_is_never_missed_by_the_idle_rule(self):
-        svc = self.parked()
+        now = [1000.0]
+        svc = self.parked(warm=ls.WarmState(lambda: now[0]))
         svc._voice_rows = [{"id": "voice:1", "kind": "text", "after": "in:pc:1", "who": "system", "text": "Ses"}]
         svc._card_lines = {"card-1": {"id": "voice:2", "kind": "text", "after": "in:pc:1", "who": "system", "text": "Is"}}
         self.tick(svc)
@@ -3435,6 +3441,9 @@ class IdleRuleTests(Case):
             ("window", put("_window", "large"), lambda: svc.view().window),
             ("detail", put("_detail", (detail_row(),)), lambda: svc.view().job_detail),
             ("pane", put("_pane", START_PANE), lambda: panes(svc.view())),
+            ("warm", lambda: svc._warm.on("Tarif"), lambda: svc.view().warm),  # E1WIRE2RL2
+            ("warm minutes", lambda: now.__setitem__(0, now[0] + 120), lambda: svc.view().warm),
+            ("warm off", svc._warm.off, lambda: svc.view().warm),
             ("link", svc._stop.set, lambda: svc.view().link),
         )
         for name, change, probe in changes:
@@ -3844,6 +3853,415 @@ class AsPictureTests(Case):
 
     def test_neg_a_question_that_is_not_known_decides_nothing(self):
         self.assertEqual(self.flagged(self.turn("c", "gone", kind="retry"), self.turn("d", self.ASK, kind="retry")), [])
+
+
+class WarmStateTests(unittest.TestCase):
+    """E1WIRE2: the one warm-session state of a service over an injected clock."""
+
+    def setUp(self):
+        self.now = 1000.0
+        self.warm = ls.WarmState(lambda: self.now)
+
+    def turn(self, chat="a", session="s1", keys=("k",), ok=True):
+        number, _held, _closed = self.warm.begin(chat)
+        return self.warm.finish(chat, number, ok, session if ok else "", keys)
+
+    def test_neg_a_turn_is_outside_the_session_while_warm_is_off(self):
+        self.assertEqual(self.warm.begin("a"), (0, "", False))
+        self.assertFalse(self.warm.off())
+        self.assertIsNone(self.warm.field())
+        self.assertFalse(self.warm.is_open())
+
+    def test_neg_an_unknown_topic_opens_nothing_and_its_turn_closes_warm(self):
+        self.assertFalse(self.warm.on(None))
+        self.assertFalse(self.warm.hold(None, 5))
+        self.assertFalse(self.warm.is_open())
+        self.assertTrue(self.warm.on("a"))
+        self.assertEqual(self.warm.begin(None), (0, "", True))
+        self.assertFalse(self.warm.is_open())
+
+    def test_neg_a_refused_hold_changes_nothing(self):
+        """E1WIRE2RL F3: minutes the state refuses neither open warm nor move or end what is open."""
+        for minutes in (0, -1, True, "5", None, 2.5):
+            for open_in in (None, "a", "b"):
+                with self.subTest(minutes=minutes, open_in=open_in):
+                    self.setUp()
+                    if open_in is not None:
+                        self.warm.on(open_in)
+                        self.turn(open_in)
+                    self.now += 60
+                    before = self.warm._state
+                    self.assertFalse(self.warm.hold("a", minutes))
+                    self.assertEqual(self.warm._state, before)
+                    self.assertEqual(self.warm.kept(), "" if open_in is None else "s1")
+
+    def test_neg_the_minutes_told_end_when_the_session_really_ends(self):
+        """E1WIRE2RL F4: the field's number, rounded up, is the moment the tick closes: silence or the safety time."""
+        for held, answered, minutes in ((None, 0, 20), (1, 0, 20), (5, 0, 20), (25, 0, 30), (200, 0, 30),
+                                        (None, 1500, 5), (25, 1500, 5), (None, 600, 20)):
+            with self.subTest(held=held, answered=answered):
+                self.setUp()
+                self.warm.on("a")
+                number, _held, _closed = self.warm.begin("a")
+                self.now += answered
+                self.warm.finish("a", number, True, "s1", ("k",))
+                if held is not None and answered == 0:
+                    self.assertTrue(self.warm.hold("a", held))
+                self.assertEqual(self.warm.field(), {"on": True, "minutes": minutes})
+                end = self.now + 60 * minutes
+                self.now = end - 1
+                self.assertFalse(self.warm.tick(False))
+                self.now = end
+                self.assertTrue(self.warm.tick(False))
+                self.assertIsNone(self.warm.field())
+
+    def test_neg_a_running_turn_names_no_record_to_keep(self):
+        """E1WIRE2RL F8: its id may still be new, so the close waits for the end of the turn."""
+        self.assertEqual(self.warm.kept(), "")
+        self.warm.on("a")
+        self.turn()
+        self.assertEqual(self.warm.kept(), "s1")
+        self.warm.begin("a")
+        self.assertIsNone(self.warm.kept())
+        self.warm.off()
+        self.assertEqual(self.warm.kept(), "")
+
+    def test_neg_a_local_answer_moves_only_its_own_open_session(self):
+        """E1WIRE2RL F6: it starts the silence count of its topic, never another's, and wakes nothing that ended."""
+        self.warm.local("a")
+        self.assertFalse(self.warm.is_open())  # off stays off
+        self.warm.on("a")
+        self.turn()
+        self.now += 600
+        self.warm.local("a")
+        self.assertEqual((self.warm.field(), self.warm.kept()), ({"on": True, "minutes": 20}, "s1"))
+        self.now += 1200
+        self.warm.local("a")
+        self.assertTrue(self.warm.tick(False))  # the time was up before the answer: the session still ends
+        self.assertFalse(self.warm.is_open())
+
+    def test_neg_a_local_answer_in_another_topic_ends_the_open_session(self):
+        """E1WIRE2RLFIX F3: as a brain turn there does; told once."""
+        for other in ("b", None):
+            with self.subTest(other=other):
+                self.warm = ls.WarmState(lambda: self.now)
+                self.warm.on("a")
+                self.turn()
+                self.assertIs(self.warm.local(other), True)
+                self.assertEqual((self.warm.is_open(), self.warm.field(), self.warm.kept()), (False, None, ""))
+                self.assertIs(self.warm.local(other), False)
+                self.assertIs(self.warm.closing(), True)
+
+    def test_neg_an_end_that_warm_was_opened_again_after_is_not_the_last(self):
+        """E1WIRE2RLFIX F4: the thread that ended warm learns that its end is stale; only that thread, only once."""
+        self.warm.on("a")
+        self.assertIs(self.warm.closing(), True)  # nothing ended on this thread
+        self.assertTrue(self.warm.leave("b"))
+        self.assertIs(self.warm.closing(), True)
+        self.warm.on("a")
+        self.assertTrue(self.warm.leave("b"))
+        self.warm.on("b")
+        other = []
+        thread = threading.Thread(target=lambda: other.append(self.warm.closing()))
+        thread.start()
+        thread.join()
+        self.assertEqual((other, self.warm.closing(), self.warm.closing()), ([True], False, True))
+
+    def test_neg_a_turn_of_another_topic_closes_warm(self):
+        self.warm.on("a")
+        self.turn()
+        self.assertEqual(self.warm.begin("b"), (0, "", True))
+        self.assertEqual(self.warm.begin("a"), (0, "", False))
+
+    def test_neg_a_turn_beside_a_running_turn_is_outside_the_session(self):
+        self.warm.on("a")
+        self.assertEqual(self.warm.begin("a"), (1, "", False))
+        self.assertEqual(self.warm.begin("a"), (0, "", False))
+        self.assertTrue(self.warm.is_open())
+
+    def test_neg_seen_is_only_for_the_session_that_was_sent_them(self):
+        self.assertEqual(self.warm.seen(""), frozenset())
+        self.warm.on("a")
+        self.turn()
+        self.assertEqual(self.warm.seen("s1"), {"k"})
+        self.assertEqual(self.warm.seen("s2"), frozenset())
+        self.assertEqual(self.warm.seen(""), frozenset())
+
+    def test_neg_a_failed_or_old_turn_keeps_no_keys(self):
+        self.warm.on("a")
+        self.turn(ok=False)
+        self.assertEqual(self.warm.seen(""), frozenset())
+        self.warm.begin("a")
+        self.assertFalse(self.warm.finish("a", 1, True, "s1", ("old",)))  # turn 2 is the running one
+        self.assertEqual(self.warm.seen("s1"), frozenset())
+        self.assertFalse(self.warm.finish("a", 2, True, "s1", ("new",)))
+        self.assertEqual(self.warm.seen("s1"), {"new"})
+        self.warm.begin("a")
+        self.assertFalse(self.warm.finish("a", 3, False, "s2", ("lost",)))  # failed, though it names a session
+        self.assertEqual(self.warm.seen("s2"), frozenset())
+
+    def test_neg_the_first_tick_moves_nothing_and_a_clock_that_goes_back_closes(self):
+        self.warm.on("a")
+        self.assertFalse(self.warm.tick(True))  # no earlier step: nothing to stand still over
+        self.assertEqual(self.warm.field(), {"on": True, "minutes": 20})
+        self.now += 60
+        self.assertFalse(self.warm.tick(True))
+        self.assertEqual(self.warm.field(), {"on": True, "minutes": 20})  # the minute of the job did not count
+        self.now -= 30
+        self.assertTrue(self.warm.tick(True))
+        self.assertFalse(self.warm.is_open())
+
+    def test_warm_ends_once(self):
+        self.warm.on("a")
+        self.now += 1201
+        self.assertEqual([self.warm.tick(False), self.warm.tick(False), self.warm.off()], [True, False, False])
+
+    def test_neg_minutes_stay_inside_the_view_field(self):
+        self.warm.on("a")
+        for late, minutes in ((0, 20), (1, 20), (61, 19), (1199, 1), (5000, 0)):
+            self.now = 1000.0 + late
+            self.assertEqual(self.warm.field(), {"on": True, "minutes": minutes})
+        self.now = 0.0  # a clock far behind
+        self.assertEqual(self.warm.field(), {"on": True, "minutes": 30})
+
+    def test_neg_no_ping_is_due_without_a_session(self):
+        self.assertEqual(self.warm.due(), "")
+        self.warm.on("a")
+        self.now += 280
+        self.assertEqual(self.warm.due(), "")
+        self.turn()
+        self.assertEqual(self.warm.due(), "")
+        self.now += 270
+        self.assertEqual(self.warm.due(), "s1")
+
+
+class WarmPartsTests(unittest.TestCase):
+    """E1WIRE2: the service's warm helpers on their fail-closed paths."""
+
+    def service(self, **kw):
+        self.errors, self.told, self.rows = [], [], []
+        base = {"_warm": ls.WarmState(lambda: 1000.0), "_brain": object(), "_warm_tell": self.told.append,
+                "_say_row": self.rows.append, "_count": lambda name, _exc: self.errors.append(name),
+                "_turn_topics": lambda: object(), "_focus": SimpleNamespace(focus=SimpleNamespace(topic="Tarif")),
+                "_warm_clean": None, "_job_runs": lambda: False}
+        svc = SimpleNamespace(**{**base, **kw})
+        for name in ("_warm_chat", "_warm_closed", "_warm_word", "_warm_clear"):
+            setattr(svc, name, getattr(LocalService, name).__get__(svc))
+        return svc
+
+    def test_neg_an_unknown_topic_is_never_kept_warm(self):
+        class Broken:
+            @property
+            def focus(self):
+                raise RuntimeError("boom")
+        odd = [Broken()] + [SimpleNamespace(focus=SimpleNamespace(topic=t)) for t in (None, 5, b"Tarif", ["Tarif"])]
+        for focus in odd:
+            for action in (vc.Warm("on"), vc.Warm("hold", 5)):
+                svc = self.service(_focus=focus)
+                self.assertIsNone(svc._warm_chat())
+                self.assertEqual(svc._warm_word(action), ls._WARM_NO_TOPIC)
+                self.assertFalse(svc._warm.is_open())
+        self.assertEqual(self.service(_turn_topics=lambda: None)._warm_chat(), ls._ONE_CHAT)
+
+    def test_neg_a_refused_word_says_so(self):
+        svc = self.service()
+        self.assertEqual(svc._warm_word(vc.Warm("off")), ls._WARM_IS_OFF)
+        with mock.patch.object(svc._warm, "on", return_value=False):
+            self.assertEqual(svc._warm_word(vc.Warm("on")), ls._VOICE_FAILED)
+        self.assertEqual(svc._warm_word(vc.Warm("on")), ls._WARM_OPEN.format(20))
+        self.assertEqual((svc._warm_word(vc.Warm("off")), self.rows, self.told),
+                         (ls._WARM_CLOSED, [], [ls._WARM_CLOSED]))
+
+    def test_neg_a_failed_row_still_tells_the_phone(self):
+        def boom(_text):
+            raise RuntimeError("boom")
+        self.service(_say_row=boom)._warm_closed()
+        self.assertEqual((self.told, self.errors), ([ls._WARM_CLOSED], ["errors"]))
+        self.service(_warm_tell=boom)._warm_closed()
+        self.assertEqual((self.rows, self.errors), ([ls._WARM_CLOSED], ["errors"]))
+        self.service(_warm_tell=None)._warm_closed()
+        self.assertEqual((self.rows, self.errors), ([ls._WARM_CLOSED], []))
+
+    def test_neg_an_unreadable_job_list_is_no_running_job(self):
+        def jobs(*states):
+            return SimpleNamespace(_jobs=SimpleNamespace(jobs=lambda: [SimpleNamespace(state=s) for s in states]))
+        self.assertFalse(LocalService._job_runs(SimpleNamespace(_jobs=None)))
+        self.assertFalse(LocalService._job_runs(jobs("done", "queued")))
+        self.assertTrue(LocalService._job_runs(jobs("done", "running")))
+
+    def test_neg_only_a_real_answer_keeps_its_session(self):
+        for got, session, kept in (("cevap", "s1", True), (ls.DORA_NOTE, "s1", False), (ls.STOP_WORD, "s1", False),
+                                   (None, "s1", False), ("cevap", "", False),
+                                   # E1WIRE2RL F11: an answer the boundary refuses is no answer of the session
+                                   ("", "s1", False), (" \n", "s1", False), ("a\0b", "s1", False), (5, "s1", False),
+                                   ("x" * ls.REPLY_CAP, "s1", True), ("x" * (ls.REPLY_CAP + 1), "s1", False)):
+            with self.subTest(got=got, session=session):
+                warm = ls.WarmState(lambda: 1000.0)
+                warm.on("a")
+                number, held, _closed = warm.begin("a")
+                svc = self.service(_warm=warm, _brain=SimpleNamespace(session=lambda: session))
+                ls._Thinking._warm_done(SimpleNamespace(_s=svc), [("a", number, held, {"in:pc:1"}, set())], got,
+                                        "in:pc:2", None)
+                self.assertEqual(self.errors, [])
+                self.assertEqual(warm.seen("s1"), {"in:pc:1", "in:pc:2"} if kept else frozenset())
+                self.assertTrue(warm.is_open())  # a failed turn costs the session, not his word
+                self.assertEqual(warm.begin("a"), (2, "s1" if kept else "", False))
+
+    def test_neg_a_turn_with_broken_keys_ends_and_keeps_no_session(self):
+        """E1WIRE2RL F18: keys that are no list of keys never leave the turn running for good."""
+        for keys in (None, 5, [["k"]]):
+            with self.subTest(keys=keys):
+                warm = ls.WarmState(lambda: 1000.0)
+                warm.on("a")
+                warm.finish("a", warm.begin("a")[0], True, "s1", ("k",))
+                warm.finish("a", warm.begin("a")[0], True, "s1", keys)
+                self.assertEqual(warm.kept(), "")  # not None: no turn runs any more, and no session is held
+                warm.on("a")
+                self.assertEqual(warm.begin("a")[1], "")
+
+    def test_neg_a_session_that_ended_is_told_before_a_new_one_opens(self):
+        """E1WIRE2RL F15: "sıcak tut" in another topic, or after the time was up, first closes the old session."""
+        for name, chat, passed, closed in (("other topic", "b", 0, 1), ("time up", "a", 1200, 1),
+                                           ("still open", "a", 60, 0)):
+            for action in (vc.Warm("on"), vc.Warm("hold", 5)):
+                with self.subTest(name, action=action):
+                    now, cleaned = [1000.0], []
+                    warm = ls.WarmState(lambda now=now: now[0])
+                    warm.on(chat)
+                    warm.finish(chat, warm.begin(chat)[0], True, "s1", ())
+                    now[0] += passed
+                    svc = self.service(_warm=warm, _warm_clean=lambda kept, to=cleaned: to.append(kept()))
+                    with mock.patch.object(svc, "_warm_chat", lambda: "a"):
+                        self.assertEqual(svc._warm_word(action), ls._WARM_OPEN.format(20))
+                    self.assertEqual((self.rows, self.told), ([ls._WARM_CLOSED] * closed, [ls._WARM_CLOSED] * closed))
+                    self.assertEqual(warm.kept(), "" if closed else "s1")
+                    self.assertEqual(cleaned, [""] * closed)
+
+    def test_neg_an_approved_work_is_no_running_job(self):
+        """E1WIRE2RL: a work start never keeps the warm session alive; another running job beside it still does."""
+        def runs(*kinds):
+            jobs = [SimpleNamespace(state="running", kind=kind) for kind in kinds]
+            return LocalService._job_runs(SimpleNamespace(_jobs=SimpleNamespace(jobs=lambda: jobs)))
+        self.assertEqual([runs("work_run"), runs("work_run", "ask"), runs("ask")], [False, True, True])
+
+    def test_neg_the_job_list_is_not_read_while_warm_is_off(self):
+        """E1WIRE2RL: a worker step costs no file read for a mode that is off; while warm is on it reads once a step."""
+        reads = []
+        svc = self.service(_job_runs=lambda: reads.append(1) or False, _warm_shown=None, _vlock=threading.Lock(),
+                           _rebuild=lambda: None, _draw=lambda _vm: None)
+        LocalService._warm_tick(svc)
+        self.assertEqual((reads, self.errors), ([], []))
+        svc._warm.on("a")
+        LocalService._warm_tick(svc)
+        self.assertEqual((reads, self.errors), ([1], []))
+
+    def test_neg_a_session_the_warm_state_does_not_know_is_dropped(self):
+        """The port holds a session warm never opened, or another one than warm holds: nothing resumes it."""
+        lines = {k: LogLine(k, kind, words, 1) for k, kind, words in (
+            ("in:pc:1", "text", "Bir elma aldım"), ("reply:1", "reply", "Tamam."),
+            ("in:pc:2", "text", "Kaç elma var"))}
+        for held, ported, dropped in (("s1", "s1", 0), ("s1", "s2", 1), ("s1", "", 1), ("", "s2", 1)):
+            with self.subTest(held=held, ported=ported):
+                warm, drops = ls.WarmState(lambda: 1000.0), []
+                warm.on("a")
+                if held:
+                    warm.finish("a", warm.begin("a")[0], True, held, ())
+                svc = self.service(_warm=warm, _turn_topics=lambda: object(), _brain=SimpleNamespace(
+                    session=lambda: ported, drop_session=lambda: drops.append(1), screen=lambda _text: True))
+                turn = SimpleNamespace(_s=svc, _topic="Tarif")
+                with mock.patch.object(ls, "_chat_id", lambda _topic: "a"):
+                    packet = ls._Thinking._warm_packet(turn, lines, "in:pc:2", "Kaç elma var", (), None, None, [])
+                self.assertEqual(len(drops), dropped)
+                self.assertIs(type(packet), str if dropped else ls.Packets)
+                self.assertIn("Bir elma aldım", packet if dropped else packet.full)
+
+    def test_neg_only_turns_the_packet_holds_count_as_sent(self):
+        """E1WIRE2RLFIX F2: a turn the size cap or the screen left out is not marked, so the session is offered it."""
+        rows = (("in:pc:1", "text", "eski " + "a" * 300), ("reply:1", "reply", "Tamam bir."),
+                ("in:pc:2", "text", "yasak soru"), ("reply:2", "reply", "yasak cevap"),
+                ("in:pc:3", "text", "Bir elma alım"), ("reply:3", "reply", "Tamam."),
+                ("in:pc:4", "text", "Kaç elma var"))
+        lines = {k: LogLine(k, kind, words, n + 1) for n, (k, kind, words) in enumerate(rows)}
+
+        def screen(text):
+            return "yasak" not in text
+        whole = len(ls._refeed(lines, "in:pc:4", "Kaç elma var", screen))
+        for budget, fed in ((whole, {"in:pc:1", "in:pc:3"}), (whole - 50, {"in:pc:3"})):
+            with self.subTest(fed=fed):
+                warm, began = ls.WarmState(lambda: 1000.0), []
+                warm.on("a")
+                svc = self.service(_warm=warm, _brain=SimpleNamespace(
+                    session=lambda: "", drop_session=lambda: None, screen=screen))
+                turn = SimpleNamespace(_s=svc, _topic="Tarif")
+                with mock.patch.object(ls, "_chat_id", lambda _topic: "a"), \
+                        mock.patch.object(ls, "REFEED_BUDGET_CHARS", budget):
+                    packet = ls._Thinking._warm_packet(turn, lines, "in:pc:4", "Kaç elma var", (), None, None, began)
+                self.assertEqual(("eski" in packet, "yasak" in packet, began[0][3]), ("in:pc:1" in fed, False, fed))
+                svc._brain.session = lambda: "s1"
+                ls._Thinking._warm_done(turn, began, "cevap", "in:pc:4", None)
+                self.assertEqual((warm.seen("s1"), self.errors), (fed | {"in:pc:4"}, []))
+
+    def test_neg_a_local_answer_in_another_topic_tells_the_close_once(self):
+        """E1WIRE2RLFIX F3 on the service: the row and the phone line go out, the own topic's answer tells nothing."""
+        for topic, closed in (("a", []), ("b", [ls._WARM_CLOSED])):
+            with self.subTest(topic=topic):
+                svc = self.service(_turn_topics=lambda: lambda _entry: topic)  # noqa: B023
+                svc._warm.on("a")
+                with mock.patch.object(ls, "_chat_id", lambda name: name):
+                    ls._Thinking._warm_local(SimpleNamespace(_s=svc), "in:pc:1")
+                    ls._Thinking._warm_local(SimpleNamespace(_s=svc), "in:pc:2")
+                self.assertEqual((self.rows, self.told, self.errors, svc._warm.is_open()),
+                                 (closed, closed, [], not closed))
+
+    def test_neg_a_late_close_leaves_a_session_opened_after_it_alone(self):
+        """E1WIRE2RLFIX F4: warm ended, his word opened it again and a turn ran before the end was told."""
+        brain = ls._PortBrain(SimpleNamespace())
+        svc = self.service(_brain=brain)
+        svc._warm.on("a")
+        self.assertTrue(svc._warm.leave("b"))  # the end this thread is about to tell
+        svc._warm.on("b")
+        svc._warm.finish("b", svc._warm.begin("b")[0], True, "s2", ())
+        with mock.patch.object(ls._PortBrain, "drop_session") as drop:
+            svc._warm_closed()
+            self.assertEqual((drop.call_count, self.rows, self.told, svc._warm.kept()), (0, [], [], "s2"))
+            self.assertTrue(svc._warm.leave("c"))
+            svc._warm_closed()  # an end nothing came after is told as before
+        self.assertEqual((drop.call_count, self.rows, self.told), (1, [ls._WARM_CLOSED], [ls._WARM_CLOSED]))
+
+    def test_neg_the_closing_line_leaves_no_session_in_the_port(self):
+        brain = ls._PortBrain(SimpleNamespace())
+        with mock.patch.object(ls._PortBrain, "drop_session") as drop:
+            self.service(_brain=brain)._warm_closed()
+        drop.assert_called_once_with()
+
+    def test_neg_a_blocked_half_is_never_asked(self):
+        for full, new in (("yasak", "iyi"), ("iyi", "yasak")):
+            asked = []
+            brain = ls._PortBrain(SimpleNamespace(ask=lambda *a, **kw: asked.append(a)))
+            with mock.patch.object(brain, "screen", lambda text: text != "yasak"):
+                self.assertEqual(brain.ask("soru", "in:pc:1", ls.Packets(full, new, "s1")), ls.DORA_NOTE)
+            self.assertEqual(asked, [])
+
+    def test_neg_a_step_without_warm_does_nothing(self):
+        svc = self.service(_warm=None)
+        LocalService._warm_tick(svc)
+        self.assertEqual((self.errors, self.told, self.rows), ([], [], []))
+
+    def test_neg_a_ping_that_is_no_longer_due_asks_nothing(self):
+        warm, brain = mock.Mock(due=mock.Mock(return_value="")), mock.Mock()
+        svc = self.service(_warm=warm, _brain=brain, _pinging=True)
+        LocalService._ping(svc)
+        self.assertEqual((brain.mock_calls, warm.pinged.mock_calls, svc._pinging, self.errors), ([], [], False, []))
+
+    def test_neg_only_one_ping_waits_at_a_time(self):
+        puts = []
+        warm = SimpleNamespace(is_open=lambda: True, tick=lambda _job: False, field=lambda: None, due=lambda: "s1")
+        svc = self.service(_warm=warm, _warm_shown=None, _job_runs=lambda: False, _lane=object(), _pinging=False,
+                           _turns=SimpleNamespace(put=puts.append))
+        with mock.patch.object(ls, "PING", True):
+            LocalService._warm_tick(svc)
+            LocalService._warm_tick(svc)
+        self.assertEqual((puts, self.errors), ([ls._PING_TURN], []))
 
 
 if __name__ == "__main__":

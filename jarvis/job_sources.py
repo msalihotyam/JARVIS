@@ -29,7 +29,7 @@ import sys
 import threading
 import time
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from jarvis import accept_card, accept_store, app_home, brain_out, brain_port, clarify, contract_dialog, job_day
@@ -887,6 +887,39 @@ def _json_of(raw, cap):
 
 
 BRIEF_CAP = 64 * 1024  # bytes; as in the intake
+# E3FACTS1: why a run stands still, as the child words it (work_proc.WAIT_WORDS), and the state the ladder reads.
+# "over": the run went on after a wait; its row then closes the alert.
+_WAIT_STATES = {"blocked": "BLOCKED_BUDGET", "decision": "NEEDS_INPUT", "acceptance": "ACCEPTING", "over": "DONE"}
+_UNKNOWN_WAIT = "unknown"
+OVER_CAP = 256  # "over" facts kept: an alert still open for an older ended run than these stays open
+_WAIT_MS_MAX = 253_402_300_799_000  # the last second of the year 9999
+
+
+@dataclasses.dataclass(frozen=True)
+class RunFact:
+    """What the alert ladder may know of one run: closed words and the row's title, no text of a worker."""
+    run_id: str
+    title: str
+    word: str
+    at_ms: int
+
+
+def _read_waits(raw, runs):
+    """{run id: (word, ms)} of a report's ``waits``. One damaged entry makes every run of the report unknown."""
+    lost = dict.fromkeys(runs, (_UNKNOWN_WAIT, 0))
+    if type(raw) is not list or not 0 < len(raw) <= RUNS_CAP:
+        return lost
+    waits = {}
+    for row in raw:
+        if type(row) is not list or len(row) != 3:
+            return lost
+        run_id, word, at = row
+        if run_id not in runs or run_id in waits or word not in ("blocked", "decision", "acceptance", _UNKNOWN_WAIT):
+            return lost
+        if type(at) is not int or not 0 <= at <= _WAIT_MS_MAX:
+            return lost
+        waits[run_id] = (word, at)
+    return waits
 
 
 def _split_cause(got):
@@ -920,7 +953,7 @@ def _numbers_ok(got):
 
 def _checked_report(got):
     if type(got) is not dict or not {"end", "runs"} <= set(got) <= {"end", "runs", "reason", "lost_notices", "cut",
-                                                                    "delivery", "stuck", "waiting"}:
+                                                                    "delivery", "stuck", "waiting", "waits"}:
         return None
     if "waiting" in got and not (got["waiting"] and _numbers_ok(got["waiting"])):
         return None
@@ -1596,6 +1629,8 @@ class WorkRuns:
         self._resumed = set()  # run ids that went on in this service, or may have: each goes on once
         self._again = set()  # run ids whose one more round may have been taken: nobody knows how that child ended
         self._asking = threading.Lock()  # one question for the cut runs at a time: they share a report file
+        # E3FACTS1: a lock of their own, for the ladder must never wait for a start(); _lock may be held around it
+        self._facts_lock, self._facts, self._quiet = threading.Lock(), {}, set()
         self._unclosed = False  # a child's close failed; it stays set, for a second close of that child says nothing
         try:
             self._db, self._leases = Path(root).joinpath(*WORK_DB), Path(root) / "build" / "work_leases"
@@ -1777,7 +1812,7 @@ class WorkRuns:
                 return proc
             self._live[run_id] = (job_id, proc)
             try:
-                thread = threading.Thread(target=self._watch, args=(run_id, job_id, proc, report), daemon=True)
+                thread = threading.Thread(target=self._watch, args=(run_id, job_id, proc, report, shown), daemon=True)
                 thread.start()
                 self._watchers = [w for w in self._watchers if w[1].is_alive()] + [(run_id, thread)]
             except Exception:  # noqa: BLE001
@@ -1788,7 +1823,48 @@ class WorkRuns:
                 return Refused("spawn_failed")
         return job_id
 
-    def _watch(self, run_id, job_id, proc, report):
+    def _learn(self, run_id, shown, got, job_ids):
+        """Keep what a report says of run_id. job_ids: its ended jobs, which are not told while the run waits."""
+        waits = _read_waits(got["waits"], (run_id,)) if "waits" in got else {}
+        with self._facts_lock:
+            old = self._facts.get(run_id)
+            word, at = waits.get(run_id, ("", 0))
+            name = title(shown if type(shown) is str and shown else run_id, "work_run")
+            if word:
+                self._facts[run_id] = RunFact(run_id, name, word, at)
+                self._quiet.update(job_ids)
+            elif got["end"] in ("done", "failed"):  # any other end says nothing about the wait
+                # also with no earlier fact: the wait may be known only to the ladder, from before a restart
+                self._facts.pop(run_id, None)  # the newest end is the last entry
+                self._facts[run_id] = RunFact(run_id, name, "over", 0) if old is None else dataclasses.replace(old, word="over")
+                ended = [key for key, fact in self._facts.items() if fact.word == "over"]
+                for key in ended[:max(0, len(ended) - OVER_CAP)]:
+                    del self._facts[key]  # bounded: the oldest ended runs are forgotten first
+
+    def attention(self):
+        """For the alert ladder: (WorkRun rows, ids that wait for his acceptance, ids of the jobs not to tell).
+
+        A run whose state is unknown is a None row: the ladder names it and raises nothing for it."""
+        from jarvis.work_ledger import RunState, WorkRun
+        with self._facts_lock:
+            facts, quiet = tuple(self._facts.values()), frozenset(self._quiet)
+        rows = []
+        for fact in facts:
+            if fact.word == _UNKNOWN_WAIT:
+                rows.append(None)
+                continue
+            at = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=fact.at_ms)
+            resume = RunState.BUILDING if fact.word in ("blocked", "decision") else None
+            rows.append(WorkRun(fact.run_id, RunState[_WAIT_STATES[fact.word]], at, at, resume_state=resume))
+        return tuple(rows), tuple(f.run_id for f in facts if f.word == "acceptance"), quiet
+
+    def facts(self):
+        """The RunFact of each run that waits, or ended without a wait since the start of the service (the last
+        OVER_CAP of those)."""
+        with self._facts_lock:
+            return tuple(self._facts.values())
+
+    def _watch(self, run_id, job_id, proc, report, shown=None):
         told, due = "", None
         try:
             while proc.alive() is True and not self._halt.is_set():
@@ -1810,6 +1886,10 @@ class WorkRuns:
             if type(card) is dict and card["blocked"]:  # the latest DETAIL_CAP; without a cause it is a card from before the end
                 self._paused = dict([*self._paused.items(), (run_id, card)][-DETAIL_CAP:])
             try:
+                # Before the end: whoever sees the ended job then also finds its wait. A child that left no
+                # report, or a damaged one, told nobody of a wait: that is unknown, not over.
+                self._learn(run_id, shown, {"end": "failed", "waits": [[run_id, _UNKNOWN_WAIT, 0]]}
+                            if got is None else got, (job_id,))
                 self._sources.end(job_id, got is not None and got["end"] == "done", *(() if why is None else (why,)),
                                   **({} if where is None else {"where": where}))
             finally:
@@ -2158,6 +2238,12 @@ class WorkRuns:
         self._sources.run_titles = {run: self._goal(run) for run in got["runs"] if type(run) is str}
         if type(self._sources.recovered_work(got["runs"])) is Refused:
             return Refused("recover_record_failed")  # K95: the unknown_outcome rows must not vanish silently
+        if "waits" in got:
+            waits, jobs = _read_waits(got["waits"], tuple(got["runs"])), self._sources.jobs()
+            for run_id, (word, at) in waits.items():
+                key = _new_id("work_run", run_id).rpartition("-")[0]
+                self._learn(run_id, None, {"end": "done", "waits": [[run_id, word, at]]},
+                            [job.id for job in jobs if job.id.rpartition("-")[0] == key])
         return list(got["runs"])
 
     def _goal(self, run):

@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_brain_port.PacketsTests": 0.2,
+    "tests.test_face_local_service.WarmPartsTests": 0.1,
+    "tests.test_face_local_service.WarmStateTests": 0.1,
+    "tests.test_face_service_host.WarmRecordsTest": 1,
+    "tests.test_face_service_host.WarmTest": 38,
+    "tests.test_router_tr.WarmTests": 0.1
+  }
+}

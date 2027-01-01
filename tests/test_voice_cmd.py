@@ -177,6 +177,16 @@ class ActionTests(unittest.TestCase):
     def test_day_summary_maps_summary(self):
         self.assertEqual(vc.decide(_l0("day_summary"), _view(("j1", "A", "done", True))), vc.DaySummary())
 
+    def test_warm_on_off_hold_commands(self):
+        for text, want in (("sıcak tut", vc.Warm("on")), ("sıcak tutma", vc.Warm("off")),
+                           ("15 dakika sıcak tut", vc.Warm("hold", 15)), ("120 dk sıcak tut", vc.Warm("hold", 120))):
+            self.assertEqual(vc.decide(route(text), _view()), want, text)
+
+    def test_neg_forged_hold_minutes_are_no_command(self):
+        for tail in ("", "0", "05", "1000", "-5", "1.5", "x", " 5", "5 ", "\u0661"):
+            self.assertIsNone(vc.decide(_l0("warm_hold:" + tail), _view()), repr(tail))
+        self.assertIsNone(vc.decide(Route("L2", "warm_hold:5", 0.95, "x"), _view()))
+
     def test_module_imports_no_io(self):
         mods = set()
         for node in ast.walk(ast.parse(SRC.read_text(encoding="utf-8"))):

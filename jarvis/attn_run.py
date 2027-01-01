@@ -57,6 +57,7 @@ _Pending = list[tuple[str, str, int, int]]  # (alert id, step, n, when it was cl
 _PENDING: dict[str, _Pending] = {}  # by ledger: claims to give back that the ledger refused to take back
 _GROUPS_CUT: dict[str, bool] = {}  # by file of groups that was cut to GROUPS_CAP: was that named
 _GROUPS_KEPT: dict[str, dict[str, list[str]] | None] = {}  # by file load_groups could not read: its rows, None = not read yet
+_GROUPS_LOST: dict[str, bool] = {}  # by file of groups that load_groups could not read: was that named
 
 REASONS = {
     "bad_time": "time must be integer epoch seconds",
@@ -276,9 +277,10 @@ def _pass(path: object, now: int, facts: Facts, focus_calls: object, outputs: Ou
             problems.append(f"{channel}:given_up")
         elif state == "not_sent":
             waits.append(now + RETRY_S)
-    for file in [file for file, named in _GROUPS_CUT.items() if not named]:
-        _GROUPS_CUT[file] = True
-        problems.append("groups:too_large")
+    for word, files in (("too_large", _GROUPS_CUT), ("not_read", _GROUPS_LOST)):
+        for file in [file for file, named in files.items() if not named]:
+            files[file] = True
+            problems.append(f"groups:{word}")
     return Result(mode, focus, raised, tuple(done), min(waits, default=None), tuple(dict.fromkeys(problems)))
 
 
@@ -582,13 +584,20 @@ def _do(step: attn_plan.Step, alert: attn_tg.Alert, store: _Claims, outputs: Out
 
 def load_groups(path: Any) -> dict[str, list[str]]:
     """{told job: [the others of its line]}; a file that cannot be read is empty and a bad row is left out, never an error.
-    After a read error save_groups keeps the rows that the caller did not get here."""
+    After a read error (groups_unread) save_groups keeps the rows that the caller did not get here, and the next pass
+    names the error once."""
     rows = _read_groups(path)
     if rows is None:
         _GROUPS_KEPT[str(path)] = None
+        _GROUPS_LOST.setdefault(str(path), False)
         return {}
     _GROUPS_KEPT.pop(str(path), None)
     return rows
+
+
+def groups_unread(path: Any) -> bool:
+    """True: the last load_groups of this file met a read error, so its {} does not mean that there are no groups."""
+    return _GROUPS_KEPT.get(str(path), {}) is None
 
 
 def _read_groups(path: Any) -> dict[str, list[str]] | None:

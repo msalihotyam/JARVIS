@@ -3,6 +3,7 @@
 No test sleeps: Gate hands each wait of the loop to the test, which moves the clock and ends the wait itself."""
 import http.client
 import io
+import json
 import queue
 import threading
 import time
@@ -286,6 +287,39 @@ class LoopTest(LoopWorld):
             service.close()
         self.assertEqual((got, service.problems), ([True], ()))  # asked before the facts only, and the pass went on
         self.assertIsNotNone(service.last)
+
+    def test_neg_a_pass_closed_over_a_damaged_ledger_names_the_ledger(self):
+        def quota():
+            Path(self.path).write_text("damaged\n", "utf-8")
+            service._closed = True
+            return 10, RESET, False
+        self.answers["quota"] = quota
+        service = self.service()
+        got, problems = service._pass(NOW)
+        self.assertIsNone(got)
+        self.assertEqual(problems, ["tick:corrupt_file"])
+
+    def test_neg_a_pass_closed_while_the_facts_are_read_writes_nothing_older_than_the_ledger(self):
+        reading, closed = threading.Event(), threading.Event()
+
+        class Told(Gate):
+            def notify_all(self):
+                super().notify_all()
+                closed.set()
+
+        def quota():
+            reading.set()
+            closed.wait(GUARD_S)
+            self.urgent(at=NOW + 30)  # another thread writes meanwhile
+            return 10, RESET, False
+        self.answers["quota"] = quota
+        service = self.begun(waiting=Told())
+        self.assertTrue(reading.wait(GUARD_S))
+        service.close()
+        self.assertIsNotNone(service.last)
+        times = [json.loads(line)["at"] for line in Path(self.path).read_text("utf-8").splitlines()]
+        self.assertGreater(len(times), 1)
+        self.assertEqual(times, sorted(times))
 
     def test_it_wakes_at_the_given_time(self):
         self.urgent()

@@ -82,6 +82,9 @@ def seed(db, run_id="r", **more):
                               expires_at=NOW + timedelta(days=36500))
 
 
+UNREAD = [["r", "unknown", 0]]  # what a child says of a wait it could not read
+
+
 def run_state(db, run_id="r"):
     return SQLiteMemoryStore(db).latest_work_run(run_id).state
 
@@ -178,7 +181,7 @@ class ChildMainTest(Tmp):
     def test_busy_when_another_driver_holds_the_run(self):
         self.assertIsNotNone(self.other_lease())
         seen = []
-        self.assertEqual(self.main([lambda: seen.append(1)]), (1, {"end": "busy", "runs": []}))
+        self.assertEqual(self.main([lambda: seen.append(1)]), (1, {"end": "busy", "runs": [], "waits": UNREAD}))
         self.assertEqual(seen, [])
 
     def test_stop_mark_ends_interrupted_at_the_next_boundary(self):
@@ -198,12 +201,53 @@ class ChildMainTest(Tmp):
         self.assertIsNotNone(self.other_lease())
 
     def test_refusals_before_any_driving(self):
-        self.assertEqual(self.main([], run="nope"), (1, {"end": "unknown_run", "runs": []}))
+        self.assertEqual(self.main([], run="nope"), (1, {"end": "unknown_run", "runs": [], "waits": [["nope", "unknown", 0]]}))
         missing = self.root / "none" / "jarvis.db"
-        self.assertEqual(self.main([], db=missing), (1, {"end": "no_db", "runs": []}))
+        self.assertEqual(self.main([], db=missing), (1, {"end": "no_db", "runs": [], "waits": UNREAD}))
         self.assertFalse(missing.exists())
         code = work_proc.main(self.argv())  # only __main__ brings a drive and steps
-        self.assertEqual((code, job_sources.read_work_report(self.report)), (1, {"end": "no_drive", "runs": []}))
+        self.assertEqual((code, job_sources.read_work_report(self.report)), (1, {"end": "no_drive", "runs": [], "waits": UNREAD}))
+
+    def test_neg_a_child_that_dies_before_it_reads_the_wait_closes_no_alert(self):
+        """CLREV-E3FACTS1FIX F1: such an end says "unknown", and the host neither closes the alert nor tells the job."""
+        @contextlib.contextmanager
+        def held():  # another process holds the store longer than the child waits
+            other = sqlite3.connect(self.db, isolation_level=None)
+            try:
+                other.execute("BEGIN EXCLUSIVE")
+                with mock.patch("jarvis.memory._BUSY_TIMEOUT_S", 0.05):
+                    yield
+            finally:
+                other.close()
+
+        def raises(target, name):
+            return lambda: mock.patch.object(target, name, side_effect=OSError("gone"))
+
+        @contextlib.contextmanager
+        def taken():
+            lease = self.other_lease()
+            try:
+                yield
+            finally:
+                n6_lease.release(self.leases / "r.json", lease, self.clock())
+
+        for name, way, end in (("store held", held, "failed"),
+                               ("store", lambda: mock.patch("jarvis.memory.SQLiteMemoryStore", side_effect=OSError("gone")), "failed"),
+                               ("run", raises(SQLiteMemoryStore, "latest_work_run"), "failed"),
+                               ("lease", raises(n6_lease, "acquire"), "failed"),
+                               ("stop marks", raises(jr, "FileStopMarkStore"), "failed"),
+                               ("another driver", taken, "busy")):
+            self.setUp()  # a place of its own: an end may leave its lease behind
+            with self.subTest(name), no_wait(), way():
+                seen = []
+                code, report = self.main([lambda: seen.append(1)])
+                self.assertEqual((code, report, seen), (1, {"end": end, "runs": [], "waits": UNREAD}, []))
+                runs = job_sources.WorkRuns.__new__(job_sources.WorkRuns)
+                runs._facts_lock, runs._facts, runs._quiet = threading.Lock(), {}, set()
+                runs._learn("r", None, report, ("work_run-1",))
+                self.assertEqual((runs._facts["r"].word, runs._quiet), ("unknown", {"work_run-1"}))
+        self.setUp()
+        self.assertEqual(self.main([lambda: None]), (0, {"end": "done", "runs": []}))  # it read the state: no wait
 
     # AC2CHILD1: only __main__ brings the production drive and steps.
     def dunder_main(self, **kw):
@@ -220,13 +264,13 @@ class ChildMainTest(Tmp):
         for kw in ({}, {"held": {}}, {"steps": lambda *_a: ()}, {"drive": lambda *_a: {}}):
             with self.subTest(kw=list(kw)):
                 self.assertEqual(work_proc.main(self.argv(), **kw), 1)
-                self.assertEqual(job_sources.read_work_report(self.report), {"end": "no_drive", "runs": []})
+                self.assertEqual(job_sources.read_work_report(self.report), {"end": "no_drive", "runs": [], "waits": UNREAD})
         self.assertFalse(self.leases.exists())
 
     def test_unknown_run_never_builds_a_provider(self):
         with (mock.patch("jarvis.work_provider.project_drive") as drive,
               mock.patch("jarvis.work_provider.slice_steps") as steps):
-            self.assertEqual(self.dunder_main(run="nope"), (1, {"end": "unknown_run", "runs": []}))
+            self.assertEqual(self.dunder_main(run="nope"), (1, {"end": "unknown_run", "runs": [], "waits": [["nope", "unknown", 0]]}))
         drive.assert_not_called()
         steps.assert_not_called()
 
@@ -274,7 +318,12 @@ class ChildMainTest(Tmp):
     def test_bad_values_write_bad_args(self):
         cases = [{"boot": "XYZ"}, {"boot": BOOT.upper()}, {"run": "../r"}, {"run": "a b"}, {"run": "r" * 65},
                  {"job": "a b"}, {"job": "-x"}, {"mode": "recover", "boot": "0" * 17}]
-        each(self, cases, lambda kw: self.assertEqual(self.main([], **kw), (1, {"end": "bad_args", "runs": []})))
+
+        def refused(kw):
+            waits = {} if kw.get("mode") == "recover" else {"waits": [[kw.get("run", "r"), "unknown", 0]]}
+            self.assertEqual(self.main([], **kw), (1, {"end": "bad_args", "runs": [], **waits}))
+
+        each(self, cases, refused)
 
     def test_bad_structure_writes_nothing(self):
         good = self.argv()
@@ -309,7 +358,7 @@ class PartsFlagsTest(Tmp):
     def bad_args(self, argv):
         ran = []
         code = work_proc.main(argv, drive=lambda *_a: {}, steps=lambda *_a: ran.append(1) or [])
-        self.assertEqual((code, job_sources.read_work_report(self.report)), (1, {"end": "bad_args", "runs": []}))
+        self.assertEqual((code, job_sources.read_work_report(self.report)), (1, {"end": "bad_args", "runs": [], "waits": UNREAD}))
         self.assertEqual((ran, self.leases.exists()), ([], False))
         self.report.unlink()
 
@@ -734,7 +783,8 @@ class FinishStepTest(Tmp):
     def test_run_that_needs_input_after_finish_ends_failed_with_its_reason(self):
         got = work_finish.Finished(RunState.NEEDS_INPUT, reason="failed: example 1", lost=2)
         self.assertEqual(self.child(self.accept, finish=self.moving((RunState.NEEDS_INPUT, got))), "failed")
-        self.assertEqual(self.said(), {"end": "failed", "runs": [], "reason": "failed: example 1", "lost_notices": 2})
+        self.assertEqual(self.said(), {"end": "failed", "runs": [], "reason": "failed: example 1", "lost_notices": 2,
+                                       "waits": [["r", "decision", 1790845200000]]})
         self.assertEqual(job_sources.read_work_report(self.report), self.said())
 
     def test_run_that_failed_in_finish_ends_failed_with_its_reason(self):
@@ -1451,7 +1501,8 @@ class FinishRestartTest(twf.HaltTests.__base__):  # its FinishCase: that module 
             with self.subTest(name):
                 self.setUp()
                 self.ready(twf.MANUAL)
-                self.assertEqual(self.child(lambda: None), {**done, "waiting": [2]})
+                self.assertEqual(self.child(lambda: None), {**done, "waiting": [2],
+                                                       "waits": [["r", "acceptance", 1796115600000]]})
                 self.box.state.mkdir(parents=True, exist_ok=True)
                 marks = jr.FileStopMarkStore(self.box.state)
                 self.assertIsNone(marks.append(job_sources.run_job_prefix(whose) + "0" * 16))
@@ -1488,6 +1539,13 @@ class FinishRestartTest(twf.HaltTests.__base__):  # its FinishCase: that module 
                 self.assertEqual(self.deliveries, [("r", self.commit)])
                 self.assertIs(self.state(), RunState.DONE)
 
+    def test_neg_a_wait_that_cannot_be_read_is_unknown_and_the_end_word_stays(self):
+        self.ready(twf.MANUAL)
+        with mock.patch.object(work_proc, "_wait", side_effect=ValueError("damaged")):
+            got = self.child(lambda: None)
+        self.assertEqual(got, {"end": "done", "runs": [], "waiting": [2], "waits": [["r", "unknown", 0]]})
+        self.assertIs(self.state(), RunState.ACCEPTING)
+
     def test_a_restart_while_accepting_asks_again(self):
         for name, acts in (("slices accepted", [lambda: None]), ("last slice not saved", [self.not_accepted])):
             with self.subTest(name):
@@ -1495,13 +1553,30 @@ class FinishRestartTest(twf.HaltTests.__base__):  # its FinishCase: that module 
                 self.ready(twf.MANUAL)
                 asked = []
                 self.notify = lambda *a: asked.append(a[0]) or type(self).notify(self, *a)
-                for n in (1, 2):
-                    self.assertEqual(self.child(*acts), {"end": "done", "runs": [], "waiting": [2]})
+                for n in (1, 2):  # the second child finds the same wait: the same time
+                    self.assertEqual(self.child(*acts), {"end": "done", "runs": [], "waiting": [2],
+                                                     "waits": [["r", "acceptance", 1796115600000]]})
                     self.assertEqual((self.state(), len(asked)), (RunState.ACCEPTING, n))
                 self.assertEqual(self.deliveries, [])
                 self.assertEqual(self.child(*acts, answer=lambda: self.answer(accepted=(2,))), {"end": "done", "runs": []})
                 self.assertIs(self.state(), RunState.DONE)
                 self.assertEqual(self.deliveries, [("r", self.commit)])
+
+    def test_neg_a_second_child_whose_finish_step_gives_no_answer_says_unknown(self):
+        """He was asked, and whoever drives the run now cannot say if the check is still his."""
+        def broken(**_told):
+            raise OSError("gone")
+
+        self.ready(twf.MANUAL)
+        self.assertEqual(self.child(lambda: None)["waits"], [["r", "acceptance", 1796115600000]])
+        with mock.patch.object(self, "finish", broken):
+            got = self.child(lambda: None)
+        self.assertEqual((got["end"], got.get("waits")), ("failed", [["r", "unknown", 0]]))
+        self.assertIs(self.state(), RunState.ACCEPTING)
+        self.setUp()
+        self.ready(twf.MANUAL)  # nobody asked him yet: there is no wait to lose
+        with mock.patch.object(self, "finish", broken):
+            self.assertNotIn("waits", self.child(lambda: None))
 
 
 def job(sources, job_id):
@@ -1655,6 +1730,67 @@ class WorkRunsRefusalTest(Tmp):
         self.assertEqual(list(sources.jobs()), [])
 
 
+def moves(*rows):
+    """Events of one run, a minute apart: "a>b" is a move, "+name" a notice, "#" a move of a slice."""
+    events = []
+    for at, row in enumerate(rows):
+        old, _, new = row.partition(">")
+        body = {"from": old, "to": new} if new else {}
+        events.append(NS(step_key="s1" if row == "#" else None, payload_json=json.dumps(body),
+                         at=NOW + timedelta(minutes=at), kind=NS(value=row[1:] if row[0] == "+" else "run_state")))
+    return events
+
+
+class WaitSinceTest(unittest.TestCase):
+    """E3FACTS1: when a wait began, and what a run waited for before a crash."""
+
+    def test_the_time_is_that_of_the_first_stop_of_the_same_wait(self):
+        ask, cut, back = "building>needs_input", "needs_input>interrupted", "interrupted>building"
+        for rows, want in (((ask,), 0), (("planning>building", ask), 1), ((ask, "+note"), 0),
+                           ((ask, cut, "interrupted>needs_input"), 0),  # put back as it was
+                           ((ask, cut, back, ask), 0),  # a crash is no answer
+                           ((ask, cut, back, "#", ask), 4),  # work was done: a new wait
+                           ((ask, "#"), 0),  # a slice event while it stands still
+                           ((ask, "needs_input>building", ask), 2),  # he answered
+                           ((ask, cut, back, "building>verifying", ask), 4)):
+            with self.subTest(rows=rows):
+                self.assertEqual(NOW + timedelta(minutes=want), work_proc._since(moves(*rows), "needs_input"))
+        for rows in ((), ("planning>building",), (ask, "needs_input>building"), ("+note",)):
+            with self.subTest(rows=rows):
+                self.assertIsNone(work_proc._since(moves(*rows), "needs_input"))
+
+    def test_neg_a_state_without_a_time_is_unknown_and_other_states_are_no_wait(self):
+        ms = int(NOW.timestamp() * 1000)
+        for state, word in work_proc.WAIT_WORDS.items():
+            events = moves(f"building>{state}")
+            self.assertEqual(["r", word, ms], work_proc._wait("r", state, events, True))
+            self.assertEqual(None if word == "acceptance" else ["r", word, ms], work_proc._wait("r", state, events, False))
+            self.assertEqual(["r", "unknown", 0], work_proc._wait("r", state, (), True))
+        for state in {state.value for state in RunState} - set(work_proc.WAIT_WORDS):
+            self.assertIsNone(work_proc._wait("r", state, moves(f"building>{state}"), True), state)
+
+    def test_the_acceptance_he_was_asked_for_survives_a_crash_and_no_other_move(self):
+        check, note, cut = "verifying>accepting", "+awaiting_acceptance", "accepting>interrupted"
+        for rows, want in (((), ("", False)), ((check, cut), ("accepting", False)), ((check, note, cut), ("accepting", True)),
+                           ((check, note, cut, "interrupted>accepting", cut), ("accepting", True)),
+                           ((check, note, "#", cut), ("accepting", True)),
+                           ((check, note, "accepting>building", "building>accepting", cut), ("accepting", False)),
+                           ((check, "+other", cut), ("accepting", False))):
+            with self.subTest(rows=rows):
+                self.assertEqual(want, work_proc._before_the_crash(moves(*rows)))
+
+    def test_neg_a_run_that_cannot_be_read_is_unknown_and_hides_no_other(self):
+        stored = {"a": moves("building>needs_input", "needs_input>interrupted"), "b": OSError("disk"),
+                  "c": moves("planning>building", "building>interrupted")}
+
+        def read(run_id):
+            if isinstance(stored[run_id], Exception):
+                raise stored[run_id]
+            return stored[run_id]
+        got = work_proc._recovered_waits(NS(work_events=read), ["b", "a", "c"])
+        self.assertEqual([["b", "unknown", 0], ["a", "decision", int(NOW.timestamp() * 1000)]], got)
+
+
 class WorkRecover1Test(Tmp):
     """WORKRECOVER1: a lost recover record is refused, the report fits its reader, stop check before step one."""
 
@@ -1704,6 +1840,18 @@ class WorkRecover1Test(Tmp):
         self.assertGreater(len(one_more), job_sources.REPORT_CAP)  # the newest that fit, not fewer
         self.assertTrue(work_proc._report(self.report, "done", ids[:3]))
         self.assertEqual(job_sources.read_work_report(self.report)["runs"], ids[:3])
+
+    def test_neg_the_waits_drop_before_the_run_ids_and_the_oldest_first(self):
+        ids = [f"{i:02d}" + "a" * 50 for i in range(40)]
+        waits = [[run_id, "decision", 1796115600000] for run_id in ids]
+        self.assertTrue(work_proc._report(self.report, "done", ids, {"waits": waits}))
+        self.assertLessEqual(self.report.stat().st_size, job_sources.REPORT_CAP)
+        got = job_sources.read_work_report(self.report)
+        self.assertEqual(ids, got["runs"])
+        self.assertTrue(0 < len(got["waits"]) < len(waits))
+        self.assertEqual(waits[-len(got["waits"]):], got["waits"])
+        self.assertTrue(work_proc._report(self.report, "done", ["r"], {"waits": []}))
+        self.assertEqual({"end": "done", "runs": ["r"]}, job_sources.read_work_report(self.report))
 
     def test_f2_line_of_exactly_the_cap_is_the_same_bytes_on_disk(self):
         ids = [f"{i:02d}" + "a" * 62 for i in range(58)] + [f"x{i:02d}" + "b" * 56 for i in range(2)]
@@ -5534,9 +5682,9 @@ class PatientLeaseTest(Tmp):
         self.assertEqual(work_proc._patient.__defaults__, (time.sleep, 20))
         self.assertIsNotNone(self.other_lease())
         held, ran = self.path.read_bytes(), []
-        for child in (self.resume, lambda: self.main([lambda: ran.append(1)])):
+        for child, more in ((self.resume, {}), (lambda: self.main([lambda: ran.append(1)]), {"waits": UNREAD})):
             with self.waiting():
-                self.assertEqual(child(), (1, {"end": "busy", "runs": []}))
+                self.assertEqual(child(), (1, {"end": "busy", "runs": [], **more}))
             self.assertEqual(self.waits, [0.25] * 19)  # 4.75 s: less than the 5 s of a step
         self.assertEqual((self.path.read_bytes(), ran), (held, []))
         self.unchanged(self.before)

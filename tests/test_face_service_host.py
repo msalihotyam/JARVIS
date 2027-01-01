@@ -1072,6 +1072,38 @@ class PickSaveTest(unittest.TestCase):
         self.assertEqual(("opus-next", "high"), self.pick.begin())
         self.assertIsNone(service_host._Pick(self.root).begin())  # no catalog names it: the default stays
 
+    def test_a_saved_effort_that_left_the_catalog_is_not_used(self):
+        """FUWARM1 1: the CLI lists only full ids and none of them takes "max" any more."""
+        catalog_file(self.root / "catalog.json", [{"id": "claude-opus-5-5", "efforts": ["low", "high"]}])
+        self.assertRefused("bad_effort", "opus", "max")
+        self.assertIsNone(self.pick.begin())
+        self.assertIsNone(self.pick.current())
+        self.assertEqual(("opus", "high"), self.pick.save("opus", "high"))
+        self.assertEqual(("opus", "high"), self.pick.begin())
+
+    def test_neg_a_broken_catalog_gives_no_pick(self):
+        self.assertEqual(("opus", "max"), self.pick.begin())
+        for raw in (b"{", b"", b"[]", b"\xff"):
+            with self.subTest(raw=raw):
+                (self.root / "catalog.json").write_bytes(raw)
+                self.assertRefused("unknown_model", "opus", "max")
+                self.assertIsNone(self.pick.begin())
+        self.assertIsNone(service_host._Pick(self.root, self.root / "missing.json").begin())
+        self.assertEqual(("opus", "max"), service_host._Pick(self.root).begin())  # no catalog is configured: as before
+
+    def test_neg_an_effort_of_another_type_gives_no_pick(self):
+        class Odd:
+            def __eq__(self, _other):
+                raise RuntimeError("compared before its type was known")
+            __hash__ = None
+        for effort in (Odd(), 5, b"high", ["high"], True):
+            with self.subTest(effort=type(effort).__name__):
+                self.assertRefused("bad_effort", "opus", effort)
+        for effort in ("5", "true", '["high"]', '{"a": 1}'):
+            with self.subTest(effort=effort):
+                brain_choice.path(self.root).write_text('{"family": "opus", "effort": %s}' % effort, encoding="utf-8")
+                self.assertIsNone(self.pick.begin())
+
     def test_a_turn_that_starts_during_a_save_reads_a_whole_pick(self):
         """CK10: the window saves while turns start; with one lock no read is lost and no save fails."""
         picks, saves, reads, stop = (("opus", "max"), ("sonnet", "low")), [], [], threading.Event()
@@ -1172,6 +1204,26 @@ class BrainWireTest(unittest.TestCase):
         with mock.patch.object(service_host.brain_choice, "load", side_effect=RuntimeError("boom")):
             self.assertIsNone(primary())
         self.assertEqual(self.ran, [])  # nothing asked, no session
+
+    def test_neg_only_the_primary_port_gets_the_warm_switch(self):
+        """E1WIRE2: the standby always starts fresh, so his "sıcak tut" never reaches it."""
+        got = []
+
+        def build_port(_cfg, _root):
+            got.append((self.kw.get("warm"), self.kw.get("wrote")))
+            return next(self.ports, self.standby)
+        self.fake(lambda settings, root: NS(model="fake"), build_port)
+        self.ports = iter((self.port,))
+
+        def is_open():
+            return True
+
+        def wrote(_id):
+            pass
+        brain, _state = service_host.make_brain(self.root, self.settings('{"brain_live": true}'), warm=is_open,
+                                                wrote=wrote)
+        self.assertEqual((brain.primary, brain.standby), (self.port, self.standby))
+        self.assertEqual(got, [(is_open, wrote), (None, None)])
 
     def test_a_failed_second_build_leaves_the_bare_primary(self):  # BRAINSTANDBY1: no standby, never no brain
         def second_fails(_config, _root):
@@ -1735,6 +1787,859 @@ class LocalAnswerTest(unittest.TestCase):
         self.assertEqual(sum(k.startswith("reply:") for k in lines), 2)
         self.assertEqual(sum(r.text == SAAT for r in run.local_view().rows), 2)
         self.assertEqual(self.calls, [])
+
+
+class WarmTest(unittest.TestCase):
+    """E1WIRE2: the warm session of the current topic, on the service that service_host.build makes, reached over the
+    real server (Nitro window), in process (Predator window) and through the phone's inbox."""
+
+    OPEN, CLOSED = "Sıcak mod açık; yeni mesaj gelmezse 20 dakika sonra kapanır.", "sıcak mod kapandı"
+    send, reply = LocalAnswerTest.send, LocalAnswerTest.reply
+
+    def built(self, **parts):
+        from tests import test_face_host_parity as parity, test_face_local_service as local  # parity imports us
+        self.calls, self.now, self.broken, self.on_run, self.started = [], 1000.0, False, None, []
+        names = iter(range(1, 100))
+        self.folder = Path(os.path.realpath(self.enterContext(tempfile.TemporaryDirectory()))) / "projects" / "records"
+        self.folder.mkdir(parents=True)
+        parts.setdefault("record_place", lambda _root, one: self.folder / (one + ".jsonl"))
+
+        def argv(session, _tools, _entry=None):
+            return ("brain", "--resume", session) if session else ("brain",)
+        argv.resumes = True
+
+        def runner(argv, stdin, timeout):
+            resumed = argv[2] if len(argv) > 1 else ""
+            text = stdin.decode("utf-8")
+            self.calls.append((resumed, text))
+            warm = self.svc._warm.is_open()  # the CLI keeps a session only while warm is on (E1RUNTIME1)
+            used = (resumed or "s-%d" % next(names)) if warm or resumed else None
+            told = self.run_.host._records.wrote
+            if used is not None and told(used) is not True:  # E1WIRE2RLFIX: the id is on disk before the CLI starts
+                used = None
+            self.started.append(used)
+            try:
+                if self.on_run is not None:
+                    self.on_run(text)
+                if self.broken and resumed:
+                    return 1, b"", None, False
+                if used is None:
+                    return 0, b"Tamam.", None, False
+                with open(self.folder / (used + ".jsonl"), "ab") as record:  # what the CLI leaves on disk
+                    record.write(stdin)
+                return 0, b"Tamam.", used, False
+            finally:
+                if used is not None:
+                    told(used, True)
+
+        def brain():
+            return brain_port.BrainPort(runner, argv, object(), {}, local.Tick().now, 30.0, 100000)
+        with mock.patch.object(parity, "ROWS", ()):
+            self.run_ = parity.ParityCase.start(self, brain=brain, wall=lambda: LOCAL_NOW, clock=lambda: self.now,
+                                                **{"tz": lambda _now: LOCAL_TZ, **parts})
+        self.svc = self.run_.svc
+        return self.run_
+
+    def rows(self, text, side="local"):
+        view = self.run_.remote_view if side == "remote" else self.run_.local_view
+        return [r for r in view().rows if r.text == text]
+
+    def shows(self, text, count=1):
+        """text stands count times in both windows."""
+        for side in ("local", "remote"):
+            self.assertTrue(until(lambda: len(self.rows(text, side)) == count), (side, text, count))
+
+    def say(self, words, answer, side="local", count=1):
+        """A warm command typed in that side's window; both windows show its answer."""
+        if side == "remote":
+            from tests.test_face_net_server import req
+            sent = wire.encode_command(port.Command("send_text", text=words))
+            self.assertEqual(self.run_.ask(req("POST", "/command", sent, self.run_.key))[0], 200)
+        else:
+            self.run_.service.send({"name": "send_text", "text": words}, port.LOCAL_DEVICE)
+        self.shows(answer, count)
+
+    def warm(self, side="local"):
+        self.say("sıcak tut", self.OPEN, side)
+
+    def ended(self, count=1):
+        self.shows(self.CLOSED, count)
+        self.assertFalse(self.svc._warm.is_open())
+        self.assertEqual(self.svc._brain.session(), "")
+
+    def topics(self):
+        """A second topic, then back to the first; -> its id as the windows get it."""
+        from jarvis.talk_focus import Intent, Proposal
+        focus = self.svc._focus
+        focus.apply(Proposal(Intent.CHAT, topic="Vergi"), ())
+        focus.apply(Proposal(Intent.CHAT, topic="Genel"), ())
+        self.now += 60
+
+        def ids():
+            topics = self.run_.local_view().topics
+            return {t["title"]: t["id"] for t in topics["topics"]} if topics else {}
+        self.assertTrue(until(lambda: "Vergi" in ids()), ids())
+        return ids()
+
+    def steps(self, count=3):
+        """count whole worker steps from now on."""
+        done, tick = [], self.svc._warm.tick
+        with mock.patch.object(self.svc._warm, "tick", lambda job: done.append(job) or tick(job)):
+            self.assertTrue(until(lambda: self.svc._wake.set() or len(done) > count))
+        return done
+
+    def test_neg_first_turn_in_session_gets_past_turns(self):
+        self.built()
+        self.send("local", "Bir elma aldım")
+        self.warm()
+        self.send("remote", "Kaç elma var")
+        session, text = self.calls[-1]
+        self.assertEqual(session, "")
+        self.assertIn("Bir elma aldım", text)
+        self.assertIn("Kaç elma var", text)
+
+    def test_open_session_sends_only_new_text(self):
+        self.built()
+        self.send("local", "Bir elma aldım")
+        self.warm()
+        self.send("local", "Kaç elma var")
+        self.send("remote", "Peki armut")
+        self.send("local", "Son olarak ayva")
+        self.assertEqual([s for s, _ in self.calls], ["", "", "s-1", "s-1"])
+        for text, new, old in ((self.calls[2][1], "Peki armut", ("Bir elma aldım", "Kaç elma var")),
+                               (self.calls[3][1], "Son olarak ayva", ("Bir elma aldım", "Kaç elma var", "Peki armut"))):
+            self.assertIn(new, text)
+            for words in old:
+                self.assertNotIn(words, text)
+
+    def test_neg_cold_turns_resend_the_past_and_resume_nothing(self):
+        self.built()
+        for words in ("Bir elma aldım", "Kaç elma var", "Peki armut"):
+            self.send("local", words)
+        self.assertEqual([s for s, _ in self.calls], ["", "", ""])
+        self.assertIn("Bir elma aldım", self.calls[2][1])
+        self.assertIn("Kaç elma var", self.calls[2][1])
+
+    def test_neg_turn_answered_outside_session_is_sent_next(self):
+        self.built()
+        self.warm()
+        self.send("local", "Kaç elma var")
+        self.assertEqual(self.send("remote", "saat kaç"), SAAT)  # answered on this PC: the session never saw it
+        self.send("local", "Peki armut")
+        session, text = self.calls[-1]
+        self.assertEqual((session, len(self.calls)), ("s-1", 2))
+        self.assertIn("saat kaç", text)
+        self.assertIn(SAAT, text)
+        self.assertNotIn("Kaç elma var", text)
+        self.send("local", "Son olarak ayva")
+        self.assertNotIn("saat kaç", self.calls[-1][1])  # sent once
+
+    def test_neg_failed_resume_gets_past_turns(self):
+        self.built()
+        self.send("local", "Bir elma aldım")
+        self.warm()
+        self.send("local", "Kaç elma var")
+        self.broken = True
+        self.assertEqual(self.send("remote", "Peki armut"), "Tamam.")
+        (tried, short), (fresh, full) = self.calls[-2:]
+        self.assertEqual((tried, fresh), ("s-1", ""))
+        self.assertNotIn("Kaç elma var", short)
+        for words in ("Bir elma aldım", "Kaç elma var", "Peki armut"):
+            self.assertIn(words, full)
+
+    def test_neg_topic_switch_closes_session(self):
+        for side in ("local", "remote"):
+            with self.subTest(side=side):
+                self.built()
+                there = self.topics()["Vergi"]
+                self.warm()
+                self.send("local", "Kaç elma var")
+                self.assertEqual(self.svc._brain.session(), "s-1")
+                if side == "remote":
+                    from tests.test_face_net_server import req
+                    sent = wire.encode_command(port.Command("topic_open", topic_id=there))
+                    self.assertEqual(self.run_.ask(req("POST", "/command", sent, self.run_.key))[0], 200)
+                else:
+                    self.run_.service.send({"name": "topic_open", "topic_id": there}, port.LOCAL_DEVICE)
+                self.ended()
+                self.send("local", "Peki armut")
+                self.assertEqual(self.calls[-1][0], "")
+
+    def test_neg_turn_in_another_topic_closes_session(self):
+        """The topic moved without a click (the phone, a routed sentence): the next turn starts cold."""
+        from jarvis.talk_focus import Intent, Proposal
+        self.built()
+        self.warm()
+        self.send("local", "Kaç elma var")
+        self.svc._focus.apply(Proposal(Intent.CHAT, topic="Vergi"), ())
+        self.send("local", "Peki armut")
+        self.assertEqual(self.calls[-1][0], "")
+        self.ended()
+
+    def test_neg_opening_the_current_topic_again_keeps_the_session(self):
+        self.built()
+        here = self.topics()["Genel"]
+        self.warm()
+        self.send("local", "Kaç elma var")
+        self.run_.service.send({"name": "topic_open", "topic_id": here}, port.LOCAL_DEVICE)
+        self.send("local", "Peki armut")
+        self.assertEqual(self.calls[-1][0], "s-1")
+
+    def test_warm_on_off_hold_commands(self):
+        self.built()
+        for n, side in enumerate(("local", "remote"), 1):
+            self.say("sıcak tut", self.OPEN, side, n)
+            self.assertTrue(until(lambda: self.run_.remote_view().warm == {"on": True, "minutes": 20}))
+            self.assertEqual(self.run_.local_view().warm, {"on": True, "minutes": 20})
+            self.say("sıcak modu kapat", self.CLOSED, side, n)
+            self.assertFalse(self.svc._warm.is_open())
+            self.assertTrue(until(lambda: self.run_.remote_view().warm is None))
+        self.say("sıcak modu kapat", "Sıcak mod zaten kapalı.")
+        self.assertEqual(self.calls, [])
+
+    def test_warm_session_is_shared_by_both_windows_and_the_phone(self):
+        self.built()
+        self.warm("remote")
+        self.send("remote", "Kaç elma var")
+        self.send("local", "Peki armut")
+        self.svc._inbox.put({"id": "tg.7", "kind": "text", "text": "Son olarak ayva"})
+        self.assertEqual(self.reply("in:pc:tg.7"), "Tamam.")
+        self.assertEqual([s for s, _ in self.calls], ["", "s-1", "s-1"])
+
+    def test_two_windows_at_once_share_one_session_and_one_close(self):
+        """CK10: both sides type at the same time, then both ask to close: one session, no lost text, one end."""
+        self.built()
+        self.warm()
+        self.send("local", "Kaç elma var")
+        gate, got, errors = threading.Barrier(2), {}, []
+
+        def both(act):
+            def one(side):
+                try:
+                    gate.wait(20)
+                    got[side] = act(side)
+                except Exception as exc:  # noqa: BLE001 - reported below
+                    errors.append(exc)
+            threads = [threading.Thread(target=one, args=(side,)) for side in ("local", "remote")]
+            [t.start() for t in threads]
+            [t.join(60) for t in threads]
+            self.assertEqual(errors, [])
+        both(lambda side: self.send(side, "Peki " + side))
+        self.assertEqual([s for s, _ in self.calls], ["", "s-1", "s-1"])
+        for side in ("local", "remote"):
+            self.assertEqual(sum("Peki " + side in text for _, text in self.calls), 1)
+        ends, off = [], self.svc._warm.off
+        with mock.patch.object(self.svc._warm, "off", lambda: ends.append(off()) or ends[-1]):
+            both(lambda side: self.svc._warm_word(NS(action="off", minutes=0)))
+        self.assertEqual(sorted(ends), [False, True])
+        self.assertEqual(sorted(got.values()), sorted((self.CLOSED, "Sıcak mod zaten kapalı.")))
+
+    def test_neg_with_ping_off_nothing_is_sent_and_it_closes_in_time(self):
+        self.assertIs(local_service.PING, False)
+        self.built()
+        self.warm()
+        self.send("local", "Kaç elma var")
+        for _ in range(4):
+            self.now += 299
+            self.steps()
+        self.assertTrue(self.svc._warm.is_open())
+        self.now += 4
+        self.ended()
+        self.steps()
+        self.assertEqual((len(self.calls), len(self.rows(self.CLOSED))), (1, 1))
+
+    def test_neg_counter_stands_still_while_a_job_runs(self):
+        self.built()
+        self.warm()
+        self.send("local", "Kaç elma var")
+        with mock.patch.object(self.svc, "_jobs", NS(jobs=lambda: (NS(state="running"),))):
+            for _ in range(4):  # 1600 s in all, over the 1200 s of silence
+                self.assertTrue(all(self.steps()[1:]))
+                self.now += 400
+            self.assertTrue(all(self.steps()[1:]))
+            self.assertTrue(self.svc._warm.is_open())
+        self.steps()
+        self.assertTrue(self.svc._warm.is_open())
+        self.now += 201  # the safety cut, 1800 s after his last message, holds for a job too
+        self.ended()
+
+    def test_ping_keeps_the_session_and_does_not_move_the_counter(self):
+        with mock.patch.object(local_service, "PING", True):
+            self.built()
+            self.warm()
+            self.send("local", "Kaç elma var")
+            for n in (2, 3, 4):
+                self.now += 271
+                self.assertTrue(until(lambda: len(self.calls) == n), self.calls[-1])
+                self.assertTrue(until(lambda: not self.svc._pinging))
+                self.assertEqual(self.calls[-1], ("s-1", local_service._PING_TEXT))
+            self.now += 1201 - 3 * 271
+            self.ended()
+            self.assertEqual(len(self.calls), 4)
+
+    def test_neg_ping_never_runs_during_a_turn(self):
+        with mock.patch.object(local_service, "PING", True):
+            self.built()
+            self.warm()
+            self.send("local", "Kaç elma var")
+            started, go, live, most = threading.Event(), threading.Event(), [], []
+            self.addCleanup(go.set)
+
+            def on_run(text):
+                live.append(text)
+                most.append(len(live))
+                if "Peki armut" in text:
+                    started.set()
+                    go.wait(60)
+                live.remove(text)
+            self.on_run = on_run
+            entry = self.run_.service.send({"name": "send_text", "text": "Peki armut"}, port.LOCAL_DEVICE).entry_id
+            self.assertTrue(started.wait(30))
+            self.now += 280
+            self.steps(5)
+            self.assertEqual(len(self.calls), 2)
+            go.set()
+            self.reply(entry)
+            self.steps()
+            self.assertNotIn(local_service._PING_TEXT, [t for _, t in self.calls])  # the answer moved the due time
+            self.now += 271
+            self.assertTrue(until(lambda: len(self.calls) == 3))
+            self.assertEqual((self.calls[-1][1], max(most)), (local_service._PING_TEXT, 1))
+
+    def test_neg_ping_that_waited_behind_a_turn_is_dropped(self):
+        """The mark was queued, then a turn ran first: on the lane it is no longer due."""
+        self.built()
+        self.warm()
+        self.send("local", "Kaç elma var")
+        self.svc._ping()
+        self.assertEqual((len(self.calls), self.svc._pinging), (1, False))
+
+    def test_neg_ping_is_not_in_the_log(self):
+        with mock.patch.object(local_service, "PING", True):
+            self.built()
+            self.warm()
+            self.send("local", "Kaç elma var")
+            before = self.run_.host._log.read()
+            shown = [r.text for r in self.run_.local_view().rows]
+            self.now += 271
+            self.assertTrue(until(lambda: len(self.calls) == 2 and not self.svc._pinging))
+            self.steps()
+            self.assertEqual(self.run_.host._log.read(), before)
+            self.assertEqual([r.text for r in self.run_.local_view().rows], shown)
+            self.send("local", "Peki armut")
+            self.assertNotIn(local_service._PING_TEXT, self.calls[-1][1])
+
+    def test_neg_failed_ping_drops_the_session(self):
+        with mock.patch.object(local_service, "PING", True):
+            self.built()
+            self.warm()
+            self.send("local", "Kaç elma var")
+            self.broken = True
+            self.now += 271
+            self.assertTrue(until(lambda: len(self.calls) > 1 and not self.svc._pinging))
+            self.assertEqual(self.svc._brain.session(), "")
+            self.broken = False
+            self.send("local", "Peki armut")
+            self.assertEqual(self.calls[-1][0], "")
+            self.assertIn("Kaç elma var", self.calls[-1][1])
+
+    def phone_lines(self):
+        return [e["text"] for e in self.run_.host._log.read() if e["key"].startswith("reply:warmoff-")]
+
+    def test_closing_line_goes_to_the_phone_once(self):
+        self.built()
+        self.run_.host._tg = {"client": NS()}
+        self.addCleanup(setattr, self.run_.host, "_tg", None)
+        self.warm()
+        self.now += 1201
+        self.ended()
+        self.assertTrue(until(lambda: self.phone_lines() == [self.CLOSED]))
+        self.steps()
+        self.assertEqual(self.phone_lines(), [self.CLOSED])
+        self.say("sıcak tut", self.OPEN, count=2)
+        self.say("sıcak modu kapat", self.CLOSED, count=2)
+        self.assertEqual(self.phone_lines(), [self.CLOSED] * 2)
+
+    def test_neg_no_phone_line_without_a_phone(self):
+        self.built()
+        self.warm()
+        self.now += 1201
+        self.ended()
+        self.steps()
+        self.assertEqual(self.phone_lines(), [])
+
+    def test_neg_phone_line_that_was_not_written_is_an_error(self):
+        self.built()
+        host = self.run_.host
+        host._tg = {"client": NS()}
+        self.addCleanup(setattr, host, "_tg", None)
+        with mock.patch.object(host._log, "append", lambda _key, _record: "failed"):
+            with self.assertRaises(RuntimeError):
+                host._warm_line(self.CLOSED)
+            self.warm()
+            self.now += 1201
+            self.ended()  # the window still says it
+        self.assertEqual(self.phone_lines(), [])
+
+    def records(self):
+        return sorted(path.name for path in self.folder.iterdir())
+
+    def test_each_way_to_close_removes_the_record(self):
+        """E1WIRE2RL: his words, another topic, silence, the safety time, a failed turn and the end of the service."""
+        only = ["foreign.jsonl"]
+
+        def local(**fields):
+            self.run_.service.send(fields, port.LOCAL_DEVICE)
+
+        def word():
+            local(name="send_text", text="soğuyabilirsin")
+
+        def topic():
+            local(name="topic_open", topic_id=there)
+
+        def silence():
+            self.now += 1201
+
+        def safety():
+            with mock.patch.object(self.svc, "_jobs", NS(jobs=lambda: (NS(state="running"),))):
+                for _ in range(4):
+                    self.steps(1)
+                    self.now += 400
+                self.steps(1)
+                self.assertTrue(self.svc._warm.is_open())  # the job keeps the silence count still
+                self.now += 201
+                self.ended()
+
+        def failed():
+            self.on_run = mock.Mock(side_effect=OSError("no brain"))
+            local(name="send_text", text="Kaç elma var")
+
+        def end():
+            self.assertEqual(self.run_.host.stop(5.0), "stopped")
+        for side, close in (("local", word), ("remote", silence), ("local", safety), ("remote", topic),
+                            ("local", failed), ("remote", end)):
+            with self.subTest(close=close.__name__):
+                self.built()
+                (self.folder / only[0]).write_text("başka oturum", encoding="utf-8")
+                there, kept = self.topics()["Vergi"], self.run_.host._records
+                owed = Path(kept._file)
+
+                def empty():  # under its lock: on Windows an open reader makes the host's replace of the list fail
+                    with kept._lock:
+                        return owed.read_bytes() == b""
+                self.warm(side)
+                self.send(side, "Bir elma aldım")
+                self.assertEqual(self.records(), only + ["s-1.jsonl"])
+                close()
+                if close not in (failed, end):
+                    self.ended()
+                self.assertTrue(until(lambda: self.records() == only), self.records())
+                self.assertTrue(until(empty))
+
+    def test_neg_a_turn_that_outlives_the_service_leaves_no_record(self):
+        self.built()
+        self.warm()
+        entered, gate = threading.Event(), threading.Event()
+        self.addCleanup(gate.set)
+
+        def on_run(_text):  # the first CLI of a warm session: its record is on disk, it has said nothing yet
+            (self.folder / "s-1.jsonl").write_text("Bir elma aldım", encoding="utf-8")
+            entered.set()
+            gate.wait(30)
+        self.on_run = on_run
+        self.run_.service.send({"name": "send_text", "text": "Bir elma aldım"}, port.LOCAL_DEVICE)
+        self.assertTrue(entered.wait(5))
+        owed, said = Path(self.run_.host._records._file), []
+        self.assertEqual(owed.read_bytes(), ("s-1\t%s\n" % self.folder).encode("utf-8"))  # F1: before the CLI started
+        self.run_.host.stop(0.2)
+        self.assertFalse(self.svc._warm.is_open())
+        self.assertEqual(self.records(), ["s-1.jsonl"])  # a CLI that still runs keeps its file
+        self.assertEqual(owed.read_bytes(), ("s-1\t%s\n" % self.folder).encode("utf-8"))
+        # the process ended here and took the CLI with it: the next start finds the id and removes the record
+        service_host._Records(owed.parent, lambda _one: None, said.append).clear()
+        self.assertEqual((self.records(), owed.read_bytes(), said), ([], b"", []))
+
+    def test_neg_a_restart_leaves_no_warm_record(self):
+        """HOSTPACK4: a clean restart and one after a cut, on one root; neither window hears of the closed session."""
+        from tests import test_face_host_parity as parity
+        for cut in (False, True):
+            with self.subTest(cut=cut):
+                root = parity.make_root(self)
+                with mock.patch.object(parity, "make_root", lambda _case: root):
+                    self.built()
+                    self.warm()
+                    self.send("local", "Bir elma aldım")
+                    folder, owed = self.folder, Path(self.run_.host._records._file)
+                    self.assertEqual(self.records(), ["s-1.jsonl"])
+                    listed, record = owed.read_bytes(), (folder / "s-1.jsonl").read_bytes()
+                    self.assertEqual(listed, ("s-1\t%s\n" % folder).encode("utf-8"))
+                    self.assertEqual(self.run_.host.stop(5.0), "stopped")
+                    self.assertEqual((self.records(), owed.read_bytes()), ([], b""))
+                    if cut:  # what a process that was killed leaves: no stop ran
+                        owed.write_bytes(listed)
+                        (folder / "s-1.jsonl").write_bytes(record)
+                    self.built(record_place=lambda _root, one: folder / (one + ".jsonl"))
+                self.assertEqual((sorted(os.listdir(folder)), owed.read_bytes()), ([], b""))
+                self.assertFalse(self.svc._warm.is_open())
+                self.send("remote", "Kaç elma var")
+                self.assertEqual(self.calls[-1][0], "")  # a cold turn: nothing is resumed after the restart
+                self.assertEqual(os.listdir(folder), [])
+                self.shows(self.CLOSED, 0)
+
+    def test_neg_a_failed_resume_leaves_only_the_new_record(self):
+        self.built()
+        self.warm()
+        self.send("local", "Bir elma aldım")
+        self.broken = True
+        self.send("remote", "Kaç elma var")
+        self.assertTrue(until(lambda: self.records() == ["s-2.jsonl"]), self.records())
+
+    def test_neg_two_windows_that_close_at_once_leave_no_record(self):
+        """CK10: the Predator window and the Nitro window end the session at the same moment."""
+        from tests.test_face_net_server import req
+        self.built()
+        self.warm()
+        self.send("remote", "Bir elma aldım")
+        gate = threading.Barrier(2)
+        sent = wire.encode_command(port.Command("send_text", text="soğuyabilirsin"))
+
+        def far():
+            gate.wait(5)
+            self.run_.ask(req("POST", "/command", sent, self.run_.key))
+        thread = threading.Thread(target=far)
+        thread.start()
+        gate.wait(5)
+        self.run_.service.send({"name": "send_text", "text": "soğuyabilirsin"}, port.LOCAL_DEVICE)
+        thread.join(10)
+        self.ended()
+        self.assertTrue(until(lambda: self.records() == []), self.records())
+
+    def test_neg_a_local_answer_starts_the_silence_count(self):
+        """F6: an answer that never reached the brain is an answer."""
+        self.built()
+        self.warm()
+        self.now += 1000
+        self.send("remote", "saat kaç")
+        self.now += 1000
+        self.steps()
+        self.assertTrue(self.svc._warm.is_open())
+        self.now += 201
+        self.ended()
+
+
+class WarmRecordsTest(unittest.TestCase):
+    """E1WIRE2RL: what removes the CLI's record of an ended warm session, in temp folders only.
+
+    E1WIRE2RLFIX: an id is owed on disk before its CLI starts (wrote(id)) and may go once that CLI ended
+    (wrote(id, True)); ran() is one whole run."""
+
+    STUCK, GONE = "sıcak oturum: bir kayıt silinemedi, yeniden denenecek", "sıcak oturum: silinecek kayıt yerinde yoktu"
+    BIG, LATER = "sıcak oturum: kayıt listesi çok büyük, sıcak tut kapalı", "sıcak oturum: kayıt listesi güncellenemedi"
+    NOWHERE = "sıcak oturum: kayıt yeri bilinmiyor, bu tur sıcak tutulmadı"
+    UNSAVED = "sıcak oturum: kayıt listesi yazılamadı, bu tur sıcak tutulmadı"
+
+    def setUp(self):
+        self.tmp = tmp = Path(os.path.realpath(self.enterContext(tempfile.TemporaryDirectory())))
+        self.state, self.folder, self.said = tmp / "state", tmp / "projects" / "records", []
+        self.state.mkdir()
+        self.folder.mkdir(parents=True)
+        self.list = self.state / "warm_records.txt"
+
+    def made(self, place=None):
+        return service_host._Records(self.state, place or (lambda one: self.folder / (one + ".jsonl")), self.said.append)
+
+    def record(self, one, folder=None):
+        path = (folder or self.folder) / (one + ".jsonl")
+        path.write_text("sohbet", encoding="utf-8")
+        return path
+
+    def ran(self, records, *ids):
+        for one in ids:
+            self.assertIs(records.wrote(one), True)
+            self.assertIs(records.wrote(one, True), True)
+
+    def line(self, one, folder=None):
+        return one.encode("ascii") + b"\t" + str(folder or self.folder).encode("utf-8") + b"\n"
+
+    def test_neg_a_foreign_record_is_never_removed(self):
+        mine = self.record("s-1")
+        others = [self.record(one) for one in ("s-10", "s-1.bak", "s-2", "S-3")] + [self.folder / "s-1"]
+        others[-1].write_text("başka", encoding="utf-8")
+        asked = []
+
+        def place(one):
+            asked.append(one)
+            return self.folder / (one + ".jsonl")
+        records = self.made(place)
+        self.ran(records, "s-1")
+        with mock.patch.object(Path, "iterdir", side_effect=AssertionError), \
+                mock.patch.object(Path, "glob", side_effect=AssertionError), \
+                mock.patch.object(os, "listdir", side_effect=AssertionError), \
+                mock.patch.object(os, "scandir", side_effect=AssertionError):  # no other record is even listed
+            records.clear()
+        self.assertEqual((asked, self.said), (["s-1"], []))
+        self.assertFalse(mine.exists())
+        self.assertTrue(all(path.exists() for path in others))
+
+    def test_neg_a_place_of_another_name_is_left_alone(self):
+        other, away = self.record("s-2"), self.tmp / "else"
+        places = (lambda _one: other, lambda _one: None, mock.Mock(side_effect=OSError("no")),
+                  lambda one: away / (one + ".jsonl"), lambda one: Path("projects", "x", one + ".jsonl"))
+        for number, place in enumerate(places):
+            with self.subTest("no warm session starts", place=number):  # E1WIRE2RLFIX: the id has no known folder
+                self.said.clear()
+                records = self.made(place)
+                self.assertIs(records.wrote("s-1"), False)
+                records.clear()
+                self.assertEqual((self.said, records._owed), ([] if number == 2 else [self.NOWHERE], {}))
+                self.assertFalse(self.list.exists())
+        for number, place in enumerate(places[:3]):
+            with self.subTest("an id an older list holds without a folder", place=number):
+                self.said.clear()
+                self.list.write_bytes(b"s-1\n")
+                records = self.made(place)
+                records.clear()
+                self.assertEqual((self.said, list(records._owed)), ([self.STUCK], ["s-1"]))
+        self.assertTrue(other.exists())
+
+    def test_neg_a_link_in_place_of_the_record_is_left_alone(self):
+        import _winapi
+        far = self.folder.parent / "far"
+        far.mkdir()
+        target, link = self.record("s-1", far), self.folder.parent / "link"
+        _winapi.CreateJunction(str(far), str(link))  # the record folder itself is a link to another place
+        records = self.made(lambda one: link / (one + ".jsonl"))
+        self.ran(records, "s-1")
+        records.clear()
+        self.assertTrue(target.exists())
+        self.made().clear()  # the next start reads the folder from the list: still a link
+        self.assertTrue(target.exists())
+        _winapi.CreateJunction(str(far), str(self.folder / "s-3.jsonl"))  # a link with the record's own name
+        records = self.made()
+        self.ran(records, "s-3")
+        records.clear()
+        self.assertTrue((self.folder / "s-3.jsonl").is_junction())
+        self.assertTrue(target.exists())
+        plain, real = self.record("s-2"), Path.is_symlink
+        self.ran(records, "s-2")
+        with mock.patch.object(Path, "is_symlink", lambda path: path.name == "s-2.jsonl" or real(path)):
+            records.clear()  # a file link: making a real one needs a right this PC's user may lack
+        self.assertTrue(plain.exists())
+        self.assertEqual(list(records._owed), ["s-1", "s-3", "s-2"])
+
+    def test_neg_a_folder_in_place_of_the_record_is_left_alone(self):
+        (self.folder / "s-1.jsonl").mkdir()
+        records = self.made()
+        self.ran(records, "s-1")
+        with mock.patch.object(Path, "unlink", side_effect=AssertionError) as unlink:
+            records.clear()
+        unlink.assert_not_called()
+        self.assertEqual((self.said, list(records._owed)), ([self.STUCK], ["s-1"]))
+
+    def test_a_record_that_could_not_be_removed_is_tried_again(self):
+        path, records = self.record("s-1"), self.made()
+        self.ran(records, "s-1")
+        with open(path, "rb"):  # another program holds it open
+            records.clear()
+            records.clear()
+            self.assertTrue(path.exists())
+            self.assertEqual(self.said, [self.STUCK])  # one line, without its path or text
+            self.assertEqual(self.list.read_bytes(), self.line("s-1"))
+            self.made().clear()  # the next start: still held
+            self.assertTrue(path.exists())
+        with self.subTest("the next close"):
+            records.clear()
+            self.assertFalse(path.exists())
+            self.assertEqual(self.list.read_bytes(), b"")
+        with self.subTest("the next start"):
+            self.record("s-2")
+            records.wrote("s-2")  # and the service dies here
+            self.made().clear()
+            self.assertEqual((list(self.folder.iterdir()), self.list.read_bytes()), ([], b""))
+
+    def test_neg_an_id_is_on_disk_before_its_cli_starts_and_stays_while_it_runs(self):
+        """CDX-E1WIRE2RLR2 F1: the service may die at any point of the first warm turn; the id is known all the same."""
+        records, real, synced = self.made(), os.fsync, []
+        with mock.patch.object(os, "fsync", lambda number: synced.append(number) or real(number)):
+            self.assertIs(records.wrote("s-1"), True)  # before any CLI: nothing of the session exists yet
+        self.assertEqual((len(synced), self.list.read_bytes(), self.said), (1, self.line("s-1"), []))
+        path = self.record("s-1")  # the CLI runs and writes its record
+        records.clear()  # a close while it runs (the stop that gave up waiting): the id stays owed
+        records.clear(lambda: "")
+        self.assertEqual((path.exists(), self.list.read_bytes(), self.said), (True, self.line("s-1"), []))
+        with self.subTest("the process ended there: the next start removes it"):
+            self.made().clear()
+            self.assertEqual((path.exists(), self.list.read_bytes()), (False, b""))
+        with self.subTest("the CLI ended: the next close removes it"):
+            path, records = self.record("s-4"), self.made()
+            self.assertIs(records.wrote("s-4"), True)
+            self.assertIs(records.wrote("s-4"), True)  # a resumed turn of the same session: no second line
+            self.assertEqual(self.list.read_bytes(), self.line("s-4"))
+            records.wrote("s-4", True)
+            records.clear()
+            self.assertEqual((path.exists(), self.list.read_bytes(), self.said), (False, b"", []))
+
+    def test_neg_an_id_that_could_not_be_saved_starts_no_warm_session(self):
+        """CDX-E1WIRE2RLR2 F1: no id leaves the list in memory only; a failed save is tried again."""
+        records = self.made()
+        with mock.patch.object(service_host.local_service, "write_synced", side_effect=OSError("full")):
+            self.assertIs(records.wrote("s-1"), False)
+            self.assertEqual((self.said, records._owed, self.list.exists()), ([self.UNSAVED], {}, False))
+        self.said.clear()
+        self.ran(records, "s-1")
+        path, other = self.record("s-1"), self.record("s-9")
+        with mock.patch.object(service_host.local_service, "write_synced", side_effect=OSError("full")):
+            self.assertIs(records.wrote("s-9", True), True)  # an id only the CLI named: owed, the save failed
+            self.assertEqual((self.said, list(records._owed)), ([self.LATER], ["s-1", "s-9"]))
+            self.assertIs(records.wrote("s-5"), False)  # the list on disk lacks an id: no new session meanwhile
+            records.clear()  # the records go, the list could not follow
+            self.assertEqual((path.exists(), other.exists(), self.list.read_bytes()), (False, False, self.line("s-1")))
+        self.said.clear()
+        records.clear()  # nothing owed any more, yet the list on disk is behind: saved now
+        self.assertEqual((self.list.read_bytes(), self.said), (b"", []))
+
+    def test_neg_an_id_only_the_cli_named_is_owed_with_todays_folder(self):
+        records, other = self.made(), self.record("s-9")
+        self.assertIs(records.wrote("s-9", True), True)
+        self.assertEqual(self.list.read_bytes(), self.line("s-9"))
+        for odd in ("", "../s-9", "a" * 65, "s 9"):
+            records.wrote(odd, True)
+        self.assertEqual(self.list.read_bytes(), self.line("s-9"))
+        self.made().clear()
+        self.assertEqual((other.exists(), self.list.read_bytes(), self.said), (False, b"", []))
+
+    def test_neg_a_record_is_removed_from_the_folder_it_was_started_with(self):
+        """CDX-E1WIRE2RLR2 F6: the record folder may change between two starts; the id keeps its own."""
+        moved = self.folder.parent / "moved"
+        moved.mkdir()
+        old, new = self.record("s-1"), self.record("s-1", moved)
+        self.made().wrote("s-1")  # started with self.folder, and the service ends
+        self.assertEqual(self.list.read_bytes(), self.line("s-1"))
+        self.made(lambda one: moved / (one + ".jsonl")).clear()  # the next start keeps records elsewhere
+        self.assertEqual((old.exists(), new.exists(), self.list.read_bytes(), self.said), (False, True, b"", []))
+
+    def test_neg_a_folder_the_list_names_is_used_only_when_it_is_a_record_folder(self):
+        away = self.tmp / "else"
+        away.mkdir()
+        nested = self.folder / "deep"
+        nested.mkdir()
+        others = [self.record("s-1", away), self.record("s-2", self.tmp), self.record("s-3", nested)]
+        self.list.write_bytes(self.line("s-1", away) + self.line("s-2", "..") + self.line("s-3", nested)
+                              + b"s-4\t" + str(self.folder).encode("utf-8") + b"\x00\n" + b"s-5\t\xff\xfe\n")
+        asked = []
+        records = self.made(lambda one: asked.append(one) or self.folder / (one + ".jsonl"))
+        records.clear()  # each falls back to where records go today, where none of them lies
+        self.assertEqual(asked, ["s-1", "s-2", "s-3", "s-4", "s-5"])
+        self.assertTrue(all(path.exists() for path in others))
+        self.assertEqual(self.said, [self.GONE])
+
+    def test_neg_the_session_warm_still_holds_keeps_its_record(self):
+        old, held, records = self.record("s-1"), self.record("s-2"), self.made()
+        self.ran(records, "s-1", "s-2", "s-2")
+        self.assertEqual(self.list.read_bytes(), self.line("s-1") + self.line("s-2"))
+        records.clear(lambda: None)  # a warm turn runs: its end calls again
+        self.assertTrue(old.exists() and held.exists())
+        records.clear(lambda: "s-2")
+        self.assertEqual((old.exists(), held.exists(), self.said), (False, True, []))
+        with mock.patch.object(records, "_save", side_effect=AssertionError):  # nothing to do: nothing is written
+            records.clear(lambda: "s-2")
+        self.assertEqual(self.said, [])
+
+    def test_neg_a_record_that_is_not_there_is_told_and_let_go(self):
+        records = self.made()
+        self.ran(records, "s-1")
+        records.clear()
+        self.assertEqual((self.said, records._owed, self.list.read_bytes()), ([self.GONE], {}, b""))
+
+    def test_neg_odd_lines_of_the_owed_list_are_no_ids(self):
+        good = self.record("s-1")
+        self.list.write_bytes(b"\n../s-1\nC:s-1\n" + b"a" * 65 + b"\n\xff\xfe\ns-\xc4\xb1\n---\ns 1\ns-1\r\ns-1\n")
+        asked = []
+        records = self.made(lambda one: asked.append(one) or self.folder / (one + ".jsonl"))
+        records.clear()
+        self.assertEqual((asked, good.exists()), (["s-1"], False))
+
+    def test_neg_a_huge_owed_list_is_never_written_over(self):
+        """CDX-E1WIRE2RLR2 F5: above the cap the ids past it are unknown, so the list stays as it is and warm is off."""
+        cap = service_host._Records.CAP
+        whole = b"s-1\n" + b"\n" * cap + b"s-7\n"
+        self.list.write_bytes(whole)
+        known, records = self.record("s-1"), self.made()
+        read, real = [], open
+
+        def opened(*args):
+            handle = real(*args)
+            read.append(mock.Mock(wraps=handle, __enter__=lambda one: one, __exit__=lambda *_: handle.close()))
+            return read[-1]
+        with mock.patch("builtins.open", opened):
+            records.clear()
+        read[0].read.assert_called_once_with(cap + 1)  # CK09: never more than the cap and one byte
+        self.assertIs(records.wrote("s-2"), False)
+        self.assertIs(records.wrote("s-3"), False)
+        named = self.record("s-9")
+        records.wrote("s-9", True)
+        records.clear()  # one line; what was read or named is still removed
+        self.assertEqual((self.said, known.exists(), named.exists()), ([self.BIG], False, False))
+        self.assertEqual(self.list.read_bytes(), whole)
+        self.assertFalse(self.list.with_suffix(".new").exists())
+
+    def test_neg_a_long_owed_list_under_its_cap_is_read_whole(self):
+        """CDX-E1WIRE2RLR2 F5: an id past the old 64 KB mark is read, and so removed, like any other."""
+        self.list.write_bytes(b"\n" * 70000 + b"s-1\n" + b"\n" * (service_host._Records.CAP - 70004))
+        path, records = self.record("s-1"), self.made()
+        records.clear()
+        self.assertEqual((path.exists(), self.list.read_bytes(), self.said), (False, b"", []))
+        self.assertIs(records.wrote("s-2"), True)
+
+    def test_neg_an_unreadable_list_is_not_written_over(self):
+        path, records = self.record("s-1"), self.made()
+        self.list.write_bytes(b"s-7\n")
+        with mock.patch("builtins.open", side_effect=PermissionError("held")):
+            self.assertIs(records.wrote("s-1"), False)  # E1WIRE2RLFIX: no id on disk, no warm session
+            self.assertIs(records.wrote("s-1"), False)
+            self.assertEqual(self.said, ["sıcak oturum: kayıt listesi okunamadı, sıcak tut kapalı"])
+            records.clear()
+        self.assertTrue(path.exists())  # never started warm: not a record of ours
+        self.assertIn("sıcak oturum: kayıt listesi okunamadı", self.said)
+        self.assertEqual(self.list.read_bytes(), b"s-7\n")
+        self.record("s-7")
+        records.clear()
+        self.assertEqual(([one.name for one in self.folder.iterdir()], self.list.read_bytes()), (["s-1.jsonl"], b""))
+
+    def test_neg_a_broken_close_never_raises(self):
+        records = self.made()
+        self.ran(records, "s-1")
+        records.clear(mock.Mock(side_effect=RuntimeError("boom")))
+        self.assertEqual((self.said, list(records._owed)), ([self.LATER], ["s-1"]))
+
+    def test_neg_a_turn_and_a_close_at_once_lose_no_id(self):
+        records, gate = self.made(), threading.Barrier(3)
+
+        def turns(name):
+            gate.wait(5)
+            for number in range(15):
+                one = "%s-%d" % (name, number)
+                if records.wrote(one):
+                    self.record(one)  # the record exists only while its id is owed and its CLI runs
+                    seen.append(one in records._owed and one in records._live)
+                    records.wrote(one, True)
+        seen, threads = [], [threading.Thread(target=turns, args=(name,)) for name in ("a", "b")]
+        for thread in threads:
+            thread.start()
+        gate.wait(5)
+        while any(thread.is_alive() for thread in threads):
+            records.clear()
+        records.clear()
+        self.assertEqual((list(self.folder.iterdir()), self.list.read_bytes(), self.said), ([], b"", []))
+        self.assertEqual(seen, [True] * 30)  # every session started, and its id was owed while its CLI ran
+
+    def test_the_default_place_is_the_folder_of_the_brains_own_config(self):
+        config = object()
+        with mock.patch.object(service_host.brain_runtime, "production_config", return_value=config) as made, \
+                mock.patch.object(service_host.brain_runtime, "record_path", return_value="there") as path:
+            self.assertEqual(service_host.default_parts()["record_place"](self.state, "s-1"), "there")
+        made.assert_called_once_with({}, self.state)
+        path.assert_called_once_with(config, "s-1")
 
 
 class DayAskTest(LocalAnswerTest.__base__):
@@ -2922,6 +3827,61 @@ class StartHostTest(unittest.TestCase):
         self.assertIn(card, cards.read_text(encoding="utf-8"))  # the one card file, under the root build() was given
         self.assertNotIsInstance(self.press("card_tap", card_id=card, choice="approve"), port.Refusal)
         self.assertTrue(until(lambda: self.work.calls), [r.text for r in self.view().rows])
+
+    def started_work(self, warm):
+        """Kalanlar -> card -> approve -> a running child, with warm on or off; -> the warm state's calls."""
+        known_usage(self)
+        service = self.boot()
+        while hasattr(service, "_inner"):
+            service = service._inner
+        if warm:
+            self.press("send_text", text="sıcak tut")
+            self.assertTrue(until(service._warm.is_open), [r.text for r in self.view().rows])
+        before, calls = service._warm._state, []
+        for name in ("on", "hold", "local", "begin", "seen", "finish", "off", "leave", "pinged"):
+            real = getattr(service._warm, name)
+            patch = mock.patch.object(service._warm, name,
+                                      lambda *args, _n=name, _r=real: calls.append(_n) or _r(*args))
+            patch.start()
+            self.addCleanup(patch.stop)
+        card = self.open_card()
+        self.assertNotIsInstance(self.press("card_tap", card_id=card, choice="approve"), port.Refusal)
+        self.assertTrue(until(lambda: self.work.calls), [r.text for r in self.view().rows])
+        self.assertEqual(self.host._work.live_count(), 1)
+        self.assertTrue(until(lambda: any(j.kind == "work_run" and j.state == "running" for j in service._jobs.jobs())),
+                        [(j.kind, j.state) for j in service._jobs.jobs()])
+        done, tick = [], service._warm.tick
+        with mock.patch.object(service._warm, "tick", lambda job: done.append(job) or tick(job)):
+            self.assertTrue(until(lambda: service._wake.set() or len(done) > 3))
+        self.assertEqual((calls, set(done)), ([], {False}))  # the running work holds no silence count either
+        self.assertEqual(service._warm._state, before)
+        return service
+
+    def test_neg_a_work_start_never_touches_the_warm_session(self):
+        with self.subTest(warm="off"):
+            self.assertFalse(self.started_work(False)._warm.is_open())
+            self.assertEqual(self.host.stop(5.0), "stopped")
+        with self.subTest(warm="on"):
+            self.assertTrue(self.started_work(True)._warm.is_open())
+            self.assertEqual(self.host.stop(5.0), "stopped")
+
+    def test_a_record_owed_by_an_earlier_process_goes_at_the_start(self):
+        """E1WIRE2RL: the built host clears the owed list of talk/state before its brain runs."""
+        folder = Path(os.path.realpath(self.enterContext(tempfile.TemporaryDirectory())))
+        root = Path(os.path.realpath(self.enterContext(tempfile.TemporaryDirectory())))
+        owed = root / "talk" / "state" / "warm_records.txt"
+        owed.parent.mkdir(parents=True)
+        owed.write_bytes(b"s-old\n")
+        for name in ("s-old.jsonl", "foreign.jsonl"):
+            (folder / name).write_text("kayıt", encoding="utf-8")
+        places = []
+        with mock.patch.object(service_host, "_record_place",
+                               lambda base, one: places.append((base, one)) or folder / (one + ".jsonl")):
+            self.boot(root)
+        self.assertEqual([path.name for path in folder.iterdir()], ["foreign.jsonl"])
+        self.assertEqual((places, owed.read_bytes()), ([(root, "s-old")], b""))
+        self.assertFalse([line for line in self.said if "s-old" in line or str(folder) in line])
+        self.assertEqual(self.host.stop(5.0), "stopped")
 
     def test_neg_a_card_store_that_cannot_open_refuses_every_start_and_the_service_still_runs(self):
         known_usage(self)

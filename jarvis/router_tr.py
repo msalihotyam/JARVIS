@@ -2,7 +2,7 @@
 
 route(text) picks the lane before any model call:
   L0  answerable locally (time, date, greeting, thanks, close, cancel, stop,
-      pause, resume, status, new topic, day summary)
+      pause, resume, status, new topic, day summary, keep warm)
   L1  short chit-chat or a one-line factual question, no tools
   L2  one-turn task that needs tools, files or live data
   L3  long, multi-step or background project work
@@ -12,6 +12,11 @@ once, so a negation like "kapatma", a modal question or any second clause
 drops it). L1 only on positive evidence: every word is known vocabulary
 (exact forms: chat words, question words, a small factual vocabulary) and
 the message does not ask about the present moment; anything else is L2.
+Keep warm is a closed list, the whole message and nothing beside it (folded; "jarvis" before and "lütfen" after may
+stand):
+  on    sıcak tut | sıcakta tut | sıcak modu aç
+  off   sıcak tutma | sıcak modu kapat | sıcak mod kapat | soğuyabilirsin
+  hold  N dk|dakika|dakikaya [[sonra] dönerim|döneceğim|gelirim|geleceğim|geliyorum] sıcak tut   (N = 1..999)
 Pure: no network, no model, no I/O, no mutable module state; never executes.
 """
 
@@ -77,7 +82,15 @@ _L0_ACTION = {"iptal": "cancel", "iptal et": "cancel", "vazgec": "cancel",
               "yeni is baslat": "start", "isi duzelt": "correct",
               # DAYASK1 (V2 AC9): the day-summary question, exact forms only.
               "bugun ne yaptin": "day_summary", "bugun neler yaptin": "day_summary",
-              "gunun ozeti": "day_summary"}
+              "gunun ozeti": "day_summary",
+              # E1WIRE2: the brain session stays open only on these words (and on _WARM_HOLD).
+              "sicak tut": "warm_on", "sicakta tut": "warm_on", "sicak modu ac": "warm_on",
+              "sicak tutma": "warm_off", "sicak modu kapat": "warm_off", "sicak mod kapat": "warm_off",
+              "soguyabilirsin": "warm_off"}
+
+# E1WIRE2: "15 dakika (sonra donerim) sicak tut", the whole utterance; the intent carries the minutes.
+_WARM_HOLD = re.compile(r"([1-9][0-9]{0,2}) (?:dk|dakika|dakikaya)"
+                        r"(?: (?:sonra )?(?:donerim|donecegim|gelirim|gelecegim|geliyorum))? sicak tut")
 
 # Read-only L0 intents: (intent, core pattern on the normalized text, extra
 # words it may contain)
@@ -278,6 +291,9 @@ def _l0(tokens: list[str], text: str) -> str | None:
     action = action[:-1] if action[-1:] == ["lutfen"] else action
     if " ".join(action) in _L0_ACTION:
         return _L0_ACTION[" ".join(action)]
+    held = _WARM_HOLD.fullmatch(" ".join(action))
+    if held is not None:
+        return "warm_hold:" + held[1]
     if _LIVE.search(text) or _ET_TASK.search(text):
         return None
     once = [t for i, t in enumerate(tokens) if not i or t != tokens[i - 1]]

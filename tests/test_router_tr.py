@@ -9,7 +9,7 @@ from jarvis.router_tr import Route, normalize, route
 _CORPUS = Path(__file__).parent / "fixtures" / "router_tr_corpus.jsonl"
 _L0_INTENTS = {"time.now", "date.today", "greet", "thanks", "close_window", "cancel",
                "pause", "resume", "status", "new_topic", "day_summary",
-               "change_topic", "start", "correct"}
+               "change_topic", "start", "correct", "warm_on", "warm_off", "warm_hold:15"}
 
 
 def _rows():
@@ -543,6 +543,32 @@ class DaySummaryTests(unittest.TestCase):
             with self.subTest(text=text):
                 got = route(text)
                 self.assertEqual((got.lane, got.intent), ("L0", "day_summary"))
+
+
+class WarmTests(unittest.TestCase):
+    """E1WIRE2: the session is kept warm only on a whole utterance of the closed set."""
+
+    def test_neg_warm_word_in_a_sentence_is_not_a_command(self):
+        for text in ("çayı sıcak tut", "sıcak tutmak için ne yapmalıyım", "yemeği sıcak tutma yolu", "sıcak",
+                     "bugün hava sıcak", "sıcak tut dedim mi", "sıcak tut ve raporu yaz", "sıcak mod nedir",
+                     "jarvis jarvis sıcak tut", "sıcak tut demedim", "15 dakika sıcak tutma",
+                     "çorbayı 15 dakika sıcak tut", "15 dakika sıcak tut sonra raporu yaz", "0 dakika sıcak tut",
+                     "1000 dakika sıcak tut", "on beş dakika sıcak tut", "-15 dakika sonra sıcak tut",
+                     "\u0661\u0665 dakika sıcak tut"):
+            with self.subTest(text=text):
+                self.assertNotIn("warm", str(route(text).intent))
+
+    def test_warm_on_off_hold_commands(self):
+        for text, intent in (("sıcak tut", "warm_on"), ("Jarvis, sıcak tut lütfen.", "warm_on"),
+                             ("SICAK TUT", "warm_on"), ("sıcakta tut", "warm_on"), ("sıcak modu aç", "warm_on"),
+                             ("sıcak tutma", "warm_off"), ("Sıcak modu kapat.", "warm_off"),
+                             ("sıcak mod kapat", "warm_off"), ("soğuyabilirsin", "warm_off"),
+                             ("15 dakika sıcak tut", "warm_hold:15"), ("5 dk sıcak tut", "warm_hold:5"),
+                             ("15 dakikaya dönerim, sıcak tut", "warm_hold:15"),
+                             ("Jarvis 20 dakika sonra döneceğim, sıcak tut lütfen", "warm_hold:20"),
+                             ("120 dakika sıcak tut", "warm_hold:120")):
+            with self.subTest(text=text):
+                self.assertEqual((route(text).lane, route(text).intent), ("L0", intent))
 
 
 if __name__ == "__main__":

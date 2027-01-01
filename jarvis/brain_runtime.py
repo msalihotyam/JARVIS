@@ -7,7 +7,8 @@ ask() runs the CLI, once, each run with its own record file under
 ``<service root>/talk/state/brain_records``. The one exception is a resume that ends
 without a reply (no timeout, cancel or CLI limit): BrainPort runs that ask a second
 time, as a fresh session. Every session is fresh and leaves no chat record on disk,
-unless the injected warm getter says True for that turn (E1RUNTIME1; nothing injects one yet).
+unless the injected warm getter says True for that turn (E1RUNTIME1; the service host injects one, E1WIRE2). Each
+session id such a turn used goes to the injected wrote callable, whose owner removes its record later (E1WIRE2RL).
 Stderr is never read back. The bounded stdout is
 handed back in memory only (BrainPort Reply.cli_json); it is never written or logged.
 Around each ask() brain_turn_manifest writes the turn's image manifest and empties it after (BRAINVIEWSRV1).
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import re
 import shutil
 import subprocess  # nosec B404 - the runner is the one place that starts the brain CLI
 import sys
@@ -143,13 +145,15 @@ def _is_warm(warm):
         return False
 
 
-def adapter(config, service_root, attachments=None, out_root=None, choice=None, warm=None):
+def adapter(config, service_root, attachments=None, out_root=None, choice=None, warm=None, wrote=None):
     """(runner, argv_for, env) for BrainPort, or a brain_session.Refused. env is the one scrubbed mapping both
     sides share. attachments: the injected source with for_entry(entry_id), or None (no images). choice: a
     getter read on each argv_for, returning (alias, effort) or None (BRAINPICK1); not read when BrainPort set
     argv_for.again: the second run of one ask uses the pick of the first (BRAINPICK4).
     warm (E1RUNTIME1): a getter read once on each argv_for; True: the CLI keeps the session and resumes the id
-    BrainPort hands over."""
+    BrainPort hands over.
+    wrote (E1WIRE2RLFIX): wrote(session id, ended). Called with False before a warm CLI starts; only its True lets
+    the session start. Called with True once that CLI ended, whatever the end, and for any other id it named."""
     refused = _refusal(config, service_root)
     if refused is not None:
         return refused
@@ -169,7 +173,8 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None, 
         if again is not True:
             held[0] = _picked(config, choice)
         # entry: the turn's view entry id, the manifest's "turn"; "" is a turn without images
-        built.clear()
+        while built:  # a command that never reached the runner: its session is no longer running either
+            _tell(wrote, built.pop()[4][2], True)
         record = records / (uuid.uuid4().hex + ".jsonl")
         records.mkdir(parents=True, exist_ok=True)  # the only write this module makes itself
         images = brain_turn_manifest.prepare(service_root, entry, attachments)  # never raises
@@ -177,13 +182,23 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None, 
         args = ("-I", "-c", SERVE_CODE, "--root", str(config.root), "--home", str(service_root),
                 "--record", str(record), *view, *_out_args(out_root, config.root, service_root))
         is_open = _is_warm(warm)  # only a warm turn's session may be kept by the CLI
-        turn = held[0]._replace(tool_server_args=args, resumable=is_open)
         resumes = is_open and session_id is not None
-        command = brain_session.resume(turn, session_id) if resumes else brain_session.build(turn)
-        if type(command) is not brain_session.BrainCommand:
-            brain_turn_manifest.clear(service_root, quiet=not images)
-            raise ValueError("brain command refused: " + str(getattr(command, "code", "unknown")))
-        built.append((command, record, entry, images, (is_open, resumes)))
+        # E1WIRE2RLFIX: the id of a warm session is chosen here and owed on disk before any CLI can start with it;
+        # an id that could not be stored is not used, and the turn runs without a kept session.
+        own = (session_id if resumes else str(uuid.uuid4())) if is_open else None
+        for _ in range(2):
+            turn = held[0]._replace(tool_server_args=args, resumable=is_open)
+            command = brain_session.resume(turn, session_id) if resumes else brain_session.build(turn)
+            if type(command) is not brain_session.BrainCommand:
+                brain_turn_manifest.clear(service_root, quiet=not images)
+                raise ValueError("brain command refused: " + str(getattr(command, "code", "unknown")))
+            if own is None or _tell(wrote, own, False):
+                break
+            is_open, resumes, own = False, False, None
+        if own is not None and not resumes:
+            at = command.argv.index("--no-chrome") + 1  # where brain_session puts its own session words
+            command = command._replace(argv=command.argv[:at] + ("--session-id", own) + command.argv[at:])
+        built.append((command, record, entry, images, (is_open, resumes, own)))
         argv_for.resumes = resumes
         env.clear()
         env.update(command.env)
@@ -198,7 +213,10 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None, 
         try:
             return _run(command, record, argv, stdin, timeout, session)
         finally:  # done, error, timeout or exception: the next reader sees no turn's images
-            brain_turn_manifest.clear(service_root, quiet=not images)
+            try:
+                _tell(wrote, session[2], True)  # E1WIRE2RLFIX: its CLI ended, so its record may be removed now
+            finally:
+                brain_turn_manifest.clear(service_root, quiet=not images)
 
     def _run(command, record, argv, stdin, timeout, session):
         if tuple(argv) != command.argv:
@@ -261,6 +279,9 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None, 
         # end: whole after an exit, else what the last reap or (when that failed) the tap got.
         raw = out if type(out) is bytes else b"".join(part for part in heard if type(part) is bytes) \
             or b"".join(tuple(getattr(getattr(proc, "stdout", None), "chunks", ())))
+        is_open, resumed, held = session
+        # before any raise: each end may leave a record. The output only confirms the id this run was started with.
+        alone = _tell_ids(wrote, held, raw, command.max_output_bytes) if is_open else True
         stopped = _stopped(record) or _baited(runner.hit, raw)
         if broken is not None and not stopped:
             raise broken
@@ -272,7 +293,6 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None, 
         payload = _last_result(out, command.max_output_bytes) if done else None
         rc = proc.returncode if done and type(proc.returncode) is int else -1
         diag = (rc, *_diag(payload))
-        is_open, resumed = session
         brain_usage.save(service_root, _usage(payload), len(stdin.decode("utf-8")), text is not None,
                          timings=_timings(out if done else None, arrivals, t0, spawned, ended,
                                           command.max_output_bytes),
@@ -290,7 +310,8 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None, 
                 raise brain_port.LimitStop(LIMITS[diag[1]])
             return _FAILED
         needs_you, names, reasons = _facts(record, runner.counts)
-        kept = payload.get("session_id") if is_open else None  # BrainPort checks its type and form
+        # E1WIRE2RLFIX: kept only when the CLI named the very id it was given and no other; else warm ends
+        kept = held if is_open and alone and payload.get("session_id") == held else None
         return (0, text, kept, needs_you, out, names, reasons) if names else (0, text, kept, needs_you, out)
 
     live = {"proc": None, "cancelled": False}  # the running call's process; BrainPort runs one call at a time
@@ -497,6 +518,56 @@ def _no_dupes(pairs):
     return made
 
 
+def record_path(config, session_id):
+    """E1WIRE2RL: the file in which the CLI keeps the record of exactly this session, or None. Nothing is read here.
+
+    The place is the one the CLI itself picks for the very env and working folder a brain run gets: <config folder>/
+    projects/<working folder, every sign but a letter or digit as "-">/<session id>.jsonl."""
+    if type(session_id) is not str or re.fullmatch(brain_port.SESSION_ID, session_id, re.ASCII) is None:
+        return None
+    try:
+        command = brain_session.build(config)
+        if getattr(command, "code", None) is not None:
+            return None
+        home = command.env.get("CLAUDE_CONFIG_DIR") or Path(command.env["USERPROFILE"], ".claude")
+        folder = re.sub("[^A-Za-z0-9]", "-", str(command.cwd))
+        if not Path(home).is_absolute() or len(folder) > 200:  # the CLI shortens a longer name in its own way
+            return None
+        return Path(home, "projects", folder, session_id + ".jsonl")
+    except Exception:  # noqa: BLE001 - no known place: the record stays owed, nothing is touched
+        return None
+
+
+def _tell(wrote, session_id, ended):
+    """E1WIRE2RLFIX: wrote(session id, ended). Before the start (ended False) only an exact True counts: the id is
+    on disk. No listener at all is True, as before. Never raises."""
+    if session_id is None or wrote is None:
+        return True
+    try:
+        return wrote(session_id, ended) is True
+    except Exception:  # noqa: BLE001 - a failed store is no store
+        return False
+
+
+def _tell_ids(wrote, held, raw, limit):
+    """E1WIRE2RLFIX: hand wrote every other session id the CLI named in its own system and result events, as one
+    whose run ended. True when it named none but held. Never raises; an id of another form is not passed on."""
+    ids = []
+    for line in raw[:limit].split(b"\n"):
+        try:
+            event = json.loads(line.decode("utf-8"), object_pairs_hook=_no_dupes)
+        except (ValueError, RecursionError):  # no whole JSON line: a killed CLI's last one
+            continue
+        if type(event) is dict and event.get("type") in ("system", "result"):
+            ids.append(event.get("session_id"))
+    form = brain_port.SESSION_ID
+    named = dict.fromkeys(x for x in ids if type(x) is str)  # an id of another type is no id (and may not hash)
+    other = [x for x in named if x != held and re.fullmatch(form, x, re.ASCII)]
+    for one in other:
+        _tell(wrote, one, True)
+    return not other
+
+
 def _last_result(out, limit):
     """The last {"type": "result"} event of the stdout as a dict, or None. Only a line that is no JSON at all and an
     event of another type are passed over. Any other line met on the way (a doubled key, too deep, a huge number, no
@@ -676,9 +747,9 @@ def _baited(hit, raw):
 
 def build_port(config, service_root, *, clock=time.monotonic, limit_seconds=None,
                context_limit=CONTEXT_LIMIT_CHARS, attachments=None, out_root=None, bait=brain_honey.prepare,
-               choice=None, warm=None):
+               choice=None, warm=None, wrote=None):
     """A BrainPort over the brain CLI, or a brain_session.Refused; nothing runs until ask()."""
-    made = adapter(config, service_root, attachments, out_root, choice, warm)
+    made = adapter(config, service_root, attachments, out_root, choice, warm, wrote)
     if type(made) is brain_session.Refused:
         return made
     runner, argv_for, env = made

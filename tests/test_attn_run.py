@@ -1345,6 +1345,7 @@ class TodayTest(LiveWorld):
     def unread(self, path):
         """A start of the host while the file cannot be read."""
         self.addCleanup(attn_run._GROUPS_KEPT.clear)
+        self.addCleanup(attn_run._GROUPS_LOST.clear)
         with mock.patch("builtins.open", side_effect=PermissionError):
             self.assertEqual(attn_run.load_groups(path), {})
 
@@ -1362,6 +1363,29 @@ class TodayTest(LiveWorld):
         later = {"job_done:c:1": ["job_done:g:1"]}  # the host never saw the old rows; its own word is the newer one
         self.assertIs(attn_run.save_groups(path, later), True)
         self.assertEqual(json.loads(path.read_bytes()), {**old, **later})
+
+    def test_neg_a_read_error_of_the_groups_is_named_once_and_said_until_it_is_read(self):
+        path = Path(self.path).with_name("groups.json")
+        self.assertIs(attn_run.groups_unread(path), False)
+        self.assertEqual((attn_run.load_groups(path), attn_run.groups_unread(path)), ({}, False))  # no file: no groups
+        self.assertNotIn("groups:not_read", self.tick().problems)
+        self.assertIs(attn_run.save_groups(path, {"job_done:a:1": ["job_done:b:1"]}), True)
+        for _ in range(2):
+            self.unread(path)
+            self.assertIs(attn_run.groups_unread(path), True)
+        self.assertEqual([list(self.tick().problems).count("groups:not_read") for _ in range(3)], [1, 0, 0])
+        self.assertEqual(attn_run.load_groups(path), {"job_done:a:1": ["job_done:b:1"]})
+        self.assertIs(attn_run.groups_unread(path), False)
+
+    def test_neg_the_time_is_asked_under_the_lock_of_the_pass(self):
+        held = []
+
+        def clock():
+            with attn_ledger.pass_lock(self.path) as mine:
+                held.append(mine)
+            return NOW
+        self.assertIsInstance(self.tick(now=clock), attn_run.Result)
+        self.assertEqual(held, [attn_ledger.Refused("busy")])
 
     def test_groups_that_were_read_or_are_not_there_are_written_as_given(self):
         path, new = Path(self.path).with_name("groups.json"), {"job_done:e:1": ["job_done:f:1"]}

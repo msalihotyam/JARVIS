@@ -4,7 +4,8 @@ No I/O, no app or service import. VOICECMD3 wires it into the window's typed/spo
 
 route: a router_tr.Route (lane, intent, confidence, reason). Only lane "L0" is read; any other lane,
 an unknown intent and close_window give None, so the text goes to chat. start and correct only ask here (VOICEWIRE1):
-the caller shows what it understood and acts only after a confirm.
+the caller shows what it understood and acts only after a confirm. The warm intents (warm_on, warm_off, warm_hold:N)
+come only from router_tr's closed list, which stands in its docstring.
 
 view: a plain read-only mapping, read and never changed:
     {"jobs": ((job_id: str, title: str, state: str, stoppable: bool), ...),  # registry state name, Job.stoppable
@@ -51,6 +52,12 @@ class TopicOpen:
 @dataclass(frozen=True)
 class DaySummary:
     pass  # marker: the text comes from day_summary.summarize, not here
+
+
+@dataclass(frozen=True)
+class Warm:
+    action: str  # "on" | "off" | "hold"
+    minutes: int = 0  # only of a hold: how long he said he is away
 
 
 CONTROL = ConveyorControl  # D1 target (map recommendation: conveyor); VOICECMD3 swaps this one name
@@ -117,7 +124,17 @@ _DISPATCH = {
     "start": lambda view: ASK_START,
     "correct": lambda view: ASK_CORRECT,
     "day_summary": lambda view: DaySummary(),
+    "warm_on": lambda view: Warm("on"),  # E1WIRE2: only his own word opens the session
+    "warm_off": lambda view: Warm("off"),
 }
+_HOLD = "warm_hold:"  # E1WIRE2: router_tr puts the minutes behind it
+
+
+def _held(intent):
+    minutes = intent[len(_HOLD):]
+    if not (1 <= len(minutes) <= 3 and minutes.isascii() and minutes.isdigit()) or minutes[0] == "0":
+        return None
+    return Warm("hold", int(minutes))
 
 
 def decide(route, view):
@@ -127,5 +144,7 @@ def decide(route, view):
     if not isinstance(view, _MAPPINGS):
         return None  # CDX RB F3
     intent = getattr(route, "intent", None)
+    if type(intent) is str and intent.startswith(_HOLD):
+        return _held(intent)
     fn = _DISPATCH.get(intent) if type(intent) is str else None
     return None if fn is None else fn(view)

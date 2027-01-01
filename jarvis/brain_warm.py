@@ -148,6 +148,17 @@ def pinged(state, ok, now, session):
     return state._replace(touched=now) if ok else state._replace(session="")
 
 
+def still(state, seconds, now):
+    """A job ran for the last `seconds`: the silence counter did not move. The safety cut did."""
+    bad = _bad(state, now)
+    if bad is not None:
+        return bad
+    if not _time(seconds):
+        return Refused("seconds_invalid")
+    new = state._replace(idle_from=min(state.idle_from + seconds, now))
+    return new if _alive(new, now) else OFF  # the job's time counts first; the safety cut still ends it
+
+
 def tick(state, now):
     """The state at `now`: OFF once the idle close or the safety cut has passed."""
     bad = _bad(state, now)

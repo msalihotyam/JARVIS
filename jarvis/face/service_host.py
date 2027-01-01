@@ -106,7 +106,7 @@ class _Pick:
         try:
             with self._lock:
                 rows = self._rows()
-                got = brain_menu.choose(family, None if effort == "" else effort, rows)
+                got = brain_menu.choose(family, None if type(effort) is str and effort == "" else effort, rows)
                 return got if type(got) is not tuple else brain_choice.save(self._root, *got, rows)
         except Exception:  # noqa: BLE001 - OSError: a full disk, a locked file
             return brain_menu.Refused("save_failed")
@@ -114,7 +114,11 @@ class _Pick:
     def begin(self):
         try:
             with self._lock:
-                got = brain_choice.load(self._root, self._rows())
+                rows = self._rows()
+                got = brain_choice.load(self._root, rows)
+                if type(got) is tuple and self._catalog is not None and got[0] in brain_menu.brain_override.FAMILIES:
+                    got = brain_menu.choose(*got, rows)  # E1WIRE2RL: today's menu decides, as in save; load did for an alias row
+                got = got if type(got) is tuple else None  # a Refused pair is no pick
         except Exception:  # noqa: BLE001 - no pick, the config's defaults stay
             got = None
         self._turn = got  # one assignment: a reader sees the old pick or the new one, never a half
@@ -136,12 +140,198 @@ def _catalog(root):
         return None
 
 
-def make_brain(root, settings, attachments=None, pick=None):
+def _record_place(root, session_id):
+    """E1WIRE2RL: the file of one session's record for the config a brain run gets, or None. Asked only when one is owed."""
+    return brain_runtime.record_path(brain_runtime.production_config({}, root), session_id)
+
+
+class _Records:
+    """E1WIRE2RL: the chat records the CLI wrote for warm sessions; each is removed once warm no longer holds it.
+
+    E1WIRE2RLFIX: an id is owed on disk, synced, before its CLI starts (wrote), with the folder its record goes to;
+    it leaves the list only when its file is gone or was never made, and never while its CLI runs. Only ids on the
+    list are ever looked at, one exact path each: no folder is listed. A record that could not be removed is tried
+    again at the next close and the next start."""
+
+    CAP = 1048576  # bytes of the owed list that are read; a longer list is never written over
+
+    def __init__(self, state, place, say):
+        self._file, self._place, self._say = Path(state) / "warm_records.txt", place, say
+        self._lock, self._owed, self._read, self._told = threading.Lock(), {}, False, []
+        self._live, self._over, self._unsaved, self._said = set(), False, False, set()
+
+    def _load(self):
+        """Under the lock: the owed ids of an earlier process, once. A list that cannot be read is not written over.
+        A line is "<id>" or "<id> TAB <folder>"; a folder of another form counts as none."""
+        if self._read:
+            return
+        try:
+            with open(self._file, "rb") as handle:
+                raw = handle.read(self.CAP + 1)
+        except FileNotFoundError:
+            raw = b""
+        self._over = len(raw) > self.CAP
+        lines = raw.split(b"\n")
+        for line in lines[:-1] if self._over else lines:  # the last line of a cut read may be half an id
+            one, _, folder = line.strip(b"\r").partition(b"\t")
+            one = one.decode("ascii", "replace").strip()
+            try:
+                folder = folder.decode("utf-8")
+            except UnicodeDecodeError:
+                folder = ""
+            if "\x00" in folder or len(folder) > 1024 or not _is_record_folder(folder):
+                folder = ""
+            if one and len(one) <= 64 and one.replace("-", "").isalnum() and one not in self._owed:
+                self._owed[one] = folder
+        self._read = True
+
+    def _save(self):
+        """Under the lock: the list on disk, synced, or an OSError. A list that was read cut off is never written."""
+        self._load()
+        if self._over:
+            raise OSError("owed list above its cap")
+        spare = self._file.with_suffix(".new")
+        text = "".join(one + ("\t" + folder if folder else "") + "\n" for one, folder in self._owed.items())
+        local_service.write_synced(spare, text.encode("utf-8"))
+        spare.replace(self._file)
+        self._unsaved = False
+
+    def _once(self, text):
+        if text not in self._said:
+            self._said.add(text)
+            self._say(text)
+
+    def wrote(self, session_id, ended=False):
+        """ended False: a CLI is about to start with this id. True only when the id lies on disk with its folder;
+        anything else and no warm session may start. ended True: that CLI ended (or the CLI named this id itself):
+        its record may be removed from now on. Never raises."""
+        try:
+            with self._lock:
+                if ended:
+                    return self._ended(session_id)
+                try:
+                    self._load()
+                except OSError:
+                    self._once("sıcak oturum: kayıt listesi okunamadı, sıcak tut kapalı")
+                    return False
+                if self._over:
+                    self._once("sıcak oturum: kayıt listesi çok büyük, sıcak tut kapalı")
+                    return False
+                fresh = session_id not in self._owed
+                if fresh:
+                    path = self._place(session_id)
+                    folder = "" if path is None else str(path.parent)
+                    if path is None or path.name != session_id + ".jsonl" or not _is_record_folder(folder):
+                        self._say("sıcak oturum: kayıt yeri bilinmiyor, bu tur sıcak tutulmadı")
+                        return False
+                    self._owed[session_id] = folder
+                if fresh or self._unsaved:
+                    try:
+                        self._save()
+                    except OSError:
+                        if fresh:
+                            del self._owed[session_id]
+                        self._say("sıcak oturum: kayıt listesi yazılamadı, bu tur sıcak tutulmadı")
+                        return False
+                self._live.add(session_id)
+                return True
+        except Exception:  # noqa: BLE001 - unknown is no: the turn runs without a kept session
+            return False
+
+    def _ended(self, session_id):
+        self._live.discard(session_id)
+        try:
+            self._load()
+        except OSError:
+            return True
+        if session_id not in self._owed and len(session_id) <= 64 and session_id.replace("-", "").isalnum():
+            path = self._place(session_id)  # an id only the CLI named: owed where this process keeps records
+            folder = "" if path is None else str(path.parent)
+            self._owed[session_id] = folder if _is_record_folder(folder) else ""
+            self._unsaved = True
+        if self._unsaved:
+            try:
+                self._save()
+            except OSError:  # owed in memory; every later close tries the save again
+                if self._over:
+                    self._once("sıcak oturum: kayıt listesi çok büyük, sıcak tut kapalı")
+                else:
+                    self._say("sıcak oturum: kayıt listesi güncellenemedi")
+        return True
+
+    def clear(self, kept=lambda: ""):
+        """Remove every owed record but that of the session kept() names and of a CLI that still runs; None from
+        kept(): a turn runs, its end calls again. Never raises; one line says that a record stayed or was not where
+        the CLI keeps it."""
+        try:
+            with self._lock:
+                try:
+                    self._load()
+                except OSError:
+                    self._say("sıcak oturum: kayıt listesi okunamadı")
+                keep = kept()
+                if keep is None or not ([one for one in self._owed if one != keep] or self._unsaved):
+                    return
+                before, left, missing = dict(self._owed), {}, False
+                for one, folder in before.items():
+                    done = False if one == keep or one in self._live else self._remove(one, folder)
+                    missing = missing or done is None
+                    if done is False:
+                        left[one] = folder
+                self._owed = left
+                stuck = [one for one in left if one != keep and one not in self._live]
+                if stuck and stuck != self._told:
+                    self._say("sıcak oturum: bir kayıt silinemedi, yeniden denenecek")
+                if missing:
+                    self._say("sıcak oturum: silinecek kayıt yerinde yoktu")
+                self._told = stuck
+                if left != before or self._unsaved:
+                    self._unsaved = True  # a failed save is tried again at the next close
+                    if self._over:
+                        self._once("sıcak oturum: kayıt listesi çok büyük, sıcak tut kapalı")
+                    else:
+                        self._save()
+        except Exception:  # noqa: BLE001 - the ids stay owed; the caller's close goes on
+            self._say("sıcak oturum: kayıt listesi güncellenemedi")
+
+    def _remove(self, session_id, folder=""):
+        """True: gone; None: there was none; False: still there, or not a plain file of this very name. The file is
+        looked for in the folder its session was started with; an id without one, where records go today."""
+        try:
+            path = Path(folder, session_id + ".jsonl") if folder else self._place(session_id)
+            if path.name != session_id + ".jsonl":
+                return False
+            path.lstat()
+            if path.parent.is_symlink() or path.parent.is_junction() or path.is_symlink() or path.is_junction():
+                return False  # a link is not the CLI's record
+            if not path.is_file():
+                return False
+            path.unlink()
+            return True
+        except FileNotFoundError:
+            return None
+        except Exception:  # noqa: BLE001 - no known place, held open, no right: tried again later
+            return False
+
+
+def _is_record_folder(folder):
+    """E1WIRE2RLFIX: only an absolute folder right under a "projects" folder is one the CLI keeps records in."""
+    try:
+        path = Path(folder)
+        return bool(folder) and path.is_absolute() and path.parent.name == "projects" and "\n" not in folder \
+            and "\t" not in folder and "\r" not in folder
+    except Exception:  # noqa: BLE001 - no folder
+        return False
+
+
+def make_brain(root, settings, attachments=None, pick=None, warm=None, wrote=None):
     """(brain, state): state is "on", "off", "config" or "unavailable"; never raises, starts no session.
 
     The one place a brain is built. Only settings.brain_live is True turns it on; the brain's read root is
     never taken from the settings file (no brain_root is passed on). attachments is the host's one index (K33).
-    pick is the host's one _Pick, shared with the command that saves (BRAINPICK3A)."""
+    pick is the host's one _Pick, shared with the command that saves (BRAINPICK3A).
+    warm is a callable, "is warm mode on?" (E1WIRE2): only the primary port gets it, so only the primary may
+    keep and resume a session; the standby starts fresh every time."""
     if getattr(settings, "brain_live", None) is not True:
         return _NoBrain(), "off"
     try:
@@ -150,10 +340,12 @@ def make_brain(root, settings, attachments=None, pick=None):
         if code is not None:
             return _NoBrain(), "unavailable" if code == "unavailable" else "config"
         pick = _Pick(root) if pick is None else pick
+        warms = iter(() if warm is None else ({"warm": warm} if wrote is None else {"warm": warm, "wrote": wrote},))  # E1WIRE2: the primary's alone
         roles = iter((pick.begin,))  # BRAINPICK1: the primary (built first) reads the pick, the standby reuses it
 
         def build(**own):  # BRAINSTANDBY1: a warm second port, no ask
             own["choice"] = next(roles, pick.current)
+            own.update(next(warms, {}))
             return (brain_runtime.build_port(
                 config, root, attachments=attachments, out_root=job_sources.out_root, **own))
         port = brain_standby.pair(build)
@@ -2115,10 +2307,12 @@ class _Attention:
         self.live = type(mode) is str and mode != "shadow" and mode in attn_run.MODES
         self._lock, self._alerts = threading.Lock(), {}  # alert id -> the alert of the view
         self._asked = self._applied = 0  # order of the reads of _alerts: an older one never replaces a newer one
-        self._titles, self._runs, self._say = {}, None, say  # event id -> title; (runs, waiting) of this pass
+        self._titles, self._runs, self._say = {}, None, say  # event id -> title; see _ask_runs
+        self.facts_of = None  # the host sets WorkRuns.attention before start(): asked when attention_runs has nothing of its own
+        self._seen_at, self._pass_at = {}, 0  # alert id -> the number (_asked) of his "seen"; the number when the pass began
         self._groups_at = base / "talk" / "state" / "attention_groups.json"
         self._groups, self._before = attn_run.load_groups(self._groups_at), None  # told job -> the others of its line; see _job_rows
-        self._stored = dict(self._groups)
+        self._stored, self._unread = dict(self._groups), attn_run.groups_unread(self._groups_at)
         self._commanded = parts["clock"]()  # until the first command: the start of the service
         self._focus = attn_focus.FocusCalls(*map(_ordinary, (*parts["attention_focus"], self._command_age)))
         self._loop = attn_service.AttnService(
@@ -2158,7 +2352,7 @@ class _Attention:
         got = self._loop.seen(alert_id)
         if got is True:
             with self._lock:
-                self._asked = self._applied = self._asked + 1
+                self._asked = self._applied = self._seen_at[alert_id] = self._asked + 1
                 self._alerts.pop(alert_id, None)
         return got
 
@@ -2196,6 +2390,8 @@ class _Attention:
         if self._draw is None:
             return False  # no view: it surely did not happen
         with self._lock:
+            if self._seen_at.get(key, 0) > self._pass_at:
+                return False  # he saw it after this pass had begun: it does not come back
             self._asked = self._applied = self._asked + 1
             self._alerts[key] = {"id": key, "tier": tier, "text": self._text(key), "step": step}
         self._draw()
@@ -2229,37 +2425,53 @@ class _Attention:
             self._draw()
 
     def _ask_runs(self):
-        """(runs, waiting ids) of this pass; waiting None: the source says that nobody knows; None: it failed or is odd."""
+        """(runs, waiting ids, ids of the jobs not to tell or None) of this pass; waiting None: the source says that nobody
+        knows; None: it failed or is odd."""
         self._runs = None
         try:
             got = _ordinary(self._p["attention_runs"])()
+            if got is None and self.facts_of is not None:
+                got = _ordinary(self.facts_of)()
             if got is None:
-                self._runs, say, self._say = ((), None), self._say, None
+                self._runs, say, self._say = ((), None, None), self._say, None
                 if say is not None:
                     say("uyarılar: iş koşularının bilgisi yok")  # once per start of the service
                 return
-            runs, waiting = got
-            if type(runs) in (list, tuple) and type(waiting) in (list, tuple, set, frozenset) \
-                    and all(type(run_id) is str for run_id in waiting):
-                self._runs = (tuple(runs), tuple(waiting))
+            runs, waiting, *quiet = got
+            if type(runs) in (list, tuple) and len(quiet) < 2 and all(
+                    type(ids) in (list, tuple, set, frozenset) and all(type(one) is str for one in ids)
+                    for ids in (waiting, *quiet)):
+                self._runs = (tuple(runs), tuple(waiting), frozenset(quiet[0]) if quiet else None)
         except Exception:  # noqa: BLE001 - _run_rows names it
             pass
 
     def _job_rows(self):
         """The jobs of this pass (asked first). Several finished jobs are told as one: only the newest is given, with their
         number, and only when a ring may happen now; until then they wait here and stay in the day summary."""
+        with self._lock:
+            self._pass_at = self._asked
+        self._runs = None  # never those of the pass before
+        jobs = () if self._jobs is None else self._jobs.jobs()  # before the runs: a run's facts are there before its job ends
         self._ask_runs()
-        waits = None if self._runs is None else self._runs[1]
+        _, waits, quiet = self._runs or ((), None, None)
         now = self._now()
         known = attn_ledger.load(self._ledger)
         if _refused(known):
             return ()  # the pass itself names a broken ledger
+        if self._unread:  # the start could not read the groups: until then nobody knows which jobs were told
+            groups = attn_run.load_groups(self._groups_at)
+            if attn_run.groups_unread(self._groups_at):
+                raise RuntimeError("groups")  # no job is told and nothing is written; attn_run names the file once
+            self._groups, self._stored, self._unread = groups, dict(groups), False
         rows, fresh, titles = [], [], {}
-        for job in () if self._jobs is None else self._jobs.jobs():
+        for job in jobs:
             if getattr(job, "kind", None) == "work_run" and job.ended is not None and (
-                    waits is None or job.title in waits or any(job.id.startswith(job_sources.run_job_prefix(r)) for r in waits)):
-                continue  # it waits for his decision (or nobody knows): only that sentence goes out
+                    job.id in quiet if quiet is not None else waits is None or job.title in waits
+                    or any(job.id.startswith(job_sources.run_job_prefix(r)) for r in waits)):
+                continue  # it waits for him (or nobody knows): only that sentence goes out
             events = getattr(attn_events.job_events([job], now), "events", ())
+            if not events and getattr(attn_events.job_events([job], now + 60), "events", ()):
+                continue  # it ended after this pass took its time: the next one groups it
             for event in events:
                 if job.kind != "work_run":
                     titles[event.id] = job.title
@@ -2308,8 +2520,9 @@ def default_parts() -> dict:
             "pair": local_pair.ensure, "service": local_service.LocalService, "serve": net_server.serve,
             "brain": None, "telegram": None, "secret_reader": None, "push_transport": None, "phone_step": talk_tg_out.step, "clock": time.monotonic,
             "wall": time.time, "interfaces": None, "server_options": {}, "phone_interval": PHONE_INTERVAL,
-            # E3SERVICE1: only "shadow" is reachable. attention_runs: (WorkRun rows, waiting run ids), or None as long as no
-            # part of this process knows the runs: a finished work_run job is then not told, its row in the window shows it
+            # E3SERVICE1: only "shadow" is reachable. attention_runs: (WorkRun rows, waiting run ids[, ids of the jobs that
+            # another alert or nobody tells]); None: ask the part "work" (WorkRuns.attention). When that has no answer either,
+            # nobody knows the runs: a finished work_run job is then not told, its row in the window shows it
             "attention_mode": "shadow", "attention_runs": lambda: None,
             "attention_focus": (ui_input.last_input_ms, attn_focus.read_locked, attn_focus.read_notification_state),
             "day_interval": DAY_INTERVAL,
@@ -2319,6 +2532,7 @@ def default_parts() -> dict:
             "output_folder": None,  # CHATFILEWIRE1: the file folder of an injected brain; None refuses output_get
             # BRAINPICK3A: the provider catalog's path, or root -> path; None refuses brain_choice "not_available"
             "catalog": _catalog,
+            "record_place": _record_place,  # E1WIRE2RL: (root, session id) -> the CLI's record file, or None
             "out_root": job_sources.out_root,  # TGDOCWIRE1: (root, home) -> the folder JARVIS writes files to, or None
             "picture_parse": md_blocks.parse, "picture_render": tg_render.render}  # TGPHOTOWIRE1
 
@@ -2341,6 +2555,7 @@ class Host:
         self._tts = self._closer = None  # F16: the Speaker's engine and the one thread that closes it
         self._boot = ""
         self._starts = None
+        self._records = self._warm = None  # E1WIRE2RL: the owed chat records and the warm state they follow
         self._attention = self._attn_closer = None  # E3SERVICE1: the alert ladder and the one thread that closes it
         self._work = None  # JOBPROC1: the work-run children (job_sources.WorkRuns)
         self._servers = {}
@@ -2490,8 +2705,12 @@ class Host:
             # the lock passes to the service here: its worker releases it when it stops
             catalog = p["catalog"](root) if callable(p["catalog"]) else p["catalog"]
             pick = _Pick(root, catalog, ladder=True)  # BRAINPICK3A: one pick, read by the brain and saved by the window
+            warm = local_service.WarmState(p["clock"])  # E1WIRE2: one state, asked by the brain, moved by the service
+            records = self._records = _Records(talk / "state", lambda one: p["record_place"](root, one), say)
+            self._warm = warm
+            records.clear()  # E1WIRE2RL: what an earlier process could not remove
             if p["brain"] is None:  # default: built through make_brain, off unless the settings say brain_live
-                brain, state = make_brain(root, self._config, self._attach, pick)
+                brain, state = make_brain(root, self._config, self._attach, pick, warm.is_open, records.wrote)
                 say("beyin: " + state)
                 out_root = job_sources.out_root(root, root) if state == "on" else None  # the folder build_port was given
             else:
@@ -2541,6 +2760,7 @@ class Host:
             try:
                 attention = self._attention = _Attention(
                     root, {**p, "pushover_live": getattr(self._config, "pushover_live", None)}, jobs, self._tg, say)
+                attention.facts_of = getattr(self._work, "attention", None)
             except Exception:  # noqa: BLE001 - the service works without the ladder
                 attention = self._attention = None
                 say("uyarılar başlatılamadı")
@@ -2558,6 +2778,9 @@ class Host:
                                                     "brain_choice": None if catalog is None else pick.save,
                                                     "brain_pick": None if catalog is None else pick.read,
                                                     **phone,
+                                                    "warm": None if brain is None else warm,
+                                                    "warm_tell": self._warm_line,
+                                                    "warm_clean": None if brain is None else records.clear,
                                                     **({} if self._starts is None else {"starts": self._starts}),
                                                     **({} if attention is None else {"attention": attention})})
             if attention is not None:
@@ -2748,6 +2971,18 @@ class Host:
         with self._day_lock:
             self._day_once()
 
+    def _warm_line(self, text):
+        """E1WIRE2: the closing line of warm mode for the phone: one reply line in the talk log, as the day summary
+        does it (the raw KeyedFile, its own time base). Nothing while Telegram is off. A failure is the caller's."""
+        if self._tg is None or self._halt.is_set():
+            return
+        times = [x["time"] for x in self._log.read() if type(x) is dict and type(x.get("time")) is int]
+        at = max(times, default=0) + 1
+        key = f"reply:warmoff-{at}"
+        if self._log.append(key, {"key": key, "kind": "reply", "text": text, "time": at}) not in ("ok", "exists"):
+            raise RuntimeError("append failed")
+        self._wake.event.set()
+
     def _day_once(self):
         """DAYTICK1: from 21:30 local, once a day, the day summary as one reply line in the talk log; the
         phone step then sends it like any reply. The sent day is written first: a crash between the two
@@ -2905,9 +3140,13 @@ class Host:
             self._day_thread.join(max(0.0, end - time.monotonic()))
             if self._day_thread.is_alive():
                 return "still_running"  # inside a tick: it may still write the talk log
+        if self._warm is not None:
+            self._warm.off()  # E1WIRE2RL: the service ends, so no turn that still ends keeps its record
         if self._service is not None:
             ok = self._quiet_stop(self._service, max(0.0, end - time.monotonic())) and ok
             self._save_jobs(end)  # the jobs this stop ended
+        if self._records is not None:
+            self._records.clear()
         return "stopped" if ok else "still_running"
 
     def _save_jobs(self, end):
@@ -2928,6 +3167,7 @@ class Host:
             self._lock = self._service = self._thread = self._day_thread = self._tg = self._documents = None
             self._pictures = None
             self._speaker = self._outbox = self._tts = self._closer = self._attention = self._attn_closer = None
+            self._records = self._warm = None
 
     def stop(self, timeout=5.0):
         """Servers, then the phone-copy loop and the day timer, then the core: "stopped" or "still_running"."""
@@ -2941,7 +3181,7 @@ class Host:
             if got == "stopped":
                 self._running, self._lock, self._service, self._thread, self._tg = False, None, None, None, None
                 self._day_thread = self._speaker = self._outbox = self._tts = self._closer = self._documents = None
-                self._attention = self._attn_closer = self._pictures = None
+                self._attention = self._attn_closer = self._pictures = self._records = self._warm = None
             return got
 
     def status(self):

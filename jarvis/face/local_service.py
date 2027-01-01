@@ -21,6 +21,7 @@ from pathlib import Path
 
 import jarvis.as_picture as as_picture
 import jarvis.brain_local as brain_local
+import jarvis.brain_warm as brain_warm
 import jarvis.conv_request as conv_request
 import jarvis.correction_target as correction_target
 import jarvis.face.board_src as board_src
@@ -34,7 +35,7 @@ import jarvis.owned_process as owned_process
 import jarvis.router_tr as router_tr
 import jarvis.talk_topics_src as talk_topics_src
 import jarvis.voice_job as voice_job
-from jarvis.brain_port import FAILURES, BrainPort, Failure, Reply
+from jarvis.brain_port import FAILURES, BrainPort, Failure, Packets, Reply
 from jarvis.brain_standby import BrainStandby
 from jarvis.face.port import (CHIP_KINDS, CHIP_STATES, HOLO_KINDS, JOB_RUNNING_CAP, LOCAL_DEVICE, MAX_HOLO_CHARS,
                               MAX_LABEL_CHARS, MAX_SIZE,
@@ -46,7 +47,7 @@ from jarvis.job_registry import TITLE_CAP, Job, build_view, make_job
 from jarvis.talk_boundary import REPLY_CAP, KeyedLog, config, wrap
 from jarvis.talk_core import start
 from jarvis.talk_focus import Action, Decision, Intent, Proposal
-from jarvis.talk_packet import Packet, build_packet, turn_size
+from jarvis.talk_packet import DELIMITER, HEADER, Packet, build_packet, turn_size
 
 if os.name == "nt":
     import msvcrt
@@ -331,6 +332,173 @@ STOP_WORD = "güvenlik durdurması"
 STOP_ROW = "Güvenlik durdurması: beyin ayrılmış bir dosyaya uzandı"
 
 
+# E1WIRE2: keep-warm pings stay off. Each one costs quota without a word from him, and he wants the measurement
+# first (S50, 25 Dec). Off: nothing is sent and the session closes at its own time.
+# FIRST THING TO DO before this is ever switched on (F7): bind the ping to the session it is due for. Today it goes
+# through the port's general ping and the id is compared only afterwards, so it could reach another session.
+PING = False
+_PING_TEXT = "Yalnızca 'tamam' yaz."
+_PING_TURN = object()  # a mark on the turn lane, never a turn key
+_ONE_CHAT = "pc"  # the store keeps no turns per topic: every turn belongs to one conversation
+
+
+def write_synced(path, data):
+    """E1WIRE2RLFIX: data as the whole of path, on the disk before this returns; an OSError when that failed."""
+    with open(path, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _chat_id(topic):
+    """brain_warm's chat id of a topic title (the topic pane's own id: a title may hold any character); None stays."""
+    return None if topic is None else talk_topics_src._topic_id(topic)
+
+
+class WarmState:
+    """E1WIRE2: the one warm-session state of a service. One leaf lock guards every change.
+
+    A call that can end warm answers True when it did, exactly once per end: the caller then says the closing line.
+    """
+
+    def __init__(self, clock=time.monotonic):
+        self._clock, self._lock = clock, threading.Lock()
+        self._state, self._turn, self._last = brain_warm.OFF, 0, None
+        self._seen = ("", frozenset())  # session id -> the question keys that session was sent
+        self._round, self._ended = 0, threading.local()  # E1WIRE2RLFIX: one number per opening and per end of warm
+
+    def _put(self, new):
+        """Under the lock: take new, a refusal changes nothing; True when this ended warm."""
+        if type(new) is brain_warm.Refused:
+            return False
+        was, self._state = self._state.on, new
+        if was is not new.on:
+            self._round += 1
+            if was:
+                self._ended.round = self._round  # the end this thread's caller is about to tell
+        return was and not new.on
+
+    def closing(self):
+        """E1WIRE2RLFIX: called once by the thread that just ended warm, before it tells that end. False when warm was
+        opened again in between: the new session is then not this end's to drop, and no closing line is due."""
+        with self._lock:
+            mine, self._ended.round = getattr(self._ended, "round", None), None
+            return mine is None or mine == self._round
+
+    def is_open(self):
+        with self._lock:
+            return self._state.on is True
+
+    def kept(self):
+        """The one session whose record may stay: "" for none; None while a warm turn runs (its id may still be new)."""
+        with self._lock:
+            return None if self._state.on and self._state.busy else self._state.session
+
+    def leave(self, chat):
+        """Before his word opens warm for chat: end a warm whose time has passed or that is another chat's."""
+        with self._lock:
+            if self._state.on and self._state.chat != chat:
+                return self._put(brain_warm.turn_off())
+            return self._put(brain_warm.tick(self._state, self._clock()))
+
+    def local(self, chat):
+        """An answer without the brain starts the silence count like any other; it never reopens an ended session.
+        E1WIRE2RLFIX: such an answer in another topic ends the open session, as a brain turn there does. True when
+        warm ended."""
+        with self._lock:
+            now = self._clock()
+            live = brain_warm.tick(self._state, now)
+            if type(live) is not brain_warm.State:
+                return False
+            if live.on and live.chat != chat:
+                return self._put(brain_warm.turn_off())
+            if live.chat == chat:  # turn_on refuses ""
+                self._put(brain_warm.turn_on(live, chat, now))
+            return False
+
+    def on(self, chat):
+        """True when warm is now on for chat."""
+        with self._lock:
+            self._put(brain_warm.turn_on(self._state, chat, self._clock()))
+            return self._state.on and self._state.chat == chat
+
+    def hold(self, chat, minutes):
+        """Keep the session of chat open for minutes (brain_warm cuts them at its cap); turns warm on when needed.
+        Minutes it refuses change nothing."""
+        with self._lock:
+            now, new = self._clock(), self._state
+            if not (new.on and new.chat == chat):
+                new = brain_warm.turn_on(new, chat, now)
+            if type(new) is not brain_warm.Refused:
+                new = brain_warm.hold(new, chat, minutes, now)
+            self._put(new)
+            return type(new) is not brain_warm.Refused and self._state.on
+
+    def off(self):
+        with self._lock:
+            return self._put(brain_warm.turn_off())
+
+    def begin(self, chat):
+        """(turn number, session id to resume, warm just ended); 0 and "" for a turn outside the warm session."""
+        with self._lock:
+            if chat is None:  # a turn of an unknown topic: fail closed
+                return 0, "", self._put(brain_warm.turn_off())
+            now = self._clock()
+            held = brain_warm.session_for(self._state, chat, now)
+            self._turn += 1
+            closed = self._put(brain_warm.begin(self._state, chat, now, self._turn))
+            mine = self._state.turn == self._turn
+            return (self._turn, held if type(held) is str else "", closed) if mine else (0, "", closed)
+
+    def seen(self, session):
+        with self._lock:
+            return self._seen[1] if session and self._seen[0] == session else frozenset()
+
+    def finish(self, chat, turn, ok, session, keys):
+        """End turn: keys are the questions session now holds. True when warm ended."""
+        try:
+            held = frozenset(keys)
+        except TypeError:  # unreadable keys: a failed turn, never one that runs for ever
+            ok, session, held = False, "", frozenset()
+        with self._lock:
+            new = brain_warm.finish(self._state, chat, ok, session, self._clock(), turn)
+            if type(new) is not brain_warm.Refused and new.on and ok:
+                self._seen = (session, held)
+            return self._put(new)
+
+    def tick(self, job):
+        """Once per worker step: the silence counter stands still while job runs. True when warm ended."""
+        with self._lock:
+            now, last = self._clock(), self._last
+            self._last = now
+            if not self._state.on:
+                return False
+            if job and last is not None and self._put(brain_warm.still(self._state, now - last, now)):
+                return True
+            return self._put(brain_warm.tick(self._state, now))
+
+    def field(self):
+        """The view's warm field, or None while warm is off. The minutes are those to the time that really ends the
+        session if nobody writes: the silence time, cut by the safety time; a running turn counts as ending now."""
+        with self._lock:
+            if not self._state.on:
+                return None
+            now, state = self._clock(), self._state
+            left = brain_warm.closes_at(state._replace(busy=False, idle_from=now) if state.busy else state) - now
+            return {"on": True, "minutes": min(30, max(0, int(-(-left // 60))))}
+
+    def due(self):
+        """The session a ping is due for now, or ""."""
+        with self._lock:
+            now = self._clock()
+            at = brain_warm.next_ping(self._state, now)
+            return self._state.session if at is not None and at <= now else ""
+
+    def pinged(self, ok, session):
+        with self._lock:
+            return self._put(brain_warm.pinged(self._state, ok, self._clock(), session))
+
+
 class Refeed:
     """N5REFEED1FIX2: the hop beneath job_sources.BrainTurns over the brain port. It sends the refeed
     packet _PortBrain hands it for this thread's ask, so the job above records the raw question."""
@@ -343,7 +511,7 @@ class Refeed:
         return getattr(self.__dict__.get("_port"), name)  # never self._port: a half-built hop must not recurse
 
     def hand(self, entry, packet):
-        self._slot.packet = (entry, packet) if entry and type(packet) is str else None
+        self._slot.packet = (entry, packet) if entry and type(packet) in (str, Packets) else None
 
     def ask(self, text, entry=""):
         held, self._slot.packet = getattr(self._slot, "packet", None), None  # one use: never a later ask's
@@ -390,7 +558,8 @@ class _PortBrain:
 
     def ask(self, text, entry="", packet=None, ids=()):
         # A gated turn (or its retry) ends on the note; a refused retry target never reaches a job wrapper's record.
-        if text == DORA_NOTE or not self.screen(text) or (packet is not None and not self.screen(packet)):
+        halves = (packet.full, packet.new) if type(packet) is Packets else () if packet is None else (packet,)
+        if text == DORA_NOTE or not self.screen(text) or not all(self.screen(half) for half in halves):
             return DORA_NOTE
         feed = self._feed() if packet is not None else None
         if packet is not None and ids and feed is None:  # ATTBRAIN1: image ids reach any port under a Refeed hop
@@ -427,6 +596,23 @@ class _PortBrain:
             port = next((p for p in self._hops() if type(p) in _PORTS), None)
             return port is not None and port.drop_session() is True
         except Exception:  # noqa: BLE001 - the switch or the turn that asked for it goes on
+            return False
+
+    def session(self):
+        """E1WIRE2: the session id the port's next ask would resume, or ""."""
+        try:
+            port = next((p for p in self._hops() if type(p) in _PORTS), None)
+            held = None if port is None else port.session
+            return held if type(held) is str else ""
+        except Exception:  # noqa: BLE001 - fail closed: the turn starts cold
+            return ""
+
+    def ping(self):
+        """E1WIRE2: one keep-warm call, beneath the job hop: no job row, no talk line. True when it was answered."""
+        try:
+            port = next((p for p in self._hops() if type(p) in _PORTS), None)
+            return port is not None and type(port.ask(_PING_TEXT)) is Reply
+        except Exception:  # noqa: BLE001 - an unanswered ping
             return False
 
     def _keep(self, entry, names, states=()):
@@ -475,12 +661,13 @@ def _waits(lines, entry, topic_of):
     return False
 
 
-def _refeed_turns(lines, entry, screen, same=None):
+def _refeed_turns(lines, entry, screen, same=None, keys=None):
     """Answered earlier turns, oldest first, as packet turns; each text passes the Dora screen on its own.
 
     TOPICWIRE1: with same, only turns whose question key it answers True for (a retried turn: its target's key).
     LONGFAST1: walked from the newest; once the kept texts alone are over the packet's budget no older one can stand
     in it, so the walk ends. The text that went over stays in: the builder drops it, and the packet is as before.
+    E1WIRE2RLFIX: keys, a list, gets the question key of each packet turn, in step with the answer.
     """
     turns, size = [], 0
     for line in sorted(lines.values(), key=lambda x: (x.time, x.key), reverse=True):
@@ -498,6 +685,10 @@ def _refeed_turns(lines, entry, screen, same=None):
             if type(said) is str and said.strip() and said != DORA_NOTE and screen(said) is True:
                 turns.append({"focus": REFEED_FOCUS, "role": role, "text": said})  # a Dora hit drops this text only
                 size += turn_size(role, said)
+                if keys is not None:
+                    keys.append(ask.key)
+    if keys is not None:
+        keys.reverse()
     return turns[::-1]
 
 
@@ -516,7 +707,16 @@ def _attach_ids(source, entry, screen=None):
         return ()
 
 
-def _refeed(lines, entry, text, screen, ids=(), same=None):
+def _placed(packet, keys):
+    """E1WIRE2RLFIX: the question keys whose every text stands in packet: the builder keeps the newest turns that
+    fit its size and count caps, so only the tail of keys got in. An unexpected count places none."""
+    kept = (packet.count(DELIMITER) - HEADER.count(DELIMITER)) // 2 - 2  # less the utterance and attachment blocks
+    if not 0 < kept <= len(keys):
+        return set()
+    return set(keys[len(keys) - kept:]) - set(keys[:len(keys) - kept])
+
+
+def _refeed(lines, entry, text, screen, ids=(), same=None, placed=None):
     """N5REFEED1: the brain question as a talk packet carrying the earlier turns of the one keyed log.
 
     Input is the log rows the core already holds (no new read). A retry asks its target as today (F4);
@@ -529,7 +729,8 @@ def _refeed(lines, entry, text, screen, ids=(), same=None):
     stored = lines.get(entry)
     if stored is None or stored.kind != "text" or text == DORA_NOTE or screen(text) is not True:
         return text
-    turns = _refeed_turns(lines, entry, screen, same)
+    keys = []
+    turns = _refeed_turns(lines, entry, screen, same, keys)
     ids = tuple(i for i in ids if screen(i) is True)  # ATTBRAIN1: a digit-run id the screen refuses is left out, not the turn
     if not turns and not ids:
         return text
@@ -538,6 +739,8 @@ def _refeed(lines, entry, text, screen, ids=(), same=None):
     # REFEED150K1: the caller pins the cap itself, whatever the builder promised
     if type(got) is not Packet or type(got.text) is not str or len(got.text) > REFEED_BUDGET_CHARS:
         raise _BrainFailed("bad_packet")
+    if placed is not None:  # E1WIRE2RLFIX: only what the packet really holds counts as given to the brain
+        placed.update(_placed(got.text, keys))
     return got.text
 
 
@@ -662,7 +865,7 @@ class LocalService:
                  speaker=None, said=None, speak_wait=0.2, requests=None, wall=None, holo_open=None,
                  files=None, phone=None, phone_ready=None, attachments=None, runs=None, tz=None, day_text=None,
                  starts=None, brain_choice=None, attention=None, out_root=None,
-                 brain_pick=None, own_device=None):
+                 brain_pick=None, own_device=None, warm=None, warm_tell=None, warm_clean=None):
         # ATTINTAKE1R: files is the uploaded-file store (FileBlobs), attachments the one AttachIndex writer;
         # either None refuses attach_blob / detach "not_available".
         self._files, self._attach = files, attachments
@@ -687,6 +890,10 @@ class LocalService:
         self._owed, self._owed_lock = [], threading.Lock()  # V2RESTARTKEEP3: freed texts the inbox has not accepted yet
         self._typed = []  # V2RESTARTKEEP3FIX: texts a question holds, oldest first (_reserve); used under _voice_lock only
         self._tz = tz  # E1LOCALWIRE1: wall time -> local offset in minutes; None: no turn is answered locally
+        # E1WIRE2: warm is the WarmState the brain port's getter reads too (None: no warm mode, as before);
+        # warm_tell(text) carries the closing line to the phone
+        self._warm, self._warm_tell, self._warm_shown, self._pinging = warm, warm_tell, None, False
+        self._warm_clean = warm_clean  # E1WIRE2RL: warm_clean(kept) removes the CLI's record of every ended session
         self._day_text = day_text  # AC9ASK1: wall -> the host's screened day summary; None: the question stays chat
         self._brain_choice = brain_choice  # BRAINPICK3A: (family, effort) -> tuple saved, or a Refused; None: no catalog
         self._brain_saved = brain_pick  # BRAINPICK4: () -> {family, effort, menu}; None: no catalog
@@ -1203,6 +1410,8 @@ class LocalService:
             if not moved:
                 return self._refuse(Refusal("topic_switch_failed"))
             vm = self._topic_moved(command.topic_id)
+        if self._warm is not None and self._warm.off():  # E1WIRE2: another topic ends warm
+            self._warm_closed()
         self._wake.set()
         self._draw(vm)
         return command
@@ -1451,6 +1660,8 @@ class LocalService:
             return self._voice_say(command, action.text, _VOICE_ASKS.get(action), key)
         if type(action) is voice_cmd.StatusText:
             return self._voice_say(command, action.text)
+        if type(action) is voice_cmd.Warm and self._warm is not None:
+            return self._voice_say(command, self._warm_word(action))
         if type(action) is voice_cmd.DaySummary and self._day_text is not None:
             return self._voice_say(command, self._day_answer())
         if action is None and pending is None:
@@ -1955,6 +2166,101 @@ class LocalService:
         finally:
             claim.done.set()
 
+    def _warm_word(self, action):
+        """E1WIRE2: his word turns warm on or off, or holds it. The answer names the time that really ends the session:
+        the silence time (20 minutes, or a hold and 5 more), never past the 30 minute safety time."""
+        if action.action == "off":
+            if not self._warm.off():
+                return _WARM_IS_OFF
+            self._warm_closed(row=False)  # the answer itself is the closing line
+            return _WARM_CLOSED
+        chat = self._warm_chat()
+        if chat is None:
+            return _WARM_NO_TOPIC
+        if self._warm.tick(self._job_runs()) or self._warm.leave(chat):  # the old session's end is told first
+            self._warm_closed()
+        done = self._warm.hold(chat, action.minutes) if action.action == "hold" else self._warm.on(chat)
+        left = self._warm.field()
+        return _WARM_OPEN.format(left["minutes"]) if done and left else _VOICE_FAILED
+
+    def _warm_chat(self):
+        """The chat id of the topic that is current now; None when it is unknown."""
+        if self._turn_topics() is None:
+            return _ONE_CHAT
+        try:
+            topic = self._focus.focus.topic
+        except Exception:  # noqa: BLE001 - fail closed: an unknown topic is never kept warm
+            return None
+        return _chat_id(topic) if type(topic) is str else None
+
+    def _warm_closed(self, row=True):
+        """Warm just ended: its session is dropped, its record removed, one line in the window, one on the phone."""
+        last = True
+        try:
+            # E1WIRE2RLFIX: an end that warm was opened again after tells nothing and leaves the new session alone
+            last = self._warm is None or self._warm.closing() is not False
+            if type(self._brain) is _PortBrain and (last or self._warm.kept() == ""):
+                self._brain.drop_session()
+            if row and last:
+                self._say_row(_WARM_CLOSED)
+        except Exception as exc:  # the phone line must still go out
+            self._count("errors", exc)
+        self._warm_clear()
+        try:
+            if self._warm_tell is not None and last:
+                self._warm_tell(_WARM_CLOSED)
+        except Exception as exc:
+            self._count("errors", exc)
+
+    def _warm_clear(self):
+        """E1WIRE2RL: the CLI's record of every ended session is removed; the open one's stays. Never raises."""
+        try:
+            if self._warm is not None and self._warm_clean is not None:
+                self._warm_clean(self._warm.kept)
+        except Exception as exc:
+            self._count("errors", exc)
+
+    def _warm_tick(self):
+        """Once per worker step: the silence counter, the minutes in the view, and a due ping while PING is on."""
+        if self._warm is None:
+            return
+        try:
+            if self._warm.tick(self._warm.is_open() and self._job_runs()):  # the job list is a file: read only while warm
+                return self._warm_closed()
+            if self._warm.field() != self._warm_shown:
+                with self._vlock:
+                    vm = self._rebuild()
+                self._draw(vm)
+            if PING and self._lane is not None and not self._pinging and self._warm.due():
+                self._pinging = True
+                self._turns.put(_PING_TURN)  # the lane runs one thing at a time: never beside a turn
+        except Exception as exc:
+            self._count("errors", exc)
+
+    def _job_runs(self):
+        """True while a job runs that holds the silence count; approved work (work_run) never does."""
+        try:
+            return any(job.state == "running" and getattr(job, "kind", None) != "work_run"
+                       for job in self._jobs.jobs())
+        except Exception:  # noqa: BLE001 - no readable job list never keeps a session open
+            return False
+
+    def _ping(self):
+        """On the turn lane: one keep-warm call, if it is still due. Nothing of it is logged or shown."""
+        try:
+            session = self._warm.due()
+            if not session:
+                return
+            ok = self._brain.ping() and self._brain.session() == session
+            if not ok:
+                self._brain.drop_session()  # what the port holds now is not the warm session
+            if self._warm.pinged(ok, session):
+                self._warm_closed()
+        except Exception as exc:
+            self._count("errors", exc)
+        finally:
+            self._pinging = False
+
     def _send_text(self, command, device=LOCAL_DEVICE):
         try:
             command.text.encode("utf-8")
@@ -2302,6 +2608,9 @@ class LocalService:
             key = self._turns.get()
             if key is None or self._stop.is_set():
                 break
+            if key is _PING_TURN:
+                self._ping()
+                continue
             done = False
             try:
                 with self._writer.lock:
@@ -2332,6 +2641,7 @@ class LocalService:
             while not self._stop.is_set():
                 self._wake.clear()
                 self._poll_feed()
+                self._warm_tick()
                 failed = False
                 try:
                     self._core.step()
@@ -2407,10 +2717,12 @@ class LocalService:
                 "board": pane.get("board"), "remaining": pane.get("remaining"), "topics": pane.get("topics"),
                 "proposals": pane.get("proposals"), "topic_switch": self._focus is not None, "recap": False,
                 "jobs": self._job_pane(), "speech_available": self._speaker is not None, "waiting": waiting,
-                "job_detail": self._detail}  # FACESPEAKBIND1A: shared, not private
+                "job_detail": self._detail,  # FACESPEAKBIND1A: shared, not private
+                "warm": None if self._warm is None else self._warm.field()}  # E1WIRE2: None while warm is off
 
     def _present(self, entries, inputs=None):
         inputs = dict(self._inputs() if inputs is None else inputs)
+        self._warm_shown = inputs["warm"]
         return present(entries, inputs.pop("state"), None, inputs.pop("mode"), inputs.pop("window"), **inputs)
 
     def _page(self, command, device):
@@ -2601,6 +2913,11 @@ _VOICE_GONE = "O iş artık durdurulamaz; hiçbir şey durdurulmadı."
 _VOICE_STOPPED = "Durdurma isteği gönderildi."
 _VOICE_PAUSED = "Konveyöre duraklatma isteği gönderildi."
 _VOICE_RESUMED = "Konveyöre devam isteği gönderildi."
+# E1WIRE2: the warm mode's fixed words; the closing line is Salih's (20 Dec)
+_WARM_CLOSED = "sıcak mod kapandı"
+_WARM_OPEN = "Sıcak mod açık; yeni mesaj gelmezse {} dakika sonra kapanır."
+_WARM_IS_OFF = "Sıcak mod zaten kapalı."
+_WARM_NO_TOPIC = "Sıcak mod için önce bir konu aç."
 _VOICE_TOPIC = "Konu açıldı."
 _VOICE_FAILED = "Bu komutu şu an uygulayamadım."
 _VOICE_NO_TOPIC = "Listede bu adla bir konu yok; konu değişmedi. Yeni bir konu için: yeni konu"  # VOICEWIRE1
@@ -2854,6 +3171,58 @@ class _Thinking:
         except Exception:  # noqa: BLE001 - fail closed: also no clock, no offset, unreadable attachments
             return None
 
+    def _warm_packet(self, lines, entry, text, ids, same, stored, warm):
+        """E1WIRE2: the packet of a turn while warm may be on: whole, plus the new text alone for a held session.
+
+        New text means every earlier turn the held session was not sent (one answered outside it goes along here).
+        The port sends that half only when it really resumes the session, else the whole one."""
+        s = self._s
+        chat = _ONE_CHAT if s._turn_topics() is None else _chat_id(self._topic)
+        number, held, closed = s._warm.begin(chat)
+        fed, fresh = set(), set()  # E1WIRE2RLFIX: the turns the whole packet holds, and those the short one holds
+        if number:
+            warm.append((chat, number, held, fed, fresh))  # first: whatever fails below, this turn is finished
+            if held and held != s._brain.session():
+                held = ""  # the port lost it: a fresh session, so every past turn goes along
+            if not held:
+                s._brain.drop_session()
+        if closed:
+            s._warm_closed()
+
+        def every(key):
+            return same is None or same(key) is True
+        packet = _refeed(lines, entry, text, s._brain.screen, ids, every, fed)
+        if not held or packet == text:
+            return packet
+        seen = s._warm.seen(held)
+        new = _refeed(lines, entry, text, s._brain.screen, ids, lambda key: key not in seen and every(key), fresh)
+        return Packets(packet, new, held)
+
+    def _warm_local(self, entry):
+        """E1WIRE2RL: a local answer was given in the topic of entry. Never raises."""
+        s = self._s
+        try:
+            if s._warm is not None:
+                topic_of = s._turn_topics()
+                if s._warm.local(_ONE_CHAT if topic_of is None else _chat_id(topic_of(entry))):
+                    s._warm_closed()  # E1WIRE2RLFIX: the answer was in another topic, so the open session ends
+        except Exception as exc:  # noqa: BLE001 - the answer stands
+            s._count("errors", exc)
+
+    def _warm_done(self, warm, got, entry, stored):
+        """The turn _warm_packet began has ended: note its session and what that session now holds. Never raises."""
+        s = self._s
+        try:
+            chat, number, held, fed, fresh = warm[0]
+            session = s._brain.session()
+            ok = _sound(got) and got not in (DORA_NOTE, STOP_WORD) and session != ""
+            own = "in:pc:" + stored.text if stored is not None and stored.kind == "retry" else entry
+            keys = {own} | (fresh | s._warm.seen(held) if session == held else fed)  # only what was really sent
+            if s._warm.finish(chat, number, ok, session if ok else "", keys):
+                s._warm_closed()
+        except Exception as exc:  # noqa: BLE001 - the answer is worth more than the session
+            s._count("errors", exc)
+
     def ask(self, text, entry=""):
         s = self._s
         ident = entry[6:] if type(entry) is str and entry.startswith("in:pc:") else None
@@ -2861,6 +3230,7 @@ class _Thinking:
             else "recovered"
         before = s._running
         s._running, s._busy = (entry, source), True  # TURNLANE1 F1: key and source of the turn in ask
+        got, warm = None, []
         try:
             ported = bool(entry) and type(s._brain) is _PortBrain
             # ATTBRAIN1: images bound to this turn; ATTBRAIN1FIX F2: screened before wants is decided
@@ -2873,9 +3243,13 @@ class _Thinking:
                 s._publish(model)  # POLISHB-TURNLANE1RB2 F4: under the lock, so no newer view is replaced
             got = self._local(text, entry, stored, lines, s._running, before)
             if got is not None:  # E1LOCALWIRE1: no brain call, so the session and its topic stay as they are
+                self._warm_local(entry)
                 return got
             same = self._same_topic(entry, stored) if ported else None
-            packet = _refeed(lines, entry, text, s._brain.screen, ids, same) if wants else None
+            if wants and s._warm is not None:
+                packet = self._warm_packet(lines, entry, text, ids, same, stored, warm)
+            else:
+                packet = _refeed(lines, entry, text, s._brain.screen, ids, same) if wants else None
             if packet is not None and packet != text and ids:
                 got = s._brain.ask(text, entry=entry, packet=packet, ids=ids)
             elif packet is not None and packet != text:  # N5REFEED1FIX2: the job above the port keeps text
@@ -2892,10 +3266,18 @@ class _Thinking:
                 raise _BrainFailed("internal") from exc
             raise
         finally:
+            if warm:
+                self._warm_done(warm, got, entry, stored)
+            s._warm_clear()  # every turn's end: also a failed one, and one that warm was turned on or off beside
             s._running, s._busy = None, False
-        if not (type(got) is str and len(got) <= REPLY_CAP and "\x00" not in got and got.strip()):
-            s._count("brain_failures")  # the same answers talk_boundary.Brain refuses
+        if not _sound(got):
+            s._count("brain_failures")
         return got
+
+
+def _sound(got):
+    """False for the answers talk_boundary.Brain refuses: no text, too long, a NUL, blank."""
+    return type(got) is str and len(got) <= REPLY_CAP and "\x00" not in got and got.strip() != ""
 
 
 class _Sink:

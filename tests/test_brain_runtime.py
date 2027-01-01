@@ -136,6 +136,9 @@ class Base(unittest.TestCase):
         if isinstance(self.outcome, BaseException):
             raise self.outcome
         code, out = self.outcome
+        for flag in ("--session-id", "--resume"):  # E1WIRE2RLFIX: the CLI answers under the id it was started with
+            if flag in argv:
+                out = out.replace(b'"sess-1"', json.dumps(argv[argv.index(flag) + 1]).encode("utf-8"))
         return SimpleNamespace(returncode=code, stdout=out, stderr=STDERR)
 
     def fake_popen(self, argv, **kwargs):
@@ -642,12 +645,22 @@ class PickArgvTest(Base):
         self.assertIs(spy.call_args.args[4], pick)
 
 
+class CallId:
+    """E1WIRE2RLFIX: uuid4 as the runtime uses it: .hex names the call's record, str() is a warm session's id."""
+    hex = "0123456789abcdef0123456789abcdef"
+
+    def __str__(self):
+        return OWN
+
+
+OWN = "01234567-89ab-cdef-0123-456789abcdef"
+
+
 class WarmTest(Base):
     """E1RUNTIME1: warm off is today's argv, byte for byte; warm on resumes BrainPort's id."""
 
     def made(self, config=None, **over):
-        call_id = SimpleNamespace(hex="0123456789abcdef0123456789abcdef")
-        patcher = mock.patch.object(br.uuid, "uuid4", return_value=call_id)
+        patcher = mock.patch.object(br.uuid, "uuid4", return_value=CallId())
         patcher.start()
         self.addCleanup(patcher.stop)
         runner, argv_for, _env = br.adapter(config or self.config(), str(self.home), **over)
@@ -661,6 +674,10 @@ class WarmTest(Base):
         patcher.start()
         self.addCleanup(patcher.stop)
         return br.build_port(self.config(), str(self.home), **over)
+
+    def started(self):
+        """E1WIRE2RLFIX: the --session-id value of each CLI call so far, None for a call without one."""
+        return [argv[argv.index("--session-id") + 1] if "--session-id" in argv else None for argv, _kw in self.calls]
 
     def resumed(self):
         """The --resume value of each CLI call so far, None for a call without one."""
@@ -726,11 +743,157 @@ class WarmTest(Base):
         del warm[at:at + 2]
         today.remove("--no-session-persistence")
         self.assertEqual(warm, today)  # tools, permission mode, deny settings, tool server: the same, in order
+        fresh = list(self.argv(warm=lambda: True))
+        at = fresh.index("--session-id")
+        self.assertEqual(fresh[at:at + 2], ["--session-id", OWN])
+        del fresh[at:at + 2]
+        self.assertEqual(fresh, today)  # E1WIRE2RLFIX: a new warm session differs by its own id alone
 
     def test_neg_warm_is_read_once_per_argv(self):
         warm = mock.Mock(side_effect=[True, False])
         self.assertIn("--resume", self.argv("sess-1", warm=warm))
         self.assertEqual(warm.call_count, 1)
+
+    def test_the_record_lies_in_the_folder_of_the_brains_own_cwd(self):
+        """E1WIRE2RL F8: the one file of this session, below the CLI's own folder of the env a run gets."""
+        config = self.config()
+        cwd = bs.build(config).cwd
+        folder = "".join(c if c.isascii() and c.isalnum() else "-" for c in str(cwd))
+        for name, value, base in (("USERPROFILE", self.tmp / "u", self.tmp / "u" / ".claude"),
+                                  ("CLAUDE_CONFIG_DIR", self.tmp / "c", self.tmp / "c")):
+            with self.subTest(name), mock.patch.object(bs, "build", side_effect=lambda _config, n=name, v=value:
+                                                       SimpleNamespace(env={n: str(v)}, cwd=cwd)):
+                self.assertEqual(br.record_path(config, "s-1"), base / "projects" / folder / "s-1.jsonl")
+
+    def test_neg_no_known_place_gives_no_record_path(self):
+        def place(session_id="s-1", env=None, cwd="C:\\t"):
+            command = SimpleNamespace(env={"USERPROFILE": str(self.tmp)} if env is None else env, cwd=cwd)
+            with mock.patch.object(bs, "build", return_value=command):
+                return br.record_path(self.config(), session_id)
+        self.assertIsNotNone(place())
+        for bad in ("", " ", "-x", "..", "../a", "a/b", "a\\b", "a.b", "a:b", "*", "a\n", "ş", "x" * 65, 5, True, None,
+                    b"s-1", ["s-1"]):
+            with self.subTest(bad=bad):
+                self.assertIsNone(place(bad))
+        for env in ({}, {"CLAUDE_CONFIG_DIR": "relative"}, {"USERPROFILE": "relative"}):
+            with self.subTest(env=env):
+                self.assertIsNone(place(env=env))
+        self.assertIsNotNone(place(cwd="C" * 200))
+        self.assertIsNone(place(cwd="C" * 201))
+        with mock.patch.object(bs, "build", return_value=SimpleNamespace(
+                code="refused", env={"USERPROFILE": str(self.tmp)}, cwd="C:\\t")):
+            self.assertIsNone(br.record_path(self.config(), "s-1"))
+
+    def test_neg_only_other_ids_the_cli_named_itself_are_told(self):
+        """E1WIRE2RLFIX: the held id was owed before the start; the output can only add ids, each as ended."""
+        def told(held, raw, limit=10_000):
+            ids = []
+            alone = br._tell_ids(lambda one, ended: ids.append((one, ended)), held, raw, limit)
+            self.assertIs(alone, not ids)
+            return [one for one, ended in ids if ended is True]
+
+        def event(kind, session_id):
+            return json.dumps({"type": kind, "session_id": session_id}).encode("utf-8") + b"\n"
+        both = event("system", "s-1") + event("result", "s-2")
+        self.assertEqual(told("s-0", both), ["s-1", "s-2"])
+        self.assertEqual(told("s-1", both + both), ["s-2"])
+        self.assertEqual(told("s-1", event("system", "s-1") + event("result", "s-1")), [])
+        self.assertEqual(told(None, both, len(event("system", "s-1"))), ["s-1"])  # nothing past the cap is read
+        self.assertEqual(told(None, event("assistant", "s-3") + event("user", "s-4") + b'["system"]\n5\n'), [])
+        for bad in (b"\xff\n", b"{\n", b"[" * 5000 + b"\n", b'{"type":"system","type":"system","session_id":"s-9"}\n'):
+            self.assertEqual(told(None, bad + both), ["s-1", "s-2"])
+        for bad in ("", "../a", "a\n", "x" * 65, 5, None, ["s-1"], {"a": 1}):
+            with self.subTest(bad=bad):
+                self.assertEqual(told("s-0", event("result", bad)), [])
+        ids = []
+
+        def boom(one, ended):
+            ids.append(one)
+            raise RuntimeError("boom")
+        self.assertIs(br._tell_ids(boom, None, both, 10_000), False)
+        self.assertEqual(ids, ["s-1", "s-2"])  # one that fails holds back neither the next id nor the answer
+        self.assertIs(br._tell_ids(None, "s-0", both, 10_000), False)  # nobody listens
+
+    def listened(self, answer=True, **over):
+        """E1WIRE2RLFIX: (told, runner, argv_for); told lists (id, ended, CLI calls so far) of every wrote call."""
+        told = []
+
+        def wrote(one, ended):
+            told.append((one, ended, len(self.calls)))
+            if isinstance(answer, BaseException):
+                raise answer
+            return True if ended else answer
+        runner, argv_for = self.made(warm=lambda: True, wrote=wrote, **over)
+        return told, runner, argv_for
+
+    def test_neg_each_end_of_a_warm_run_tells_its_id_and_a_cold_one_none(self):
+        """E1WIRE2RL F8 / E1WIRE2RLFIX F1: the id is owed before the CLI starts and told again when it ended,
+        whatever the end was; a cold run tells nothing."""
+        cases = (("answer", (0, result_line())), ("exit 1", (1, result_line())), ("no answer", (0, b"{}\n")),
+                 ("killed", RuntimeError("gone")))
+        for name, outcome in cases:
+            for held in (None, "s-held"):
+                with self.subTest(name, held=held):
+                    self.calls.clear()
+                    self.outcome = outcome
+                    told, runner, argv_for = self.listened()
+                    argv = argv_for(held, None)
+                    one = held or OWN
+                    self.assertEqual(told, [(one, False, 0)])  # on the list before any process exists
+                    with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen):
+                        try:
+                            runner(argv, PACKET.encode("utf-8"), 5)
+                        except RuntimeError:
+                            pass
+                    self.assertEqual(told[-1], (one, True, 1))
+                    self.assertEqual([x[:2] for x in told], [(one, False), (one, True)])
+            with self.subTest(name, warm=False):
+                ids, self.outcome = [], outcome
+                runner, argv_for = self.made(warm=lambda: False, wrote=lambda *a: ids.append(a))
+                with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen):
+                    try:
+                        runner(argv_for("s-held", None), PACKET.encode("utf-8"), 5)
+                    except RuntimeError:
+                        pass
+                self.assertEqual(ids, [])
+
+    def test_neg_an_id_that_is_not_on_disk_starts_no_warm_session(self):
+        """E1WIRE2RLFIX F1: only an exact True of the store lets a session be kept; else the turn runs cold."""
+        today = list(self.argv())
+        for answer in (False, None, 1, "yes", RuntimeError("disk")):
+            for held in (None, "s-held"):
+                with self.subTest(answer=answer, held=held):
+                    self.calls.clear()
+                    self.outcome = (0, result_line())
+                    told, runner, argv_for = self.listened(answer)
+                    argv = argv_for(held, None)
+                    self.assertEqual(list(argv), today)  # no --session-id, no --resume, nothing kept by the CLI
+                    self.assertIs(argv_for.resumes, False)
+                    with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen):
+                        done = runner(argv, PACKET.encode("utf-8"), 5)
+                    self.assertIsNone(done[2])
+                    self.assertEqual([x[:2] for x in told], [(held or OWN, False)])  # the turn is still answered
+
+    def test_neg_another_id_in_the_output_is_owed_too_and_ends_warm(self):
+        """E1WIRE2RLFIX F1: the output only confirms the id; a second one is told as ended and nothing is kept."""
+        for kind, extra in (("same", b""), ("other", json.dumps({"type": "system", "session_id": "s-other"}).encode()
+                                             + b"\n")):
+            with self.subTest(kind):
+                self.calls.clear()
+                self.outcome = (0, extra + result_line())
+                told, runner, argv_for = self.listened()
+                with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen):
+                    done = runner(argv_for(None, None), PACKET.encode("utf-8"), 5)
+                self.assertEqual(done[2], OWN if kind == "same" else None)
+                self.assertEqual(("s-other", True, 1) in told, kind == "other")
+                self.assertEqual(told[-1][:2], (OWN, True))
+
+    def test_neg_a_command_that_never_ran_is_told_as_ended(self):
+        """E1WIRE2RLFIX F1: an argv built but never handed to the runner holds no running session."""
+        told, _runner, argv_for = self.listened()
+        argv_for("s-one", None)
+        argv_for("s-two", None)
+        self.assertEqual([x[:2] for x in told], [("s-one", False), ("s-one", True), ("s-two", False)])
 
     def test_neg_an_odd_id_from_the_cli_is_not_resumed(self):
         def check(odd):
@@ -746,11 +909,13 @@ class WarmTest(Base):
         runner, argv_for = self.made(warm=lambda: True)
         first = argv_for(None, None)
         self.assertNotIn("--resume", first)
+        self.assertEqual(first[first.index("--session-id") + 1], OWN)  # E1WIRE2RLFIX: JARVIS names the session
         self.assertNotIn("--no-session-persistence", first)  # kept, so that the next turn can resume it
         self.assertIs(argv_for.resumes, False)
         argv = argv_for("sess-1", None)
         self.assertEqual(argv[argv.index("--resume") + 1], "sess-1")
         self.assertNotIn("--no-session-persistence", argv)
+        self.assertNotIn("--session-id", argv)  # a resumed session keeps the id it has
         self.assertIs(argv_for.resumes, True)
 
     def test_warm_session_through_the_port(self):
@@ -765,14 +930,17 @@ class WarmTest(Base):
         ask()
         state["warm"] = True
         ask()  # warm off dropped the id: a new session starts
-        self.assertEqual(self.resumed(), [None, "sess-1", None, None])
+        first, _second, cold, again = self.started()
+        self.assertEqual(self.resumed(), [None, first, None, None])
+        self.assertEqual((_second, cold), (None, None))
+        self.assertNotIn(again, (None, first))  # a new id of its own, never the closed one
 
     def test_a_failed_resume_runs_fresh_once(self):
         port = self.warm_port(warm=lambda: True)
         port.ask(PACKET)
         self.outcome = (1, b"")
         self.assertEqual(port.ask(PACKET).code, "exit")
-        self.assertEqual(self.resumed(), [None, "sess-1", None])
+        self.assertEqual(self.resumed(), [None, self.started()[0], None])
         self.assertEqual(self.usage(), [False, True, False])
 
     def test_warm_turn_is_recorded_warm(self):
@@ -810,7 +978,7 @@ class WarmTest(Base):
                 self.outcome = (0, result_line())
         self.during = during
         self.assertIsNotNone(port.ask(PACKET))
-        self.assertEqual(self.resumed(), [None, "sess-1", None])  # the second ask ran twice
+        self.assertEqual(self.resumed(), [None, self.started()[0], None])  # the second ask ran twice
         self.assertEqual(self.models(), [("opus", "high")] * 3)
         self.assertEqual(reads, [("opus", "high")] * 2)  # one read per ask
         self.during = None
@@ -1859,7 +2027,7 @@ class LimitTest(Base):
 
     def test_neg_a_resumed_limit_never_starts_a_fresh_session(self):
         port = self.port()
-        self.assertEqual(port.ask(PACKET).text, "cevap")  # leaves session sess-1 to resume
+        self.assertEqual(port.ask(PACKET).text, "cevap")  # leaves its session to resume
         self.outcome = self.limit("error_max_turns")
         got = port.ask(PACKET)
         self.assertEqual((type(got), got.code), (brain_port.Failure, "limit_turns"))

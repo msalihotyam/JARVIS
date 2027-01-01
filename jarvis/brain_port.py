@@ -192,6 +192,15 @@ class Reply:
 
 
 @dataclass(frozen=True)
+class Packets:
+    """E1WIRE2: one turn in two sizes. `new` goes out only in a run that resumes the session `session`; every other
+    run (no session, another one, a rotation, the fresh run after a failed resume, the standby) sends `full`."""
+    full: str = field(repr=False)
+    new: str = field(repr=False)
+    session: str = field(repr=False)
+
+
+@dataclass(frozen=True)
 class Failure:
     code: str
     text: str
@@ -300,6 +309,12 @@ class BrainPort:
         finally:
             self._lock.release()
 
+    @property
+    def session(self):
+        """E1WIRE2: the id the next ask would resume, or "" (none, dropped, or a turn is running)."""
+        held, kept = self._session, self._kept
+        return held if held is not None and kept == self._topic.now else ""
+
     def drop_session(self):
         """BRAINTOPIC1: the next ask starts a fresh session; always True. Safe from any thread, never waits for a turn.
 
@@ -328,14 +343,18 @@ class BrainPort:
             return False
 
     def _ask(self, packet, entry, topic):
-        if type(packet) is not str or not packet.strip():
+        if type(packet) is not Packets:
+            packet = Packets(packet, packet, "")
+        if any(type(part) is not str or not part.strip() for part in (packet.full, packet.new)):
             raise _Bad("bad_packet")
         try:
-            stdin = packet.encode("utf-8")
+            packet.full.encode("utf-8"), packet.new.encode("utf-8")
         except UnicodeEncodeError:
             raise _Bad("bad_packet") from None
         if DORA_GATE:
-            self._screen(packet)
+            self._screen(packet.full)
+            if packet.new != packet.full:
+                self._screen(packet.new)
         # A non-str key (bytes, subclass) cannot be checked by name: refuse it as metered.
         if any(type(key) is not str or key.upper() in METERED_ENV for key in self._env):
             raise _Bad("metered_env")
@@ -358,13 +377,13 @@ class BrainPort:
         if not late:  # any failed turn leaves no session behind, so the next ask starts fresh
             resumed, used, self._session, self._used = self._session, self._used, None, 0
         try:
-            result = self._once(stdin, resumed, deadline, limit, entry)
+            result, sent = self._once(packet, resumed, deadline, limit, entry)
             if result is None and resumed is not None and _resumes(self._argv_for):
                 # A failed resume starts a fresh session once, inside the same deadline. A run that did not
                 # resume was fresh already: a second one would only pay for the same turn again.
                 used = 0
                 _again(self._argv_for)
-                result = self._once(stdin, None, deadline, limit, entry)
+                result, sent = self._once(packet, None, deadline, limit, entry)
             if result is None:
                 raise _Bad("exit")
         finally:
@@ -373,7 +392,7 @@ class BrainPort:
         text, needs_you, session_id, cli, outputs, states = result
         if not late and type(session_id) is str and re.fullmatch(SESSION_ID, session_id, re.ASCII) is not None:
             # A resumed turn keeps its count even if the id changes, so rotation still fires.
-            self._session, self._used, self._kept = session_id, used + len(packet) + len(text), topic
+            self._session, self._used, self._kept = session_id, used + sent + len(text), topic
         return Reply(text, needs_you, self.counters(), cli, outputs, states)
 
     def _screen(self, packet):
@@ -405,11 +424,17 @@ class BrainPort:
         hits = dora_screen._screen(packet, (version, [], [w for w in words if w[0] == PROFILE_WORD]))
         return _covered(hits, _profile_spans(packet, self._profile))
 
-    def _once(self, stdin, session, deadline, limit, entry):
+    def _once(self, packet, session, deadline, limit, entry):
+        """(result | None, characters sent); None is a run that ended with an exit code."""
         if entry:
             argv = self._argv_for(session, self._tool_server, entry)
         else:
             argv = self._argv_for(session, self._tool_server)
+        # Read after argv_for: only now is it known whether this run really resumes. In doubt the full text goes.
+        text = packet.full
+        if session is not None and packet.session == session and _resumes(self._argv_for):
+            text = packet.new
+        stdin, sent = text.encode("utf-8"), len(text)
         # After argv_for, so builder time counts; the bounds refuse a NaN, inf or backwards clock.
         remaining = deadline - self._clock()
         if not 0 < remaining <= limit + CLOCK_SLACK_SECONDS:
@@ -439,7 +464,7 @@ class BrainPort:
         if type(code) is not int or type(out) is not bytes or (cli is not None and type(cli) is not bytes):
             raise _Bad("runner_failed")
         if code != 0:
-            return None
+            return None, sent
         if len(out) > MAX_OUTPUT_BYTES:
             raise _Bad("oversized")
         try:
@@ -451,7 +476,7 @@ class BrainPort:
         if not text.strip():
             raise _Bad("empty")
         # Output is text only: tool-call or control structures in it are never acted on.
-        return text, needs_you is True, session_id, cli, names, states
+        return (text, needs_you is True, session_id, cli, names, states), sent
 
 
 def _outputs(names):

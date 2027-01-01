@@ -156,6 +156,12 @@ def act_local(run, side):
     until(lambda: sum(r.text == LOCAL_ANSWER for r in run.local_view().rows) >= want)
 
 
+def act_warm(run, side):
+    _command(run, side, Command("send_text", text="sıcak tut"))
+    want = {"remote": 1, "local": 2}[side]
+    until(lambda: probe_warm(run, side, run.local_view()) >= want)
+
+
 def act_day(run, side):
     _command(run, side, Command("send_text", text="bugün ne yaptın"))
     want = {"remote": 1, "local": 2}[side]
@@ -231,6 +237,10 @@ def probe_workbook_state(_run, _side, view):
     rows = [r for r in view.rows if r.text == CSV_ANSWER]
     return len(rows) == 2 and all(
         {c.name: chip_dict(c).get("stateLabel") for c in r.chips} == want for r in rows)
+
+
+def probe_warm(_run, _side, view):  # the answers, not view.warm: the table's clock leaps 10 s per read
+    return sum(r.text.startswith("Sıcak mod açık; ") for r in view.rows)
 
 
 def probe_local(_run, _side, view):
@@ -325,6 +335,9 @@ ROWS = (
         "each side's \"saat kaç\" is answered with the time", None, act_local, probe_local),
     Row("day_answer", "Host.day_text -> the service's day_text before the brain (AC9ASK1)",
         "each side's \"bugün ne yaptın\" is answered from the day journal", None, act_day, probe_day),
+    Row("warm", "local_service.WarmState over parts['clock'] behind the voice commands (E1WIRE2)",
+        "each side's \"sıcak tut\" is answered with the open line, in both windows", None, act_warm,
+        lambda run, side, view: probe_warm(run, side, view) == 2),
     Row("attachments", "file_blobs.FileBlobs + talk_attach_index.AttachIndex behind attach_blob (ATTINTAKE1S)",
         "an attached file is a draft chip with its attachment id", None, act_attach, probe_attach),
     Row("job_detail", "parts['work'] -> job_sources.WorkRuns.detail, polled by the service (AC3WIRE1)",
@@ -457,7 +470,7 @@ class HostParityTests(ParityCase):
                           "work_go",  # CHANGED ASSERT (VXMARK1FIX): the click on "Gerçekten çalıştır"
                           "work_cut", "work_stuck",  # CHANGED ASSERT (VZPACK1): "Devam et" and the stuck step's question
                           "card_line", "phone_ready", "topics", "alert", "output_file", "phone_pictures",
-                          "work_page"}, set(names))  # CHANGED ASSERT (AC7ACCEPT4-PS): the summary page of a delivered run
+                          "work_page", "warm"}, set(names))  # CHANGED ASSERT (AC7ACCEPT4-PS): the summary page of a delivered run
         for row in ROWS:
             with self.subTest(row=row.name):
                 self.assertTrue(row.reached and row.present)
@@ -816,9 +829,9 @@ class BrainChoiceSetupTests(unittest.TestCase):
         self.assertEqual("stopped", self.booted().host.stop(5.0))
         made, make = [], service_host.make_brain
 
-        def spy(root, settings, attachments=None, pick=None):
+        def spy(root, settings, attachments=None, pick=None, *warm):
             made.append(pick)
-            return make(root, settings, attachments, pick)
+            return make(root, settings, attachments, pick, *warm)
         with mock.patch.object(service_host, "make_brain", spy):
             run = self.boot(self.root, self.saved, self.ticks, catalog=self.catalog, brain=None)
         self.assertEqual([("opus", "max")], [pick.begin() for pick in made])
@@ -963,8 +976,8 @@ class BrainChoiceEndToEndTests(unittest.TestCase):
         self.catalog = catalog_file(self.root / "catalog.json", MENU_ROWS)
         self.cli, make = FakeCli(), service_host.make_brain
 
-        def live(root, settings, attachments=None, pick=None):  # the boot's settings have the brain off
-            return make(root, replace(settings, brain_live=True), attachments, pick)
+        def live(root, settings, attachments=None, pick=None, warm=None, wrote=None):  # the boot's settings have the brain off
+            return make(root, replace(settings, brain_live=True), attachments, pick, warm, wrote)
         names = {"SYSTEMROOT": "C:\\Windows", "CLAUDE_CODE_OAUTH_TOKEN": "tok-SENTINEL"}
         for patch in (mock.patch.object(service_host, "make_brain", live),
                       mock.patch.object(brain_runtime.shutil, "which", return_value=str(self.root / "bin" / "claude.exe")),

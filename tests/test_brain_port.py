@@ -817,5 +817,102 @@ class DoraGateTests(unittest.TestCase):  # N5DORAGATE1: the port contract this f
         self.assertEqual(runner.calls[0][1], f"soru {word} hakkinda".encode())
 
 
+class PacketsTests(unittest.TestCase):
+    """E1WIRE2: the short text goes out only in a run that resumes the session it was built for."""
+
+    EXIT = (1, b"", None, False)
+
+    def two(self, session="s-1", new="new"):
+        return brain_port.Packets("past + new", new, session)
+
+    def sent(self, runner):
+        return [call[1].decode() for call in runner.calls]
+
+    def test_open_session_sends_only_new_text(self):
+        port, runner, _ = make(ok(), ok())
+        self.assertIsInstance(port.ask(self.two(port.session)), Reply)
+        self.assertEqual(port.session, "s-1")
+        self.assertIsInstance(port.ask(self.two(port.session)), Reply)
+        self.assertEqual(self.sent(runner), ["past + new", "new"])
+        self.assertIn("--resume", runner.calls[1][0])
+
+    def test_neg_failed_resume_gets_past_turns(self):
+        port, runner, _ = make(ok(), self.EXIT, ok(session="s-2"))
+        port.ask("one")
+        self.assertIsInstance(port.ask(self.two()), Reply)
+        self.assertEqual(self.sent(runner), ["one", "new", "past + new"])
+        self.assertNotIn("--resume", runner.calls[2][0])
+        self.assertEqual(port.session, "s-2")
+
+    def test_neg_text_built_for_another_session_is_not_used(self):
+        port, runner, _ = make(ok(), ok())
+        port.ask("one")
+        port.ask(self.two("s-0"))
+        self.assertEqual(self.sent(runner)[1], "past + new")
+
+    def test_neg_builder_that_does_not_resume_gets_past_turns(self):
+        def cold(session, tools):
+            return ("brain", tools)
+        for value in (False, None, 1):
+            with self.subTest(value=value):
+                cold.resumes = value
+                port, runner, _ = make(ok(), ok(), builder=cold)
+                port.ask("one")
+                port.ask(self.two())
+                self.assertEqual(self.sent(runner)[1], "past + new")
+
+    def test_neg_rotation_and_drop_get_past_turns(self):
+        port, runner, _ = make(ok(b"x" * 900), ok(), context_limit=1000)
+        port.ask("one")
+        port.ask(self.two())
+        self.assertEqual(self.sent(runner)[1], "past + new")
+        port, runner, _ = make(ok(), ok())
+        port.ask("one")
+        port.drop_session()
+        self.assertEqual(port.session, "")
+        port.ask(self.two())
+        self.assertEqual(self.sent(runner)[1], "past + new")
+
+    def test_neg_standby_gets_past_turns(self):
+        first, runner, _ = make(ok(), OSError("x"))
+        spare, other, _ = make(ok(b"spare", session=None))
+        both = BrainStandby(first, spare)
+        both.ask("one")
+        self.assertEqual(both.session, "s-1")
+        self.assertEqual(both.ask(self.two(both.session)).text, "spare")
+        self.assertEqual((self.sent(runner), self.sent(other)), (["one", "new"], ["past + new"]))
+        self.assertEqual(both.session, "")  # the spare's turn left nothing to resume
+
+    def test_neg_bad_half_is_a_bad_packet(self):
+        for bad in ("", "  ", None, 7, b"x", "\ud800"):
+            for packet in (brain_port.Packets(bad, "new", "s-1"), brain_port.Packets("full", bad, "s-1")):
+                with self.subTest(bad=bad, packet=packet):
+                    port, runner, _ = make(ok())
+                    self.assertEqual(port.ask(packet).code, "bad_packet")
+                    self.assertEqual(runner.calls, [])
+
+    def test_neg_both_halves_pass_the_dora_gate(self):
+        word = dora_screen.load_deny()[2][0][0]
+        for packet in (brain_port.Packets(f"soru {word}", "new", ""), brain_port.Packets("full", f"soru {word}", "")):
+            port, runner, _ = make(ok())
+            self.assertEqual(port.ask(packet).code, "dora")
+            self.assertEqual(runner.calls, [])
+
+    def test_only_the_text_that_went_out_counts_for_the_limit(self):
+        port, runner, _ = make(ok(), ok(), ok(), context_limit=200)
+        port.ask("one")
+        port.ask(brain_port.Packets("p" * 300, "new", "s-1"))
+        self.assertEqual(port.ask("three").counters.rotations, 0)
+        self.assertIn("--resume", runner.calls[2][0])
+
+    def test_no_session_while_a_turn_runs(self):
+        seen = []
+        port, _, _ = make(ok(), lambda: seen.append(port.session) or ok())
+        self.assertEqual(port.session, "")
+        port.ask("one")
+        port.ask("two")
+        self.assertEqual((seen, port.session), ([""], "s-1"))
+
+
 if __name__ == "__main__":
     unittest.main()

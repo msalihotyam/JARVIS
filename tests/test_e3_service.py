@@ -1,4 +1,6 @@
 """E3SERVICE1: the alert ladder inside the service, on the host that service_host.build makes, for both PCs."""
+import contextlib
+import json
 import tempfile
 import threading
 import unittest
@@ -6,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from jarvis import attn_ledger, attn_run, attn_tg, day_summary
+from jarvis import attn_ledger, attn_run, attn_tg, day_summary, job_sources, work_proc
 from jarvis import job_registry as jr
 from jarvis.face import port, service_host, wire
 from tests import test_face_host_parity as parity_mod
@@ -14,6 +16,7 @@ from tests.test_attn_events import MS, NOW, job
 from tests.test_face_host_feed import NOW as HOST_NOW
 from tests.test_face_local_service import until
 from tests.test_face_net_server import req
+from tests.test_job_sources import Child
 
 ID = "data_loss_risk:disk1"
 ALERT_ROW = {row.name: row for row in parity_mod.ROWS}["alert"]
@@ -36,6 +39,8 @@ def ladder_live(case):
 
 
 class HostCase(parity_mod.ParityCase):
+    recovered = {"end": "done", "runs": []}  # the report of the recovery child of runs()
+
     def setUp(self):
         patch = mock.patch.object(parity_mod, "ROWS", ())  # no other traffic on the host
         patch.start()
@@ -50,6 +55,36 @@ class HostCase(parity_mod.ParityCase):
         self.assertIs(True, attn_ledger.raise_alert(run.ledger, key, "A", HOST_NOW))
         run.host._attention.changed()
         self.assertTrue(until(lambda: self.has(run, key, step)), run.host._attention._loop.problems)
+
+    def runs(self, jobs, root, state, boot):
+        """The real WorkRuns of the service; its child is a fake whose report the test writes."""
+        self.launched = []
+        jobs._clock = lambda: HOST_NOW  # the time of the ladder of this service
+
+        def launch(argv):
+            child, path, self.argv = Child(), Path(argv[argv.index("--report") + 1]), argv
+            if "--run" not in argv:  # the recovery child of a start: it is over at once
+                path.write_text(json.dumps(self.recovered), "utf-8")
+                child.live = False
+            self.launched.append((child, path))
+            return child
+        return job_sources.WorkRuns(jobs, root, state, boot, launch=launch, available=lambda: True, poll=0.01)
+
+    def end_run(self, run, run_id, title=None, **report):
+        """A run of the service whose child ended with this report; returns its job id."""
+        job_id = run.host._work.start(run_id, title)
+        self.assertIsInstance(job_id, str)
+        child, path = self.launched[-1]
+        path.write_text(json.dumps({"runs": [], **report}), "utf-8")
+        child.live = False
+        self.assertTrue(until(lambda: any(j.id == job_id and j.ended is not None for j in run.host._jobs.jobs())))
+        run.host._attention.changed()
+        return job_id
+
+    def told(self, run):
+        """{alert id: its state} of what the ladder stored."""
+        known = attn_ledger.load(run.ledger)
+        return {key: alert.state for key, alert in known.items()} if type(known) is dict else known
 
     def has(self, run, key, step):
         known = attn_ledger.load(run.ledger)
@@ -90,12 +125,14 @@ class ShadowTest(HostCase):
         self.assertIsNone(parts["attention_runs"]())  # nobody knows the runs yet: not "there are none"
 
     def test_neg_missing_run_facts_are_said_once_per_start(self):
-        for _ in range(2):
-            run = self.up()
-            self.urgent(run)
-            run.host._attention._loop.changed()
-            self.assertEqual(1, sum("iş koşularının bilgisi yok" in line for line in run.lines))
-            self.assertFalse([p for p in run.host._attention._loop.problems if p.startswith(("runs", "waiting"))])
+        for known, said in ((False, 1), (False, 1), (True, 0)):  # since E3FACTS1 the part "work" knows its runs
+            with self.subTest(known=known), \
+                    contextlib.nullcontext() if known else mock.patch.object(job_sources.WorkRuns, "attention", lambda _self: None):
+                run = self.up(work=self.runs)
+                self.urgent(run)
+                run.host._attention._loop.changed()
+                self.assertEqual(said, sum("iş koşularının bilgisi yok" in line for line in run.lines))
+                self.assertFalse([p for p in run.host._attention._loop.problems if p.startswith(("runs", "waiting"))])
 
     def test_neg_the_windows_survive_a_broken_ladder(self):
         good = {"id": ID, "tier": "A", "text": "x", "step": "ring"}
@@ -215,6 +252,190 @@ class ShadowTest(HostCase):
         self.assertEqual([1], saved)  # the rest stops all the same
         self.assertIsNotNone(run.host._attention)
         self.assertEqual("stopped", run.host.stop(5.0))
+
+
+class RunFactsTest(HostCase):
+    """E3FACTS1: what the child of a run reports reaches the ladder of the built service, and nothing else of it."""
+
+    def told_after(self, run, run_id, *wanted, **report):
+        """Ends run_id with this report and waits for exactly these alerts {id: state}."""
+        job_id = self.end_run(run, run_id, **report)
+        wanted = {key.replace("JOB", job_id): state for key, state in dict(wanted).items()}
+        until(lambda: self.told(run) == wanted)
+        run.host._attention.changed()  # and one more pass changes nothing
+        self.assertEqual(wanted, self.told(run), run.host._attention._loop.problems)
+        return job_id
+
+    def again(self, run, recovered):
+        """The service starts again over the same folder."""
+        run.host.stop(5.0)
+        self.recovered = recovered
+        db = run.host._work._db  # E3FACTS1FIX: under the TEMP root of this test; without the file no recovery child starts
+        db.parent.mkdir(parents=True, exist_ok=True)
+        db.touch()
+        with mock.patch.object(parity_mod, "make_root", lambda _case: run.root):
+            run = self.up(work=self.runs)
+        self.assertEqual([f"recover-{run.host._work._boot}.json"], [path.name for _child, path in self.launched])
+        return run
+
+    def waits_then_restart(self, recovered):
+        """r1 waits for his acceptance and its alert is open; then the service starts again with this recovery report."""
+        at = (HOST_NOW - 60) * 1000
+        key = f"run_decision:r1:{at}"
+        run = self.up(work=self.runs)
+        self.told_after(run, "r1", (key, "open"), end="done", waits=[["r1", "acceptance", at]])
+        return self.again(run, recovered), key
+
+    def test_neg_an_unknown_run_state_gives_no_alert(self):
+        at = HOST_NOW * 1000
+        for waits in ([["r1", "unknown", 0]], [["r1", "paused", at]], [["r2", "blocked", at]], [["r1", "blocked", "x"]], "blocked"):
+            with self.subTest(waits=waits):
+                run = self.up(work=self.runs)
+                self.told_after(run, "r1", end="failed", waits=waits)  # neither the wait nor "failed"
+                loop = run.host._attention._loop
+                self.assertTrue(until(lambda: "runs:bad_row" in loop.problems), loop.problems)
+                self.assertEqual(1, loop.problems.count("runs:bad_row"))
+                self.assertEqual({}, self.told(run))
+                self.assertIsNone(run.host._attention.shown())
+
+    def test_neg_a_waiting_run_is_not_told_as_finished(self):
+        run, at = self.up(work=self.runs), (HOST_NOW - 60) * 1000
+        self.told_after(run, "r1", (f"run_decision:r1:{at}", "open"), end="done", waits=[["r1", "acceptance", at]])
+        self.told_after(run, "r2", (f"run_decision:r1:{at}", "open"), ("job_done:JOB:%d" % (HOST_NOW * 1000), "open"), end="done")
+
+    def test_neg_a_restart_gives_no_second_alert(self):
+        at = (HOST_NOW - 60) * 1000
+        waits = [["r1", "acceptance", at]]
+        key = f"run_decision:r1:{at}"
+        run = self.up(work=self.runs)
+        self.told_after(run, "r1", (key, "open"), end="done", waits=waits)
+        self.assertTrue(until(lambda: self.has(run, key, "toast")))
+        steps = attn_ledger.load(run.ledger)[key].steps
+        run = self.again(run, {"end": "done", "runs": ["r1"], "waits": waits})
+        # E3FACTS1FIX: the recovery child handed the wait over, before any resumed child ended
+        self.assertEqual([("r1", "acceptance", at)], [(f.run_id, f.word, f.at_ms) for f in run.host._work.facts()])
+        self.told_after(run, "r1", (key, "open"), end="done", waits=waits)  # the resumed child: the same wait
+        self.assertEqual(steps, attn_ledger.load(run.ledger)[key].steps)  # no step was given twice
+
+    def test_an_answer_given_before_a_restart_is_over(self):
+        now = HOST_NOW * 1000
+        for name, recovered, end in (("named", {"end": "done", "runs": ["r1"]}, "done"),  # CLREV F1 (a)
+                                     ("left_out", {"end": "done", "runs": []}, "done"),  # CLREV F1 (b)
+                                     ("failed", {"end": "done", "runs": []}, "failed")):
+            with self.subTest(name):
+                run, key = self.waits_then_restart(recovered)
+                self.assertEqual((), run.host._work.facts())  # nothing in memory tells of the wait
+                lost = [(f"job_unknown_outcome:{j.id}:{now}", "open") for j in run.host._jobs.jobs() if j.state == "unknown_outcome"]
+                self.assertEqual(len(recovered["runs"]), len(lost))
+                # the resumed child, after his answer
+                self.told_after(run, "r1", (key, "over"), (f"job_{end}:JOB:{now}", "open"), *lost, end=end)
+                remote, local = self.views(run)  # both windows of the service; shadow shows nobody anything
+                self.assertEqual((None, None), (remote.alert, local.alert))
+
+    def test_neg_an_end_that_says_nothing_of_the_wait_keeps_the_alert_open_after_a_restart(self):
+        for end in ("interrupted", "busy", "no_db"):
+            with self.subTest(end):
+                run, key = self.waits_then_restart({"end": "done", "runs": []})
+                # the alert of the failed job proves a pass of the ladder after that end
+                self.told_after(run, "r1", (key, "open"), ("job_failed:JOB:%d" % (HOST_NOW * 1000), "open"), end=end)
+                self.assertEqual((), run.host._work.facts())
+
+    def end_raw(self, run, run_id, write):
+        """Ends run_id with what ``write(path)`` leaves at the place of its report; its job id."""
+        job_id = run.host._work.start(run_id, None)
+        self.assertIsInstance(job_id, str)
+        child, path = self.launched[-1]
+        write(path)
+        child.live = False
+        self.assertTrue(until(lambda: any(j.id == job_id and j.ended is not None for j in run.host._jobs.jobs())))
+        run.host._attention.changed()
+        return job_id
+
+    def unknown_end(self, run, key):
+        """After an end whose wait nobody read: the alert is open, no other one began, and it is one named problem."""
+        loop = run.host._attention._loop
+        self.assertTrue(until(lambda: "runs:bad_row" in loop.problems), loop.problems)
+        run.host._attention.changed()
+        self.assertEqual(1, loop.problems.count("runs:bad_row"))
+        self.assertEqual({key: "open"}, self.told(run))
+        self.assertEqual(["unknown"], [fact.word for fact in run.host._work.facts()])
+        remote, local = self.views(run)  # both windows of the service; shadow shows nobody anything
+        self.assertEqual((None, None), (remote.alert, local.alert))
+
+    def dead_child(self):
+        """A real run child that cannot open the store: it writes its own report at ``path``."""
+        def write(path):
+            argv = self.argv[self.argv.index("--mode"):]  # what the service gave this child
+            with mock.patch("jarvis.memory.SQLiteMemoryStore", side_effect=OSError("store")):
+                self.assertEqual(1, work_proc.main(argv, drive=lambda *_a: {}, steps=lambda _c, _r: []))
+            self.assertEqual("failed", json.loads(path.read_text("utf-8"))["end"])
+        return write
+
+    def test_neg_an_unread_wait_after_a_restart_closes_no_alert(self):
+        run, key = self.waits_then_restart({"end": "done", "runs": []})
+        self.assertEqual((), run.host._work.facts())  # nothing in memory tells of the wait
+        self.end_raw(run, "r1", self.dead_child())
+        self.unknown_end(run, key)
+
+    def test_neg_a_damaged_report_closes_no_alert(self):
+        for name, write in (("no report or killed", lambda _path: None),
+                            ("empty", lambda path: path.write_bytes(b"")),
+                            ("cut off", lambda path: path.write_bytes(b'{"end": "failed", "ru')),
+                            ("not text", lambda path: path.write_bytes(b"\xff\xfe\x00")),
+                            ("another end", lambda path: path.write_bytes(b'{"end": "fine", "runs": []}'))):
+            with self.subTest(name):
+                run, key = self.waits_then_restart({"end": "done", "runs": []})
+                self.end_raw(run, "r1", write)
+                self.unknown_end(run, key)
+
+    def test_the_same_wait_is_told_again_after_an_unknown_end(self):
+        run, key = self.waits_then_restart({"end": "done", "runs": []})
+        at = int(key.rsplit(":", 1)[1])
+        steps = attn_ledger.load(run.ledger)[key].steps
+        self.end_raw(run, "r1", self.dead_child())
+        self.unknown_end(run, key)
+        self.told_after(run, "r1", (key, "open"), end="done", waits=[["r1", "acceptance", at]])
+        self.assertEqual([("r1", "acceptance", at)], [(f.run_id, f.word, f.at_ms) for f in run.host._work.facts()])
+        self.assertEqual(steps, attn_ledger.load(run.ledger)[key].steps)  # the same alert went on: no step again
+        self.assertTrue(until(lambda: "runs:bad_row" not in run.host._attention._loop.problems))
+        self.told_after(run, "r1", (key, "over"), ("job_done:JOB:%d" % (HOST_NOW * 1000), "open"), end="done")
+
+    def test_neg_no_worker_text_reaches_the_ladder(self):
+        run, at = self.up(work=self.runs), (HOST_NOW - 60) * 1000
+        prose = "Worker-Prosa-7431"
+        self.end_run(run, "r1", "Tarif defteri", end="failed", reason=prose, waits=[["r1", "blocked", at]])
+        self.assertTrue(until(lambda: self.told(run) == {f"run_blocked:r1:{at}": "open"}), self.told(run))
+        facts = run.host._work.facts()
+        self.assertEqual((job_sources.RunFact("r1", "Tarif defteri", "blocked", at),), facts)
+        for text in (run.ledger.read_text("utf-8"), str(facts), str(run.host._work.attention()), str(run.host._attention.shown())):
+            self.assertNotIn(prose, text)
+        self.assertNotIn("Tarif", run.ledger.read_text("utf-8"))
+
+    def test_a_blocked_run_is_an_alert(self):
+        at = (HOST_NOW - 60) * 1000
+        for word, kind in (("blocked", "run_blocked"), ("decision", "run_decision")):
+            with self.subTest(word):
+                run, key = self.up(work=self.runs), f"{kind}:r1:{at}"
+                before = self.raw(run)
+                self.told_after(run, "r1", (key, "open"), end="failed", waits=[["r1", word, at]])
+                self.assertTrue(until(lambda key=key, run=run: self.has(run, key, "ring")))
+                remote, local = self.views(run)  # both windows of the service; shadow shows nobody anything
+                self.assertEqual((None, None), (remote.alert, local.alert))
+                self.assertEqual((200, 200), (before[0], self.raw(run)[0]))
+
+    def test_an_answered_wait_is_over(self):
+        at = (HOST_NOW - 60) * 1000
+        for word, kind in (("acceptance", "run_decision"), ("blocked", "run_blocked")):
+            with self.subTest(word):
+                run, key = self.up(work=self.runs), f"{kind}:r1:{at}"
+                self.told_after(run, "r1", (key, "open"), end="done", waits=[["r1", word, at]])
+                self.told_after(run, "r1", (key, "over"), ("job_done:JOB:%d" % (HOST_NOW * 1000), "open"), end="done")
+
+    def test_a_failed_run_is_an_alert(self):
+        run = self.up(work=self.runs)
+        key = "job_failed:%s:%d" % (self.told_after(
+            run, "r1", ("job_failed:JOB:%d" % (HOST_NOW * 1000), "open"), end="failed"), HOST_NOW * 1000)
+        self.assertTrue(until(lambda: self.has(run, key, "ring")))
 
 
 class LiveTest(HostCase):
@@ -488,6 +709,7 @@ class PartTest(unittest.TestCase):
         tg = {"chat_id": 7, "redact": lambda text: NS(flagged=False, text=text), "client": NS(call=lambda *a, **k: sent.append(a))}
         for mode, calls in (("shadow", 0), ("live", 1)):
             with self.subTest(mode):
+                sent.clear()
                 if mode == "live":
                     ladder_live(self)
                 key = f"data_loss_risk:{mode}"
@@ -495,7 +717,7 @@ class PartTest(unittest.TestCase):
                 part = self.part(mode, tg=tg)
                 for later in range(3):
                     self.go(part, NOW + later)
-                self.assertEqual(calls, min(1, len(sent)))
+                self.assertEqual(calls, len(sent))
                 self.assertEqual(mode == "live", part.shown() is not None)
 
     def test_neg_an_exit_in_a_source_is_named_and_the_loop_goes_on(self):
@@ -665,6 +887,75 @@ class PartTest(unittest.TestCase):
                 part = self.part(attention_runs=lambda kind=kind: ((), kind(["r1"])))
                 self.assertEqual(["j2"], [row.id for row in part._job_rows()])
                 self.assertEqual(("r1",), part._waiting())
+
+    def test_neg_the_jobs_not_to_tell_are_withheld_by_their_id_and_an_odd_form_hides_every_run(self):
+        self.jobs = [job("done", "work_run", "r1", "j1"), job("done", "work_run", "r1", "j2"), job("done", "work_run", "r2", "j3")]
+        for kind in (list, tuple, set, frozenset):
+            with self.subTest(kind.__name__):
+                part = self.part(attention_runs=lambda kind=kind: ((), ("r1",), kind(["j1"])))
+                self.assertEqual(["j3"], [row.id for row in part._job_rows()])
+                self.assertEqual([1], [len(others) for others in part._groups.values()])  # with j2: an answered wait's next job
+        for odd in ("j1", b"j1", None, {"j1": 1}, ["j1", 5], [["j1"]], (name for name in ("j1",)), 7):
+            with self.subTest(type(odd).__name__):
+                part = self.part(attention_runs=lambda odd=odd: ((), (), odd))
+                self.assertEqual((), tuple(part._job_rows()))
+                self.assertLessEqual({"runs:source_failed", "waiting:source_failed"}, set(part._loop._pass(NOW)[1]))
+        with self.subTest("four parts"):
+            part = self.part(attention_runs=lambda: ((), (), (), ()))
+            self.assertEqual((), tuple(part._job_rows()))
+            self.assertIn("runs:source_failed", part._loop._pass(NOW)[1])
+
+    def test_neg_a_job_that_ends_after_the_pass_took_its_time_is_grouped_by_the_next(self):
+        self.jobs = [self.ended("late", MS + 5_000)]
+        part = self.part()
+        self.now = NOW
+        self.assertEqual((), tuple(part._job_rows()))  # given on, the ladder would raise it alone some seconds later
+        self.go(part, NOW)
+        self.assertEqual({}, self.known())
+        self.jobs.append(self.ended("later", MS + 6_000))
+        self.go(part, NOW + 7)
+        self.assertEqual(["2 iş bitti."], [part._text(key) for key in self.known()])
+        with self.subTest("a clock far off is still named"):
+            self.jobs = [self.ended("far", MS + 3_600_000)]
+            self.assertEqual(["far"], [row.id for row in self.part()._job_rows()])
+
+    def test_neg_groups_that_cannot_be_read_at_the_start_tell_no_job_and_stay_on_disk(self):
+        self.jobs = self.finished(2)
+        self.go(self.part())
+        self.assertEqual(1, len(self.known()))
+        before, real = self.groups.read_bytes(), open
+        self.addCleanup(attn_run._GROUPS_LOST.clear)
+
+        def locked(path, *args, **more):
+            if str(path) == str(self.groups):
+                raise PermissionError(13, "locked")
+            return real(path, *args, **more)
+        self.now = NOW + 5
+        with mock.patch("builtins.open", locked):
+            part = self.part()
+            named = [part._loop._pass(NOW + 5 + n)[1] for n in range(3)]
+        self.assertEqual([1, 0, 0], [list(problems).count("groups:not_read") for problems in named])
+        self.assertTrue(all("jobs:source_failed" in problems for problems in named))
+        self.assertEqual((1, before), (len(self.known()), self.groups.read_bytes()))
+        self.go(part, NOW + 9)  # readable again: the told group is known, so none of its jobs is told alone
+        self.assertEqual(1, len(self.known()))
+        self.assertEqual(before, self.groups.read_bytes())
+
+    def test_race_an_alert_seen_during_a_pass_is_not_drawn_again_by_its_late_ring(self):
+        ladder_live(self)
+        attn_ledger.raise_alert(self.ledger, ID, "A", NOW)
+        part, other = self.part("live"), "data_loss_risk:disk2"
+        self.now = NOW
+        part._job_rows()  # the pass begins
+        self.assertIs(True, part.seen(ID))
+        drawn = len(self.drawn)
+        for step in (part._ring, part._toast):
+            self.assertIs(False, step(attn_run.Notice(ID, "A", "x", False)))
+        self.assertEqual((None, drawn), (part.shown(), len(self.drawn)))
+        self.assertIs(True, part._ring(attn_run.Notice(other, "A", "x", False)))  # only the seen one is held back
+        self.assertEqual(other, part.shown()["id"])
+        part._job_rows()  # a pass that begins after it has the newer ledger
+        self.assertIs(True, part._ring(attn_run.Notice(ID, "A", "x", False)))
 
     def test_race_an_older_read_never_replaces_what_is_shown_since(self):
         ladder_live(self)

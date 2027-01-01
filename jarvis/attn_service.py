@@ -332,9 +332,15 @@ class AttnService:
         if now is None:
             return None, ["clock:bad_time"]
         facts, problems, quota_lost = self._facts()
-        # asked again under the lock: he may see an alert while the facts are read. A closed loop asks no more (_wait)
-        got = attn_run.tick(self._path, lambda: now if self._closed else self._now(), facts, self._focus,
-                            self._outputs, self._dora, self._mode)
+
+        def at() -> int | None:
+            """Asked again under the lock of the pass: he may see an alert while the facts are read. A closed loop asks
+            its clock no more (_wait); the last record of the ledger then says what is certainly past."""
+            if not self._closed:
+                return self._now()
+            last = attn_ledger.last_at(self._path)  # type and range are the ledger's own check
+            return now if isinstance(last, attn_ledger.Refused) else max(now, -int(-last // 1))
+        got = attn_run.tick(self._path, at, facts, self._focus, self._outputs, self._dora, self._mode)
         if isinstance(got, attn_run.Refusal):
             return None, [*problems, f"tick:{got.detail or got.reason}", *self._push(now, None)]
         # the pass itself calls a quota that is not there stale; its source was named already

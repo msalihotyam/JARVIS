@@ -197,6 +197,67 @@ class NegativeTests(unittest.TestCase):
                 self.assertIsNone(warm.next_ping(bad, 1.0))
                 self.assertIsNone(warm.closes_at(bad))
 
+    def test_neg_hold_above_the_cap_is_no_state(self):
+        at_cap = opened()._replace(hold_s=25 * MIN)
+        self.assertEqual(warm.tick(at_cap, 1.0), at_cap)
+        self.assertEqual(warm.tick(at_cap._replace(hold_s=25 * MIN + 0.5), 1.0),
+                         Refused("state_invalid"))
+
+    def test_neg_old_turn_cannot_end_a_newer_one(self):
+        # A turn 1 -> B turn 2 -> A turn 3; then the end of turn 1 arrives.
+        state = begin(opened(), A, 1.0, 1)
+        state = begin(warm.turn_on(state, B, 2.0), B, 2.0, 2)
+        state = begin(warm.turn_on(state, A, 3.0), A, 3.0, 3)
+        for ok in (True, False):
+            self.assertEqual(finish(state, A, ok, "old-id", 4.0, 1), Refused("other_turn"))
+        self.assertEqual(finish(state, A, True, "new-id", 4.0, 3).session, "new-id")
+
+    def test_neg_bad_turn_number_is_refused(self):
+        running = begin(opened(), A, 1.0, 5)
+        for bad in (0, -1, True, 5.0, "5", None, 10 ** 13, _Raises()):
+            with self.subTest(bad=type(bad).__name__):
+                self.assertEqual(begin(opened(), A, 1.0, bad), Refused("turn_invalid"))
+                self.assertEqual(finish(running, A, True, SID, 2.0, bad), Refused("turn_invalid"))
+
+    def test_neg_late_ping_result_of_another_session_is_dropped(self):
+        state = opened(chat=B, session="b-session")
+        for ok in (True, False):
+            for session in (SID, "", None, _Str("b-session"), _Raises()):
+                with self.subTest(ok=ok, session=type(session).__name__):
+                    self.assertEqual(pinged(state, ok, 1.0, session), Refused("other_session"))
+        self.assertEqual(pinged(state, True, 1.0, "b-session").touched, 1.0)
+
+    def test_neg_clock_behind_the_last_message_closes(self):
+        state = opened()._replace(spoke=100.0)     # only `spoke` is later than now
+        self.assertEqual(warm.tick(state, 99.0), OFF)
+        self.assertEqual(warm.tick(state, 100.0), state)
+
+    def test_neg_ping_due_exactly_at_the_safety_cut_is_none(self):
+        state = opened()._replace(idle_from=25 * MIN, touched=30 * MIN - 270.0)
+        self.assertIsNone(warm.next_ping(state, 26 * MIN))
+        earlier = state._replace(touched=30 * MIN - 271.0)
+        self.assertEqual(warm.next_ping(earlier, 26 * MIN), 30 * MIN - 1)
+
+    def test_neg_still_never_passes_now_or_the_safety_cut(self):
+        self.assertEqual(warm.still(opened(), 500.0, 60.0).idle_from, 60.0)
+        state = warm.still(opened(), 19 * MIN, 19 * MIN)
+        self.assertEqual(warm.closes_at(state), 30 * MIN)
+        self.assertEqual(warm.still(opened(), 0.0, 20 * MIN), OFF)
+        self.assertEqual(warm.still(opened(), 1.0, 20 * MIN + 1.0), OFF)
+        self.assertEqual(warm.still(opened(), 25 * MIN, 30 * MIN), OFF)  # the safety cut counts through a job
+        self.assertEqual(warm.still(OFF, 1.0, 1.0), OFF)
+        for bad in (-1, True, None, float("nan"), "1", _Raises()):
+            with self.subTest(bad=type(bad).__name__):
+                self.assertEqual(warm.still(opened(), bad, 1.0), Refused("seconds_invalid"))
+        self.assertEqual(warm.still(None, 1.0, 1.0), Refused("state_invalid"))
+
+    def test_neg_job_time_is_counted_before_the_silence_is_judged(self):
+        """F5: a job began at 1199 s and the next step is at 1201 s: the silence is 1199 s, so warm stays."""
+        state = warm.still(warm.tick(opened(), 1199.0), 2.0, 1201.0)
+        self.assertTrue(state.on)
+        self.assertEqual(state.idle_from, 2.0)
+        self.assertEqual(warm.closes_at(state), 1202.0)
+
     def test_neg_module_has_no_file_clock_or_process(self):
         tree = ast.parse(pathlib.Path(warm.__file__).read_text(encoding="utf-8"))
         names = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
@@ -231,6 +292,11 @@ class WarmTests(unittest.TestCase):
         self.assertEqual((again.session, again.hold_s), (SID, 0.0))
         self.assertEqual(warm.closes_at(again), 30 * MIN)
         self.assertEqual(warm.turn_on(opened(), A, 20 * MIN).session, "")
+
+    def test_counter_stands_still_while_a_job_runs(self):
+        state = warm.still(opened(), 5 * MIN, 10 * MIN)   # 10 minutes of silence, 5 of them a job
+        self.assertEqual(state.idle_from, 5 * MIN)
+        self.assertEqual(warm.closes_at(state), 25 * MIN)
 
     def test_turn_off_closes(self):
         self.assertEqual(warm.turn_off(), OFF)

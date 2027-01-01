@@ -44,6 +44,11 @@ PROJPAUSE2, mode "again" (flag ``--run``): his "bir daha dene" for the one slice
 starts nothing: it writes the marker of the round and moves the run to BUILDING in one write, and the child of
 mode "run" goes on. The marker is there once for a try of a slice, so a second tap, a restart or a kill never
 gives a second round; a slice that is stuck after it ends the run as failed.
+
+E3FACTS1: the report may also hold ``waits``, a list of [run id, word, time in ms]. The word is one of
+WAIT_WORDS or "unknown"; the time says when that wait began. No text of a worker, a model or the brief is in it.
+A child of mode "run" that ended before it could read the state says "unknown": without ``waits`` the state was
+read and the run waits for nothing.
 """
 from __future__ import annotations
 
@@ -110,6 +115,11 @@ _ERRORS = (*sorted(name for name, kind in vars(builtins).items()
 _OURS = ("work_proc", "work_intake", "work_live_ports", "work_live_boot", "work_live_writer", "work_live_review",
          "work_driver", "job_sources")
 _PLACE = re.compile(rf'(?<![\w.-])({"|".join(_OURS)})\.py(?:", line |:)([0-9]{{1,5}})(?!\w)')
+# What the operator is told of a run that stands still, by its stored state. ACCEPTING counts only when he
+# has something to check himself.
+WAIT_WORDS = {"blocked:budget": "blocked", "needs_input": "decision", "awaiting_approval": "decision",
+              "accepting": "acceptance"}
+UNKNOWN_WAIT = "unknown"  # the state could not be read: the service names a problem and gives no alert
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", re.ASCII)
 _BOOT = re.compile(r"[0-9a-f]{16}", re.ASCII)
 _ITEM_RUN = re.compile(r"item-([0-9a-f]{16})(?:-[0-9]+)?", re.ASCII)  # the run ids of the intake
@@ -216,6 +226,70 @@ def _same_file(one, other):
         return True
 
 
+def _since(events, state):
+    """When the wait of a run in ``state`` began, or None when no event tells it.
+
+    A crash moves the run to "interrupted" and a resume back to work. Neither is an answer: when the run
+    is in the same state again and no slice moved in between, it is still the first wait."""
+    since, cut, resumed = None, False, False
+    for event in events:
+        if event.step_key is not None:
+            if resumed:
+                since = None  # work was done: a later stop is a new one
+            continue
+        to = json.loads(event.payload_json).get("to")
+        if type(to) is not str:
+            continue  # a notice, no move
+        if to == state:
+            since, cut, resumed = event.at if since is None else since, False, False
+        elif to == "interrupted":
+            cut = True
+        elif cut:
+            cut, resumed = False, True
+        else:
+            since, resumed = None, False
+    return since
+
+
+def _wait(run_id, state, events, his):
+    """[run id, word, ms] for a run that waits in ``state``, else None. ``his``: he has a check to do."""
+    word = WAIT_WORDS.get(state)
+    if word is None or (word == "acceptance" and not his):
+        return None
+    since = _since(events, state)
+    return [run_id, UNKNOWN_WAIT, 0] if since is None else [run_id, word, int(since.timestamp() * 1000)]
+
+
+def _before_the_crash(events):
+    """(state, he had a check to do) of a run that the sweep has just interrupted.
+
+    The driver stores the notice "awaiting_acceptance" once the checks of the program have passed. A cut and
+    the way back into ACCEPTING keep it; any other move of the run ends that round, and then it says nothing."""
+    last, his = "", False
+    for event in events:
+        said = json.loads(event.payload_json)
+        if event.step_key is None and type(said.get("to")) is str:
+            last, his = said.get("from"), his and said["to"] in ("interrupted", "accepting")
+        elif event.kind.value == "awaiting_acceptance":
+            his = True
+    return last, his
+
+
+def _recovered_waits(memory, runs):
+    """The waits of the runs that the start-up sweep interrupted; one that cannot be read is "unknown"."""
+    waits = []
+    for run_id in runs:
+        try:
+            events = memory.work_events(run_id)
+            state, his = _before_the_crash(events)
+            got = _wait(run_id, state, events, his)
+        except Exception:  # noqa: BLE001 - one unreadable run must not hide the others
+            got = [run_id, UNKNOWN_WAIT, 0]
+        if got is not None:
+            waits.append(got)
+    return waits
+
+
 def _extras(notes):
     """The optional report keys, in the only form job_sources.read_work_report takes. The reason is not
     redacted: it can quote an example of the brief, as the ledger does. No window shows it."""
@@ -283,16 +357,24 @@ def _cause(notes, room):
 
 
 def _report(path, end, runs, notes=None):
-    """One ASCII JSON line of at most REPORT_CAP bytes (the cause drops first, then the oldest run ids), written
-    whole (temp file then replace); False when it cannot be."""
+    """One ASCII JSON line of at most REPORT_CAP bytes (the cause drops first, then the oldest waits,
+    then the oldest run ids), written whole (temp file then replace); False when it cannot be."""
     try:
         extras = _extras(notes or {})
-        line = json.dumps({"end": end, "runs": runs, **extras}, ensure_ascii=True) + "\n"
-        extras.update(_cause(notes or {}, REPORT_CAP - len(line)))  # its two braces are the ", " that joins it
-        line = json.dumps({"end": end, "runs": runs, **extras}, ensure_ascii=True) + "\n"
-        while len(line) > REPORT_CAP and runs:
-            runs = runs[1:]
-            line = json.dumps({"end": end, "runs": runs, **extras}, ensure_ascii=True) + "\n"
+        waits = list((notes or {}).get("waits", ()))
+
+        def text():
+            return json.dumps({"end": end, "runs": runs, **extras, **({"waits": waits} if waits else {})},
+                              ensure_ascii=True) + "\n"
+
+        extras.update(_cause(notes or {}, REPORT_CAP - len(text())))  # its two braces are the ", " that joins it
+        line = text()
+        while len(line) > REPORT_CAP and (waits or runs):
+            if waits:
+                waits = waits[1:]
+            else:
+                runs = runs[1:]
+            line = text()
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         _put(target, line.encode("ascii"))  # bytes: text mode on Windows turns "\n" into "\r\n", one past the cap
@@ -348,6 +430,8 @@ def main(argv, *, drive=None, steps=None, inbox=None, snapshot=None, redact=None
                 live.cause(notes)
         except Exception:  # noqa: BLE001 - as above, also for a live that is none
             end = "failed"
+    if pairs["--mode"] == "run" and "waits" not in notes:  # it ended before it could read the wait
+        notes["waits"] = [[pairs["--run"], UNKNOWN_WAIT, 0]]
     _report(pairs["--report"], end, runs, notes)
     return 0 if end == "done" else 1
 
@@ -1193,7 +1277,9 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
     boot = pairs["--boot"]
     if pairs["--mode"] == "recover":
         runs = core.recover_project_runs(boot, now=datetime.now(timezone.utc))
-        return "done", [r for r in runs if type(r) is str and _RUN_ID.fullmatch(r)][-RUNS_CAP:]
+        runs = [r for r in runs if type(r) is str and _RUN_ID.fullmatch(r)][-RUNS_CAP:]
+        notes["waits"] = _recovered_waits(core.memory, runs)
+        return "done", runs
     if pairs["--mode"] == "resume":
         return _resume(core, pairs, notes)
     if pairs["--mode"] == "cut":
@@ -1282,6 +1368,19 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
             pass
         return type(row) is dict
 
+    heard = []  # the last answer of the finish step; empty: none came, so nobody knows if a check is his
+
+    def wait():
+        """Put the wait of this run into the report. A state that cannot be read is told as "unknown"."""
+        try:
+            now, events = state().value, core.memory.work_events(run_id)
+            got = _wait(run_id, now, events, bool(heard and heard[0].waiting))
+            if now == "accepting" and not heard and _before_the_crash(events)[1]:  # he had been asked
+                got = [run_id, UNKNOWN_WAIT, 0]
+        except Exception:  # noqa: BLE001 - the end word is known; only the wait is not
+            got = [run_id, UNKNOWN_WAIT, 0]
+        notes["waits"] = [] if got is None else [got]
+
     halted = []  # the end word once the finish step was told to stop: every later question gets it too
 
     def renewed(seconds=0.0):
@@ -1324,6 +1423,7 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
                     got = Refusal("unavailable", f"the finish step stopped: {type(exc).__name__}")
                 if type(got) in (Finished, LostRefusal) and type(got.lost) is int and got.lost > 0:
                     notes["lost_notices"] = notes.get("lost_notices", 0) + got.lost
+                heard[:] = [got] if type(got) is Finished else []
                 now = state()
                 # The renewal is for the next call only and asks no stop: a claim may be open.
                 if last or now is not RunState.INTEGRATING or halted or not renewed():
@@ -1432,6 +1532,7 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
         finally:  # a live value without a working release keeps no lease: main says "failed"
             if lease is not None:
                 snap()
+                wait()
                 n6_lease.release(path, lease, time.time())
 
 
