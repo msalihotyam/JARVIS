@@ -1123,6 +1123,63 @@ class StillTests(PictureCase):
         self.assertEqual(self.shown("blockMenuLive"), [])
         self.assertEqual(len(self.shown("blockMenuExport")), 1)
 
+    def test_another_table_at_the_place_of_a_live_one_is_a_picture(self):
+        self.asked()
+        self.face.showLive("2", 1)
+        self.until(lambda: self.live("elma armut") == ["elma armut"], "not live")
+        self.asked(2, self.rows[0], self.turn(self.TEXT.replace("elma armut", "kiraz")))
+        self.assertEqual(self.live("kiraz"), [])
+
+    def test_a_still_that_cannot_load_goes_back_to_live(self):
+        self.made = []
+        self.face.stillMade.connect(lambda *key: self.made.append(key))
+        for url in ("itemgrabber:#gone", "image://nobody/1", (self.folder / "none.png").as_uri()):
+            with self.subTest(url[:20]):
+                self.push(self.rows[0])
+                self.asked()
+                self.made.clear()
+                self.face._stills[("2", 1)]["url"] = url
+                self.face.stillMade.emit("2", 1)
+                self.until(lambda: not self.face.stillOf("2", 1)["wanted"], "still wanted")
+                self.settle()
+                self.assertEqual(self.made, [("2", 1), ("2", 1)])             # said once, not in a circle
+                self.assertEqual((len(self.stills()), self.live("elma armut")), (1, ["elma armut"]))
+                self.assertTrue(self.face.stillOf("2", 3)["wanted"])          # the chart keeps its picture
+                self.open_menu(0)
+                self.assertEqual(self.shown("blockMenuLive"), [])             # nothing to go back to
+                self.shut(self.menu)
+                said = [w for w in self.warnings if "QML QQuickImage" in w]   # Qt names the picture it cannot load
+                self.assertTrue(said)
+                self.warnings = [w for w in self.warnings if w not in said]
+
+    def _unload(self, url, *blocks):
+        for block in blocks:
+            self.face._stills[("2", block)]["url"] = url
+        for block in blocks:
+            self.face.stillMade.emit("2", block)
+
+    def _forget_load_messages(self):
+        said = [w for w in self.warnings if "QML QQuickImage" in w]
+        self.assertTrue(said)
+        self.warnings = [w for w in self.warnings if w not in said]
+
+    def test_two_stills_that_cannot_load_at_once_both_go_back_to_live(self):
+        self.asked()
+        self._unload("itemgrabber:#gone", 1, 3)
+        self.until(lambda: not any(self.face.stillOf("2", b)["wanted"] for b in (1, 3)), "one still wanted")
+        self.settle()
+        self.assertEqual(self.stills(), [])
+        self._forget_load_messages()
+
+    def test_neg_a_lost_still_does_not_hold_the_next_table_live(self):
+        self.asked()
+        self._unload("itemgrabber:#gone", 1)
+        self.push(self.rows[0], self.turn(self.TEXT.replace("elma armut", "kiraz")))      # before the image tells
+        self.settle()
+        self.assertTrue(self.face.stillOf("2", 1)["wanted"])
+        self.until(lambda: len(self.stills()) == 2, "no picture of the new table")
+        self._forget_load_messages()
+
     def test_the_menu_of_a_picture(self):
         self.asked()
         names = ("blockMenuCopy", "blockMenuExport", "blockMenuPng", "blockMenuJpg", "blockMenuLive")

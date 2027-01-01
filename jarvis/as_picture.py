@@ -1,233 +1,122 @@
-"""Does Salih's own message ask for the answer AS A PICTURE? (ASIMAGE1; one reader: ASIMAGE3)
+"""Does Salih's own message ask for the answer AS A PICTURE? (ASIMAGE1; a small closed rule: ASIMAGE3FIX)
 
-Pure: text in, one bool out; no model, no file, no log. Quoted text and file names go out first,
-the rest is read as sentences and clauses, and every form passes the same check (`_request`).
-In doubt the answer is False, because False keeps the live table and chart.
+Pure: text in, one bool out; no model, no file, no log. This is no reader of sentences: only a short,
+plain message that ENDS with one of a few asking forms, and holds no stop word, is a yes. Everything
+else (long, decorated, quoted, a question mark, a second line) is False, because False keeps the live
+table and chart, and he can ask again in a short message.
 """
 from __future__ import annotations
 
-import functools
-import re
 import unicodedata
-from typing import NamedTuple
 
-MAX_CHARS = 20_000  # a longer message is not read at all
-WINDOW = 40  # words read on each side of a form, so a long clause costs one linear pass
+MAX_CHARS = 400  # a longer message is not read at all
+MAX_WORDS = 14
+MAX_SENTENCES = 2
 
-_FOLD = str.maketrans({"İ": "i", "I": "i", "ı": "i", "ğ": "g", "Ğ": "g", "ü": "u", "Ü": "u", "ş": "s",
-                       "Ş": "s", "ö": "o", "Ö": "o", "ç": "c", "Ç": "c", "\u0307": None,
-                       "‘": "'", "’": "'"})
-# Quoted text is not Salih's own wish. A fence that opens a line ends only at a line of its own, a
-# run of backticks inside a line at a run of the same length; an unclosed quote runs to the end of
-# the text. An apostrophe inside a word (Ali'nin) is no quote.
-_QUOTED = re.compile(r"^[ \t]*(?P<fence>`{3,}|~{3,})[^\n`]*\n.*?(?:^[ \t]*(?P=fence)[`~]*[ \t\r]*$|\Z)"
-                     r"|(?P<run>`+|~{3,}).*?(?:(?<![`~])(?P=run)(?![`~])|\Z)|\"[^\"]*(?:\"|\Z)|“[^”]*(?:”|\Z)|”[^”]*(?:”|\Z)"
-                     r"|„[^“”]*(?:[“”]|\Z)|«[^»]*(?:»|\Z)|‹[^›]*(?:›|\Z)"
-                     r"|(?<!\w)'(?:[^']|'(?=\w))*(?:'|\Z)|^[ \t]*>[^\n]*", re.S | re.M)
-_TOKEN = re.compile(r"(?:[^\s,;:!?()…]|:(?=\S))+|[,;:!?()…\n]")
-_NAME = re.compile(r"(?=.*[^\W\d_]).*(?:(?<!\.)\.\w|[/\\:@]|\w_|_\w)", re.S)  # ver.png, klasor/resim, resim_olarak
-_COPY = re.compile(r"\([^()\n]*\)(?=\.\w)")  # the "(1)" of "ver (1).png" is a part of the name
-_OTHER, _FILE = "_", "/"  # stand for a quote (means nothing) and for a file name
+_FOLD = str.maketrans("İIığĞüÜşŞöÖçÇâÂîÎûÛ’", "iiigguussooccaaiiuu'")
+_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
+_MARKS = frozenset(" .,!:%()-'")
 
-_PICTURE = {"resim": "resim", "gorsel": "resim", "png": "png", "jpg": "jpg", "jpeg": "jpg"}
-_LIVE = frozenset({"tablo", "canli", "metin", "yazi", "liste"})
-_FILLERS = frozenset({"bana", "bize", "lutfen", "hemen", "simdi", "de", "da", "bunu", "buna", "artik", "ama"})
-_GIVE = frozenset(verb + end for verb, ends in {
-    "ver": ("", "in", "iniz", "sene", "senize", "iver"),
-    "gonder": ("", "in", "iniz", "sene", "senize", "iver"),
-    "at": ("", "in", "iniz", "sana", "saniza", "iver")}.items() for end in ends)
-_SHOW = frozenset("goster" + end for end in ("", "in", "iniz", "sene", "senize", "iver"))
-_ASK = _GIVE | _SHOW | {"yolla", "ciz", "hazirla", "yap", "istiyorum", "istiyoruz", "isterim", "olsun"}
-_POLITE = frozenset({"verir", "verebilir", "gonderir", "gonderebilir", "atar", "atabilir"})
-_POLITE_ALL = _POLITE | {"gosterir", "gosterebilir", "yollar", "yollayabilir", "cizer", "cizebilir",
-                         "hazirlar", "hazirlayabilir", "yapar", "yapabilir"}
+# The form, read from the end of the message: "<picture> olarak" or "resmini", fillers, a verb, a small tail.
+_PICTURE = frozenset({"resim", "gorsel", "png", "jpg", "jpeg"})
+_SEND = frozenset("ver verin veriniz versene versenize veriver gonder gonderin gonderiniz gondersene gondersenize "
+                  "gonderiver yolla yollayin yollasana at atin atsana ativer".split())
+_ASK = _SEND | frozenset("goster gosterin gostersene gosteriver ciz cizin cizsene yap yapin yapsana hazirla "
+                         "hazirlayin hazirlasana".split())
 _WILL_YOU = frozenset({"misin", "misiniz"})
-_TAGS = (["olur", "mu"], ["tamam", "mi"])  # "resim olarak ver, olur mu?" is still a request
+_POLITE_SEND = frozenset("verir verebilir gonderir gonderebilir yollar yollayabilir atar atabilir".split())
+_POLITE = _POLITE_SEND | frozenset("gosterir gosterebilir cizer cizebilir yapar yapabilir hazirlar "
+                                   "hazirlayabilir".split())
+_GAP = frozenset("bana bize lutfen hemen simdi de da bunu buna artik bir renkli tablo tabloyu tablosunu grafik "
+                 "grafigi grafigini cizelge cizelgesini satis aylik haftalik yillik".split())
+# What "resmini" may follow: "kedinin resmini" and "pasaport resmini" are another picture.
+_OF = frozenset("tablonun tablosunun grafigin grafiginin cizelgenin cizelgesinin raporun raporunun listenin "
+                "listesinin bunun onun sonucun ve sonra etsem olmazsa".split())
+_TAIL = frozenset("lutfen bana bize hemen simdi artik hadi haydi bunu tabloyu grafigi".split())
 
-_VERB = r"(?:ver|gonder|goster|at|yolla|ciz|hazirla|yap)"
-# Words of one that speaks or writes: what stands beside them is told, not asked.
-_TOLD = re.compile(r"de(?:r(?:im|iz|ler|ken|di\w*|se\w*)?|di(?!g)\w*|m[ei](?!r)\w*|se[mn]?|y(?:ip|ince)"
-                   r"|n(?:ince|ir|en|di\w*|se))"
-                   r"|diy(?:en?|or\w*|ecek\w*)|yaz(?:iyor|mis)\w*"
-                   r"|soyle(?:di(?!g)|mis)\w*|soyluyor\w*|sor(?:du(?!g)|uyor)\w*")
-_HOLDS = frozenset({"sakin", "eger", "neden", "niye", "nicin"})  # hold for the rest of the sentence
-_NO = _HOLDS | {"nasil", "degil", "yok", "istemiyorum", "istemiyoruz", "istemem", "olmasin", "olmaz", "asla", "mi", "mu"}
-_GIVES_UP = re.compile(r"vazgec\w*|bosver\w*|kalsin|unut(?:un|alim)?|gerek(?:mez|miyor)?")
-# A condition without "eger": istersem, olursa, gelmezse, hazirsa. Names and nouns with that ending are none.
-_IF = re.compile(r"(?!(?:bursa|aksam|yuksek|yumusak|basak)\Z)(?:(?:yok|degil|cok|\w+"
-                 r"(?:[aeiu]r|[iu]yor|[ae]c[ae]k|m[iu]s|m[ae]z|[iu]y))s[ae](?:n|n[iu]z|l[ae]r)?|\w+s[ae][mk])")
-_AM_I = re.compile(r"m[iu]y\w+")  # "gönder miyim", "ver miydi"
-# verme, gondermeyin ... but not "vermeni istiyorum" and not "gondermedigin tabloyu"
-_NEGATED = re.compile(_VERB + r"m[aeiu](?!ni(?:zi)?\Z|d[iu]g|y[ae]n)\w*")
-# Every other form of the same verbs: verdin, gonderdigin, atmadan ...
-_OTHER_FORM = re.compile(_VERB + r"(?!m[ae]ni(?:zi)?\Z)(?:[dt][iu]|m[aei]|[iu]yor|[ae]c[ae]|se|sa|ince)\w*")
-# "resim olarak cektigin ...", "resim olarak gelen / kayitli / cekilmis ...": the form belongs to that word, not to the request
-_RELATIVE = re.compile(r"\w+[dt][iu]g(?:[iu]|[iu]m|[iu]n|[iu]m[iu]z|[iu]n[iu]z)")
-_WHICH = re.compile(r"var|(?!(?:gecen|gecmis|zaman|nisan|haziran|mali|sali)\Z)\w{2,}(?:[ae]n|l[iu]|m[iu]s)")
-# Behind the verb: a question, or a word that talks ABOUT the phrase ("resim olarak ver cumlesi").
-_ABOUT = re.compile(r"ne|nedir|nerede|hangi|kim|kac|iptal|hayir|gibi|yerine|dedig\w*|yaz(?:di|an|ar)\w*"
-                    r"|ist(?:edi(?!g)|er(?!i[mz]\Z)|emis)\w*|\w+[iu]yor(?:lar|du\w*|mus\w*)?"  # somebody else's wish, a report
-                    r"|(?!(?:artik|yardim)\Z)\w+[dt][iu](?:m|k|l[ae]r)|adli|isimli|adinda|isminde|denilen"
-                    r"|(?:cumle|ifade|komut|kelime|anlam|soz|buton|dugme|secene|ozelli|ayar|menu"
-                    r"|mesaj|dosya|yazili|yazisi|metni|baslik|basligi|lafi|istegi)\w*")
-# Right behind the verb a noun with a possessive names the phrase ("gonder tusuna", "ver klasorunu"),
-# a block, a plural or a plain object ("ver tabloyu", "ver satislari") does not.
-_NAMED = re.compile(r"(?!(?:hadi|haydi|yeni|yani|hepsi\w*|tumu\w*|\w+l[ae]r[iu]|\w+y[iu])\Z)"
-                    r"\w{3,}[iu](?:n(?:[iu]|d?[ae]n?))?")
-_RECITE = frozenset({"yaz", "yazin", "cevir", "cevirin", "oku", "soyle"})
-_BLOCK = re.compile(r"(?:tablo|grafi[kg]|cizelge|liste|veri|rapor|ozet)\w*")
-_VAGUE = frozenset({"daha", "en", "cok", "iyi", "guzel", "hos", "sade", "zengin"})
-_NAMES_IT = re.compile(r"resi?m\w*|gorsel\w*|png|jpe?g")
+# One of these anywhere makes it a no: a refusal, a question, a condition, a task on a text, talk about the phrase.
+_STOP = frozenset(
+    "ne nedir neler neden niye nicin nasil kim kime kimin kac nerede hani acaba eger degil yok hayir "
+    "asla hic hicbir dur durdur bekle vaz bos birak kalsin kalmasin mi mu miyim muyum miyiz muyuz misin musun "
+    "misiniz musunuz miydi muydu yerine gibi adi adli ismi isimli sor sordu sormus soruyor der derim derken "
+    "derdi denir denen dendi denmis denildi demis oku okur durun sil ilet yarin takdirde genelde genellikle".split())
+_STOP_STARTS = (
+    "hangi", "sakin", "vazgec", "istem", "gerek", "olma", "iptal", "unut", "bosver", "verme", "gonderme", "yollama", "cizme",
+    "yapma", "atma", "gosterme", "hazirlama", "etme", "cevir", "tercume", "duzelt", "ozetle", "acikla", "yaz", "soyle",
+    "soylu", "diy", "dedi", "deme", "deyi", "cumle", "kelime", "ifade", "komut", "buton", "dugme", "tus", "secene",
+    "mesaj", "metin", "metni", "baslik", "basligi", "kisalt", "tekrarla", "kopyala", "buyur", "sozu")
+_STOP_ENDS = ("sa", "se", "sam", "sem", "san", "sen", "sak", "sek", "saniz", "seniz", "salar", "seler",
+              "inca", "ince", "unca", "unce")  # a condition, or a later time
+_NO_CONDITION = frozenset("bursa borsa hisse kasa masa kisa aksam nisan insan hasan sen yuksek mumkunse".split())
+_COURTESY = frozenset({("rica", "etsem"), ("zahmet", "olmazsa")})
 
 
-class _Clause(NamedTuple):
-    words: list[str]
-    end: str  # the mark behind it
-    sentence: int
+def _sentences(text: str) -> list[list[str]] | None:
+    """The folded words of each sentence, or None when the text is not plain."""
+    out: list[list[str]] = []
+    plain: list[str] = []
+    for at, char in enumerate(text):
+        before, after = text[at - 1:at], text[at + 1:at + 2]
+        if char in _LETTERS:
+            plain.append(char)
+        elif char not in _MARKS:
+            return None  # a quote, a backtick, "?", "~", a slash, an emoji, a hidden character, a new line
+        elif char in ".:" and before.isdigit() and after.isdigit():
+            plain.append(char)  # 1.250 and 10:30
+        elif char == ":":
+            return None  # what follows is somebody's text
+        elif char in "-'":
+            if before not in _LETTERS or after not in _LETTERS:
+                return None  # a quote or a list item, not Ali'nin or e-posta
+            plain.append(" ")
+        elif char in ".!":
+            if after not in ("", " "):
+                return None  # a file name
+            out.append("".join(plain).split())
+            plain = []
+        else:
+            plain.append(f" {char} " if char in "()" else " ")
+    out.append("".join(plain).split())
+    return [words for words in out if words]
 
 
-def _clauses(text: str) -> list[_Clause]:
-    out: list[_Clause] = []
-    words: list[str] = []
-    sentence = 0
-    for token in [*_TOKEN.findall(text), "\n"]:
-        mark = token if token in ",;:!?()…\n" else "." if token.endswith(".") else ""
-        word = "" if mark not in ("", ".") else _FILE if _NAME.match(token) else token.strip(".-–—*•'\"")
-        if word in ("ver", "verin", "verelim") and words[-1:] == ["bos"]:
-            words[-1] = "bosver"
-        elif word:
-            words.append(word)
-        if not mark:
+def _stops(words: list[str]) -> bool:
+    for at, word in enumerate(words):
+        if (*words[at - 1:at], word) in _COURTESY:
             continue
-        if words[-2:] in _TAGS and (len(words) == 2 or words[-3] in _ASK):
-            words, mark = words[:-2], "."
-        if words:
-            out.append(_Clause(words, mark, sentence))
-            words = []
-        elif mark == "?" and out:
-            out[-1] = out[-1]._replace(end="?")
-        elif mark == "\n":
-            continue  # "sunu cevir:" and its text on the next line are one sentence
-        sentence += mark not in ",;:()"
-    return out
-
-
-@functools.lru_cache(maxsize=4096)
-def _blocks(word: str) -> bool:
-    """The one refusal and question check: for every form, before it and behind it."""
-    return word in _NO or any(rule.fullmatch(word) for rule in (_TOLD, _GIVES_UP, _IF, _AM_I, _NEGATED))
-
-
-@functools.lru_cache(maxsize=4096)
-def _not_this(word: str) -> bool:
-    return word == _FILE or _blocks(word) or _OTHER_FORM.fullmatch(word) is not None
-
-
-def _about(words: list[str]) -> bool:
-    """What stands behind the verb talks about the phrase instead of asking for it."""
-    first = next((word for word in words if word not in _FILLERS), "")
-    return (first in _RECITE or (_NAMED.fullmatch(first) is not None and not _BLOCK.fullmatch(first))
-            or any(_not_this(word) or _ABOUT.fullmatch(word) for word in words))
-
-
-def _small(words: list[str]) -> bool:
-    return all(word in _FILLERS for word in words)
-
-
-def _ends_in_a_request(words: list[str]) -> bool:
-    last = [word for word in words[-WINDOW:] if word not in _FILLERS][-2:]
-    return last[-1:] != [] and (last[-1] in _ASK or (last[0] in _POLITE_ALL and last[-1] in _WILL_YOU))
-
-
-def _request(form: str, before: list[str], after: list[str], asked: bool) -> bool | None:
-    """True: this form is asked for. False: it is refused, asked about or told. None: neither."""
-    if any(_blocks(word) for word in before):
-        return False
-    verbs, polite = (_GIVE, _POLITE) if form == "resmini" else (_ASK, _POLITE_ALL)
-    for at, word in enumerate(after):
-        between, tail = after[:at], after[at + 1:]
-        if word in polite and tail[:1] and tail[0] in _WILL_YOU:
-            tail = tail[1:]
-        elif word in _FILLERS:
-            continue
-        elif word not in verbs:
-            if _not_this(word) or _RELATIVE.fullmatch(word) or (_WHICH.fullmatch(word) and _small(between)):
-                return False
-            continue
-        elif asked:
-            return False
-        if _about(tail):
-            return False
-        if _small(between):
+        if word in _STOP or word.startswith(_STOP_STARTS) or (word.endswith(_STOP_ENDS) and word not in _NO_CONDITION):
             return True
-        if form == "gorsel":  # "gorsel olarak" also means "to look at": only a named block makes it the form
-            return True if _BLOCK.fullmatch(between[-1]) and not _VAGUE.intersection(between) else None
-        return None if form == "resmini" else True
+    return False
+
+
+def _form_at(words: list[str]) -> int | None:
+    """Where the asking form starts that ends this sentence; None without one."""
+    at = len(words)
+    while at and (words[at - 1] in _TAIL or words[at - 1].isdigit()):
+        at -= 1
+    polite = at > 0 and words[at - 1] in _WILL_YOU
+    at -= polite
+    verb = words[at - 1] if at > 0 else ""
+    at -= 1
+    end = at
+    while at > 0 and words[at - 1] in _GAP:
+        at -= 1
+    if at > 1 and words[at - 1] == "olarak" and words[at - 2] in _PICTURE:
+        if words[at - 2] == "gorsel" and "renkli" in words[at:end]:
+            return None  # "gorsel olarak renkli" says how it looks
+        return at - 2 if verb in (_POLITE if polite else _ASK) else None
+    if at > 0 and words[at - 1] == "resmini" and (at == 1 or words[at - 2] in _OF):
+        return at - 1 if verb in (_POLITE_SEND if polite else _SEND) else None
     return None
 
 
-def _alone(before: list[str], prev: list[str], following: list[str]) -> bool | None:
-    """A form without a verb behind it: "tabloyu ver, resim olarak"."""
-    if any(_blocks(word) for word in [*prev[-WINDOW:], *before]):
-        return False
-    if _small(before) and not prev and _small(following):
-        return True
-    return True if any(map(_ends_in_a_request, (before, prev, following))) else None
-
-
-def _starts_over(words: list[str]) -> bool:
-    """ "hayır, ..." or "vazgeçtim ...": what was asked for before it no longer counts."""
-    first = next((word for word in words if word not in _FILLERS), "")
-    return first in {"hayir", "yok", "iptal", "dur"} or any(map(_GIVES_UP.fullmatch, words))
-
-
-def _takes_back(words: list[str], same_sentence: bool) -> bool:
-    """A later clause without a form of its own refuses the request before it."""
-    said = [word for word in words if word not in _FILLERS]
-    if len(said) == 2 and said[0] in _LIVE and said[1] == "degil":
-        return False  # "resim olarak ver, tablo degil"
-    return any(map(_blocks, said)) and (same_sentence or len(said) <= 2 or any(map(_NAMES_IT.fullmatch, said)))
-
-
 def wants_picture(text: object) -> bool:
-    """True only for a request such as "tabloyu resim olarak ver" or "resmini gönder"."""
-    return type(text) is str and len(text) <= MAX_CHARS and _read(text)
-
-
-@functools.lru_cache(maxsize=512)  # ASIMAGE2: the window's poll asks again about the same messages all day
-def _read(text: str) -> bool:
-    folded = unicodedata.normalize("NFC", text).translate(_FOLD).lower()
-    clauses = _clauses(_COPY.sub("", _QUOTED.sub(f" {_OTHER} ", folded)))
-    wanted: dict[str, int] = {}  # {a picture form asked for: its sentence}; the last word on it counts
-    held = -1  # up to this sentence the text is told, conditional or forbidden
-    for index, (words, end, sentence) in enumerate(clauses):
-        near = [c.words if c.sentence == sentence else [] for c in (*clauses[max(0, index - 1):index],
-                                                                    *clauses[index + 1:index + 2])]
-        prev, following = (near.pop(0) if index else []), (near.pop() if near else [])
-        own = False
-        if _starts_over(words):
-            wanted = {}
-        for at, form in enumerate(words):
-            skip = 1 if form == "resmini" else 2
-            if skip == 2 and (words[at + 1:at + 2] != ["olarak"] or form not in _PICTURE.keys() | _LIVE):
-                continue
-            own = True
-            if sentence <= held:
-                continue
-            before, after = words[max(0, at - WINDOW):at], words[at + skip:at + skip + WINDOW]
-            if skip == 2 and _small(after):
-                answer = None if end == "?" else _alone(before, prev, following)
-            else:
-                answer = _request(form, before, after, end == "?")
-            kind = "live" if form in _LIVE else _PICTURE.get(form, "resim")
-            if answer and kind != "live":
-                wanted[kind] = sentence
-            elif answer is (kind == "live"):  # the live form is asked for, or a picture form is refused
-                wanted = {} if kind in ("live", "resim") else {k: s for k, s in wanted.items() if k != kind}
-        if wanted and not own and _takes_back(words, sentence in wanted.values()):
-            wanted = {}
-        if end == ":":  # what follows may be a text he hands over, and nothing shows where it ends
-            held = clauses[-1].sentence
-        elif any(word in _HOLDS or _TOLD.fullmatch(word) or _IF.fullmatch(word) for word in words):
-            held = max(held, sentence)
-    return bool(wanted)
+    """True only for a short plain message that ends with an asking form and holds no stop word."""
+    if type(text) is not str or len(text) > MAX_CHARS:
+        return False
+    sentences = _sentences(unicodedata.normalize("NFC", text.strip()).translate(_FOLD).lower())
+    if not sentences or len(sentences) > MAX_SENTENCES or sum(map(len, sentences)) > MAX_WORDS:
+        return False
+    *first, last = sentences
+    start = _form_at(last)
+    return start is not None and not any(map(_stops, [*first, last[:start]]))

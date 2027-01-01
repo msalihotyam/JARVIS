@@ -4050,7 +4050,7 @@ class StillStateTests(unittest.TestCase):
         face = self.face()
         for key in (("1", 0), ("2", 0), ("9", 0)):
             self.assertEqual(self.grabbed(face, key=key)[1].asked, [])
-        self.assertEqual((face._stills, face._still_jobs, face._live, self.made), ({}, {}, set(), []))
+        self.assertEqual((face._stills, face._still_jobs, face._live, self.made), ({}, {}, {}, []))
 
     def test_neg_an_older_drawing_never_replaces_a_newer_one(self):
         face = self.face()
@@ -4098,18 +4098,69 @@ class StillStateTests(unittest.TestCase):
         keys = [(str(n), 0) for n in range(1, most + 2)]
         for key in (*keys[:most], keys[0]):           # the first one again: no new one, and now the newest
             self.grabbed(face, key=key)
-        self.assertEqual((len(face._stills), face._live), (most, set()))
+        self.assertEqual((len(face._stills), face._live), (most, {}))
         self.made.clear()
+        held = []
+        face.stillMade.connect(lambda *_key: held.append(len(face._stills)))
         self.grabbed(face, key=keys[most])
-        self.assertEqual(self.made, [keys[most], keys[1]])
+        self.assertEqual(self.made, [keys[1], keys[most]])      # the oldest is let go before the new one is news
+        self.assertEqual(held, [most, most])
         self.assertEqual([k for k in keys if not face.stillOf(*k)["wanted"]], [keys[1]])
         self.assertEqual(sorted(face._stills), sorted(k for k in keys if k != keys[1]))
+
+    def test_neg_who_hears_of_a_released_still_finds_the_cap_kept(self):
+        most = view.FaceView.STILLS
+        keys = [(str(n), 0) for n in range(1, most + 3)]
+        for name in ("another arrives", "the new one goes live"):
+            with self.subTest(name):
+                face = self.face(vm(*(row(n, text=self.TABLE, as_picture=True) for n in range(1, most + 3))))
+                for key in keys[:most]:
+                    self.grabbed(face, key=key)
+                again, _item = self.grabbed(face, "again", come=False, key=keys[0])   # the oldest is being drawn anew
+                late, _item = self.grabbed(face, "late", come=False, key=keys[most + 1])
+                held = []
+
+                def heard(*key):
+                    held.append(len(face._stills))
+                    if key == keys[0] and len(held) == 1:
+                        late.come() if name == "another arrives" else face.showLive(*keys[most])
+                face.stillMade.connect(heard)
+                self.grabbed(face, key=keys[most])
+                again.come()
+                self.assertLessEqual(max(held), most)
+                self.assertNotIn(keys[0], [*face._stills])            # its late drawing does not bring it back
+                self.assertEqual(set(face._stills) & set(face._live), set())
+                self.assertEqual(keys[most] in face._stills, name == "another arrives")
 
     def test_neg_live_for_a_block_that_is_not_there_is_nothing(self):
         face = self.face()
         for key in (("9", 0), ("2", 7), ("2", -1)):
             face.showLive(*key)
-        self.assertEqual((face._live, self.made), (set(), []))
+        self.assertEqual((face._live, self.made), ({}, []))
+
+    def test_neg_live_again_for_a_live_block_is_no_news(self):
+        face = self.face()
+        self.grabbed(face)
+        self.made.clear()
+        face.showLive("2", 1)
+        face.showLive("2", 1)
+        self.assertEqual(self.made, [("2", 1)])
+
+    def test_neg_another_table_at_the_same_place_is_not_held_live(self):
+        first = vm(row(2, text=self.TABLE, as_picture=True))
+        for name, text in (("another", self.TABLE.replace("1", "7")), ("grown", self.TABLE + "\n| 3 | 4 |"),
+                           ("moved", "x\n\n" + self.TABLE)):
+            with self.subTest(name):
+                face = self.face(first, first, vm(row(2, text=text, as_picture=True)))
+                face.showLive("2", 0)
+                face.refresh()
+                self.assertFalse(face.stillOf("2", 0)["wanted"])     # the same table stays live
+                face.refresh()
+                self.assertEqual(face._live, {})
+                key = ("2", 1 if name == "moved" else 0)
+                self.assertTrue(face.stillOf(*key)["wanted"])
+                self.grabbed(face, key=key)
+                self.assertEqual(face.stillOf(*key)["url"], "itemgrabber:u")
 
     def test_a_block_that_changed_or_left_takes_its_still_along(self):
         first = vm(row(2, text=self.TABLE, as_picture=True))
@@ -4133,7 +4184,7 @@ class StillStateTests(unittest.TestCase):
         face.refresh()
         self.assertFalse(face.stillOf("2", 0)["wanted"])
         face.refresh()
-        self.assertEqual(face._live, set())
+        self.assertEqual(face._live, {})
         face.refresh()
         self.assertTrue(face.stillOf("2", 0)["wanted"])
 

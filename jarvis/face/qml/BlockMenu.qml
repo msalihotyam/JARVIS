@@ -215,6 +215,11 @@ Popup {
             source: shown.made.url || ""
             cache: false
             mipmap: true
+            onStatusChanged: if (status === Image.Error) Qt.callLater(lost, String(source))   // later: made is being read
+            function lost(url) {                        // its own function: callLater runs one function once
+                if (face.stillOf(shown.entryId, shown.blockIndex).url === url)      // not another table by now
+                    face.showLive(shown.entryId, shown.blockIndex)
+            }
             Accessible.role: Accessible.Graphic
             Accessible.name: shown.block !== null && shown.block.t === "chart" ? qsTr("Grafik") : qsTr("Tablo")
         }

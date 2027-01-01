@@ -508,7 +508,7 @@ class FaceView(QObject):
         self._c = composer.Composer(link="unreachable")
         self._vm, self._link, self._t0 = None, "unknown", None
         self._cache, self._texts = {}, {}
-        self._stills, self._still_jobs, self._live = {}, {}, set()   # ASIMAGE2: by (entry id, block index)
+        self._stills, self._still_jobs, self._live = {}, {}, {}   # ASIMAGE2: by (entry id, block index)
         self.last_refusal = None
         self._mode = self._address = self._reason = self._older = self._status_hint = ""  # setConnection and the last service failure
         self._status = {}
@@ -672,7 +672,7 @@ class FaceView(QObject):
             self._cache, self._texts = cache, texts  # before apply: a row-signal handler's copyText sees the new rows
             self._stills = {k: s for k, s in self._stills.items() if self._shown_block(*k) == s["block"]}
             self._still_jobs = {k: j for k, j in self._still_jobs.items() if self._shown_block(*k) == j["block"]}
-            self._live = {k for k in self._live if k[0] in cache}
+            self._live = {k: b for k, b in self._live.items() if self._shown_block(*k) == b}
             self._rows.apply(new)
             self._first_text(cache)
             # the cache holds exactly the shown rows: the folded "earlier" row and hidden records get no notice;
@@ -2257,18 +2257,22 @@ class FaceView(QObject):
         if image.isNull() or max(image.width(), image.height()) > self.PICTURE_SIDE:
             return self.showLive(*key)
         self._stills.pop(key, None)         # made again: it is the newest now
+        oldest = next(iter(self._stills)) if len(self._stills) >= self.STILLS else None
+        if oldest is not None:              # never more than that many at once
+            self._live[oldest] = self._stills.pop(oldest)["block"]
+            self._still_jobs.pop(oldest, None)
         self._stills[key] = {**job, "url": job["shot"].url().toString()}   # the url lives as long as the shot
+        if oldest is not None:              # the news last: who hears it may call back
+            self.stillMade.emit(*oldest)
         self.stillMade.emit(*key)
-        if len(self._stills) > self.STILLS:
-            self.showLive(*next(iter(self._stills)))
 
     @Slot(str, int)
     def showLive(self, entry_id, block_index):
-        """"Canlı göster": this one block is live from now on."""
-        key = (entry_id, block_index)
-        if self._shown_block(entry_id, block_index) is None:
+        """"Canlı göster": this one block is live as long as it is shown as it is now."""
+        key, block = (entry_id, block_index), self._shown_block(entry_id, block_index)
+        if block is None or key in self._live:
             return
-        self._live.add(key)
+        self._live[key] = block
         self._stills.pop(key, None)
         self._still_jobs.pop(key, None)
         self.stillMade.emit(entry_id, block_index)

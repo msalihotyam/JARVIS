@@ -16,31 +16,36 @@ from tests.test_face_net_server import req
 
 TABLE = "| a | b |\n|---|---|\n| 1 | 2 |"
 
-# ASIMAGE3: the reader's table. Each line of as_picture.py that says no (or yes) has a sentence here.
+# ASIMAGE3FIX: short plain messages that end with an asking form.
 ASKED = (
     "Görsel olarak satış tablosunu göster", "Görsel olarak aylık grafiği göster", "Resim olarak ver, lütfen",
-    "Lütfen resim olarak ver", "Resim olarak.", "Bunu resim olarak ver, olur mu?", "Resmini at, tamam mı?",
-    "Resim olarak ver, tablo değil", "Tablo değil, resim olarak ver", "Dosyayı açma. Tabloyu resim olarak ver.",
-    "Resim olarak ver! Teşekkürler.", "Geçen ay ne kadar harcadım? Resim olarak ver.",
+    "Lütfen resim olarak ver", "Dosyayı açma. Tabloyu resim olarak ver.",
     "Resmini yolla bana ya da PNG olarak yolla", "Gelen faturaları resim olarak ver",
-    "Satışları resim olarak ver, sonra özetle", "PNG olarak verme, JPG olarak ver",
-    "Tablo olarak verme, resim olarak ver", "`satis` tablosunu resim olarak ver",
-    "\"Satış\" tablosunu resim olarak ver", "Saat 10:30 tablosunu resim olarak ver",
-    "Resim olarak vermeni istiyorum, lütfen", "Resim olarak istiyorum", "Grafiği çiz, png olarak",
-    "Merhaba. Resmini gönder.", "Canlı olarak değil, resim olarak ver", "JPEG olarak gönderebilir misiniz?",
-    "Gerek yok dedim ama şimdi tamam. Resim olarak ver", "Resim olarak zaman çizelgesini göster",
-    "Resim olarak ver (tablo değil)", "Yazı olarak verme. Resim olarak ver.", "Görsel olarak ver",
-    "Tablo ver. Hayır resim olarak ver", "Vazgeçtim. Resim olarak ver", "Dediğim tabloyu resim olarak ver",
+    "Saat 10:30 tablosunu resim olarak ver", "Merhaba. Resmini gönder.", "Görsel olarak ver",
     "Demir satışlarını resim olarak ver", "Ders programını resim olarak ver",
-    "Deniz suyu sıcaklığını resim olarak ver", "Tabloyu verir misin, resim olarak",
+    "Deniz suyu sıcaklığını resim olarak ver", "Haftalık raporu hazırla ve resmini gönder",
+    "Mümkünse resim olarak ver", "Yüksek satışları resim olarak ver", "Bursa satışlarını resim olarak ver",
+    "Akşam satışlarını resim olarak ver", "Resim olarak ver hadi", "Kayıtlı tabloyu resim olarak göster",
+    "Ahmet'in istediği tabloyu resim olarak ver", "Resim olarak ver artık",
+)
+# Requests the closed rule does not see: the table stays live and he can ask again in a short message.
+MISSED = (
+    "Resim olarak.", "Bunu resim olarak ver, olur mu?", "Resmini at, tamam mı?", "Resim olarak ver, tablo değil",
+    "Tablo değil, resim olarak ver", "Resim olarak ver! Teşekkürler.",
+    "Geçen ay ne kadar harcadım? Resim olarak ver.", "Satışları resim olarak ver, sonra özetle",
+    "PNG olarak verme, JPG olarak ver", "Tablo olarak verme, resim olarak ver",
+    "`satis` tablosunu resim olarak ver", "\"Satış\" tablosunu resim olarak ver",
+    "Resim olarak vermeni istiyorum, lütfen", "Resim olarak istiyorum", "Grafiği çiz, png olarak",
+    "Canlı olarak değil, resim olarak ver", "JPEG olarak gönderebilir misiniz?",
+    "Gerek yok dedim ama şimdi tamam. Resim olarak ver", "Resim olarak zaman çizelgesini göster",
+    "Resim olarak ver (tablo değil)", "Yazı olarak verme. Resim olarak ver.", "Tablo ver. Hayır resim olarak ver",
+    "Vazgeçtim. Resim olarak ver", "Dediğim tabloyu resim olarak ver", "Tabloyu verir misin, resim olarak",
     "Resim olarak ver satış tablosunu", "Resmini gönder bakayım", "Yazdığım tabloyu resim olarak ver",
-    "Haftalık raporu hazırla ve resmini gönder", "Resim olarak ver: satış tablosu", "Mümkünse resim olarak ver",
-    "Bozulursa haber ver. Tabloyu resim olarak ver", "Yüksek satışları resim olarak ver", "Bursa satışlarını resim olarak ver",
-    "Akşam satışlarını resim olarak ver", "Resim olarak Nisan satışlarını göster", "Resim olarak mali tabloyu ver",
-    "Resim olarak geçmiş ayları göster", "Resim olarak ver satışları", "Resim olarak ver hadi", "Resim olarak ver hepsini",
-    "Resim olarak ver grafiğini", "Resim olarak ver haftayı", "Resim olarak olsun istiyorum",
-    "Kayıtlı tabloyu resim olarak göster", "Ahmet'in istediği tabloyu resim olarak ver", "Unutma, resim olarak ver",
-    "Resim olarak ver istediğim tabloyu", "Resim olarak ver (1)", "Resim olarak ver artık",
+    "Resim olarak ver: satış tablosu", "Bozulursa haber ver. Tabloyu resim olarak ver",
+    "Resim olarak Nisan satışlarını göster", "Resim olarak mali tabloyu ver", "Resim olarak geçmiş ayları göster",
+    "Resim olarak ver satışları", "Resim olarak ver hepsini", "Resim olarak ver grafiğini",
+    "Resim olarak ver haftayı", "Resim olarak olsun istiyorum", "Unutma, resim olarak ver",
+    "Resim olarak ver istediğim tabloyu", "Resim olarak ver (1)",
 )
 REFUSED = (
     "Şu mesajı düzelt: Merhaba Ahmet. Tabloyu resim olarak gönder. Teşekkürler.",
@@ -123,15 +128,68 @@ REFUSING_WORDS = {
 
 # The words a request may be made of.
 ASKING_WORDS = {
-    "Tabloyu ver, resim olarak {}": "bana bize lütfen hemen şimdi de da bunu buna artık ama",
-    "Resim olarak {} ver": "bana bize lütfen hemen şimdi de da bunu buna artık ama",
-    "Tabloyu resim olarak {}": "verin veriniz versene versenize veriver gönderin gönderiniz göndersene göndersenize "
-                               "gönderiver atın atınız atsana atsanıza ativer gösterin gösteriniz göstersene "
-                               "göstersenize gösteriver yolla çiz hazırla yap istiyorum istiyoruz isterim olsun",
-    "Tabloyu resim olarak {} misin?": "verir verebilir gönderir gönderebilir atar atabilir gösterir gösterebilir yollar "
-                                      "yollayabilir çizer çizebilir hazırlar hazırlayabilir yapar yapabilir",
-    "Görsel olarak bir {} ver": "tablo grafik çizelge liste veri rapor özet",
+    "Resim olarak {} ver": "bana bize lütfen hemen şimdi de da bunu buna artık bir renkli tablo tabloyu tablosunu "
+                           "grafik grafiği grafiğini çizelge çizelgesini satış aylık haftalık yıllık",
+    "Tabloyu resim olarak ver {}": "lütfen bana bize hemen şimdi artık hadi haydi bunu tabloyu grafiği 2",
+    "Tabloyu resim olarak {}": "ver verin veriniz versene versenize veriver gönder gönderin gönderiniz göndersene "
+                               "göndersenize gönderiver yolla yollayın yollasana at atın atsana ativer göster gösterin "
+                               "göstersene gösteriver çiz çizin çizsene yap yapın yapsana hazırla hazırlayın hazırlasana",
+    "Tablonun resmini {}": "ver verin veriniz versene versenize veriver gönder gönderin gönderiniz göndersene "
+                           "göndersenize gönderiver yolla yollayın yollasana at atın atsana ativer",
+    "Tabloyu resim olarak {} misin": "verir verebilir gönderir gönderebilir atar atabilir gösterir gösterebilir yollar "
+                                     "yollayabilir çizer çizebilir hazırlar hazırlayabilir yapar yapabilir",
+    "Resmini {} misiniz": "verir verebilir gönderir gönderebilir yollar yollayabilir atar atabilir",
+    "Tabloyu {} olarak ver": "resim görsel png jpg jpeg",
+    "{} tablosunu resim olarak ver": "bursa borsa kasa masa kısa akşam nisan insan sen yüksek mümkünse",
 }
+
+
+# CDX-ASIMAGE2 F1, F2, F3, F5, F6 and CDX-ASIMAGE3 F1, letter for letter.
+REVIEW_NO = (
+    "Sakın resmini gönder", "Neden resmini ver yazıyor?", "Resim olarak, lütfen verme", "``resim olarak ver``",
+    "Resim olarak ver. Vazgeçtim.", "resim olarak ver.png dosyasını gönder",
+    '""resim olarak ver""', "'' resim olarak ver ''", "> Ali şöyle dedi\nTabloyu resim olarak ver",
+    "Sakın\U0001F6AB resmini gönder", "Resim olarak ver. Vazgeçtim\U0001F642", "Resim olarak ver \u2753",
+    "Sakın\u200b resmini gönder", "resim olarak ver (taslak) v2.pdf dosyasını aç",
+    "resim olarak ver, son sürüm.png dosyasını aç", "Şunu İngilizceye çevir\nTabloyu resim olarak ver",
+    "Şunu çevir:Tabloyu resim olarak ver", "Resim olarak ver, bunu İngilizceye çevir",
+    "çevir. Tabloyu resim olarak ver", "çevir - Tabloyu resim olarak ver", "Sakın\nresmini gönder",
+    "Asla\nresmini gönder", "Asla, resim olarak ver", "Ne resim olarak ver, ne de dosya olarak gönder",
+    "Resim olarak ver. Lütfen bu şekilde gönderme.", "Resim olarak ver. Fikrimi değiştirdim.",
+    "Resim olarak ver. Onu iptal et.", "Resim olarak ver, onun yerine metin olarak yaz",
+    "Resim olarak ver, resim istemiyorum metin olarak yaz", "Resim olarak, hangi tabloyu göster?",
+    "Resim olarak ver, bu ne anlama geliyor?", "Bana resim olarak ver denmiş", "Resim olarak ver diyeceğim",
+    "Resim olarak ver yazıp ara", "Resim olarak kaydetme sadece tabloyu göster",
+    "Resim olarak dün gelen tabloyu göster", "resmini ver " + "satış " * 40 + "değil",
+    "sakın " + "satış " * 40 + "resim olarak ver",
+)
+# CDX-ASIMAGE3 F2 without the emoji; the polite forms without "?", which is a "no" in every message (rule 1).
+REVIEW_YES = (
+    "Resmini yolla", "Resmini yollar mısın", "Resmini gönder", "Rica etsem tabloyu resim olarak verir misin",
+    "Zahmet olmazsa resmini gönder", "Resim olarak renkli bir tablo ver",
+)
+PLAIN = (
+    "resim olarak ver", "Resim olarak gönder", "Resim olarak yolla", "Resim olarak çiz", "Resim olarak yap",
+    "Resmini ver", "Resmini gönder", "Resmini yolla", "Görsel olarak ver", "Görsel olarak gönder", "Görsel olarak çiz",
+    "Resim olarak verir misin", "Resim olarak gönderir misin", "Rica etsem resim olarak verir misin",
+    "Rica etsem resmini gönder", "Zahmet olmazsa resim olarak ver", "Bunu resim olarak ver", "Tabloyu resim olarak ver.",
+    "Grafiği resim olarak ver!", "Lütfen tabloyu resim olarak ver", "Satış tablosunu resim olarak gönder",
+    "Aylık satışları göster. Resim olarak ver.", "Kasa %20 arttı, resim olarak ver", "Tabloyu (renkli) resim olarak ver",
+    "Ali'nin e-posta tablosunu resim olarak ver", "PNG olarak ver",
+)
+
+# Each alone makes it a "no", in the sentence before the form and in the form's own sentence.
+STOP_WORDS = (
+    "ne nedir neler neden niye niçin nasıl hangi hangisi kim kime kimin kaç nerede hani acaba eğer değil yok hayır "
+    "asla hiç hiçbir dur durdur bekle vaz boş bırak yasak kalsın kalmasın mı mi mu mü mıyım miyim muyum müyüm mıyız "
+    "miyiz muyuz müyüz mısın misin musun müsün mısınız misiniz musunuz müsünüz mıydı miydi muydu yerine diye gibi adı "
+    "adlı ismi isimli sor sordu sormuş soruyor der derim derken derdi denir denen dendi denmiş denince denildi demiş "
+    "oku okur ise sakın sakınca vazgeçtim vazgeçtik vazgeç istemem istemiyorum istemez gerekmez gereksiz olmasın olmaz "
+    "iptal unut unutma boşver verme vermeyin gönderme göndermeyin yollama yollamayın çizme yapma atma gösterme "
+    "hazırlama etme çevir çevirin tercüme düzelt özetle açıkla yaz yazdı yazma söyle söyledi söylüyor diyor diyen dedi "
+    "deme deyip cümle cümlesi kelime ifade komut buton düğme tuş tuşu seçenek seçeneği mesaj metin metni başlık "
+    "başlığı gelirse olmazsa istersem istesem gelirsen versen yapsak istersek gelirseniz bakarsanız gelirseler "
+    "bakarsalar çoksa bakınca görünce baksam baksan").split()
 
 
 class TableBrain(parity.EchoBrain):
@@ -185,30 +243,91 @@ class WantsPictureTest(unittest.TestCase):
         self.assertIs(wants_picture(ask.rjust(as_picture.MAX_CHARS + 1)), False)
 
     def test_neg_a_verb_far_from_the_phrase_does_not_count(self) -> None:
-        # The window keeps one repeated phrase from costing quadratic time.
-        near, far = "satış " * (as_picture.WINDOW - 1), "satış " * as_picture.WINDOW
-        self.assertIs(wants_picture(f"resim olarak {near}ver"), True)
-        self.assertIs(wants_picture(f"resim olarak {far}ver"), False)
-        self.assertIs(wants_picture(f"resmini ver {near[6:]}değil"), False)
-        self.assertIs(wants_picture(f"resmini ver {near}değil"), True)
-        self.assertIs(wants_picture(f"sakın {near}resim olarak ver"), False)
-        self.assertIs(wants_picture(f"sakın {far}resim olarak ver"), True)
+        # No window any more: the whole message has 14 words at most, so a refusal far away is never missed.
+        for count in (1, 5, 39, 40):
+            far = "satış " * count
+            self._all(False, f"resmini ver {far}değil", f"sakın {far}resim olarak ver")
+        self._all(False, "resim olarak " + "satış " * 12 + "ver")
+        self._all(True, "resim olarak " + "satış " * 11 + "ver")
+
+    def test_neg_a_decorated_or_long_message_is_false(self) -> None:
+        ask = "tabloyu resim olarak ver"
+        self._all(True, ask, "satış " * 10 + ask, f"Merhaba. {ask}.", f"  {ask}\n")
+        self._all(False, "satış " * 11 + ask, f"Merhaba. Selam. {ask}", f"{ask}. Selam. Merhaba", "", " . ! ")
+        for mark in "\"“”„«»`´~><?¿/\\|_*#@&+=;[]{}$€…–—•\t\n\r\x00\x1b\u00a0\u200b\u200d\u202e\ufe0f\u2753\U0001F60Aяß²٣":
+            self._all(False, f"bu{mark} {ask}", f"bu {mark} {ask}", f"{ask} {mark} olur")
+        # Marks that are plain only in their place.
+        self._all(False, f"Ali: {ask}", f"10: {ask}", f"- {ask}", f"'{ask}'", f"{ask}'", f"{ask}-", f"bu -{ask}",
+                  f"bu- {ask}", f"{ask}...", f"{ask}!!", f"not.txt {ask}", f"a.b {ask}", f"1.a {ask}", f"a.1 {ask}",
+                  f".gizli {ask}", f"dur!{ask}", f"1:a {ask}", f"a:1 {ask}")
+
+    def test_resmini_may_follow_each_word_for_a_table_or_a_chart(self) -> None:
+        self._all(True, *(f"{word} resmini gönder" for word in (
+            "tablonun tablosunun grafiğin grafiğinin çizelgenin çizelgesinin raporun raporunun listenin listesinin "
+            "bunun onun sonucun sonra").split()))
+
+    def test_neg_every_phrase_of_the_reviews_is_false(self) -> None:
+        self._all(False, *REVIEW_NO)
+        # Forms the reviews did not name.
+        self._all(False, "‘resim olarak ver’", "Ali'ye sor, resim olarak ver", "1) çevir\r\n2) resim olarak ver",
+                  "Resim olarak ver. Vaz geçtim.", "Resim olarak ver. Böyle kalsın.", "S\u00adakın resmini gönder",
+                  "Resim olarak ver. Bu şekilde olmuyor.", "Resmini gönder\u2028Sakın")
+        # Later or on a condition; another picture; a task on a text; passed on; a question without its mark.
+        self._all(False, "Hazır olunca resim olarak gönder", "Ben haber verince resim olarak gönder",
+                  "Bitince resim olarak gönder", "Sığmadığı takdirde resim olarak gönder", "Yarın resim olarak gönder",
+                  "Kedinin resmini gönder", "Pasaport resmini yolla", "Ali'nin resmini gönderir misin",
+                  "Şunu kısalt, resim olarak gönder", "Şunu tekrarla, resim olarak gönder",
+                  "Şu isteği sil, resim olarak gönder", "Patron buyurdu, resim olarak gönder",
+                  "Ali'ye ilet, resim olarak gönder", "Hangisini resim olarak verebilir misin",
+                  "Genelde tabloları resim olarak verir misin", "Genellikle resim olarak verir misin",
+                  "Resim olarak ver sözünü kopyala, resim olarak ver", "Kopyala, resim olarak ver",
+                  "Resim olarak ver sözüne bak, resim olarak ver", "Durun, resim olarak gönder")
+        self._all(True, "Tablonun resmini gönder", "Satış grafiğinin resmini yolla", "Hisse tablosunu resim olarak ver",
+                  "Hasan'ın satışlarını resim olarak ver")
+
+    def test_neg_a_stop_word_anywhere_is_false(self) -> None:
+        for word in STOP_WORDS:
+            self._all(False, f"Bak {word} bence. Resim olarak ver", f"{word} tabloyu resim olarak ver",
+                      f"{word.upper()} resmini gönder")
+        # The two courtesies are no condition, but only as the whole phrase.
+        self._all(False, "etsem resim olarak ver", "olmazsa resim olarak ver", "Rica olmazsa resim olarak ver",
+                  "Zahmet. Olmazsa resim olarak ver", "Rica etsem sakın resim olarak ver")
+
+    def test_neg_the_form_must_end_the_last_sentence(self) -> None:
+        self._all(False, "Resim olarak ver. Tabloyu göster", "Resim olarak ver tabloyu aç", "resim olarak", "olarak ver",
+                  "resim ver", "ver", "misin", "resmini", "resim olarak misin", "resmini misin", "Resim olarak ver misin",
+                  "Resim olarak verir", "Resmini göster", "Resmini çiz", "Resmini gösterir misin", "Resmini ver misin",
+                  "Görsel olarak renkli bir tablo ver", "Müzik olarak ver", "Resim olarak güzel tablo ver")
+
+    def test_short_plain_requests_are_true(self) -> None:
+        self.assertGreaterEqual(len({*PLAIN}), 20)
+        self._all(True, *REVIEW_YES, *PLAIN)
+        for text in ("Resmini yollar mısın?", "Rica etsem tabloyu resim olarak verir misin?"):
+            self._all(False, text)  # "?" is no plain character: fail-closed
 
     def test_turkish_case_and_suffixes(self) -> None:
         asks = ("Tabloyu resim olarak ver", "RESİM OLARAK VER", "RESIM OLARAK VER", "Görsel olarak göster",
                 "GÖRSEL OLARAK GÖSTERİN", "gorsel olarak gonder", "PNG olarak at", "Jpg olarak atsana",
                 "jpeg olarak gönderin", "Resmini ver", "RESMİNİ GÖNDER", "Tablonun resmini at", "resmini de versene",
-                "Resim olarak gönderir misin?", "png olarak atabilir misin", "resim olarak verebilir misiniz?",
-                "Resmini gönderebilir misin?", "Resim olarak gösterir misin", "Tabloyu ver, resim olarak.",
-                "Bu ay ne kadar harcadım resim olarak göster", "Resim olarak bu ay ne kadar harcadığımı göster",
-                "Resim olarak geçen ayın verilerini göster", "Resim olarak vermeni istiyorum",
-                "Resim olarak ver ve altına açıklama yaz", "Ali'nin tablosunu resim olarak ver",
-                "PNG olarak değil, JPG olarak ver", "JPG olarak ver, PNG olarak değil")
+                "Resim olarak gönderir misin", "png olarak atabilir misin", "resim olarak verebilir misiniz",
+                "Resmini gönderebilir misin", "Resim olarak gösterir misin",
+                "Bu ay çok harcadım resim olarak göster",
+                "Ali'nin tablosunu resim olarak ver", "Ali’nin tablosunu resim olarak ver")
         self._all(True, *asks)
         self._all(True, *(unicodedata.normalize("NFD", ask) for ask in asks))
 
     def test_a_request_in_any_clause_is_true(self) -> None:
         self._all(True, *ASKED)
+
+    def test_neg_a_request_in_another_form_keeps_the_table_live(self) -> None:
+        # The accepted limit of the closed rule.
+        self._all(False, *MISSED,
+                  "Tabloyu ver, resim olarak.", "Bu ay ne kadar harcadım resim olarak göster",
+                  "Resim olarak bu ay ne kadar harcadığımı göster", "Resim olarak geçen ayın verilerini göster",
+                  "Resim olarak vermeni istiyorum", "Resim olarak ver ve altına açıklama yaz",
+                  "PNG olarak değil, JPG olarak ver", "JPG olarak ver, PNG olarak değil",
+                  "Resim olarak gönderir misin?", "Göndermediğin tabloyu resim olarak ver",
+                  "Resim olarak ver. Tabloyu silme")
 
     def test_neg_a_refusal_or_question_before_or_after_the_form_is_false(self) -> None:
         self.assertGreaterEqual(len({*REFUSED}), len({*ASKED}))
@@ -220,15 +339,13 @@ class WantsPictureTest(unittest.TestCase):
 
     def test_neg_each_refusing_word_alone_is_enough(self) -> None:
         self._all(False, *(form.format(word) for form, words in REFUSING_WORDS.items() for word in words.split()))
-        self._all(True, "Göndermediğin tabloyu resim olarak ver", "Göndermeyenleri resim olarak ver",
-                   "Resim olarak ver. Tabloyu silme", "Görsel olarak bir tablo ver")
 
     def test_neg_text_in_any_backtick_run_is_quoted(self) -> None:
         self._all(False,
                   "``resim olarak ver``", "````\nresim olarak ver\n````", "~~~\nresim olarak ver\n~~~",
                   "```\necho ```\nresim olarak ver\n```", "~~~\n~~~ a\nresim olarak ver\n~~~", "```py\nresim olarak ver",
-                  "```a``resim olarak ver```", "`` `resim olarak ver` ``", "``resim olarak ver` ")
-        self._all(True, "``satış`` tablosunu resim olarak ver", "```\nkod\n```\nBunu resim olarak ver",
+                  "```a``resim olarak ver```", "`` `resim olarak ver` ``", "``resim olarak ver` ",
+                  "``satış`` tablosunu resim olarak ver", "```\nkod\n```\nBunu resim olarak ver",
                   "```py\r\nkod\r\n````\r\nBunu resim olarak ver")
 
     def test_neg_a_file_name_is_no_request(self) -> None:

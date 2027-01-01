@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_as_picture.PictureSetupTests": 9.8,
+    "tests.test_as_picture.WantsPictureTest": 0.1,
+    "tests.test_face_view.StillStateTests": 0.1,
+    "tests.test_face_block_view_qml.StillTests": 22.3
+  }
+}
