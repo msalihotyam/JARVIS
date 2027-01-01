@@ -522,6 +522,55 @@ class SettingsPageTests(_Window):
         self.assertTrue(self.page())
         self.assertEqual([], self.service.codes())
 
+    def test_neg_a_new_card_clears_handed(self):
+        """PK6QML1 row 16: the link came back with a card at once; that card's end gives the button no keyboard."""
+        self.own()
+        self.ask()
+        self.win.requestActivate()
+        self.item("settingsShowCode").forceActiveFocus()
+        self.face.setConnection("remote", "192.168.1.20")
+        self.settle()
+        self.assertTrue(self.item("settingsShowCode").property("handed"))
+        self.face.setConnection("remote", view.LOCAL_ADDRESS)
+        self.face.pairCodeRequest()               # in the same turn: the button is never seen between the two
+        self.settle()
+        self.assertTrue(self.face.pairCode["visible"])
+        self.assertFalse(self.item("settingsShowCode").property("handed"))
+        self.run_out()
+        self.assertEqual("settingsPage", self.focus())
+        self.key()
+        self.settle()
+        self.assertEqual(1, len(self.service.codes()))
+
+    def test_neg_link_loss_does_not_move_the_focus_from_the_composer(self):
+        """PK6QML1 row 17: the button had the keyboard once, then he went on to write; also in an inactive window."""
+        for away in (False, True):
+            with self.subTest(away=away):
+                self.own()
+                self.ask()
+                self.win.requestActivate()
+                self.item("settingsShowCode").forceActiveFocus()
+                self.field().forceActiveFocus()
+                if away:
+                    self.leave()
+                self.face.setConnection("remote", "192.168.1.20")
+                self.settle()
+                if away:
+                    self.back()
+                self.assertTrue(self.field().hasActiveFocus(), self.focus())
+
+    def test_link_loss_in_an_inactive_window_keeps_the_keyboard_on_the_page(self):
+        """The other side of row 17: the button itself had the keyboard when he left."""
+        self.own()
+        self.ask()
+        self.win.requestActivate()
+        self.item("settingsShowCode").forceActiveFocus()
+        self.leave()
+        self.face.setConnection("remote", "192.168.1.20")
+        self.settle()
+        self.back()
+        self.assertEqual("settingsPage", self.focus())
+
     def test_neg_a_page_closed_by_the_hiding_code_asks_for_none(self):
         self.own()
         self.ask()

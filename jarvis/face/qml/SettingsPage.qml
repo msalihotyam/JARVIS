@@ -134,6 +134,7 @@ Item {
                 font.pixelSize: page.t.type_control_size
             }
             Action {
+                id: codeButton
                 objectName: "settingsShowCode"
                 visible: page.s.canShowCode === true && face.pairCode.visible !== true
                 label: "Kod göster"
@@ -147,7 +148,7 @@ Item {
                     for (const item of children)
                         item.focus = false
                 }
-                onShownChanged: if (shown) byHim = false
+                onShownChanged: if (shown) { byHim = false; codeButton.handed = false }
             }
         }
     }
@@ -173,7 +174,7 @@ Item {
                     forceActiveFocus(Qt.TabFocusReason)
                 codeCard.letGo()
                 handed = false
-            } else if (activeFocus || focus && free) {
+            } else if (activeFocus || focus && second.parent.focus && free) {   // the Loader is its focus scope: false once he went on to write
                 handed = !codeCard.shown
                 if (codeCard.shown)
                     codeCard.takeFocus()

@@ -397,6 +397,10 @@ class QuestionTests(_Question):
         for first, count in ((self.yes, 1), (self.no, 0)) * 2:
             before = self.said.count()
             self.open_half()
+            if first is self.yes:                                      # PK6QML1: no Evet while it still comes in
+                self.click(first)
+                self.assertEqual((before, True), (self.said.count(), self.popup.property("visible")))
+                self.assertTrue(wait_until(lambda: self.popup.property("opened"), WAIT_MS))
             self.click(first)
             self.assertEqual(before + count, self.said.count())        # in the same turn
             self.assertTrue(self.popup.property("visible"))            # the picture still fades
@@ -485,8 +489,11 @@ class ActionTests(_Question):
             self.assertEqual("Kopyalandı", self.item("copyNotice").property("text"))
             self.show(topic_view("d" if number == 1 else "a"))
             self.assertEqual("d" if number == 1 else "a", self.get("topicNow"))
-            self.ask("restart")                                        # a click at the button on the first frame
+            self.ask("restart")
             self.assertEqual(0, self.popup.property("opacity"))
+            self.click(self.yes)                                       # PK6QML1: on the first frame Evet does nothing
+            self.assertEqual(number - 1, self.said.count())
+            self.assertTrue(wait_until(lambda: self.popup.property("opened"), WAIT_MS))
             self.click(self.yes)
             self.assertEqual((number, "restart"), (self.said.count(), self.said.at(number - 1)[0]))
             self.assertFalse(self.popup.property("opened"))

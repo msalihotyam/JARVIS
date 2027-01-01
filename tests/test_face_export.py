@@ -488,6 +488,36 @@ class ExportWindowTests(unittest.TestCase):
                 self.assertEqual("kaydedildi", self.win.property("notice"))
         self.assertEqual([], writes)
 
+    def test_neg_the_dialog_closes_with_the_window(self):
+        # PK6QML1 row 14: no save dialog stays behind a ring, a hidden or a minimised window
+        self.face.setConnection("local", "")
+        dialog = self.win.findChild(QObject, "exportDialog")
+        ways = {"ring": lambda: self.win.setProperty("shellState", "ring"),
+                "hidden": self.win.hide, "minimised": self.win.showMinimized}
+        for name, go in ways.items():
+            with self.subTest(name):
+                self.win.showNormal()
+                self.win.setProperty("shellState", "reader")
+                QTest.qWait(50)
+                self.win.openExport("1", -1)
+                self.assertTrue(dialog.property("visible"))
+                go()
+                QTest.qWait(50)
+                self.assertFalse(dialog.property("visible"))
+
+    def test_neg_a_dialog_closed_with_the_window_holds_no_picture(self):
+        # PK6QML1 row 14: closed as by "İptal", so the next picture can be made
+        self.face.setConnection("local", "")
+        table = [b.get("t") for b in self.face.rows.rows[0]["blocks"]].index("table")
+        dialog = self.win.findChild(QObject, "exportDialog")
+        self.assertTrue(self.face.pictureStart("1", table, "png"))
+        self.face.pictureReady.emit("tablo.png", "png")
+        self.assertTrue(dialog.property("visible"))
+        self.win.showMinimized()
+        QTest.qWait(50)
+        self.assertFalse(dialog.property("visible"))
+        self.assertFalse(self.face.pictureBusy)
+
     def test_dialog_suffix_follows_the_filter(self):
         # FACEEXPORT1FIX CDX F5: a name typed without an extension still gets .md / .xlsx (TABLEXLSX2: was .csv)
         dialog = self.win.findChild(QObject, "exportDialog")
