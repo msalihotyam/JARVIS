@@ -21,6 +21,7 @@ from scripts import real_tools as rt
 from tests.test_work_plan import example
 
 NOW = 1_800_000_000.0
+REAL_POPEN = subprocess.Popen  # every test replaces it
 FIXTURES = rt.ROOT / "tests" / "fixtures" / "real_tools"
 QUESTIONS = json.dumps({"questions": [{"slot": slot, "text": f"{slot} nedir?"} for slot in clarify.SLOTS]})
 ANSWERS = json.dumps({"values": rt.VALUES})
@@ -273,11 +274,13 @@ class TrialTests(Case):
         self.assertEqual(self.rows()["plan"]["result"], "ok")  # the other rows stay
 
     def test_a_long_answer_is_cut_and_says_so(self) -> None:
-        for more, cut in ((0, False), (1, True)):
-            self.checked = check_result(stdout="x" * (rt.MAX_RAW + more), stderr="")
+        lines = ("x" * 99 + "\n") * (rt.MAX_RAW // 100)
+        for text, kept, cut in ((lines, lines, False), (lines + "y", lines, True), ("x" * 30 + lines, "x" * 30 + lines[:-100], True),
+                                ("x" * (rt.MAX_RAW + 1), "", True)):  # back to the last whole line; one long line has none
+            self.checked = check_result(stdout=text, stderr="")
             self.result("check")
             row = self.rows()["check"]
-            self.assertEqual((len(row["answer"]), row["cut"]), (rt.MAX_RAW, cut))
+            self.assertEqual((row["answer"], row["cut"]), (kept, cut))
 
     def test_a_run_that_dies_leaves_no_old_good_row(self) -> None:
         self.run_all()
@@ -610,7 +613,7 @@ class FixtureTests(Case):
             inner = json.dumps({"project_root": f"{folder}\\x"}, ensure_ascii=ascii_only)
             for text in (inner, json.dumps(inner, ensure_ascii=ascii_only)):
                 marked = rt.cleaned(text, folder, self.world.home, NOW)
-                self.assertRegex(marked, r"<trial:[24]>\\+x")
+                self.assertIn("<trial:1>\\x", marked)
                 again = json.loads(rt.replayed(marked, folder, NOW))
                 self.assertEqual(json.loads(again) if type(again) is str else again, json.loads(inner))
         self.assertEqual(rt.cleaned("C:\\a\\plan-two C:\\a\\plan2", Path("C:\\a\\plan"), self.world.home, NOW),
@@ -641,8 +644,9 @@ class FixtureTests(Case):
             with self.subTest(how):
                 for word in ("some", "SOME", "mail.example", *ids):
                     self.assertNotIn(word, answer)
-                self.assertEqual(json.loads(answer)["session_id"], "<id>")  # still the JSON the product reads
-                self.assertEqual(json.loads(answer)["result"].count("<mail>"), 4)
+                again = json.loads(rt.replayed(answer, self.root, NOW))  # as JSON the product reads
+                self.assertEqual(again["session_id"], "<id>")
+                self.assertEqual(again["result"].count("<mail>"), 4)
                 self.assertEqual(rt.cleaned(answer, self.root, self.world.home, NOW + 5), answer)
 
     def test_neg_the_record_of_a_run_holds_no_session_and_no_folder_of_the_run(self) -> None:
@@ -692,28 +696,28 @@ class HalfSecretTests(Case):
                               ("msg_01AbCdEfGhIjKlMnOpQr", ("01Ab", "msg_"))):
             for inside in (5, 9, len(secret) - 1):
                 with self.subTest(secret, inside=inside):
-                    raw = "-" * (rt.MAX_RAW - inside - 1) + " " + secret + " and more"
+                    raw = "first\n" + "-" * (rt.MAX_RAW - inside - 7) + " " + secret + " and more"
                     self.program = Program(review=(0, raw))
                     self.run_all("--only", "review")
                     row = self.rows()["review"]
                     for part in parts:
                         self.assertNotIn(part, row["answer"][-60:])
-                    self.assertEqual((row["cut"], len(row["answer"]) <= rt.MAX_RAW), (True, True))
+                    self.assertEqual((row["cut"], row["answer"]), (True, "first\n"))
 
     def test_neg_a_mail_with_an_escaped_at_sign_is_masked(self) -> None:
         for depth in (1, 2, 4):
             at = "\\" * depth + "u0040"
-            for before in ("", "\\" * depth + "n", "\\" * depth + "u00e7"):
+            for before, plain in (("", ""), ("\\" * depth + "n", "\n"), ("\\" * depth + "u00e7", "ç")):
                 text = f'"ask {before}one.two{at}mail.example.org now"'
                 with self.subTest(text):
                     done = rt.cleaned(text, None, self.world.home, NOW)
-                    self.assertEqual(done, f'"ask {before}<mail> now"')
+                    self.assertEqual(done, f'"ask {plain}<mail> now"')
                     self.assertEqual(rt.cleaned(done, None, self.world.home, NOW), done)
 
     def test_neg_the_trial_folder_in_the_spellings_of_git_bash_and_wsl_is_masked(self) -> None:
         folder = Path("D:\\Work\\real-tools-ab12\\plan")
         for text, count in (("/d/Work/real-tools-ab12/plan", 0), ("/mnt/d/Work/real-tools-ab12/plan", 0),
-                            ("/D/work/REAL-tools-ab12/plan", 0), ("\\\\d\\\\Work\\\\real-tools-ab12\\\\plan", 2)):
+                            ("/D/work/REAL-tools-ab12/plan", 0), ("\\\\d\\\\Work\\\\real-tools-ab12\\\\plan", 1)):
             with self.subTest(text):
                 done = rt.cleaned(f'"{text}/x"', folder, self.world.home, NOW)
                 self.assertEqual(done, f'"<trial:{count}>/x"')
@@ -737,20 +741,186 @@ class HalfSecretTests(Case):
         end = int(NOW) + 60
         for depth in (1, 2, 4):
             lead = "\\" * depth
-            for space in (f"{lead}n", f"{lead}r{lead}n  {lead}t", f"{lead}u000a", f"{lead}u0020"):
+            for space, plain in ((f"{lead}n", "\n"), (f"{lead}r{lead}n  {lead}t", "\r\n  \t"), (f"{lead}u000a", "\n"),
+                                 (f"{lead}u0020", " ")):
                 for key_space, value_space in (("", space), (space, ""), (space, " " + space)):
                     gap = f"{key_space}:{value_space}"
+                    seen = gap.replace(space, plain)
                     with self.subTest(gap):
                         text = f'{{\\"expires_at\\"{gap}{end}, \\"session_id\\"{gap}\\"s-77\\"}}'
                         done = rt.cleaned(text, None, self.world.home, NOW)
-                        self.assertEqual(done, f'{{\\"expires_at\\"{gap}<now+60>, \\"session_id\\"{gap}\\"<id>\\"}}')
-                        self.assertEqual(rt.replayed(done, self.root, NOW), text.replace("s-77", "<id>"))
+                        self.assertEqual(done, f'{{\\"expires_at\\"{seen}<now+60>, \\"session_id\\"{seen}\\"<id>\\"}}')
+                        self.assertEqual(rt.replayed(done, self.root, NOW), text.replace("s-77", "<id>").replace(gap, json.dumps(seen)[1:-1]))
 
-    def test_a_clean_text_is_unchanged(self) -> None:
-        for text in ("", "say(metin) @ home, a@b and 3 \\u0040 4", '{"note": "a\\nb \\u0041 /c/other /mnt/d/x D:\\\\y"}',
-                     '{"expires_at":\\n null, "session": "x", "expires_at_all": 12}', "çğış \\\\ \\n\\n :\\n 1800000000"):
+    def test_a_clean_text_only_loses_its_escapes(self) -> None:
+        for text, plain in (
+                ("", ""), ("say(metin) @ home, a@b and 3 \\u0040 4", "say(metin) @ home, a@b and 3 @ 4"),
+                ('{"note": "a\\nb \\u0041 /c/other /mnt/d/x D:\\\\y"}', '{"note": "a\nb A /c/other /mnt/d/x D:\\y"}'),
+                ('{"expires_at":\\n null, "session": "x", "expires_at_all": 12}',
+                 '{"expires_at":\n null, "session": "x", "expires_at_all": 12}'),
+                ("çğış \\\\ \\n\\n :\\n 1800000000", "çğış \\ \n\n :\n 1800000000")):
             with self.subTest(text):
-                self.assertEqual(rt.cleaned(text, self.root / "plan", self.world.home, NOW), text)
+                self.assertEqual(rt.cleaned(text, self.root / "plan", self.world.home, NOW), plain)
+                self.assertEqual(rt.cleaned(plain, self.root / "plan", self.world.home, NOW), plain)
+
+    def clean(self, text: str, folder: Path | None = None) -> str:
+        return rt.cleaned(text, folder, self.world.home, NOW)
+
+    def test_neg_an_id_value_with_escapes_inside_is_masked_whole(self) -> None:
+        for raw in ('"session_id":\\n"private\\u002dsecret"', '"session_id": "private\\"secret"', '"thread_id": "a\\u0022secret"',
+                    '{\\"request_id\\": \\"private\\\\\\"secret\\", \\"x\\": 1}', '"sessionId": "private\\\\/sec\\/ret"',
+                    '"conversation_id":"private\\nsecret"', '"session_id":"private\\\\\\\\u002dsecret"'):
+            with self.subTest(raw):
+                done = self.clean(raw)
+                self.assertIn("<id>", done)
+                self.assertNotRegex(done, "private|sec|ret")
+                self.assertEqual(done.endswith('"'), raw.endswith('"'))  # the value ends where it did
+
+    def test_neg_a_mail_in_any_escaped_form_is_masked(self) -> None:
+        for count in (1, 2, 3, 4, 5, 8, 15, 32, 33):
+            lead = "\\" * count
+            for mail in (f"alice{lead}u0040example.org", f"alice{lead}u0040example{lead}u002eorg", f"alice@example{lead}u002Eorg",
+                         f"al{lead}u0069ce@example.org", "alice\\u005cu0040example.org"):
+                with self.subTest(mail):
+                    self.assertEqual(self.clean(f"ask {mail} now"), "ask <mail> now")
+
+    def test_neg_an_id_inside_a_mail_does_not_save_the_mail(self) -> None:
+        uuid = "0b8f3c1e-1111-4222-8333-944455556666"
+        for mail in (f"alice.{uuid}@example.org", f"alice.{uuid}\\u0040example.org", f"{uuid}@example.org",
+                     "alice.msg_01AbCdEfGhIjKlMnOpQr@example.org", f"alice@{uuid}.example.org"):
+            with self.subTest(mail):
+                self.assertEqual(self.clean(f"ask {mail} now"), "ask <mail> now")
+
+    def test_the_patterns_see_few_backslashes_however_many_the_answer_has(self) -> None:
+        folder, seen, rounds, form, escape = self.root / "Çağrı", [], [], rt._folder_form, rt._ESCAPE
+
+        def noted(path: Path) -> mock.Mock:
+            return mock.Mock(sub=lambda mark, text: seen.append(text.count("\\")) or form(path).sub(mark, text))
+        for name, raw in (("one run", "\\" * 64_000 + "x\n"), ("a run that is kept", "\\" * 19_000 + "x\n" + "\\" * 45_000),
+                          ("many lines", ("\\" * 63 + "\n") * 1000), ("steps of escapes", "\\u005c" * 3_000 + "x\n" + "\\" * 46_000)):
+            with self.subTest(name), mock.patch.object(rt, "_folder_form", noted), \
+                    mock.patch.object(rt, "_ESCAPE", mock.Mock(sub=lambda to, text: rounds.append(len(text)) or escape.sub(to, text))):
+                seen.clear(), rounds.clear()
+                self.clean(raw, folder)
+                self.assertTrue(seen and rounds)
+                self.assertLessEqual(sum(rounds), rt.PLAIN_ROUNDS * rt.MAX_RAW + 10_000)  # the rest: names of folders
+                self.assertLessEqual(max(seen), raw[:rt.MAX_RAW].count("\n") + 1)  # one for each run
+
+    def test_neg_a_long_run_of_slashes_is_read_in_one_pass(self) -> None:
+        # without the look behind in the first slashes of the form this is 10**12 steps: hours, not a slow second
+        code = ("import sys; sys.path.insert(0, sys.argv[1])\nfrom pathlib import Path\nfrom scripts import real_tools as rt\n"
+                "form = rt._folder_form(Path('/d/Work/trial'))\n"
+                "print([form.sub('x', c * 1_000_000 + 'y') == c * 1_000_000 + 'y' for c in ('/', chr(92))]\n"
+                "      + [rt._unescaped(chr(92) * 1_000_000 + chr(34)) == chr(92) * 1_000_000 + chr(34)])")
+        with mock.patch.object(subprocess, "Popen", REAL_POPEN):
+            done = subprocess.run([sys.executable, "-I", "-c", code, str(Path(rt.__file__).parents[1])],
+                                  capture_output=True, text=True, timeout=120)
+        self.assertEqual((done.stdout.strip(), done.returncode), ("[True, True, True]", 0), done.stderr[-500:])
+
+    def test_neg_a_trial_folder_behind_escaped_slashes_is_masked_and_still_json(self) -> None:
+        folder = Path("D:\\Work\\real-tools-ab12")
+        for path in ("\\/d/Work/real-tools-ab12/plan", "\\/mnt/d/Work/real-tools-ab12/plan", "\\/mnt\\/d\\/Work\\/real-tools-ab12\\/plan",
+                     "\\/d\\/Work\\/real-tools-ab12\\/plan", "D:\\/Work\\/real-tools-ab12\\/plan", "\\u002fd/Work/real-tools-ab12/plan"):
+            with self.subTest(path):
+                done = self.clean(json.dumps({"n": 1})[:-1] + f', "p": "{path}"}}', folder)
+                self.assertEqual(done, '{"n": 1, "p": "<trial:0>/plan"}')
+                self.assertEqual(json.loads(rt.replayed(done, Path("/new"), NOW))["p"], "/new/plan")
+
+    def test_neg_a_folder_whose_name_reads_like_an_escape_is_masked(self) -> None:
+        for name in ("nora", "Nora", "temp", "real-tools-ab12", "Çağrı", "ali\U0001f600"):
+            folder = Path("C:\\") / name / "real-tools-ab12"
+            for depth in range(4):
+                text = str(folder / "plan")
+                for _ in range(depth):
+                    text = json.dumps(text)[1:-1]
+                with self.subTest(name, depth=depth):
+                    self.assertEqual(self.clean(f"in {text} now", folder), "in <trial:1>\\plan now")
+                    self.assertEqual(rt.cleaned(f"in {text} now", None, folder, NOW), "in <home>\\plan now")
+
+    def test_a_replayed_answer_is_json_at_every_level_of_it(self) -> None:
+        folder, value = self.root / "plan", {"a": "one\ntwo\tC:\\x \\d", "p": str(self.root / "plan"), "q": 'say "no"'}
+        once = json.dumps(value)
+        twice = json.dumps({"result": once, "after": "a\nb"})
+        thrice = json.dumps({"result": twice, "after": "a\nb"})
+        for levels, raw in enumerate((once, twice, thrice)):
+            with self.subTest(levels=levels):
+                again = rt.replayed(self.clean(raw, folder), folder, NOW)
+                for _ in range(levels):
+                    outer = json.loads(again)
+                    self.assertEqual(outer["after"], "a\nb")
+                    again = outer["result"]
+                self.assertEqual(json.loads(again), value)
+
+    def test_an_older_record_keeps_its_escapes_when_it_is_replayed(self) -> None:
+        old = '{"result": "{\\"p\\": \\"<trial:4>\\\\\\\\x\\", \\"t\\": \\"a\\\\nb \\\\u00e7 \\/\\"}"}'
+        again = json.loads(json.loads(rt.replayed(old, Path("D:\\new"), NOW))["result"])
+        self.assertEqual(again, {"p": "D:\\new\\x", "t": "a\nb ç /"})
+
+    def test_neg_only_the_key_itself_is_masked_and_every_number_form(self) -> None:
+        for text in ('"not_expires_at": 1800000060', '"not_session_id": "abc"', '"xsession_id": "abc"', '"9expires_at": 1800000060',
+                     '"expires_at": 1.2.3', '"expires_at": 12e', '"expires_at": "soon"'):
+            with self.subTest(text):
+                self.assertEqual(self.clean(text), text)
+        for number, mark in (("1.8e9", "+0"), ("1.8E+09", "+0"), ("18e8", "+0"), ("1800000060.0", "+60"), ("1799999940.5", "-60")):
+            with self.subTest(number):
+                self.assertEqual(self.clean(f'{{"expires_at": {number}}}'), f'{{"expires_at": <now{mark}>}}')
+        huge = self.clean('{"expires_at": 99999999999999999999e99}')
+        self.assertGreater(json.loads(rt.replayed(huge, self.root, NOW))["expires_at"], 10 ** 118)
+
+    def test_neg_a_record_path_that_cannot_be_a_file_is_refused(self) -> None:
+        self.world.record = self.root / "last\0.json"
+        code, out = self.run_all("--only", "review")
+        self.assertEqual((code, "REFUSED: the record cannot be changed" in out, self.program.started), (2, True, []))
+
+    def test_neg_an_older_run_that_ends_later_keeps_the_newer_row(self) -> None:
+        def newer() -> None:
+            self.time += 50
+            self.program, first = Program(review=(1, "")), self.program
+            self.assertNotEqual(self.run_all("--only", "review")[0], 0)
+            self.program = first
+        self.during("review", newer)
+        self.run_all("--only", "review")
+        row = self.rows()["review"]
+        self.assertEqual((row["time"], row["result"] == "ok"), (NOW + 50, False))
+
+    def test_neg_a_row_from_the_future_does_not_stay(self) -> None:
+        self.time += 5000
+        self.assertEqual(self.run_all("--only", "review")[0], 0)
+        self.time -= 5000
+        self.assertEqual(self.run_all("--only", "review")[0], 0)
+        self.assertEqual(self.rows()["review"]["time"], NOW)
+
+    def test_neg_the_versions_of_a_later_look_stay_in_the_record(self) -> None:
+        program = rt.BY_NAME["review"].program
+        other = rt.BY_NAME["writer"].program
+
+        def newer() -> None:
+            self.time += 50
+            self.versions[program] = "9.9.9"
+            self.assertEqual(self.run_all("--only", "review")[0], 0)
+        self.during("writer", newer)
+        before = self.versions[other]
+        self.assertEqual(self.run_all("--only", "writer")[0], 0)
+        record = json.loads(self.world.record.read_bytes())
+        self.assertEqual((record[program], record["seams"]["review"]["version"]), ("9.9.9", "9.9.9"))
+        if other != program:
+            self.assertEqual(record[other], before)
+
+    def test_neg_no_other_writer_gets_in_between_a_read_and_its_write(self) -> None:
+        read, held = rt.read_rows, []
+
+        def then_another_writer(path: Path):
+            try:
+                return read(path)
+            finally:
+                try:
+                    with rt._locked(path, lambda _s: None):
+                        held.append(False)
+                except OSError:
+                    held.append(True)
+        with mock.patch.object(rt, "read_rows", then_another_writer):
+            self.assertEqual(self.run_all("--only", "review")[0], 0)
+        self.assertEqual(held, [True] * 3)  # at the start, before the program and after it
 
     def during(self, seam: str, act) -> None:
         """``act`` happens while the program of this seam runs."""

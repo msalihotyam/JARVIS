@@ -51,6 +51,7 @@ from jarvis.workers.codex_review import CodexReviewWorker  # noqa: E402
 
 OK = "ok"
 MAX_RAW = 20_000  # characters of one raw answer that are kept
+PLAIN_ROUNDS = 4  # times the JSON escapes of an answer are turned into what they stand for
 MAX_FILE = 2 * 1024 * 1024  # bytes of a record or a fixture that are read
 MAX_AGE_S = 36 * 3600
 MAX_TIME = 4_102_444_800.0  # 1 January 2100: every time below it can be shown as a date (Windows ends at 3000)
@@ -483,33 +484,57 @@ def _os_lock(handle: int) -> None:
 
 # --- an answer without its own run and its own person ------------------------
 _TRIAL_MARK = re.compile(r"<trial:([0-9]{1,2})>")
-_TIME_MARK = re.compile(r"<now([+-][0-9]{1,20})>")
-_GAP = r"(?:\s|\\+(?:[nrt]|u00(?:09|0[aAdD]|20)))*"  # white space in JSON, also as an escape at any depth
-_END = re.compile(rf'(expires_at\\*"{_GAP}:{_GAP})([0-9]{{1,20}})(?![0-9.eE])')
-_CLEAN = (
+_TIME_MARK = re.compile(r"<now([+-][0-9]{1,120})>")  # 20 digits and e99 at most
+_ESCAPE = re.compile(r'(?<!\\)(\\+)(?!["\\])(?:u([0-9a-fA-F]{4})|([/nrt]))?')
+_MEANT = {"/": "/", "n": "\n", "r": "\r", "t": "\t", None: ""}
+_END = re.compile(r'(?<![A-Za-z0-9_])(expires_at\\*"\s*:\s*)'
+                  r"([0-9]{1,20}(?:\.[0-9]{1,20})?(?:[eE][+-]?[0-9]{1,2})?)(?![0-9.eE])")
+_CLEAN = (  # for plain text only; a mail is first, because its name may hold an id
+    (re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"), "<mail>"),
     # any other spelling of a folder of a person (8.3 name, /c/, another person), and the "C--Users-x" form
-    (re.compile(r"(?:[a-z]:|/(?:mnt/)?[a-z])[\\/]+Users[\\/]+[^\\/\"'\s<>:|*?]+", re.IGNORECASE), "<home>"),
+    (re.compile(r"(?:[a-z]:|/(?:mnt/)?[a-z])[\\/]+Users[\\/\n\r\t]+[^\\/\"'\s<>:|*?]+", re.IGNORECASE), "<home>"),
     (re.compile(r"[a-z]--Users-[a-z0-9]+", re.IGNORECASE), "<home>"),
-    (re.compile(rf'((?:session|thread|request|conversation)_?id\\*"{_GAP}:{_GAP}\\*")[^"\\]*', re.IGNORECASE),
-     r"\1<id>"),
+    # the value ends at a quote like its first one, or at a bare one; a quote inside it has more backslashes
+    (re.compile(r'(?<![A-Za-z0-9_])((?:session|thread|request|conversation)_?id\\*"\s*:\s*(\\*"))'
+                r'(?:(?!(?<!\\)(?:\2|")).)*', re.IGNORECASE | re.DOTALL), r"\1<id>"),
     (re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE), "<id>"),
     (re.compile(r"(?:msg|req|toolu|resp|sess)_[A-Za-z0-9]{16,}"), "<id>"),
-    # the first group keeps a JSON escape that stands before the address whole; the @ may be an escape too
-    (re.compile(r"(\\{1,16}(?:u[0-9a-fA-F]{4}|[bfnrt]))?[A-Za-z0-9._%+-]{1,64}(?:@|\\{1,16}u0040)"
-                r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"), r"\1<mail>"),
 )
 
 
+def _meant(found: re.Match[str]) -> str:
+    """What one run of backslashes stands for, however often the text was put into JSON."""
+    char = chr(int(found[2], 16)) if found[2] else _MEANT[found[3]]
+    if char == '"':
+        return '\\"'  # still a quote inside a value, not its end
+    # 1, 2, 4, 8... are the escape alone; any other count before a letter like "\u00e7" is a path's slash and the letter
+    slash = not char or not char.isascii() and len(found[1]) & (len(found[1]) - 1)
+    return ("\\" if slash else "") + char
+
+
+def _unescaped(text: str) -> str:
+    """The text without JSON escapes; only a quote keeps its backslashes. One linear pass takes any depth, the
+    others are for an escape that was itself written as an escape."""
+    for _ in range(PLAIN_ROUNDS):
+        before, text = text, _ESCAPE.sub(_meant, text).encode("utf-16-le", "surrogatepass").decode(
+            "utf-16-le", "surrogatepass")  # joins the two halves of a letter like an emoji
+        if text == before:
+            break
+    return text
+
+
 def _folder_form(folder: Path) -> re.Pattern[str]:
-    """This folder in text: either slash, any depth of JSON escapes, any letter case. Group 1: its first slashes."""
-    def part(name: str) -> str:
-        return "".join(re.escape(c) if c.isascii() else "(?:%s|%s)" % (c, json.dumps(c)[1:-1].replace("\\", r"\\+"))
-                       for c in name)
-    first, *rest = (part(name) for name in re.split(r"[\\/]+", str(folder).rstrip("\\/")))
-    slashes = r"(?:\\+|/+)"
+    """This folder in plain text: either slash, any letter case. Group 1: its first slashes."""
+    first, *rest = re.split(r"[\\/]+", str(folder).rstrip("\\/"))
+
+    def step(slashes: str, name: str) -> str:
+        # _unescaped reads the start of "\nora" as a line break, so that form of a name is looked for too
+        read = {_unescaped("\\" + form) for form in (name, name.lower())}
+        return "(?:" + "|".join([slashes + re.escape(name), *(re.escape(x) for x in sorted(read) if x[0] != "\\")]) + ")"
     # a form that begins with its slashes is tried once for each run of them: a long run stays linear
-    lead = slashes if first else r"(?:(?<!\\)\\+|(?<!/)/+)"
-    return re.compile(first + (rf"({lead})" + slashes.join(rest) if rest else "()") + r"(?![\w-])", re.IGNORECASE)
+    lead = r"(\\+|/+)" if first else r"((?<!\\)\\+|(?<!/)/+)"
+    steps = [step(r"(?:\\+|/+)" if at else lead, name) for at, name in enumerate(rest)]
+    return re.compile(re.escape(first) + ("".join(steps) or "()") + r"(?![\w-])", re.IGNORECASE)
 
 
 def _spellings(folder: Path) -> list[Path]:
@@ -519,25 +544,40 @@ def _spellings(folder: Path) -> list[Path]:
 
 
 def cleaned(raw: str, folder: Path | None, home: Path, now: float) -> str:
-    """The answer with marks in place of what belongs to one run or one person: the trial folder (its mark keeps
-    the count of backslashes, 0 for "/"), the home folder, ids, a mail address, and the end time, kept as its
-    distance from now. ``replayed`` puts a folder and a time back. A second cleaning changes nothing."""
-    text = raw
+    """The answer as plain text, at most the whole lines of its first MAX_RAW characters, with marks in place of
+    what belongs to one run or one person: the trial folder (0 in its mark for "/", 1 for a backslash), the home
+    folder, ids, a mail address, and the end time, kept as its distance from now. ``replayed`` puts a folder and a
+    time back."""
+    text = _unescaped(raw if len(raw) <= MAX_RAW else raw[:raw.rfind("\n", 0, MAX_RAW) + 1])
     for path in sorted({folder, Path(os.path.realpath(folder))}, key=str) if folder else ():
         for form in _spellings(path):
-            text = _folder_form(form).sub(lambda m: f"<trial:{min(m[1].count(chr(92)), 99)}>", text)
+            text = _folder_form(form).sub(lambda m: "<trial:0>" if (m[1] or "")[:1] == "/" else "<trial:1>", text)
     for form in _spellings(home):
         text = _folder_form(form).sub("<home>", text)
     text = re.sub(re.escape(re.sub(r"[^A-Za-z0-9]", "-", str(home))), "<home>", text, flags=re.IGNORECASE)
     for pattern, mark in _CLEAN:
         text = pattern.sub(mark, text)
-    return _END.sub(lambda m: f"{m[1]}<now{int(m[2]) - int(now):+d}>", text)
+    return _END.sub(lambda m: f"{m[1]}<now{int(m[2] if m[2].isdigit() else float(m[2])) - int(now):+d}>", text)
 
 
 def replayed(answer: str, folder: Path, now: float) -> str:
-    """A cleaned answer as the program would have written it for this trial folder at this time."""
-    parts = re.split(r"[\\/]+", str(folder))
-    text = _TRIAL_MARK.sub(lambda m: ("\\" * int(m[1]) or "/").join(parts), answer)
+    """A cleaned answer as the program could have written it for this trial folder at this time: what plain text
+    cannot hold inside a JSON string is an escape again, once for each JSON text it stands in."""
+    depth, parts = 0, re.split(r"[\\/]+", str(folder))
+
+    def escaped(found: re.Match[str]) -> str:
+        nonlocal depth
+        if found[1] is not None:  # a quote: 0, 1, 3, 7... backslashes at the end belong to it, one level each
+            level = (~len(found[1]) & (len(found[1]) + 1)).bit_length() - 1
+            depth = level if depth > level else level + 1
+            return found[0]
+        plain = "\\".join(parts) if found[2] else found[0]
+        for _ in range(min(depth, PLAIN_ROUNDS) if found[2] or len(plain) == 1 else 0):
+            plain = json.dumps(plain, ensure_ascii=False)[1:-1]
+        return plain
+    # an escape that is still there is one of an older record, which kept them
+    text = re.sub(r'(\\*)"|\\(?:[/nrt]|u[0-9a-fA-F]{4}|\\+)|[\x00-\x1f\\]|(<trial:1>)', escaped, answer)
+    text = _TRIAL_MARK.sub(lambda m: ("\\" * int(m[1]) or "/").join(parts), text)
     return _TIME_MARK.sub(lambda m: str(int(now) + int(m[1])), text)
 
 
@@ -621,29 +661,41 @@ def _run(world: World, root: str, only: str | None) -> int:
         print(f"REFUSED: --root {refused}")
         return 2
     try:
-        read_rows(world.record)
-    except (FileNotFoundError, ValueError):
-        pass
-    except OSError:
-        print("REFUSED: the last record cannot be read")
+        with _locked(world.record, world.sleep):  # an open record would stop the write of another run on Windows
+            try:
+                read_rows(world.record)
+            except (FileNotFoundError, ValueError):
+                pass
+            except OSError:
+                print("REFUSED: the last record cannot be read")
+                return 2
+    except (OSError, ValueError):  # a path with a NUL is a ValueError
+        print("REFUSED: the record cannot be changed")
         return 2
-    programs, versions = world.programs(), {}
+    looked, programs, versions = world.now(), world.programs(), {}
     for program in ("claude", "codex", "python"):
         path = programs.get(program)
         versions[program] = world.version(program, path) if path else ""
 
     def keep(name: str, row: dict[str, Any]) -> bool:
-        """Put this one row into the record as it is now: another run may have written its own since."""
+        """Put this one row into the record as it is now: another run may have written its own since. What a later
+        run wrote stays, its row of this seam and its look at the versions."""
         try:
             with _locked(world.record, world.sleep):
                 try:
                     rows = {old: kept for old, kept in read_rows(world.record).items() if kept is not None}
                 except (FileNotFoundError, ValueError):
                     rows = {}  # nothing there, or damaged: nothing old is believed
+                now, seen = world.now(), dict(versions)
+                if name not in rows or not row["time"] < rows[name]["time"] <= now:
+                    rows[name] = row
+                for other, kept in sorted(rows.items(), key=lambda item: item[1]["time"]):
+                    if looked < kept["time"] <= now:
+                        seen[BY_NAME[other].program] = kept["version"]
                 _write_json(world.record, {
                     "version": 1,
-                    "time": datetime.fromtimestamp(world.now(), timezone.utc).isoformat(timespec="seconds"),
-                    "claude": versions["claude"], "codex": versions["codex"], "seams": {**rows, name: row}})
+                    "time": datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="seconds"),
+                    "claude": seen["claude"], "codex": seen["codex"], "seams": rows})
         except OSError:
             print("REFUSED: the record cannot be changed")
             return False
@@ -662,7 +714,7 @@ def _run(world: World, root: str, only: str | None) -> int:
             return 2
         began, own = world.clock(), folder / seam.name
         result, raw = run_seam(seam, command, own, world)
-        answer = cleaned(raw, own, world.home, world.now())  # before the cut: half a secret is not found
+        answer = cleaned(raw, own, world.home, world.now())
         row.update(result=result, seconds=round(world.clock() - began, 1), answer=answer[:MAX_RAW],
                    cut=max(len(raw), len(answer)) > MAX_RAW)
         if not keep(seam.name, row):
