@@ -28,6 +28,7 @@ from PySide6.QtTest import QTest
 import tests.test_face_approval_card_qml as card_mod
 import tests.test_face_notice_bar_qml as notice_mod
 from tests import qml_contract
+from tests.loose_wrappers import class_name
 
 TK = card_mod.TK
 MEDIUM, DEMIBOLD = QFont.Weight.Medium.value, QFont.Weight.DemiBold.value
@@ -38,7 +39,7 @@ def find(root, name):
 
 
 def texts(item):
-    return [kid for kid in card_mod.walk(item) if kid.metaObject().className().startswith("QQuickText")]
+    return [kid for kid in card_mod.walk(item) if class_name(kid).startswith("QQuickText")]
 
 
 def at(item):

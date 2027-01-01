@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from tests import adversarial
+from tests.loose_wrappers import class_name
 from tests.test_face_ring_qml import MOODS, RingCase, anims
 
 from PySide6.QtCore import QObject
@@ -17,7 +18,7 @@ def visible_children(parent, name):
 
 
 def path(shape, kind):
-    (part,) = [obj for obj in shape.findChildren(QObject) if kind in obj.metaObject().className()]
+    (part,) = [obj for obj in shape.findChildren(QObject) if kind in class_name(obj)]
     return part
 
 

@@ -22,6 +22,7 @@ from jarvis import run_registry
 from jarvis.face import service_config, shell, view
 from tests import test_e3_view as E
 from tests import test_face_shell2 as shell2
+from tests.loose_wrappers import class_name, has_property
 
 DOOR = ("100.64.0.7", 48117)
 CODE, SHOWN = "12345678", "1234 5678"
@@ -96,7 +97,7 @@ class _Window(unittest.TestCase):
 
     def talk(self):
         (reader,) = [i for i in shell2.walk(self.win.contentItem())
-                     if i.metaObject().className().startswith("ReadingView")]
+                     if class_name(i).startswith("ReadingView")]
         return reader.isVisible()
 
     def text(self, name):
@@ -156,7 +157,7 @@ class _Window(unittest.TestCase):
 
     def strip(self):
         """The line over the open talk; it has no object name, so it is found by its note and its Kapat."""
-        (strip,) = [i for i in shell2.walk(self.win.contentItem()) if i.metaObject().indexOfProperty("note") >= 0
+        (strip,) = [i for i in shell2.walk(self.win.contentItem()) if has_property(i, "note")
                     and any(c.property("text") == "Kapat" for c in i.childItems())]
         return strip
 

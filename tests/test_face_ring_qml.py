@@ -23,6 +23,7 @@ from PySide6.QtQuick import QQuickItem  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 
 from jarvis.face.tokens import TOKENS as FACE_TOKENS, as_qml_dict  # noqa: E402
+from tests.loose_wrappers import class_name  # noqa: E402
 
 _APP = QGuiApplication.instance() or QGuiApplication([])
 
@@ -83,7 +84,7 @@ def pump(ms: int = 30) -> None:
 
 
 def anims(obj: QObject) -> list[QObject]:
-    return [o for o in obj.findChildren(QObject) if "Anim" in o.metaObject().className()]
+    return [o for o in obj.findChildren(QObject) if "Anim" in class_name(o)]
 
 
 def on_line(px: QColor, a: QColor, b: QColor, tol: float = 6.0) -> float | None:

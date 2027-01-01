@@ -15,6 +15,7 @@ from jarvis.face.tokens import (
     as_qml_dict, contrast, font_plan, motion,
 )
 from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
+from tests.loose_wrappers import class_name
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "jarvis" / "face" / "tokens.py"
@@ -947,7 +948,7 @@ class AstraFontQmlTest(unittest.TestCase):
             self.assertEqual(probe.property(key), tokens.pick_family(chain, installed), key)
         families = []
         for obj in win.findChildren(QObject):
-            if not obj.metaObject().className().startswith("QQuickText"):
+            if not class_name(obj).startswith("QQuickText"):
                 continue
             ctx = QQmlEngine.contextForObject(obj)
             if ctx is not None and ctx.baseUrl().toString().endswith("Composer.qml"):

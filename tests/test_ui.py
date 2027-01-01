@@ -52,6 +52,7 @@ from jarvis.ui.preferences import (  # noqa: E402
     validate_preferences,
 )
 from tests.helpers import safe_cleanup, settled, wait_still, wait_until  # noqa: E402
+from tests.loose_wrappers import class_name, notify_signal  # noqa: E402
 from tests.test_intent import (  # noqa: E402
     ACCOUNT,
     OTHER_ACCOUNT,
@@ -2680,8 +2681,7 @@ class ReactorStateTests(UiTestCase):
             def changed(self):
                 drained.append((core.property("circulation"), core.property("nucleus")))
         receiver = Receiver()
-        meta = core.metaObject()
-        link = QObject.connect(core, meta.property(meta.indexOfProperty("circulation")).notifySignal(), receiver,
+        link = QObject.connect(core, notify_signal(core, "circulation"), receiver,
                                receiver.metaObject().method(receiver.metaObject().indexOfSlot("changed()")))
         # OFF is real at 0 ms; the 720 ms confirmation drains circulation,
         # ring, nucleus, then the last emission.
@@ -2838,7 +2838,7 @@ class RightStackCohesionTests(UiTestCase):
                         self.assertFalse(title.property("truncated"), key)
                     # ENABLED / 1/4 / LIVE share one right-hand boundary, 12 px in.
                     right = [self.box(n) for n in self.walk(panel, []) if n.isVisible()
-                             and ("Pill" in n.metaObject().className() or n.property("text") == "1/4") and self.box(n)[1] < p[1] + 44]
+                             and ("Pill" in class_name(n) or n.property("text") == "1/4") and self.box(n)[1] < p[1] + 44]
                     self.assertTrue(right, key)
                     self.assertAlmostEqual(12, p[2] - max(r[2] for r in right), delta=1.5, msg=key)
                 # All five lifecycle labels whole; values stop before the trailing slot.
@@ -6255,7 +6255,7 @@ class GlassStateTests(SurfaceCase):
         veil = veils[0]
         # A feathered sheet (the nine-slice asset), not a rectangle: no border property at all,
         # and a strength well under a card's - dark near the words, nothing at its edge.
-        self.assertTrue(veil.metaObject().className().startswith("QQuickBorderImage"))
+        self.assertTrue(class_name(veil).startswith("QQuickBorderImage"))
         self.assertTrue(veil.property("source").toString().endswith("reading-veil.png"))
         self.assertAlmostEqual(0.6, veil.property("opacity"), delta=0.05)
         self.assertEqual(46, QQmlProperty.read(veil, "border.left"))
@@ -6317,7 +6317,7 @@ class FinalPolishTests(SurfaceCase):
         self.assertGreaterEqual(self.alpha(settings), 0.94)
         self.assertEqual("#36aaff", settings.parentItem().property("surfaceEdge").name())
         # The old 3 px halo around the settings surface is gone: one edge and the shadow beneath.
-        halos = [i for i in settings.childItems() if i.metaObject().className().startswith("QQuickRectangle")
+        halos = [i for i in settings.childItems() if class_name(i).startswith("QQuickRectangle")
                  and QQmlProperty.read(i, "border.width") == 3]
         self.assertEqual([], halos)
         self.click(root, "settingsOrb")
@@ -7502,7 +7502,7 @@ class PresentationTypographyTests(SurfaceCase):
             for item in self.all_items(root):
                 value, undefined = QQmlExpression(self.engine.rootContext(), item, "renderType").evaluate()
                 if not undefined and value is not None and item.isVisible() and value != 1:
-                    found.append(f"{item.metaObject().className()} {item.objectName()!r} render={value}")
+                    found.append(f"{class_name(item)} {item.objectName()!r} render={value}")
             return found
 
         self.assertEqual([], not_native(), "home")
@@ -7662,7 +7662,7 @@ class PresentationTypographyTests(SurfaceCase):
         root = self.window(bridge)
         composer = self.item(root, "composerInput")
         placeholder = [c for c in composer.childItems()
-                       if c.metaObject().className().startswith("QQuickPlaceholderText")]
+                       if class_name(c).startswith("QQuickPlaceholderText")]
         self.assertEqual(1, len(placeholder))
         typed, shown = composer.property("font"), placeholder[0].property("font")
         self.assertEqual((self.reading(), 16, 400, 0.0),
@@ -8183,8 +8183,7 @@ class RailSwitchTests(SurfaceCase):
         receiver = Receiver()
         links = []
         for sender, name in ((root, "peekOpen"), (holder, "key")):         # QML properties: via their notify signals
-            meta = sender.metaObject()
-            signal = meta.property(meta.indexOfProperty(name)).notifySignal()
+            signal = notify_signal(sender, name)
             slot = receiver.metaObject().method(receiver.metaObject().indexOfSlot("changed()"))
             links.append(QObject.connect(sender, signal, receiver, slot))
         def record():
@@ -8792,12 +8791,12 @@ class ChatVoiceTests(SurfaceCase):
         bridge = self.bridge()
         root = self.window(bridge)
         composer = self.item(root, "composerInput")
-        shown = [c for c in composer.childItems() if c.metaObject().className().startswith("QQuickPlaceholderText")][0]
+        shown = [c for c in composer.childItems() if class_name(c).startswith("QQuickPlaceholderText")][0]
         font = shown.property("font")
         self.assertEqual(("Inter", 16, 500), (font.family(), font.pixelSize(), font.weight()))
         self.assertEqual(QColor(tokens(root, "inkTokens")["muted"]).name(), QColor(shown.property("color")).name())
         self.assertEqual(1.0, shown.opacity())
-        inter = [i.objectName() or i.metaObject().className() for i in self.all_items(root)
+        inter = [i.objectName() or class_name(i) for i in self.all_items(root)
                  if i.property("font") is not None and i.property("font").family() == "Inter"]
         self.assertEqual(1, len(inter), inter)                                   # the placeholder, and nothing else
         composer.setProperty("text", "Bir mesaj")
@@ -8987,7 +8986,7 @@ class PageReadabilityTests(SurfaceCase):
                 self.assertEqual(19, heading.property("font").pixelSize())             # was 13
                 self.assertFalse(heading.property("truncated"))
                 # Buttons keep the shared control label; everything else is the page's content.
-                content = [t for t in texts if t is not heading and "Button" not in t.parentItem().metaObject().className()]
+                content = [t for t in texts if t is not heading and "Button" not in class_name(t.parentItem())]
                 self.assertTrue(content, page)
                 sizes = {t.property("font").pixelSize() for t in content}
                 small = [(str(t.property("text"))[:40], t.property("font").pixelSize()) for t in content if t.property("font").pixelSize() < 14]

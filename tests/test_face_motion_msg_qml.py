@@ -21,6 +21,7 @@ from PySide6.QtTest import QTest  # noqa: E402
 from jarvis.face import tokens, view  # noqa: E402
 from tests import test_face_reading_qml as reading  # noqa: E402
 from tests import test_face_view as faces  # noqa: E402
+from tests.loose_wrappers import invoke  # noqa: E402
 from tests.test_face_reading_qml import chat, jarvis, para, salih, walk  # noqa: E402
 
 SLOW, WAIT_S = 2000, 20.0
@@ -252,7 +253,7 @@ class MessageMotion(unittest.TestCase):
         self.open([salih("q", "soru")], motion_medium=SLOW, motion_fast=SLOW)
         for eid in ("r1", "r2"):
             self.rows.add(jarvis(eid, [para("ilk")]))
-            self.flick.metaObject().invokeMethod(self.flick, "forceLayout")
+            invoke(self.flick, "forceLayout")
             row = self.row(eid)                   # no event has run since the insert
             self.assertIsNotNone(row)
             for item in walk(row):
@@ -275,7 +276,7 @@ class MessageMotion(unittest.TestCase):
                     self.assertFalse(self.root.property("following"))
                 self.rows.add(salih("late", "geç"))
                 QTest.qWait(30)
-                self.root.metaObject().invokeMethod(self.root, "toEnd")
+                invoke(self.root, "toEnd")
                 self.plays_nothing("late")
 
     def test_a_row_made_again_by_scrolling_does_not_play_again(self):
@@ -286,7 +287,7 @@ class MessageMotion(unittest.TestCase):
         self.scroll_up()
         self.until(lambda: self.row("new") is None, "row dropped")
         self.face.put(motion_medium=SLOW)
-        self.root.metaObject().invokeMethod(self.root, "toEnd")
+        invoke(self.root, "toEnd")
         self.plays_nothing("new")
 
     def test_old_user_row_does_not_arrive(self):

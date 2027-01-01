@@ -18,6 +18,7 @@ from PySide6.QtTest import QSignalSpy, QTest
 
 from jarvis.face import port
 from tests.helpers import wait_until
+from tests.loose_wrappers import class_name
 
 SLOW, SHORT, WAIT_MS = 2000, 60, 20000
 WAYS = ("surface", "native")
@@ -99,7 +100,7 @@ class _Window(unittest.TestCase):
     def running(self) -> list:
         """The picture's own animations that run: the change (p) and the two helpers on the content."""
         def kind(o):
-            return o.metaObject().className().split("_")[0]
+            return class_name(o).split("_")[0]
         return [o for o in self.win.findChildren(QObject) if o.property("running") and (
             kind(o) in ("Arrive", "Leave") or (o.inherits("QQuickNumberAnimation") and o.property("property") == "p"))]
 
@@ -836,7 +837,7 @@ class HideTests(_Window):
         self.win.setProperty("stowable", True)
 
     def leaves(self):
-        return [o for o in self.running() if o.metaObject().className().startswith("Leave")]
+        return [o for o in self.running() if class_name(o).startswith("Leave")]
 
     def shut(self) -> None:
         self.win.close()

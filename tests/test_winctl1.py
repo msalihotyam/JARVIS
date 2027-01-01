@@ -18,6 +18,7 @@ from PySide6.QtTest import QSignalSpy, QTest
 from jarvis.face import jobs_view, launch
 from jarvis.job_registry import Job, View
 from tests import test_jarvis_ctl as J
+from tests.loose_wrappers import class_name
 
 APP, shell, C, R, World, rec = T.APP, T.shell, J.C, J.R, J.World, J.rec
 WIN = 500                    # the window's pid
@@ -496,7 +497,7 @@ class AskTests(_Window):
                 self.go(state)
                 items = list(walk(self.item("header")))
                 self.assertEqual(["fullButton", "shrinkButton", "closeButton"],
-                                 [i.objectName() for i in items if i.metaObject().className().startswith("IconButton")])
+                                 [i.objectName() for i in items if class_name(i).startswith("IconButton")])
                 self.assertFalse({i.property("label") for i in items} & {"Yeniden Başlat", "JARVIS'i Kapat"})
         source = (T.shell2.QML / "Header.qml").read_text(encoding="utf-8")
         for gone in ("restartButton", "quitButton", "ctlReady", "ctlAsked", '"restart"', '"power"'):

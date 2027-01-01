@@ -20,6 +20,7 @@ import unittest
 
 from tests.test_g6u1_usage import UsageCase, descendants
 from tests import test_ui
+from tests.loose_wrappers import class_name, has_method
 from tests.test_ui import UiTestCase, pump, visual_items
 
 from PySide6.QtCore import QDateTime, QLocale, QObject  # noqa: E402
@@ -225,10 +226,10 @@ class RetiredPanelTests(UiTestCase):
         self.assertNotIn("signal openModel", top)
         root = self.window(self.bridge())
         names = {str(i.objectName()) for i in visual_items(root)}
-        classes = {i.metaObject().className() for i in visual_items(root)}
+        classes = {class_name(i) for i in visual_items(root)}
         self.assertFalse(names & {"modelSurface", "modelPanelScroll", "providerField", "claudeModelField"})
         self.assertFalse([c for c in classes if "ModelPanel" in c])
-        self.assertEqual(-1, root.metaObject().indexOfMethod("toggleModel()"))
+        self.assertFalse(has_method(root, "toggleModel()"))
         self.assertIsNone(root.findChild(QObject, "modelSurface"))
         self.assertEqual(0, self.execute_calls())
 

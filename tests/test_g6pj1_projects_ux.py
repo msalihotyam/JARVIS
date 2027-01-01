@@ -26,6 +26,7 @@ from PySide6.QtTest import QTest
 from jarvis.memory import SQLiteMemoryStore
 from tests import test_ui
 from tests.helpers import settled
+from tests.loose_wrappers import invoke
 from tests.test_ui import UiTestCase, pump
 from tests.test_scheduler_runner import setUpModule, tearDownModule  # noqa: F401
 
@@ -192,7 +193,7 @@ class CreateTests(Case):
         bridge.setPage("projects")
         pump(300)
         page = self.item(root, "projectsPage")
-        page.metaObject().invokeMethod(page, "focusCreate")
+        invoke(page, "focusCreate")
         settled(200, lambda: self.assertTrue(self.popup(root, "newProjectDialog").property("opened")))
 
 

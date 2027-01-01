@@ -24,6 +24,7 @@ import jarvis.face.view  # noqa: E402,F401  registers the Theme singleton of Arr
 from jarvis.face.tokens import as_qml_dict  # noqa: E402
 from tests import qml_contract  # noqa: E402
 from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402
+from tests.loose_wrappers import invoke  # noqa: E402
 
 _APP = QGuiApplication.instance() or QGuiApplication([])
 
@@ -435,7 +436,7 @@ class PairScreenTests(unittest.TestCase):
                     QTest.keyClick(self.view, key)
                 pump()
                 self.assertEqual((self.face.submits, self.face.edits), ([], []))
-                self.root.metaObject().invokeMethod(self.root, "submit")     # whoever asks: a hidden form sends nothing
+                invoke(self.root, "submit")     # whoever asks: a hidden form sends nothing
                 self.assertEqual(self.face.submits, [])
         self.load(dict(READY))
         before = self.view.activeFocusItem()                                 # not in the form: nothing is moved
@@ -443,10 +444,10 @@ class PairScreenTests(unittest.TestCase):
         self.assertEqual(self.view.activeFocusItem(), before)
         self.assertNotEqual(before, self.root)
         self.load(dict(READY))
-        self.root.metaObject().invokeMethod(self.root, "submit")             # the shown form still does
+        invoke(self.root, "submit")             # the shown form still does
         self.assertEqual(len(self.face.submits), 1)
         self.root.setVisible(False)
-        self.root.metaObject().invokeMethod(self.root, "submit")
+        invoke(self.root, "submit")
         self.assertEqual(len(self.face.submits), 1)
 
     def assertFormLetGo(self, name):

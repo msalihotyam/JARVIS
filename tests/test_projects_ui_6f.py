@@ -84,6 +84,7 @@ from PySide6.QtTest import QTest
 from jarvis.conversation import append_turn
 from jarvis.memory import SQLiteMemoryStore
 from tests.helpers import settled, wait_still, wait_until
+from tests.loose_wrappers import class_name
 from tests.test_projects_ui import ProjectsUiCase
 from tests.test_scheduler_runner import setUpModule, tearDownModule  # noqa: F401
 from tests.test_ui import _APP, ambient_on, drawn_at_rest, pump
@@ -1388,8 +1389,8 @@ BAR = ("brandWordmark", "brandTagline", "settingsOrb", "jarvisCore", "commandStr
 
 def attach_dialog(root):
     """The "Projeye bağla" dialog by its type (the composer's file picker shares its objectName)."""
-    found = [d for d in root.findChildren(QObject, "attachDialog") if d.metaObject().className().startswith("AttachDialog")]
-    assert len(found) == 1, [d.metaObject().className() for d in root.findChildren(QObject, "attachDialog")]
+    found = [d for d in root.findChildren(QObject, "attachDialog") if class_name(d).startswith("AttachDialog")]
+    assert len(found) == 1, [class_name(d) for d in root.findChildren(QObject, "attachDialog")]
     return found[0]
 
 
@@ -1662,7 +1663,7 @@ class ChatHeaderTests(SidebarNavCase):
         bridge = self.bridge()
         root = self.window(bridge)
         named = root.findChildren(QObject, "attachDialog")
-        kinds = sorted(d.metaObject().className().split("_")[0] for d in named)
+        kinds = sorted(class_name(d).split("_")[0] for d in named)
         self.assertEqual(2, len(named), kinds)                                          # the picker and the dialog
         dialog = attach_dialog(root)
         self.assertIsNotNone(dialog.property("preferredWidth"))
@@ -1915,7 +1916,7 @@ class SweepCase(PunchListCase):
         node = text
         for _ in range(5):
             for child in node.childItems():
-                if "HoverTip" in child.metaObject().className() and child.property("active") and child.property("text"):
+                if "HoverTip" in class_name(child) and child.property("active") and child.property("text"):
                     return True
             node = node.parentItem()
             if node is None:
@@ -1924,7 +1925,7 @@ class SweepCase(PunchListCase):
             if node.objectName() == "sidebarPinnedConversation" and node.property("pinned") is True:
                 return True
             for child in node.childItems():
-                if "HoverTip" in child.metaObject().className() and child.property("active") and child.property("text"):
+                if "HoverTip" in class_name(child) and child.property("active") and child.property("text"):
                     return True
         return False
 
@@ -1948,7 +1949,7 @@ class SweepCase(PunchListCase):
             value = text.property("text")
             if not text.isVisible() or not isinstance(value, str) or not value:
                 continue
-            if "TextInput" in text.metaObject().className() or "TextField" in text.metaObject().className():
+            if "TextInput" in class_name(text) or "TextField" in class_name(text):
                 continue                                                        # an editable field scrolls its text
             if text.width() <= 0 or text.property("contentWidth") is None or text.property("opacity") == 0:
                 continue
@@ -2191,7 +2192,7 @@ class SweepDefectTests(SweepCase):
         self.tap(root, self.item(root, "chatHeaderMenu"))
         header = self.item(root, "conversationContextHeader")
         self.assertTrue(header.property("truncated"))
-        tip = [c for c in header.childItems() if "HoverTip" in c.metaObject().className()][0]
+        tip = [c for c in header.childItems() if "HoverTip" in class_name(c)][0]
         self.assertEqual((True, bridge.conversationTitle), (tip.property("active"), tip.property("text")))
         QMetaObject.invokeMethod(self.popup_named(root, "conversationSwitcherContext"), "close")
         pump(400)
@@ -2210,7 +2211,7 @@ class SweepDefectTests(SweepCase):
         self.assertLessEqual(subtitle.mapToScene(QPointF(subtitle.width(), 0)).x(),
                              self.item(root, "summaryPeekClose").mapToScene(QPointF(0, 0)).x())  # never under the close button
         self.assertTrue(subtitle.property("truncated"))
-        tip = [c for c in subtitle.childItems() if "HoverTip" in c.metaObject().className()][0]
+        tip = [c for c in subtitle.childItems() if "HoverTip" in class_name(c)][0]
         self.assertEqual((True, scope), (tip.property("active"), tip.property("text")))
         self.no_clipped_text(root, peek, "Focus peek")
         self.assertEqual(0, self.execute_calls())

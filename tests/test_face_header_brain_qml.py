@@ -11,6 +11,7 @@ from PySide6.QtQuick import QQuickItem, QQuickView  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 
 from jarvis.face import port, view  # noqa: E402
+from tests.loose_wrappers import class_name  # noqa: E402
 from tests.test_face_ui_gc import own_views  # noqa: E402
 from tests.test_face_view import APP, BrainScript, FallbackFace, brain_face, settle  # noqa: E402
 
@@ -232,7 +233,7 @@ class BrainChipQmlTest(unittest.TestCase):
         self.assertLessEqual(top.x() + scroll.width(), v.width())
         self.assertGreater(scroll.property("contentHeight"), scroll.height())
         self.assertEqual(len(self.entries(v)), 16)
-        bar = next(c for c in scroll.childItems() if c.metaObject().className().startswith("ScrollBar")
+        bar = next(c for c in scroll.childItems() if class_name(c).startswith("ScrollBar")
                    or c.inherits("QQuickScrollBar"))
         for entry in self.entries(v):  # the bar never covers an entry
             self.assertLessEqual(entry.mapToScene(QPointF(entry.width(), 0)).x(), bar.mapToScene(QPointF(0, 0)).x())

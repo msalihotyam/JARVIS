@@ -23,6 +23,7 @@ from __future__ import annotations
 import re
 import unittest
 
+from tests.loose_wrappers import class_name
 from tests.test_ui import _APP, UiTestCase, pump  # noqa: F401 - the offscreen platform and the application
 
 from PySide6.QtCore import Q_ARG, QMetaObject, QPointF, QUrl  # noqa: E402
@@ -275,7 +276,7 @@ class LiveMotionTests(UiTestCase):
         return found
 
     def tip_of(self, owner):
-        tips = [c for c in owner.childItems() if "HoverTip" in c.metaObject().className()]
+        tips = [c for c in owner.childItems() if "HoverTip" in class_name(c)]
         self.assertEqual(1, len(tips), owner.objectName())
         return tips[0]
 

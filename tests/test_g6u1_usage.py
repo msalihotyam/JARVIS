@@ -17,6 +17,7 @@ from __future__ import annotations
 import unittest
 from datetime import datetime, timedelta
 
+from tests.loose_wrappers import class_name
 from tests.test_ui import _APP, pump  # noqa: F401 - the offscreen platform and the application
 
 import shiboken6  # noqa: E402
@@ -123,7 +124,7 @@ class RingTests(UsageCase):
         self.assertEqual(before, halo.rotation())
 
     def test_a_click_opens_and_a_second_click_closes_the_popover_and_the_tip_names_it(self) -> None:
-        tip = [c for c in self.ring.childItems() if "HoverTip" in c.metaObject().className()]
+        tip = [c for c in self.ring.childItems() if "HoverTip" in class_name(c)]
         self.assertEqual(1, len(tip))
         self.assertEqual("Usage not reported · details", tip[0].property("text"))
         self.ring.setProperty("rows", [{"window": "five_hour", "remaining": 72, "resets_at": 0}])
@@ -215,7 +216,7 @@ class PopoverTests(UsageCase):
         self.assertEqual("%28", self.text_in("usageRow_five_hour", "usageRowUsed").property("text"))
         self.assertEqual("2 sa 30 dk sonra sıfırlanır", self.text_in("usageRow_five_hour", "usageRowReset").property("text"))
         self.assertEqual("%28", self.named("usageRingText").property("text"))
-        tip = [c for c in self.ring.childItems() if "HoverTip" in c.metaObject().className()][0]
+        tip = [c for c in self.ring.childItems() if "HoverTip" in class_name(c)][0]
         self.assertEqual("5 saatlik kullanım %28 · ayrıntılar", tip.property("text"))
         self.assertEqual("Sağlayıcının bildirdiği değerler; bildirilmeyen değer tahmin edilmez.",
                          self.named("usageFootnote", body).property("text"))

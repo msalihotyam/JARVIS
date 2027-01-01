@@ -28,6 +28,7 @@ from jarvis.dora_shot import Ask  # noqa: E402
 from jarvis.face import local_service, net_server, port, service_config, service_host, shell  # noqa: E402
 from jarvis.face import shot_attach, tokens, wire  # noqa: E402
 from jarvis.face.port import Command  # noqa: E402
+from tests.loose_wrappers import properties  # noqa: E402
 from tests.test_face_host_feed import NOW, make_root  # noqa: E402
 from tests.test_face_host_parity import Transcriber, _speaking_tts  # noqa: E402
 from tests.test_face_local_service import until  # noqa: E402
@@ -260,13 +261,12 @@ class QuestionTest(WireCase):
             while stack:
                 item = stack.pop()
                 count += 1
-                meta = item.metaObject()
-                for i in range(meta.propertyCount()):
-                    if meta.property(i).typeName() in ("QString", "QVariant", "QVariantList", "QVariantMap", "QJSValue"):
+                for name, kind in properties(item):
+                    if kind in ("QString", "QVariant", "QVariantList", "QVariantMap", "QJSValue"):
                         try:
-                            texts.append(str(item.property(meta.property(i).name())))
+                            texts.append(str(item.property(name)))
                         except RuntimeError:  # a view's own model has no Python type
-                            self.assertIn(meta.property(i).name(), ("model", "contentModel"))
+                            self.assertIn(name, ("model", "contentModel"))
                 texts.append(str(QQmlProperty.read(item, "Accessible.name")))
                 stack += item.childItems() if hasattr(item, "childItems") else item.findChildren(QObject)
             self.assertIn(SENTENCE, texts)  # the walk does reach the question

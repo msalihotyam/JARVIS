@@ -24,6 +24,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 from jarvis.face import geometry, shell, view  # noqa: E402
 import jarvis.run_registry as run_registry  # noqa: E402
 from tests.helpers import CHECK_FLOOR_MS, wait_until  # noqa: E402
+from tests.loose_wrappers import class_name  # noqa: E402
 from tests.test_face_talk_flow import FakeMic  # noqa: E402
 
 _APP = QApplication.instance() or QApplication([])
@@ -160,7 +161,7 @@ class ShellTests(unittest.TestCase):
 
         def visit(item):
             if (not item.isVisible() or item.objectName() == "footer"
-                    or item.metaObject().className().split("_")[0] in HOSTED):
+                    or class_name(item).split("_")[0] in HOSTED):
                 return
             if item.inherits("QQuickMouseArea") or item.inherits("QQuickAbstractButton"):
                 owner = item
@@ -414,7 +415,7 @@ class ShellTests(unittest.TestCase):
                 self.assertEqual("", self.win.property("notice"))
 
     def find(self, item, kinds):
-        if item.metaObject().className().split("_")[0] in kinds:
+        if class_name(item).split("_")[0] in kinds:
             return item
         for child in item.childItems():
             hit = self.find(child, kinds)

@@ -18,6 +18,7 @@ from PySide6.QtCore import QPointF
 import tests.test_face_board_tab_qml as board_mod
 import tests.test_face_remaining_tab_qml as remaining_mod
 import tests.test_face_topic_rail_qml as rail_mod
+from tests.loose_wrappers import class_name
 from jarvis.face.tokens import as_qml_dict
 from tests.qml_contract import check_file
 
@@ -108,7 +109,7 @@ class Cila9BoardTests(board_mod.BoardTabTests):
         rows = self.items("laneRow")
         self.assertEqual(len(rows), len(board_mod.FULL["lanes"]))
         for row in rows:                                     # FACECONVROWS1C: two lines, so min 44 or text + space_8
-            text = [c for c in row.childItems() if "Column" in c.metaObject().className()][0]
+            text = [c for c in row.childItems() if "Column" in class_name(c)][0]
             self.assertEqual(row.height(), max(TK["size_control_min"], text.height() + TK["space_8"]))
         self.quiet()
 

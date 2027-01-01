@@ -25,6 +25,7 @@ import jarvis.face.view  # noqa: E402,F401  registers the Theme singleton of Arr
 from jarvis.face.tokens import as_qml_dict  # noqa: E402
 from tests import qml_contract  # noqa: E402
 from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402
+from tests.loose_wrappers import class_name  # noqa: E402
 
 _APP = QGuiApplication.instance() or QGuiApplication([])
 
@@ -216,7 +217,7 @@ class PairCodeCardTests(unittest.TestCase):
         return found[0]
 
     def of_class(self, name):
-        return [i for i in walk(self.root) if i.metaObject().className() == name]
+        return [i for i in walk(self.root) if class_name(i) == name]
 
     def at(self, item):
         point = item.mapToScene(QPointF(0, 0))
@@ -227,7 +228,7 @@ class PairCodeCardTests(unittest.TestCase):
 
     def acc(self, item):
         for child in item.children():
-            if child.metaObject().className().startswith("QQuickAccessibleAttached"):
+            if class_name(child).startswith("QQuickAccessibleAttached"):
                 return child.property("name")
         return None
 

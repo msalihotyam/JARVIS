@@ -16,6 +16,7 @@ import unittest
 import tests.test_ui as ui
 from tests.test_ui import _APP, StreamingModel, UiTestCase, ambient_on, find, pump  # noqa: F401 - _APP: the application
 from tests.helpers import settled, wait_until
+from tests.loose_wrappers import class_name
 from tests.test_intent import proposal, task_proposal
 
 from PySide6.QtCore import QMetaObject, QPointF  # noqa: E402
@@ -39,7 +40,7 @@ class FeedCase(UiTestCase):
         def walk(item):
             color = item.property("color")
             rectangle = color is not None
-            out.append((item.metaObject().className(), round(item.width(), 1), round(item.height(), 1),
+            out.append((class_name(item), round(item.width(), 1), round(item.height(), 1),
                         QColor(color).name(QColor.HexArgb) if rectangle else "",
                         (QQmlProperty.read(item, "border.width"), QColor(QQmlProperty.read(item, "border.color")).name()) if rectangle else ()))
             for child in item.childItems():

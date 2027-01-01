@@ -12,6 +12,7 @@ from PySide6.QtTest import QSignalSpy, QTest
 from tests import qml_contract
 from tests import test_face_full_layout as full  # module alias: its TestCase is not collected twice
 from tests.helpers import CHECK_FLOOR_MS, wait_until
+from tests.loose_wrappers import class_name
 
 QML = Path(__file__).resolve().parents[1] / "jarvis" / "face" / "qml"
 NAMES = {"fullButton": ("Pencereye dön", "Tam ekran"), "shrinkButton": ("Halkaya küçült", "Halkaya küçült"),
@@ -26,7 +27,7 @@ def walk(item):
 
 
 def kind(item) -> str:
-    return item.metaObject().className().split("_")[0]
+    return class_name(item).split("_")[0]
 
 
 def owner(item):

@@ -14,6 +14,7 @@ import re
 import unittest
 
 from tests import test_dfcoreb, test_ui
+from tests.loose_wrappers import class_name
 from tests.test_dfcoreb import CORE, QML_DIR, StubBridge
 from tests.test_ui import UiTestCase, pump
 
@@ -28,9 +29,9 @@ INVALID = ("", "bogus", 1, None, "x" * 10240)
 
 def layers(core) -> list[str]:
     """The design layer the core's Loader holds now (a replaced one may still await deletion)."""
-    return [o.property("item").metaObject().className().split("_")[0] for o in core.findChildren(QObject)
-            if o.metaObject().className() == "QQuickLoader" and o.property("item") is not None
-            and re.match(r"(Classic|Reactor)Layer", o.property("item").metaObject().className())]
+    return [class_name(o.property("item")).split("_")[0] for o in core.findChildren(QObject)
+            if class_name(o) == "QQuickLoader" and o.property("item") is not None
+            and re.match(r"(Classic|Reactor)Layer", class_name(o.property("item")))]
 
 
 class CoreSkinPreferenceTests(UiTestCase):
@@ -172,7 +173,7 @@ class CoreSkinDrawerTests(UiTestCase):
         self.assertEqual(["ClassicLayer"], layers(core))
         self.click(root, "settingsOrb")
         scroll = self.item(root, "coreSkin_classic").parentItem()
-        while scroll.metaObject().className() != "QQuickFlickable":     # the selector sits last in the panel
+        while class_name(scroll) != "QQuickFlickable":     # the selector sits last in the panel
             scroll = scroll.parentItem()
         scroll.setProperty("contentY", scroll.property("contentHeight") - scroll.property("height"))
         pump(100)

@@ -17,6 +17,7 @@ from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
 
 from tests.adversarial import HOSTILE_TEXT, each
+from tests.loose_wrappers import class_name
 from tests.test_face_ring_qml import TOKENS as RING_TOKENS, split_code
 
 QML_DIR = Path(__file__).resolve().parents[1] / "jarvis" / "face" / "qml"
@@ -157,7 +158,7 @@ class RailCase(unittest.TestCase):
         return QColor(item.property(prop)).name()
 
     def texts(self):
-        return [i.property("text") for i in self.walk() if i.metaObject().className().startswith("QQuickText")]
+        return [i.property("text") for i in self.walk() if class_name(i).startswith("QQuickText")]
 
 
 class StaticContractTest(unittest.TestCase):

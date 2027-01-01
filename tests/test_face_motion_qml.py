@@ -21,6 +21,7 @@ from PySide6.QtWidgets import QApplication
 
 import jarvis.face.view  # noqa: F401  registers the Theme singleton
 from jarvis.face import tokens
+from tests.loose_wrappers import invoke
 
 _APP = QApplication.instance() or QApplication([])
 QML_DIR = Path(__file__).resolve().parents[1] / "jarvis" / "face" / "qml"
@@ -141,10 +142,10 @@ class Motion(unittest.TestCase):
         return found
 
     def do(self, name: str) -> None:
-        self.assertTrue(self.win.metaObject().invokeMethod(self.win, name))
+        self.assertTrue(invoke(self.win, name))
 
     def play(self, helper) -> None:
-        self.assertTrue(helper.metaObject().invokeMethod(helper, "play"))
+        self.assertTrue(invoke(helper, "play"))
 
     def until(self, test, what: str) -> None:
         end = time.monotonic() + WAIT_S                                       # a bound only, never the result

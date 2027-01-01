@@ -20,6 +20,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt
 
+from tests.loose_wrappers import class_name
 from tests.test_menus_6g import MenuCase
 from tests.test_scheduler_runner import setUpModule, tearDownModule  # noqa: F401
 from tests.test_ui import pump
@@ -117,9 +118,9 @@ class RightClickTests(MenuCase):
         popups = [o for o in root.findChildren(QObject)
                   if o.inherits("QQuickPopup") and not o.inherits("QQuickToolTip") and o.property("visible")]
         self.assertEqual([menu_name], [o.objectName() for o in popups], field)
-        self.assertTrue(popups[0].metaObject().className().startswith("EditMenu"), field)
+        self.assertTrue(class_name(popups[0]).startswith("EditMenu"), field)
         stock = [o for o in root.findChildren(QObject)
-                 if (o.inherits("QQuickMenu") or "TextEditingContextMenu" in o.metaObject().className()) and o.property("visible")]
+                 if (o.inherits("QQuickMenu") or "TextEditingContextMenu" in class_name(o)) and o.property("visible")]
         self.assertEqual([], stock, field)
         self.key(root, Qt.Key_Escape)
         self.assertEqual(0, self.execute_calls())

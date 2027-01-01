@@ -25,6 +25,7 @@ from PySide6.QtWidgets import QApplication
 
 import jarvis.face.view  # noqa: F401  registers the Theme singleton
 from jarvis.face import tokens
+from tests.loose_wrappers import class_name, has_property, invoke
 
 QML_DIR = Path(__file__).resolve().parents[1] / "jarvis" / "face" / "qml"
 OWNED = ("Header", "ModeSwitch", "TalkButton", "StatusRing", "Composer", "RingDock", "AnswerStrip")
@@ -191,7 +192,7 @@ class Base(unittest.TestCase):
 
     def helpers(self) -> list:
         return [o for o in self.objects()
-                if all(o.metaObject().indexOfProperty(n) >= 0 for n in ("progress", "running", "target"))]
+                if all(has_property(o, n) for n in ("progress", "running", "target"))]
 
     def helper(self, inside):
         """The motion helper whose target is the given item or lies directly around or in it."""
@@ -213,7 +214,7 @@ class Base(unittest.TestCase):
     def tint(self):
         """The hover and press colour that is drawn over the face of the talk button."""
         face = self.find("talkFace")
-        return next(c for c in face.childItems() if c.metaObject().className().startswith("QQuickRectangle"))
+        return next(c for c in face.childItems() if class_name(c).startswith("QQuickRectangle"))
 
     def colour(self, name: str) -> str:
         return self.face.values["tokens"][name].lower()
@@ -483,7 +484,7 @@ class Microphone(Base):
 
     def quiet_now(self) -> None:
         for h in self.helpers():
-            h.metaObject().invokeMethod(h, "settle")
+            invoke(h, "settle")
 
     def test_a_calm_word_fades_in_and_ends_at_rest(self) -> None:
         self.slow(BAR)
@@ -556,7 +557,7 @@ class Buttons(Base):
         return next(h for h in self.helpers() if h.property("target") in item.childItems())
 
     def menu(self):
-        return next(h for h in self.helpers() if h.property("target").metaObject().indexOfProperty("shown") >= 0)
+        return next(h for h in self.helpers() if has_property(h.property("target"), "shown"))
 
     def test_mode_pill_same_end_with_and_without_motion(self) -> None:
         def to(key):
@@ -687,7 +688,7 @@ class Dock(Base):
         self.assertEqual([(True, self.win.width()), (False, self.win.width())], seen)
 
     def animations(self, objects) -> list:
-        return [o for o in objects if all(o.metaObject().indexOfProperty(n) >= 0 for n in ("running", "paused", "loops"))]
+        return [o for o in objects if all(has_property(o, n) for n in ("running", "paused", "loops"))]
 
     def all_animations(self) -> list:
         """Those of the items and those that the window itself holds, which are not in its item tree."""
@@ -755,7 +756,7 @@ class Dock(Base):
 
     def area(self, item):
         root = item.parentItem() if item.objectName() == "talkFace" else item  # the talk button's area lies beside its face
-        areas = [o for o in root.findChildren(QObject) if o.metaObject().indexOfProperty("containsMouse") >= 0]
+        areas = [o for o in root.findChildren(QObject) if has_property(o, "containsMouse")]
         self.assertEqual(1, len(areas), item.objectName())
         return areas[0]
 

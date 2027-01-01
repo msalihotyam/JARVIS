@@ -14,6 +14,7 @@ from PySide6.QtCore import QMetaObject, QObject
 from PySide6.QtGui import QColor, QFont
 
 import tests.test_face_composer_qml as base
+from tests.loose_wrappers import class_name
 
 QML_DIR = Path(__file__).resolve().parents[1] / "jarvis" / "face" / "qml"
 LISTENING = base.VIEW["listening"]
@@ -75,7 +76,7 @@ class Acceptance(base.Rig):
     def test_a2_mic_is_a_vector(self) -> None:
         self.open_bar(talkAvailable=True)
         mic, glyph = obj(self, "talkMic"), obj(self, "talkGlyph")
-        self.assertIn("Shape", mic.metaObject().className())
+        self.assertIn("Shape", class_name(mic))
         self.assertEqual((mic.property("visible"), mic.property("width"), mic.property("height"),
                           glyph.property("visible")), (True, 18, 18, False))
         self.set(composer=LISTENING)
@@ -112,7 +113,7 @@ class Acceptance(base.Rig):
         attach = obj(self, "attachButton")
         self.assertEqual((attach.property("visible"), attach.property("enabled")), (True, True))
         self.assertGreaterEqual(min(attach.property("width"), attach.property("height")), 44)
-        self.assertNotEqual([c for c in attach.findChildren(QObject) if "MouseArea" in c.metaObject().className()], [])
+        self.assertNotEqual([c for c in attach.findChildren(QObject) if "MouseArea" in class_name(c)], [])
         before = list(self.face.calls)
         self.click("attachButton")
         self.assertEqual((self.face.calls, self.win.property("attachCount")), (before, 0))
@@ -160,17 +161,17 @@ class Negative(base.Rig):
 
 
 def kids(item, kind: str) -> list:
-    return [c for c in item.childItems() if kind in c.metaObject().className()]
+    return [c for c in item.childItems() if kind in class_name(c)]
 
 
 def by_text(rig, text: str):
-    found = [c for c in rig.win.findChildren(QObject) if "Text" in c.metaObject().className() and c.property("text") == text]
+    found = [c for c in rig.win.findChildren(QObject) if "Text" in class_name(c) and c.property("text") == text]
     rig.assertEqual(len(found), 1, text)
     return found[0]
 
 
 def stroke(rig) -> str:
-    paths = [c for c in obj(rig, "talkMic").findChildren(QObject) if "ShapePath" in c.metaObject().className()]
+    paths = [c for c in obj(rig, "talkMic").findChildren(QObject) if "ShapePath" in class_name(c)]
     rig.assertEqual(len(paths), 1)
     return colour_of(QQmlProperty.read(paths[0], "strokeColor"))
 

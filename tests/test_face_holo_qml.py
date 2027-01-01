@@ -24,6 +24,7 @@ import jarvis.face.view  # noqa: E402, F401  registers the Theme singleton
 from jarvis.face.tokens import as_qml_dict  # noqa: E402
 from tests import qml_contract  # noqa: E402
 from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402
+from tests.loose_wrappers import class_name  # noqa: E402
 
 _APP = QGuiApplication.instance() or QGuiApplication([])
 
@@ -174,7 +175,7 @@ class HoloCardTests(unittest.TestCase):
 
     def acc(self, item):
         return next((c.property("name") for c in item.children()
-                     if c.metaObject().className().startswith("QQuickAccessibleAttached")), None)
+                     if class_name(c).startswith("QQuickAccessibleAttached")), None)
 
     def svg(self, width, height, name="resim.svg", body=None):
         folder = tempfile.TemporaryDirectory()
@@ -185,7 +186,7 @@ class HoloCardTests(unittest.TestCase):
 
     def assertNothing(self):
         self.assertEqual((self.root.width(), self.root.height()), (0, 0))
-        drawn = [i.metaObject().className() for i in walk(self.root)]
+        drawn = [class_name(i) for i in walk(self.root)]
         self.assertEqual([n for n in drawn if n.startswith(("QQuickText", "QQuickImage", "QQuickRectangle"))], [])
 
     def test_neg_empty_view_draws_nothing(self):

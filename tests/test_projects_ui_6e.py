@@ -38,6 +38,7 @@ from jarvis.ui.i18n import CATALOG_DIR, load_catalog, localization, render, tx
 from tests.test_projects_ui import ProjectsUiCase
 from tests.test_scheduler_runner import setUpModule, tearDownModule  # noqa: F401
 from tests.helpers import settled
+from tests.loose_wrappers import class_name
 from tests.test_ui import _APP, UiTestCase, ambient_on, pump
 
 SURFACES = ("TopBar", "HistoryPage", "ProjectsPage", "AttachDialog", "ConversationDeleteDialog", "Composer",
@@ -307,8 +308,8 @@ SIZES = ((1100, 700), (1280, 760), (1920, 1080))
 def attach_dialog(root):
     """The "Projeye bağla" dialog, by its type: the composer's file picker has
     the objectName "attachDialog" too (Gate 6F: the lookup is unambiguous)."""
-    found = [d for d in root.findChildren(QObject, "attachDialog") if d.metaObject().className().startswith("AttachDialog")]
-    assert len(found) == 1, [d.metaObject().className() for d in root.findChildren(QObject, "attachDialog")]
+    found = [d for d in root.findChildren(QObject, "attachDialog") if class_name(d).startswith("AttachDialog")]
+    assert len(found) == 1, [class_name(d) for d in root.findChildren(QObject, "attachDialog")]
     return found[0]
 # Built in the real window's engine (its Theme, i18n and imports); no surface
 # adopts these parts before C3-C5, so they are exercised here on their own.
@@ -1158,7 +1159,7 @@ class ListCase(DialogAdoptionCase):
         pump(150)
 
     def apart(self, items) -> None:
-        boxes = [(i.objectName() or i.metaObject().className(), self.rect(i)) for i in items if i.isVisible() and i.width() > 0]
+        boxes = [(i.objectName() or class_name(i), self.rect(i)) for i in items if i.isVisible() and i.width() > 0]
         for a in range(len(boxes)):
             for b in range(a + 1, len(boxes)):
                 self.assertFalse(boxes[a][1].intersects(boxes[b][1]), (boxes[a], boxes[b]))

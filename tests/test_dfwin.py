@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from tests.test_ui import _APP, UiTestCase, find, pump, reflow_still, tap  # noqa: F401 - the offscreen platform and the application
 from tests.helpers import wait_until
+from tests.loose_wrappers import class_name
 from tests.test_v21win import items
 
 from PySide6.QtCore import SIGNAL, QObject, Qt  # noqa: E402
@@ -37,7 +38,7 @@ class WindowPowerV2Tests(UiTestCase):
 
     def live_state(self, root, fx):
         """The window's own items (everything but the effect): geometry, scale, turn, opacity."""
-        return [(c.metaObject().className(), c.x(), c.y(), c.width(), c.height(), c.scale(), c.rotation(), c.opacity())
+        return [(class_name(c), c.x(), c.y(), c.width(), c.height(), c.scale(), c.rotation(), c.opacity())
                 for c in root.contentItem().childItems() if c is not fx]
 
     def stage(self, fx):

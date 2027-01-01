@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 import unittest
 
+from tests.loose_wrappers import class_name
 from tests.test_ui import _APP, pump  # noqa: F401 - the offscreen platform and the application
 
 from PySide6.QtCore import Property, QObject, QUrl, Signal  # noqa: E402
@@ -100,12 +101,12 @@ JarvisCore {{ width: {size}; height: {size}; active: false; design: "{design}" }
 
     @staticmethod
     def layer(core):
-        return [o for o in core.findChildren(QObject) if o.metaObject().className().startswith("ReactorLayer")]
+        return [o for o in core.findChildren(QObject) if class_name(o).startswith("ReactorLayer")]
 
     @staticmethod
     def running(core) -> list[str]:
-        return [o.metaObject().className() for o in core.findChildren(QObject)
-                if re.search(r"Animation|Timer", o.metaObject().className()) and o.property("running")]
+        return [class_name(o) for o in core.findChildren(QObject)
+                if re.search(r"Animation|Timer", class_name(o)) and o.property("running")]
 
     def test_every_state_cycles_without_a_warning_and_frozen_is_fully_still(self) -> None:
         core, bridge, warnings = self.load("reactor")
@@ -135,7 +136,7 @@ JarvisCore {{ width: {size}; height: {size}; active: false; design: "{design}" }
                 core, _bridge, warnings = self.load(design, 324)
                 pump(50)
                 self.assertEqual(1, len([o for o in core.findChildren(QObject)
-                                         if o.metaObject().className().startswith("ClassicLayer")]))
+                                         if class_name(o).startswith("ClassicLayer")]))
                 self.assertEqual([], warnings)
 
     def test_the_layer_only_draws(self) -> None:

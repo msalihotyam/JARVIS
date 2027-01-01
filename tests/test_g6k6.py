@@ -17,6 +17,7 @@ from __future__ import annotations
 import unittest
 from datetime import datetime, timedelta, timezone
 
+from tests.loose_wrappers import class_name
 from tests.test_ui import _APP, PresentationTests, UiTestCase, pump, reflow_still, settled  # noqa: F401 - the offscreen platform and the application
 
 from PySide6.QtCore import QDateTime, QPointF, Qt  # noqa: E402
@@ -93,7 +94,7 @@ class GreetingTests(K6Case):
                 self.at(page, hour, minute)
                 self.assertTrue(text_item.property("text").startswith(word), (hour, minute, text_item.property("text")))
         # The clock the greeting reads is a running minute timer, not a value read once at load.
-        timers = [c for c in page.children() if c.metaObject().className().startswith("QQmlTimer")]
+        timers = [c for c in page.children() if class_name(c).startswith("QQmlTimer")]
         self.assertTrue([t for t in timers if t.property("interval") == 60000 and t.property("running")], timers)
 
     def test_the_home_greeting_follows_the_time_of_day(self) -> None:

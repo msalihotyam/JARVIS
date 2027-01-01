@@ -14,6 +14,7 @@ from tests import test_face_net_server as server
 from tests import test_face_pane_qml as pane
 from tests import test_face_port as records
 from tests import test_face_reading_qml as reading
+from tests.loose_wrappers import class_name
 
 
 def wait_for(condition):
@@ -39,7 +40,7 @@ class ApprovalTests(unittest.TestCase):
         self.assertEqual(self.one("cardBody").property("text"), card.PLAN["body"])
         self.assertTrue(any(i.isVisible() for i in self.items("cardShield")))
         def shown():                                             # every visible item in the view + visible windows
-            return ([(i.metaObject().className(), i.objectName(), i.x(), i.y(), i.width(), i.height(), i.opacity(),
+            return ([(class_name(i), i.objectName(), i.x(), i.y(), i.width(), i.height(), i.opacity(),
                       str(i.property("text"))) for i in card.walk(self.view.contentItem()) if i.isVisible()],
                     sum(w.isVisible() for w in QGuiApplication.topLevelWindows()))
         before, height = shown(), self.one("cardColumn").height()

@@ -24,6 +24,7 @@ import jarvis.face.view  # noqa: E402, F401  registers the Theme singleton
 from jarvis.face.tokens import as_qml_dict  # noqa: E402
 from tests import qml_contract  # noqa: E402
 from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402
+from tests.loose_wrappers import class_name  # noqa: E402
 
 _APP = QGuiApplication.instance() or QGuiApplication([])
 
@@ -212,7 +213,7 @@ class ApprovalCardTests(unittest.TestCase):
         return found[0]
 
     def kids(self, item, kind):
-        return [i for i in walk(item) if i is not item and i.metaObject().className() == kind]
+        return [i for i in walk(item) if i is not item and class_name(i) == kind]
 
     def at(self, item):
         p = item.mapToScene(QPointF(0, 0))
@@ -267,7 +268,7 @@ class ApprovalCardTests(unittest.TestCase):
         self.assertEqual((shield.width(), shield.height()), (TK["size_tab"], TK["size_tab"]))
         self.assertEqual((shield.width(), shield.property("radius")), (36, TK["radius_11"]))
         self.assertEqual(self.color(shield), tk("color_warn_bg"))
-        path, = (o for o in shield.findChildren(QObject) if "ShapePath" in o.metaObject().className())
+        path, = (o for o in shield.findChildren(QObject) if "ShapePath" in class_name(o))
         self.assertEqual(self.color(path, "strokeColor"), tk("color_warning"))
         dot, = self.kids(shield, "QQuickRectangle")
         self.assertEqual((dot.width(), dot.height(), dot.property("radius")), (4, 4, 2))
@@ -318,7 +319,7 @@ class ApprovalCardTests(unittest.TestCase):
         body, lock, glyph, note = (self.one(n) for n in ("cardBody", "cardLock", "cardLockGlyph", "cardLockNote"))
         self.assertNear(self.gap(body, lock), 10)
         self.assertEqual((glyph.width(), glyph.height()), (TK["size_glyph"], TK["size_glyph"]))
-        path, = (o for o in glyph.findChildren(QObject) if "ShapePath" in o.metaObject().className())
+        path, = (o for o in glyph.findChildren(QObject) if "ShapePath" in class_name(o))
         self.assertEqual(self.color(path, "strokeColor"), tk("color_needs_you"))
         self.assertEqual(path.property("strokeWidth"), 1.5)
         self.assertEqual(QColor(path.property("fillColor")).alpha(), 0)

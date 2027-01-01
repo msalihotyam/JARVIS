@@ -26,6 +26,7 @@ from jarvis.face import port, shell, speak_player
 from jarvis.face.tokens import as_qml_dict
 from tests import qml_contract
 from tests.helpers import wait_until
+from tests.loose_wrappers import has_method, has_property
 from tests.test_chart_fence import body, fence
 from tests.test_face_view import row, vm
 
@@ -134,8 +135,8 @@ class WindowCase(unittest.TestCase):
 
     def cell(self, text, top=None):
         found = [i for i in walk(top or self.win.contentItem())
-                 if i.isVisible() and i.metaObject().indexOfMethod("selectAll()") >= 0
-                 and i.metaObject().indexOfProperty("readOnly") >= 0 and i.property("text") is not None
+                 if i.isVisible() and has_method(i, "selectAll()")
+                 and has_property(i, "readOnly") and i.property("text") is not None
                  and text in str(i.property("text"))]
         self.assertTrue(found, f"no cell with {text!r}")
         return found[0]
@@ -325,7 +326,7 @@ class ViewTests(WindowCase):
         self.assertEqual(plot.property("canvasSize").height(), plot.height())
 
     def plot(self, top):
-        found = [i for i in walk(top) if i.metaObject().indexOfProperty("canvasSize") >= 0 and i.isVisible()]
+        found = [i for i in walk(top) if has_property(i, "canvasSize") and i.isVisible()]
         self.assertTrue(found, "no chart canvas")
         return max(found, key=lambda i: i.height())
 
