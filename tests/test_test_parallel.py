@@ -1141,7 +1141,7 @@ class WaitsLineTests(unittest.TestCase):
     """UILOCKLOG1: one line per run in waits.jsonl. The clock is a number that only the polls and the units move."""
 
     OTHER = 999991
-    KEYS = ["time", "lane", "train", "ui_wait_s", "ui_held_s", "pool_wait_s", "ui_units", "exit"]
+    KEYS = ["time", "lane", "train", "ui_wait_s", "ui_held_s", "pool_wait_s", "ui_units", "exit", "ui_yields"]
     GREEN, RED = RedUnitLineTests.GREEN, RedUnitLineTests.RED
 
     def setUp(self):
@@ -1268,7 +1268,7 @@ class WaitsLineTests(unittest.TestCase):
         row, = self.rows()
         self.assertEqual(self.KEYS, list(row))
         self.assertEqual({"time": "2027-01-01T09:00:00+00:00", "lane": "LANEX", "train": False, "ui_wait_s": 6.0,
-                          "ui_held_s": 7.0, "pool_wait_s": 4.0, "ui_units": 1, "exit": 0}, row)
+                          "ui_held_s": 7.0, "pool_wait_s": 4.0, "ui_units": 1, "exit": 0, "ui_yields": 0}, row)
 
     def test_a_run_cut_while_it_waited_writes_the_wait_and_no_exit_code(self):
         self.other_run_holds(pool_polls=1, ui_polls=99)
@@ -1281,6 +1281,54 @@ class WaitsLineTests(unittest.TestCase):
             self.run_main({"test_u": self.GREEN}, ui=["test_u"])
         row, = self.rows()
         self.assertEqual((5.0, 0, None), (row["ui_wait_s"], row["ui_held_s"], row["exit"]))
+
+    def train_joins_twice(self, cut_at=0):
+        """A train joins the line in the first two UI units. Each of our polls costs 5 s: the train takes the
+        lock in the first one and is done in the second. ``cut_at``: our run is cut in that poll."""
+        train = tp.UiLock(self.dir, "train")
+        train.entry["prio"] = -1
+        joins = [True, True]
+
+        def on_end(name):
+            self.now += 3.5  # a unit's child is asked twice
+            if joins and not any(e["id"] == train.entry["id"] for e in self.line()):
+                joins.pop()
+                self.assertFalse(train.try_acquire())
+
+        def wait(lock):
+            self.now += 5.0
+            self.polls += 1
+            if self.polls == cut_at:
+                raise KeyboardInterrupt
+            if train.held:
+                train.release()
+            else:
+                self.assertTrue(train.try_acquire())
+        self.patch("wait", wait, tp.UiLock)
+        return on_end
+
+    def line(self):
+        try:
+            return json.loads((self.dir / "ui-queue.json").read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return []
+
+    def test_the_log_sums_the_pieces(self):
+        units = {name: self.GREEN for name in ("test_u", "test_v", "test_w")}
+        code, text = self.run_main(units, ui=list(units), on_end=self.train_joins_twice())
+        self.assertEqual(0, code, text)
+        row, = self.rows()
+        self.assertEqual(self.KEYS, list(row))
+        self.assertEqual((20.0, 3, 0, 2), tuple(row[k] for k in ("ui_wait_s", "ui_units", "exit", "ui_yields")))
+        self.assertEqual(self.now - 100.0 - 20.0, row["ui_held_s"])  # every second that was no poll
+
+    def test_a_run_cut_in_a_later_piece_writes_both_sums(self):
+        units = {name: self.GREEN for name in ("test_u", "test_v", "test_w")}
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_main(units, ui=list(units), on_end=self.train_joins_twice(cut_at=3))
+        row, = self.rows()
+        self.assertEqual((15.0, None, 2), tuple(row[k] for k in ("ui_wait_s", "exit", "ui_yields")))
+        self.assertEqual(self.now - 100.0 - 15.0, row["ui_held_s"])
 
     def test_a_run_without_ui_units_writes_zero(self):
         self.patch("is_train", lambda folder: True)
@@ -1314,6 +1362,324 @@ class WaitsLineTests(unittest.TestCase):
         self.log.write_bytes(b"1\n{\"ti")
         tp._add_wait(self.log, b"new\n")
         self.assertEqual(b"1\n{\"ti\nnew\n", self.log.read_bytes())
+
+
+class UiYieldTests(unittest.TestCase):
+    """UILOCKYIELD1: the UI lock is shared between two UI units. The units are calls in this process, the clock is a
+    number that only they move, and the pause between two polls is an event or a step of the other run."""
+
+    DEAD, ARGS = 999991, argparse.Namespace(write_durations="", report="", durations=0, python=sys.executable)
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="jarvis-uiyield-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.now, self.events, self.polls, self.mutex = 100.0, [], 0, threading.RLock()
+        self.in_unit = lambda name: None
+        self.patch("pid_alive", lambda pid: pid == os.getpid())
+        self.patch("is_train", lambda folder: False)
+        self.patch("_say", lambda *args: None)
+        self.patch("worker_env", lambda index, bases: {})
+        self.patch("run_unit", self.run_unit)
+        self.patch("monotonic", lambda: self.now, tp.time)
+
+    def patch(self, name, value, target=tp):
+        patch = mock.patch.object(target, name, value)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def run_unit(self, python, unit, env, durations):
+        self.events.append(f"+{unit.module}")
+        try:
+            self.in_unit(unit.module)
+        finally:
+            self.events.append(f"-{unit.module}")
+        return tp.Result(unit, [], 0, "", 0.0)
+
+    def lock(self, lane="LANEX", prio=1):
+        with mock.patch.dict(os.environ, {"CONV_LANE": lane}):
+            lock = tp.UiLock(self.dir, "test")
+        lock.entry["prio"] = prio
+        return lock
+
+    def units(self, names, ui=True):
+        return [tp.Unit(name, [""], [f"tests.{name}.T.test"], 1.0, ui) for name in names]
+
+    def execute(self, lock, units, ui_workers=1, workers=1):
+        results, *_ = tp.execute(self.ARGS, units, ui_workers, workers, lock)
+        return [r.unit.module for r in results]
+
+    def pause(self):
+        """Between two polls; a run that polls this often waits for something that never comes."""
+        self.polls += 1
+        if self.polls > 1000:
+            raise AssertionError("waits for ever")
+        threading.Event().wait(0.01)  # a pause, never a verdict
+
+    def serve(self, lock, *others):
+        """Each poll of ``lock`` is a full turn of the first other run that gets the lock."""
+        def wait():
+            with self.mutex:
+                for other in others:
+                    if other.asked is not None and other.try_acquire():
+                        self.events.append(other.entry["lane"])
+                        other.release()
+                        return
+            self.pause()
+        lock.wait = wait
+
+    def started(self):
+        return [e.lstrip("+") for e in self.events if not e.startswith("-")]
+
+    def holder(self):
+        return (self.dir / "ui.json").read_text(encoding="utf-8")
+
+    def line(self):
+        return [e["lane"] for e in json.loads((self.dir / "ui-queue.json").read_text(encoding="utf-8"))]
+
+    def test_neg_two_runs_never_hold_at_once_over_a_yield(self):
+        """Two runs in two threads, units of 400 s: each gives the lock back after its second and fourth one."""
+        locks = {"a": self.lock("A"), "b": self.lock("B")}
+        b_waits, inside, clashes = threading.Event(), [], []
+        for lock in locks.values():
+            lock.wait = lambda lock=lock: (b_waits.set() if lock is locks["b"] else None, self.pause())
+
+        def in_unit(name):
+            inside.append(name)
+            if name == "a1":
+                self.assertTrue(b_waits.wait(10))
+            threading.Event().wait(0.02)  # room for the other run to break in
+            with self.mutex:
+                self.now += 400.0
+            if len(inside) != 1 or not locks[name[0]].held or locks["ab".replace(name[0], "")].held:
+                clashes.append((name, list(inside)))
+            inside.remove(name)
+        self.in_unit = in_unit
+        done = {}
+
+        def run(key):
+            done[key] = self.execute(locks[key], self.units([f"{key}{i}" for i in range(1, 6)]))
+        threads = {key: threading.Thread(target=run, args=(key,), daemon=True) for key in locks}
+        threads["a"].start()
+        while "+a1" not in self.events and threads["a"].is_alive():
+            threading.Event().wait(0.01)
+        threads["b"].start()
+        for thread in threads.values():
+            thread.join(30)
+        self.assertEqual([], clashes)
+        self.assertEqual(["a1", "a2", "b1", "b2", "a3", "a4", "b3", "b4", "a5", "b5"], self.started())
+        self.assertEqual({key: [f"{key}{i}" for i in range(1, 6)] for key in locks}, done)
+        self.assertEqual((2, 2), (locks["a"].yields, locks["b"].yields))
+
+    def test_neg_a_holder_that_dies_in_a_yield_blocks_nobody_and_lets_one_in(self):
+        """Dead after it joined the line (the lock is still its own), or after the lock went free."""
+        for freed in (False, True):
+            with self.subTest(freed=freed):
+                holder, first, second = self.lock("H"), self.lock("L1"), self.lock("L2")
+                holder.entry["pid"] = self.DEAD
+                holder.record = json.dumps({**json.loads(holder.record), "pid": self.DEAD})
+                with mock.patch.object(tp, "pid_alive", lambda pid: True):
+                    self.assertTrue(holder.try_acquire())
+                    self.assertFalse(first.try_acquire())
+                    self.assertFalse(second.try_acquire())
+                    if freed:
+                        holder.give_way()
+                        self.assertEqual("", self.holder())
+                    else:
+                        with mock.patch.object(holder, "_free", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                            holder.give_way()
+                        self.assertFalse(first.try_acquire())  # the lock is not free before the holder let go
+                    self.assertEqual(["L1", "L2", "H"], self.line())
+                self.assertFalse(second.try_acquire())
+                self.assertTrue(first.try_acquire())
+                self.assertFalse(second.try_acquire())
+                first.release()
+                self.assertTrue(second.try_acquire())
+                second.release()
+                self.assertEqual([], self.line())
+
+    def test_neg_a_running_unit_is_never_cut(self):
+        """Two UI processes: the train comes while u1 and u2 run, u1 ends first and u3 is not started."""
+        lock, train = self.lock(), self.lock("TRAIN", prio=-1)
+        both, asked, early = threading.Barrier(2), threading.Event(), []
+
+        def wait():
+            with self.mutex:
+                if train.asked is not None and train.try_acquire():
+                    self.events.append("TRAIN")
+                    train.release()
+                elif train.asked is not None and not asked.is_set():
+                    early.append((lock.held, self.holder() == lock.record))
+                    asked.set()
+            self.pause()
+        lock.wait = wait
+
+        def in_unit(name):
+            if name in ("u1", "u2"):
+                both.wait(10)
+            if name == "u2":
+                with self.mutex:
+                    self.assertFalse(train.try_acquire())
+                both.wait(10)
+                self.assertTrue(asked.wait(10))  # u1 has ended and its process asked for the next unit
+            elif name == "u1":
+                both.wait(10)
+        self.in_unit = in_unit
+        self.assertEqual(["u1", "u2", "u3", "u4"], sorted(self.execute(lock, self.units(["u1", "u2", "u3", "u4"]), ui_workers=2)))
+        self.assertEqual([(True, True)], early)  # the lock was ours as long as u2 ran
+        self.assertEqual(["-u1", "-u2", "TRAIN"], self.events[2:5])
+        self.assertEqual((1, 1), (lock.yields, self.events.count("TRAIN")))
+
+    def test_neg_nobody_waits_nobody_yields(self):
+        """Units of 700 s, and a line that is empty, holds only the dead or us, or is garbage."""
+        lock = self.lock()
+        lock.wait = lock.give_way = mock.Mock(side_effect=AssertionError("let go"))
+        entry = {**self.lock("L").entry, "prio": -1}
+        dead, own = {**entry, "pid": self.DEAD}, {**entry, "id": lock.entry["id"]}
+        no_prio = {k: v for k, v in entry.items() if k != "prio"}
+        texts = ["", "[]", "{", "7", "null", "[7]", "\x00\xff", json.dumps([dead]), json.dumps([own]), json.dumps([no_prio]),
+                 json.dumps([{**entry, "prio": float("inf")}]), json.dumps([{**entry, "prio": "x"}])]
+        records = []
+
+        def in_unit(name):
+            self.now += 700.0
+            records.append(self.holder())
+            (self.dir / "ui-queue.json").write_text(texts[int(name[1:])], encoding="utf-8")
+        self.in_unit = in_unit
+        names = [f"u{i:02}" for i in range(len(texts))]
+        self.assertEqual(names, self.execute(lock, self.units(names)))
+        self.assertEqual([lock.record] * len(texts), records)
+        self.assertEqual((0, ""), (lock.yields, self.holder()))
+        (self.dir / "ui-queue.json").write_text("[" * 60000, encoding="utf-8")
+        self.assertFalse(lock.due())
+
+    def test_neg_a_run_of_no_better_prio_waits_ten_minutes(self):
+        for ours, theirs, due in ((1, 1, False), (0, 1, False), (-1, -1, False), (-1, 1, False), (1, 0, True), (0, -1, True)):
+            with self.subTest(ours=ours, theirs=theirs):
+                lock, other = self.lock(prio=ours), self.lock("L", prio=theirs)
+                self.assertTrue(lock.try_acquire())
+                self.assertFalse(other.try_acquire())
+                self.now += 599.9
+                self.assertEqual(due, lock.due())
+                self.now += 0.2
+                self.assertTrue(lock.due())
+                other.release()
+                lock.release()
+
+    def test_neg_a_run_with_one_ui_unit_never_looks_at_the_line(self):
+        lock, train = self.lock(), self.lock("TRAIN", prio=-1)
+        lock.due = mock.Mock(side_effect=AssertionError("looked"))
+
+        def in_unit(name):
+            if name == "u1":
+                self.now += 900.0
+                self.assertFalse(train.try_acquire())
+        self.in_unit = in_unit
+        self.assertEqual(["p1", "u1"], sorted(self.execute(lock, self.units(["u1"]) + self.units(["p1"], ui=False))))
+        self.assertEqual((0, 900.0), (lock.yields, lock.held_for))
+
+    def test_neg_the_lock_is_not_taken_again_for_the_last_unit(self):
+        """Two UI processes want the one UI unit at the same moment: the second finds none left and ends."""
+        lock, both, asks = self.lock(), threading.Barrier(2), []
+        self.patch("worker_env", lambda index, bases: both.wait(10) and {} or {})
+        take = lock.try_acquire
+
+        def try_acquire():
+            asks.append(1)
+            threading.Event().wait(0.2)  # the other process comes to the same point meanwhile
+            return take()
+        lock.try_acquire = try_acquire
+        self.assertEqual(["u1"], self.execute(lock, self.units(["u1"]), ui_workers=2, workers=0))
+        self.assertEqual(([1], False, ""), (asks, lock.held, self.holder()))
+
+    def test_neg_a_unit_that_raises_does_not_stop_the_other_process(self):
+        lock, train = self.lock(), self.lock("TRAIN", prio=-1)
+        both = threading.Barrier(2)
+        self.serve(lock, train)
+
+        def in_unit(name):
+            if name in ("u1", "u2"):
+                both.wait(10)
+            if name == "u1":
+                with self.mutex:
+                    self.assertFalse(train.try_acquire())
+                both.wait(10)
+                raise OSError("no child")
+            if name == "u2":
+                both.wait(10)  # the train is in line
+        self.in_unit = in_unit
+        with self.assertRaisesRegex(OSError, "no child"):
+            self.execute(lock, self.units(["u1", "u2", "u3"]), ui_workers=2)
+        self.assertEqual(["TRAIN", "u3"], self.started()[2:])
+
+    def test_neg_without_a_lock_every_unit_runs_and_no_file_is_made(self):
+        names = ["u1", "u2", "u3"]
+        self.in_unit = lambda name: setattr(self, "now", self.now + 700.0)
+        for ui_workers in (1, 2):
+            with self.subTest(ui_workers=ui_workers):
+                ran = self.execute(None, self.units(names) + self.units(["p1"], ui=False), ui_workers=ui_workers)
+                self.assertEqual(["p1", *names], sorted(ran))
+        self.assertEqual([], list(self.dir.iterdir()))
+
+    def test_a_train_gets_the_lock_after_the_running_unit(self):
+        """The lane that stood in line first goes after the train, and we go after both."""
+        lock, lane, train = self.lock(), self.lock("LANE"), self.lock("TRAIN", prio=-1)
+        self.serve(lock, lane, train)
+        places = []
+        give_way = lock.give_way
+        lock.give_way = lambda: (give_way(), places.append(self.line()))
+
+        def in_unit(name):
+            self.now += 1.0
+            if name == "u2":
+                self.assertFalse(lane.try_acquire())
+                self.assertFalse(train.try_acquire())
+        self.in_unit = in_unit
+        self.assertEqual(["u1", "u2", "u3", "u4"], self.execute(lock, self.units(["u1", "u2", "u3", "u4"])))
+        self.assertEqual(["u1", "u2", "TRAIN", "LANE", "u3", "u4"], self.started())
+        self.assertEqual([["LANE", "TRAIN", "LANEX"]], places)
+        self.assertEqual((1, 1), (lock.yields, lock.entry["prio"]))
+
+    def test_a_long_run_shares_after_ten_minutes(self):
+        """Units of 300 s; a lane waits from the first one on, and again in the second piece, which counts anew."""
+        self.assertEqual(600.0, tp.UI_SHARE_S)
+        lock, lane = self.lock(), self.lock("LANE")
+        self.serve(lock, lane)
+
+        def in_unit(name):
+            self.now += 300.0
+            if name in ("u1", "u3"):
+                self.assertFalse(lane.try_acquire())
+        self.in_unit = in_unit
+        names = [f"u{i}" for i in range(1, 8)]
+        self.assertEqual(names, self.execute(lock, self.units(names)))
+        self.assertEqual(["u1", "u2", "LANE", "u3", "u4", "LANE", "u5", "u6", "u7"], self.started())
+        self.assertEqual((2, 2100.0), (lock.yields, lock.held_for))
+
+    def test_every_unit_runs_exactly_once_over_three_yields(self):
+        names, plain = [f"u{i}" for i in range(8)], ["p1", "p2", "p3"]
+        for ui_workers in (1, 2):
+            with self.subTest(ui_workers=ui_workers):
+                self.events.clear()
+                lock, train = self.lock(), self.lock("TRAIN", prio=-1)
+                self.serve(lock, train)
+                step = threading.Barrier(ui_workers)  # two processes: always two units at a time
+
+                def in_unit(name):
+                    if name in plain:
+                        return
+                    step.wait(10)
+                    if name in ("u1", "u3", "u5"):
+                        with self.mutex:
+                            self.assertFalse(train.try_acquire())
+                    step.wait(10)
+                self.in_unit = in_unit
+                ran = self.execute(lock, self.units(names) + self.units(plain, ui=False), ui_workers=ui_workers)
+                self.assertEqual(sorted(names + plain), sorted(ran))
+                self.assertEqual(sorted(names + plain + ["TRAIN"] * 3), sorted(self.started()))
+                if ui_workers == 1:
+                    self.assertEqual(names, [name for name in ran if name in names])
+                self.assertEqual((3, False, ""), (lock.yields, lock.held, self.holder()))
+                self.assertEqual([], self.line())
 
 
 if __name__ == "__main__":

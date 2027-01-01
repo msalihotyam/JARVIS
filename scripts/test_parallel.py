@@ -65,6 +65,10 @@ The serial run stays the reference when a result is disputed.
 * UILOCKLOG1: a run's last act is one JSON line in ``build/locks/waits.jsonl`` (``log_waits``): how long it
   waited for the UI lock and the pool tokens and how long it held the lock. Only measured: nothing reads it
   here, and a line that cannot be written changes nothing. No line under CI.
+* UILOCKYIELD1: the UI lock is shared in pieces, still one run at a time. Between two UI units, with none of its
+  own running, the holder gives it back and joins the line again when a run of better prio (a train) waits, or
+  when it has held it for ``UI_SHARE_S`` and anyone waits. It keeps its results and its processes and goes on with
+  the units that are left. ``waits.jsonl`` sums the pieces and counts the yields (``ui_yields``).
 
     python scripts/test_parallel.py [--workers N] [--ui-workers K] [--ui-split first|share] [--durations N] [--no-rerun]
                                     [--python PATH] [--shard I/N] [--report PATH] [--no-ui-lock]
@@ -980,6 +984,10 @@ def _held_for(started_at: object) -> str:
     return f" (held {minutes // 60}h{minutes % 60:02d}m)" if minutes >= 60 else f" (held {minutes}m)"
 
 
+#: UILOCKYIELD1: a run that held the UI lock this long lets the others in before its next UI unit.
+UI_SHARE_S = 600.0
+
+
 class UiLock:
     """CONVUI: the machine-wide UI test lock, ``build/locks/ui.json`` (the A1 record plus ``pid`` and
     its process ``created`` time). TESTINFRA: waiters line up FIFO in ``ui-queue.json``, INT*/DRY*
@@ -1001,10 +1009,12 @@ class UiLock:
                                   "id": self.entry["id"], "started_at": stamp, "command": command[:200], "heartbeat": stamp})
         self.held = False
         self.told = None
-        # UILOCKLOG1: when it was first asked for and taken, and the seconds it was waited for and held
+        # UILOCKLOG1: since when it is asked for or held (None = it is not), and the seconds it was waited for and
+        # held. UILOCKYIELD1: both are sums over all pieces; how often it was given back with units left.
         self.asked: float | None = None
         self.taken: float | None = None
         self.waited = self.held_for = 0.0
+        self.yields = 0
 
     def _suite_holder(self) -> str | None:
         """Another session's live full suite (A1 rules: fresh heartbeat, all fields)."""
@@ -1062,7 +1072,8 @@ class UiLock:
             _cas(self.queue, self._dequeue)
             self.held = True
             self.taken = time.monotonic()
-            self.waited = self.taken - self.asked
+            self.waited += self.taken - self.asked
+            self.asked = None
             return True
         if self.told is None or time.monotonic() - self.told >= self.notice:
             _say(f"waiting for the UI test lock {f'held by {holder}' if holder else f'queued behind {ahead}'}")
@@ -1077,14 +1088,44 @@ class UiLock:
         while not self.try_acquire():
             self.wait()
 
+    def _best_waiting(self, text: str):
+        """The best prio among the live runs in the line, or None (nobody, or a line that the next poll renews)."""
+        try:
+            others = [int(e["prio"]) for e in json.loads(text)
+                      if e["id"] != self.entry["id"] and _same_process(int(e["pid"]), e.get("created"))]
+            return min(others, default=None), None
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+            return None, None
+
+    def due(self) -> bool:
+        """UILOCKYIELD1: the holder has to let others in: a better prio waits, or anyone does after UI_SHARE_S."""
+        best = _cas(self.queue, self._best_waiting)
+        if best is None:
+            return False
+        return best < self.entry["prio"] or time.monotonic() - (self.taken or 0.0) >= UI_SHARE_S
+
+    def give_way(self) -> None:
+        """UILOCKYIELD1: back to the end of the line, then the lock goes free (a run that dies in between is a
+        dead waiter and a dead holder, which the others pass over). ``try_acquire`` takes it again."""
+        _cas(self.queue, self._enqueue)
+        self._free()
+        self.yields += 1
+        self.asked = time.monotonic()
+        self.told = None
+        _say("gave the UI test lock back between two UI units: other runs wait")
+
+    def _free(self) -> None:
+        self.held = False
+        self.held_for += time.monotonic() - (self.taken or 0.0)
+        _cas(self.path, lambda text: (None, "" if text == self.record else None))
+
     def release(self) -> None:
         _cas(self.queue, self._dequeue)
-        if self.taken is None and self.asked is not None:  # the run ended while it still waited
-            self.waited = time.monotonic() - self.asked
+        if self.asked is not None:  # the run ended while it still waited
+            self.waited += time.monotonic() - self.asked
+            self.asked = None
         if self.held:
-            self.held = False
-            self.held_for = time.monotonic() - (self.taken or 0.0)
-            _cas(self.path, lambda text: (None, "" if text == self.record else None))
+            self._free()
 
 
 def ui_lock_for(args, units: list[Unit]) -> UiLock | None:
@@ -1168,7 +1209,8 @@ def log_waits(pool: TestPool | None, ui_lock: UiLock | None, ui_units: int, code
                "lane": _plain(os.environ.get("CONV_LANE") or ROOT.name, 200), "train": pool.train,
                "ui_wait_s": round(ui_lock.waited, 1) if ui_lock else 0,
                "ui_held_s": round(ui_lock.held_for, 1) if ui_lock else 0,
-               "pool_wait_s": round(pool.waited, 1), "ui_units": ui_units, "exit": code}
+               "pool_wait_s": round(pool.waited, 1), "ui_units": ui_units, "exit": code,
+               "ui_yields": ui_lock.yields if ui_lock else 0}
         _add_wait(pool.path.with_name("waits.jsonl"), json.dumps(row).encode("ascii") + b"\n")
     except Exception:  # a measurement never changes a run's result
         pass
@@ -1434,37 +1476,58 @@ def execute(args, units: list[Unit], ui_workers: int, workers: int,
     order = _dispatch_order
     queues = {"ui": sorted((u for u in units if u.ui), key=order), "plain": sorted((u for u in units if not u.ui), key=order)}
     ui_left = len(queues["ui"])
+    ui_running = 0
     worker_wall: dict[str, float] = {}
 
-    def locked() -> bool:
-        # CONVUI: UI units run only under the machine-wide UI lock; the plain workers do not wait.
+    def next_ui() -> Unit | None:
+        """CONVUI: the next UI unit, only under the machine-wide UI lock (None: not now). UILOCKYIELD1: the look at
+        the line, the yield and the start of a unit are one step, so no unit starts while the lock goes back."""
+        nonlocal ui_running
         with gate:
-            if ui_lock is None or ui_lock.held:
-                return True
             with lock:  # TESTLOCK: not taken again once another worker ran the last UI unit and released it
-                left = bool(queues["ui"])
-            return left and ui_lock.try_acquire()
+                left, busy = bool(queues["ui"]), ui_running
+            if not left:
+                return None
+            if ui_lock is not None:
+                if ui_lock.held and ui_lock.due():
+                    if busy:  # a unit that runs is never cut, and none starts meanwhile
+                        return None
+                    ui_lock.give_way()
+                if not ui_lock.held and not ui_lock.try_acquire():
+                    return None
+            with lock:
+                ui_running += 1
+                return queues["ui"].pop(0)
 
     def worker(kind: str, index: int) -> None:
-        nonlocal ui_left
+        nonlocal ui_left, ui_running
         env, began = worker_env(index, bases), time.monotonic()
         while True:
             with lock:
                 # TESTLOCK: the UI lock is asked for only once no non-UI unit is left to start.
                 want_ui = kind == "ui" and bool(queues["ui"]) and not queues["plain"]
-            may_ui = want_ui and locked()
-            with lock:
-                # THIZ2: an idle UI process takes the non-UI units (never the reverse); every unit is
-                # its own subprocess, so nothing carries over between them. TESTLOCK: it drains them
-                # first, without the lock, so the lock covers the UI units only.
-                queue = queues["ui"] if may_ui and queues["ui"] else queues["plain"]
-                unit = queue.pop(0) if queue else None
+            if want_ui:
+                unit = next_ui()
+            else:
+                with lock:
+                    # THIZ2: an idle UI process takes the non-UI units (never the reverse); every unit is
+                    # its own subprocess, so nothing carries over between them. TESTLOCK: it drains them
+                    # first, without the lock, so the lock covers the UI units only.
+                    unit = queues["plain"].pop(0) if queues["plain"] else None
             if unit is None:
-                if want_ui and not may_ui:
-                    ui_lock.wait()
+                with lock:
+                    left = kind == "ui" and bool(queues["ui"])
+                if left:
+                    if want_ui:  # the lock is another run's, or goes back after a unit that still runs
+                        ui_lock.wait()
                     continue
                 break
-            result = run_unit(args.python, unit, env, durations)
+            try:
+                result = run_unit(args.python, unit, env, durations)
+            finally:
+                if unit.ui:  # also when it raised: the other workers wait for this count
+                    with lock:
+                        ui_running -= 1
             with lock:
                 results.append(result)
                 if unit.ui:
