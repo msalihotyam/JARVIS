@@ -62,6 +62,9 @@ required and no other field is allowed. Every text is non-empty, every number a 
 - project_root: context.project_root, copied exactly.
 - slices: 1 to {max(MAX_CHILDREN_BY_SIZE.values())} objects, in build order, each {{"slice_id": unique short id, "goal": text,
   "targets": files this slice writes, "check_ids": ids from checks}}.
+  Make as few slices as the goal allows: every retry of a refused slice takes {SESSIONS_PER_SLICE} more of the same
+  worker_sessions. A small project has {_SMALL.sessions} worker_sessions: 1 slice with 2 retries needs {SESSIONS_PER_SLICE * 3},
+  2 such slices would need {SESSIONS_PER_SLICE * 6}, and {MAX_CHILDREN_BY_SIZE["small"]} slices use all {SESSIONS_PER_SLICE * MAX_CHILDREN_BY_SIZE["small"]} without one retry.
 - targets: every file any slice writes. Each target, here and in slices, is one literal path
   relative to project_root with "/" separators: no wildcard, no "..", never the root itself.
 - connector_classes and operation_classes: only what the plan needs BEYOND writing its own listed
@@ -142,6 +145,8 @@ def _ask(instructions: str, payload: dict[str, Any], *, runner: ProcessRunner, c
         except BaseException:  # timeout or a failing poll: never leave the child running
             runner.kill(handle)
             raise
+        if clock() > deadline:  # it ended, but too late: a poll can be far apart from the one before
+            raise WorkerRefused("model_timeout")
         output = runner.output(handle)
     finally:
         shutil.rmtree(run_dir, ignore_errors=True)

@@ -12,7 +12,7 @@ from functools import partial
 from pathlib import Path
 from unittest import mock
 
-from jarvis import clarify, work_live_ports, work_plan, work_plan_model, work_planner
+from jarvis import clarify, work_controls, work_live_ports, work_plan, work_plan_model, work_planner
 from jarvis.connectors.claude_code import PROHIBITED_BILLING_ENV_VARS
 from jarvis.intent import CLARIFY_SYSTEM_PROMPT
 from jarvis.work_plan import Plan, PlanBudget, PlanCheck, PlanSlice, Refusal
@@ -406,6 +406,30 @@ class RepeatTests(ModelCase):
         self.assertCode(result, "non_json_answer")
         self.assertEqual(len(runner.starts), 1)
 
+    def test_neg_an_answer_after_the_deadline_is_refused(self):
+        # 5.5 s of 5: the child ended with a right answer before the first poll, but too late
+        for name, call, text in (("plan", self.ask, "{}"), ("proposal", self.propose, GOOD["questions"])):
+            for code in (0, 1):
+                with self.subTest(name, code=code):
+                    now = [0.0]
+                    runner = AnswerRunner(text, codes=[None, code])
+                    result = call(runner, clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + 5.5))
+                    self.assertEqual(result, Refusal("model_timeout", "plan model call refused"))
+                    self.assertEqual((len(runner.starts), runner.killed), (1, []))  # no repeat; nothing left to end
+                    self.assertFalse(os.path.exists(runner.starts[0]["cwd"]))
+
+    def test_neg_a_second_answer_after_the_shared_deadline_is_refused(self):
+        result, runner, end = self.timed(3, [0], second_s=2.5)
+        self.assertCode(result, "model_timeout")
+        self.assertEqual((len(runner.starts), end), (2, 5.5))
+
+    def test_an_answer_up_to_the_deadline_is_taken(self):
+        for second_s in (1.5, 2):
+            with self.subTest(second_s=second_s):
+                result, runner, end = self.timed(3, [0], second_s=second_s)
+                self.assertEqual(result, {"outgoing_or_money": False})
+                self.assertEqual((len(runner.starts), end), (2, 3 + second_s))
+
     def test_neg_both_calls_stay_inside_one_time_limit(self):
         result, runner, end = self.timed(3, [0, None])
         self.assertCode(result, "model_timeout")
@@ -604,6 +628,23 @@ class PlanSizeTests(ModelCase):
                 self.assertEqual([], list(work_plan.validate(plan, self.root, jarvis_repo=False, size="small")))
                 work_live_ports._plan(plan, self.root, "small")
                 self.assertGreaterEqual(min(sessions, calls), 2 * count)
+
+    def test_the_prompt_asks_for_few_slices_because_retries_share_the_sessions(self):
+        text = " ".join(work_plan_model.PLAN_PROMPT.split())
+        found = re.search(r"Make as few slices as the goal allows: every retry of a refused slice takes (\d+) more of the "
+                          r"same worker_sessions\. A small project has (\d+) worker_sessions: (\d+) slice with "
+                          r"(\d+) retries needs (\d+), (\d+) such slices would need (\d+), and (\d+) slices use all "
+                          r"(\d+) without one retry\.", text)
+        self.assertIsNotNone(found)
+        pair, limit, one, retries, needs_one, two, needs_two, most, use_all = map(int, found.groups())
+        small = work_controls.budget_for("small", model_calls=0)
+        self.assertEqual((pair, limit, most), (work_plan.SESSIONS_PER_SLICE, small.sessions,
+                                               work_plan.MAX_CHILDREN_BY_SIZE["small"]))
+        self.assertEqual((one, retries, two), (1, 2, 2))
+        self.assertEqual((needs_one, needs_two, use_all), (pair * 3, two * pair * 3, most * pair))
+        self.assertLessEqual(needs_one, limit)
+        self.assertGreater(needs_two, limit)
+        self.assertEqual(use_all, limit)
 
     def test_a_plan_in_the_words_of_the_prompt_for_one_module_and_one_test_is_small(self):
         runner = AnswerRunner(self.answer())
