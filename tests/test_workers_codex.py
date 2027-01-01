@@ -79,9 +79,12 @@ class Base(unittest.TestCase):
 class ParityTests(Base):
     def test_argv_matches_conveyor_and_passes_both_checks(self):
         ours = wc.build_argv(self.exe, self.stage)
-        self.assertEqual(ours, conveyor.CodexWorker(self.outside, exe=self.exe).argv(self.stage))
-        self.assertEqual(conveyor.check_argv(ours, worktree=self.stage), ours)
         self.assertEqual(wc.check_argv(ours, self.exe, self.stage), ours)
+        at = ours.index("web_search=disabled")  # the one addition; the conveyor's own check does not know it
+        self.assertEqual(ours[at - 1], "-c")
+        shared = ours[:at - 1] + ours[at + 1:]
+        self.assertEqual(shared, conveyor.CodexWorker(self.outside, exe=self.exe).argv(self.stage))
+        self.assertEqual(conveyor.check_argv(shared, worktree=self.stage), shared)
         self.assertEqual(wc.CONFIGS, conveyor.CONFIGS)
         for name in ("CODEX_MODEL_DEFAULT", "CODEX_EFFORT_DEFAULT", "CODEX_EFFORTS", "EFFORT_KEY"):
             self.assertEqual(getattr(wc, name), getattr(conveyor, name), name)
@@ -155,6 +158,18 @@ class ArgvTests(Base):
         self.refused("argv_command", wc.check_argv, ["other.exe"] + good[1:], self.exe, self.stage)
         self.refused("argv_command", wc.check_argv, [self.exe, "review"] + good[2:], self.exe, self.stage)
         self.refused("argv_command", wc.check_argv, good[:-1] + ["do it"], self.exe, self.stage)
+
+    def test_neg_argv_without_web_search_disabled_is_refused(self):
+        good, insert = self.variants()
+        at = good.index("web_search=disabled")
+        self.refused("flag_missing", wc.check_argv, good[:at - 1] + good[at + 1:], self.exe, self.stage)
+        for value in ("web_search=live", "web_search=cached", "web_search=", "web_search", "web_search=Disabled",
+                      'web_search="disabled"', "tools.web_search=true"):
+            with self.subTest(value=value):
+                self.refused("flag_value_refused", wc.check_argv, good[:at] + [value] + good[at + 1:],
+                             self.exe, self.stage)
+                self.refused("flag_value_refused", wc.check_argv, insert("-c", value), self.exe, self.stage)
+        self.refused("flag_repeated", wc.check_argv, insert("-c", "web_search=disabled"), self.exe, self.stage)
 
     def test_model_and_effort_each_at_most_once_with_strict_values(self):
         good, insert = self.variants()
@@ -318,6 +333,12 @@ class StageTests(Base):
     def test_codex_home_in_two_cases_refused(self):
         environ = self.other_case(CODEX_HOME=self.outside / "a", codex_home=self.outside / "b")
         self.assert_start_refused("codex_home_repeated", self.worker(environ=environ))
+        self.assert_nothing_started()
+
+    def test_neg_home_that_is_no_path_is_refused(self):
+        for home in (42, 4.2, True, object(), [str(self.outside)], os.fsencode(self.outside), b""):
+            with self.subTest(home=home):
+                self.refused("home_unreadable", self.worker, home=home)
         self.assert_nothing_started()
 
     def test_child_reads_the_checked_codex_home(self):

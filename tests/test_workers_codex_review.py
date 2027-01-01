@@ -28,14 +28,20 @@ def message(text):
 
 
 def codex_builders(source):
-    """Functions of ``source`` that build a codex command: a list or tuple with "exec" right before an option."""
-    found = []
-    for function in ast.walk(ast.parse(source)):
+    """Functions of ``source`` that build a codex command: a list or tuple with "exec" right before an option,
+    or right after a name or call such as ``exe`` (the options may be added later). Comparing with one builds none."""
+    found, tree = [], ast.parse(source)
+    compared = {id(side) for node in ast.walk(tree) if isinstance(node, ast.Compare)
+                for side in (node.left, *node.comparators)}
+    for function in ast.walk(tree):
         if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for node in ast.walk(function):
                 if isinstance(node, (ast.List, ast.Tuple)):
                     words = [e.value if isinstance(e, ast.Constant) else None for e in node.elts]
-                    if any(a == "exec" and type(b) is str and b.startswith("-") for a, b in zip(words, words[1:])):
+                    split = id(node) not in compared and any(
+                        not isinstance(a, ast.Constant) and b == "exec" for a, b in zip(node.elts, words[1:]))
+                    if split or any(a == "exec" and type(b) is str and b.startswith("-")
+                                    for a, b in zip(words, words[1:])):
                         found.append(function)
                         break
     return found
@@ -669,8 +675,22 @@ class CodexReviewWorkerTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 self.assertEqual(self.finish(message(REVIEW) + "\n" + json.dumps({"type": kind})).status, "failed")
 
+    def test_neg_too_deep_line_is_a_failed_review(self):
+        for deep in ("[" * 100_000, '{"type":"turn.failed","a":' * 100_000):
+            for output in (deep, deep + "\n" + message(REVIEW), message(REVIEW) + "\n" + deep):
+                with self.subTest(start=output[:30], end=output[-10:]):
+                    self.assertEqual(self.finish(output).status, "failed")
+
+    def test_neg_failed_then_good_stays_failed(self):
+        noise = '{"type":"%s","a":1,"a":2}' % sorted(cr.NOISE_EVENTS)[0]
+        self.assertEqual(self.finish(noise + "\n" + message(REVIEW)).status, "completed")  # noise alone is no failure
+        for bad in ('{"type":"turn.failed"}', '{"type":"error"}', '{"type":"item.completed","a":1,"a":2}', "[" * 100_000):
+            for later in (message(REVIEW), noise + "\n" + message(REVIEW)):
+                with self.subTest(bad=bad[:40], later=later[:30]):
+                    self.assertEqual(self.finish(bad + "\n" + later).status, "failed")
+
     def test_odd_output_lines_are_skipped(self):
-        odd = ["", "not json", "[" * 100_000, "[1]", "null", '{"type":"item.completed","item":3}',
+        odd = ["", "not json", "[1]", "null", '{"type":"item.completed","item":3}',
                '{"type":"item.completed","item":{"type":"agent_message","text":5}}',
                '{"type":"item.completed","item":{"type":"reasoning","text":"no"}}',
                '{"type":"item.started","item":{"type":"agent_message","text":"no"}}']
@@ -717,9 +737,8 @@ class CodexReviewWorkerTests(unittest.TestCase):
             for function in codex_builders(path.read_text(encoding="utf-8")):
                 name = path.relative_to(JARVIS.parent).with_suffix("").as_posix().replace("/", ".")
                 settings[f"{name}.{function.name}"] = web_search_settings(function, vars(importlib.import_module(name)))
-        # The writer sets no web_search key. It is named here so that no other command can join it unseen.
-        self.assertEqual(settings.pop("jarvis.workers.codex.build_argv"), set())
-        self.assertLessEqual({"jarvis.codex._complete", "jarvis.workers.codex_review.build_argv"}, set(settings))
+        self.assertLessEqual({"jarvis.codex._complete", "jarvis.workers.codex.build_argv",
+                              "jarvis.workers.codex_review.build_argv"}, set(settings))
         for name, found in settings.items():
             self.assertEqual(found, {"web_search=disabled"}, name)
 
@@ -731,6 +750,15 @@ class CodexReviewWorkerTests(unittest.TestCase):
                 self.assertEqual([f.name for f in functions], ["new"])
                 self.assertEqual(web_search_settings(functions[0], {"OFF": "web_search=disabled"}), found)
         self.assertEqual(codex_builders('def other():\n    return ("auto", "exec")\n'), [])
+
+    def test_the_source_reader_finds_a_split_command(self):
+        for body in ('argv = [exe, "exec"]\n    argv += ["--json"]\n    return argv', 'return [exe, "exec"] + OPTIONS',
+                     'return (find(), "exec")', 'return [exe, "exec", *OPTIONS]', 'return [exe, "exec", JSON]'):
+            with self.subTest(body=body):
+                self.assertEqual([f.name for f in codex_builders(f"def new(exe):\n    {body}\n")], ["new"])
+        for body in ('return argv[:2] != [exe, "exec"]', 'return [exe, "exec"] == argv[:2]', 'return [exe, "execute"]'):
+            with self.subTest(body=body):
+                self.assertEqual(codex_builders(f"def other(exe, argv):\n    {body}\n"), [])
 
     def test_the_old_key_is_nowhere_in_jarvis(self):
         files = [p for p in JARVIS.rglob("*") if p.is_file() and "__pycache__" not in p.parts]

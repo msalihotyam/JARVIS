@@ -741,6 +741,29 @@ class WorkDeliverTests(unittest.TestCase):
                 shutil.rmtree(self.dest, ignore_errors=True)
                 self.assertEqual("destination_exists", getattr(got, "code", "delivered"))
 
+    def test_neg_folder_that_is_a_link_only_at_the_second_look_is_refused(self):
+        ready, real, looks = self.prepare(), os.lstat, []
+        self.assertIsInstance(self.deliver(), Delivered)
+        self.assertEqual(ready.done, work_deliver.publish(ready))
+        other = self.out / "other"
+        _winapi.CreateJunction(str(self.out), str(other))
+        link = real(other)
+        os.rmdir(other)
+
+        def opened(path, *args, **given):
+            looks.append(link)  # the next look at the folder sees a link, every later one the plain folder again
+            return open(path, *args, **given)
+
+        def lstat(path, *args, **given):
+            return looks.pop() if looks and path == self.dest else real(path, *args, **given)
+        with mock.patch.object(work_deliver, "open", opened, create=True), \
+                mock.patch.object(work_deliver.os, "lstat", lstat):
+            with self.assertRaises(DeliverRefused) as caught:
+                work_deliver._read_page(ready.done)
+            self.assertEqual("linked_path", caught.exception.code)
+            self.assertEqual("destination_exists", getattr(work_deliver.publish(ready), "code", "delivered"))
+        self.assertEqual([], looks)
+
     def test_place_cannot_be_swapped_while_its_page_is_read(self):
         ready, real, tried = self.prepare(), os.fstat, []
         self.assertIsInstance(self.deliver(), Delivered)

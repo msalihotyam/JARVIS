@@ -4,11 +4,12 @@ Ported from the conveyor's CodexWorker (scripts/conveyor_workers.py) with the sa
 argv and environment rules: ``codex exec --json`` with user config ignored, ChatGPT
 login and the mxc Windows sandbox forced, ``--sandbox workspace-write`` (writes only
 the stage, no network for the model's commands) and ``-C`` the stage. Unlike the
-conveyor, the argv is checked against a closed token allowlist, the stage must hold
-no link and no ``.codex`` project config (so no MCP server or other config can ride
-in), and it is re-validated by the runner right before the OS spawn. Admission
-(fresh quota reading, no credits) stays with the caller (PM22 ``route``). Nothing
-the CLI prints is trusted: acceptance is decided by the Core checks.
+conveyor, web search is turned off, the argv is checked against a closed token
+allowlist, the stage must hold no link and no ``.codex`` project config (so no MCP
+server or other config can ride in), and it is re-validated by the runner right
+before the OS spawn. Admission (fresh quota reading, no credits) stays with the
+caller (PM22 ``route``). Nothing the CLI prints is trusted: acceptance is decided
+by the Core checks.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ SANDBOX = "workspace-write"  # never danger-full-access; network stays off in it
 FORCED_LOGIN = "forced_login_method=chatgpt"
 WINDOWS_SANDBOX = "windows.sandbox=mxc"
 CONFIGS = (FORCED_LOGIN, WINDOWS_SANDBOX)
+WEB_SEARCH_OFF = jarvis_codex.CODEX_WEB_SEARCH_OFF  # not in CONFIGS: the conveyor has no such setting
 # CODEXMODEL1: the conveyor's explicit model and effort (scripts/conveyor_workers.py; parity-tested).
 CODEX_MODEL_DEFAULT = "gpt-6.2-sol"
 CODEX_EFFORT_DEFAULT = "medium"
@@ -69,9 +71,9 @@ class ProcessRunner(Protocol):
 
 def build_argv(exe: str, stage: Any, model: str = CODEX_MODEL_DEFAULT,
                effort: str = CODEX_EFFORT_DEFAULT) -> list[str]:
-    """Same argv as the conveyor's CodexWorker.argv(worktree)."""
+    """The conveyor's CodexWorker.argv(worktree) plus web search turned off."""
     return [exe, "exec", "--json", "--ignore-user-config", "-c", FORCED_LOGIN,
-            "-c", WINDOWS_SANDBOX, "-m", model, "-c", EFFORT_KEY + effort,
+            "-c", WINDOWS_SANDBOX, "-c", WEB_SEARCH_OFF, "-m", model, "-c", EFFORT_KEY + effort,
             "-C", str(stage), "--sandbox", SANDBOX, "-"]
 
 
@@ -83,9 +85,9 @@ def check_argv(argv: list[str], exe: str, stage: Any) -> list[str]:
     argv = list(argv)
     if argv[:2] != [exe, "exec"] or argv[-1:] != ["-"]:
         raise WorkerRefused("argv_command")
-    values = {"-c": CONFIGS + EFFORT_CONFIGS, "-C": (str(stage),), "--sandbox": (SANDBOX,)}
+    values = {"-c": (*CONFIGS, WEB_SEARCH_OFF, *EFFORT_CONFIGS), "-C": (str(stage),), "--sandbox": (SANDBOX,)}
     required = {"--json", "--ignore-user-config", ("-c", FORCED_LOGIN), ("-c", WINDOWS_SANDBOX),
-                ("-C", str(stage)), ("--sandbox", SANDBOX)}
+                ("-c", WEB_SEARCH_OFF), ("-C", str(stage)), ("--sandbox", SANDBOX)}
     optional = {("-m",), ("-c", EFFORT_KEY)}  # keyed by flag: a second value is a repeat
     seen = []
     tokens = iter(argv[2:-1])
@@ -193,6 +195,17 @@ def real_path(path: str, code: str) -> str:
         raise WorkerRefused(code) from None
 
 
+def _home_path(home: Any) -> str:
+    """``home`` (None: the user's own) with every link resolved; one that is no text path refuses."""
+    try:
+        raw = os.path.expanduser("~") if home is None else os.fspath(home)
+    except TypeError:
+        raise WorkerRefused("home_unreadable") from None
+    if not isinstance(raw, str):  # a bytes path would only break later, in a join
+        raise WorkerRefused("home_unreadable")
+    return real_path(raw, "home_unreadable")
+
+
 def stage_directory(stage: Any) -> Path:
     """``stage`` as the resolved directory the child runs in, or refuse: absolute, no
     ``..``, an existing directory that resolving does not change, holding no link."""
@@ -258,7 +271,7 @@ class CodexWriterWorker(Worker):
         self._runner = runner
         self._exe = exe
         self._environ = environ
-        self._home = real_path(os.path.expanduser("~") if home is None else os.fspath(home), "home_unreadable")
+        self._home = _home_path(home)
         self._runs: dict[str, _Run] = {}
 
     def start(self, task: str) -> str:

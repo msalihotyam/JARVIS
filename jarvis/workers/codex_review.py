@@ -177,7 +177,7 @@ def _has_event(output: str) -> bool:
 
 
 def _answer(output: str) -> tuple[str, bool]:
-    """Last agent message, whole, and whether a failure event or a repeated key was seen.
+    """Last agent message, whole, and whether a failure event, a repeated key or a too deep line was seen.
 
     A repeated key in a known noise event does not count.
     """
@@ -188,7 +188,10 @@ def _answer(output: str) -> tuple[str, bool]:
         except _RepeatedKey:  # two readers could take two different answers from it
             failed = failed or not _noise(line)
             continue
-        except (ValueError, RecursionError):
+        except RecursionError:  # nobody can say what it holds, a failure event too
+            failed = True
+            continue
+        except ValueError:
             continue
         if type(event) is not dict:
             continue
