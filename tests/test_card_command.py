@@ -387,6 +387,41 @@ class AskTest(Case):
         self.assertEqual(self.rows, [])
         self.assert_no_run("not_run")
 
+    def test_neg_a_create_that_raises_leaves_no_pending_card(self):
+        def shown(result):
+            def create(*args):
+                self.flow.create(*args)  # its row is out, then it fails
+                if result is None:
+                    raise RuntimeError("late")
+                return result
+            return create
+        for n, result in enumerate((None, NS(verdict="refused", reason="x")), 1):
+            with self.subTest(n=n):
+                self.leave(n=n)
+                ended = []
+                self.broker.poll(shown(result), ended.append)
+                self.assertEqual((self.rows[-1]["state"], ended), ("PENDING", [self.rows[-1]["card_id"]]))
+                self.assertIsNone(self.broker._job)
+                self.tap(ended[0])
+                self.assertEqual(self.outcome.line, LATE)
+                self.assert_no_run("not_run", n)
+
+    def test_neg_only_a_shown_card_is_closed_when_create_raises(self):
+        ended = []
+        self.leave()
+        self.broker.poll(mock.Mock(side_effect=RuntimeError("x")), ended.append)  # no row went out
+        self.leave(n=2)
+
+        def create(_kind, _text, ref_, _digest):
+            self.broker.seen(ref_, "card-" + "a" * 32, "PENDING")
+            self.broker.seen(ref_, "card-" + "a" * 32, "REJECTED")  # the card has its last row already
+            raise RuntimeError("late")
+        self.broker.poll(create, ended.append)
+        self.assertEqual((ended, self.answer(), self.answer(2)), ([], ("not_run", ""), ("rejected", "")))
+        self.leave(n=3)
+        self.broker.poll(lambda _kind, _text, ref_, _digest: self.broker.seen(ref_, "card-" + "c" * 32, "PENDING"))
+        self.assertEqual(self.answer(3), ("not_run", ""))  # a caller without ended is no error
+
     def test_a_tap_inside_a_create_that_raises_keeps_its_answer(self):
         self.leave()
 
@@ -417,14 +452,16 @@ class AskTest(Case):
     def test_an_ask_file_that_cannot_be_read_is_not_gone(self):
         card_id = self.carded()
         self.leave(n=2)
-        real, ended = card_command._read, []
+        real, ended, held = card_command._read, [], []
 
         def read(path, cap):
             if ref() in path:
+                held.append(os.path.basename(path))
                 raise PermissionError("held")
             return real(path, cap)
         with mock.patch.object(card_command, "_read", read):
             self.broker.poll(self.flow.create, ended.append)
+        self.assertIn(f"{ref()}.ask.json", held)  # the error was met: the card's ask was looked at
         self.assertEqual((ended, self.answer(), self.answer(2)), ([], None, ("busy", "")))  # the round went on
         self.assertEqual(self.tap(card_id).verdict, "approved")
 
@@ -621,6 +658,93 @@ class ClientTest(Case):
         self.assertEqual(self.ask(), Refused("no_answer"))
         self.assertEqual(len(self.waits), 7)  # 390 seconds of a minute each
         self.assertEqual(os.listdir(self.box), [])
+
+    def held_ask(self):
+        """os.unlink fails for every ask file, as while another process holds it; the names it was asked for."""
+        real, tried = os.unlink, []
+
+        def unlink(path, *args, **kw):
+            if str(path).endswith(".ask.json"):
+                tried.append(os.path.basename(path))
+                raise PermissionError("held")
+            return real(path, *args, **kw)
+        return mock.patch.object(card_command.os, "unlink", unlink), tried
+
+    def given_up(self, reply=None):
+        """The id of an ask whose client gave up and could not remove the file."""
+        held, tried = self.held_ask()
+        with held:
+            self.assertEqual(self.ask(reply=reply), Refused("no_answer"))
+        self.assertEqual(tried, [self.waits[0]])  # the error was met
+        self.assertTrue((self.box / self.waits[0]).exists())
+        return self.waits[0][:36]
+
+    def test_neg_a_tap_after_a_failed_unlink_runs_nothing(self):
+        taken = self.given_up(reply=lambda _ref: self.poll())
+        self.now -= 360  # back to the minute the card was made in: it is still good
+        self.tap(self.rows[0]["card_id"])
+        self.assertEqual(self.outcome.line, "Komut çalıştırılmadı: withdrawn.")
+        self.assertEqual((self.spawn.calls, [row["state"] for row in self.rows][0]), ([], "PENDING"))
+        self.assertEqual(os.listdir(self.box), [f"{taken}.out.json"])  # the ask and the word that it is off are gone
+
+    def test_neg_a_failed_unlink_ends_the_card_and_makes_no_new_one(self):
+        self.given_up(reply=lambda _ref: self.poll())
+        self.now -= 360
+        ended = []
+        self.broker.poll(self.flow.create, ended.append)
+        self.assertEqual((ended, self.broker._job), ([self.rows[0]["card_id"]], None))
+        self.given_up()  # one the service had not seen yet
+        self.poll()
+        self.assertEqual((len(self.rows), self.broker._job, self.spawn.calls), (1, None, []))
+
+    def test_neg_an_ask_taken_back_between_tap_and_start_does_not_run(self):
+        card_id = self.carded()
+        real = self.broker._claim
+
+        def claim(ref_):
+            (self.box / f"{ref_}.gone").write_bytes(b"")
+            return real(ref_)
+        with mock.patch.object(self.broker, "_claim", claim):
+            self.tap(card_id)
+        self.assert_no_run("withdrawn")
+
+    def test_neg_a_take_back_that_cannot_be_read_runs_nothing(self):
+        card_id, real, held = self.carded(), card_command._read, []
+
+        def read(path, cap):
+            if path.endswith(".gone"):
+                held.append(path)
+                raise PermissionError("held")
+            return real(path, cap)
+        with mock.patch.object(card_command, "_read", read):
+            self.tap(card_id)
+        self.assertEqual(len(held), 1)
+        self.assert_no_run("not_run")
+
+    def test_neg_a_take_back_that_cannot_be_written_does_not_raise(self):
+        real = open
+
+        def broken(path, mode="r", *args, **kw):
+            if str(path).endswith(".gone"):
+                raise PermissionError("full")
+            return real(path, mode, *args, **kw)
+        with mock.patch.object(card_command, "open", broken, create=True):
+            taken = self.given_up()
+        self.assertEqual(os.listdir(self.box), [f"{taken}.ask.json"])
+
+    def test_the_next_service_clears_a_take_back(self):
+        taken = self.given_up()
+        self.assertEqual(sorted(os.listdir(self.box)), [f"{taken}.ask.json", f"{taken}.gone"])
+        self.broker = self.make()
+        self.poll()
+        self.assertEqual((os.listdir(self.box), self.rows), ([f"{taken}.out.json"], []))
+
+    def test_the_next_service_clears_a_take_back_without_its_ask(self):
+        self.box.mkdir(exist_ok=True)
+        (self.box / f"{ref(5)}.gone").touch()
+        self.broker = self.make()
+        self.poll()
+        self.assertEqual((os.listdir(self.box), self.rows), ([], []))
 
     def test_every_code_of_the_service_passes_and_no_other(self):
         for code in sorted(card_command.CODES):

@@ -12,7 +12,8 @@ only characters of a closed list and every screen passes every reading of it.
 
 What a dead process leaves: a start mark lies in the box from before the start until the answer is out, so an ask found
 at the next service start says "restarted" only when nothing was started. An answer found then stays for as long as its
-client may still wait. An ask names the process that made it, and its card ends when that process is gone.
+client may still wait. An ask names the process that made it, and its card ends when that process is gone. A client that
+cannot remove its ask when it gives up leaves an empty take-back file next to it: that ask counts as gone.
 """
 from __future__ import annotations
 
@@ -42,7 +43,7 @@ CODES = frozenset((
 
 _REF = r"cmd-[0-9a-f]{32}"
 _ASK_NAME = re.compile(rf"({_REF})\.ask\.json")
-_LITTER = re.compile(rf"{_REF}\.(?:ask|out)\.part")
+_LITTER = re.compile(rf"{_REF}\.(?:(?:ask|out)\.part|gone)")
 _OUT_NAME = re.compile(rf"{_REF}\.out\.json")
 _ROW = re.compile(rf"{KIND} ({_REF})\n")
 _MARK_NAME = re.compile(rf"({_REF})\.run")  # the start mark
@@ -151,6 +152,15 @@ def _publish(box, stem, data):
     return True
 
 
+def _take_back(box, ref):
+    """Say that an ask whose file could not be removed is withdrawn."""
+    try:
+        with open(os.path.join(box, ref + ".gone"), "xb"):
+            pass
+    except OSError:
+        pass  # nothing more can be done: the card still ends with its time or with this process
+
+
 def born_of(pid):
     """When the running process pid was created, as digits; "" when it is gone or that cannot be told."""
     try:
@@ -224,7 +234,8 @@ def _ask(box, command, shell, folder, clock, sleep, random_bytes):
     except Exception:  # noqa: BLE001 - the ask was out: its command may have run
         return Refused("no_answer")
     finally:
-        _drop(os.path.join(box, ref + ".ask.json"))  # withdrawn: an approval after this runs nothing
+        if not _drop(os.path.join(box, ref + ".ask.json")):  # withdrawn: an approval after this runs nothing
+            _take_back(box, ref)
         _drop(out)
     if record is None:
         return Refused("no_answer")  # what stands there cannot be read: the command may have run
@@ -352,8 +363,8 @@ class Broker:
             status = "expired" if self._clock() >= job.until else ""
             if not status and (not self._asks(job.asker) or self._gone(job.ref)):
                 status = "withdrawn"
-            if status and self._finish(job, "asked", status) and ended is not None and job.card_id is not None:
-                ended(job.card_id)
+            if status:
+                self._end(job, status, ended)
         if not self._ready:
             os.makedirs(self._box, exist_ok=True)
         names = sorted(os.listdir(self._box))
@@ -365,7 +376,7 @@ class Broker:
             self._kept = [name for name in self._kept if not _drop(os.path.join(self._box, name))]
         for found in filter(None, map(_ASK_NAME.fullmatch, names)):
             try:
-                self._take(found[1], create)
+                self._take(found[1], create, ended)
             except Exception:  # noqa: BLE001 - this ask cannot be read or shown; the others still can
                 continue
 
@@ -382,7 +393,7 @@ class Broker:
             _drop(self._mark(ref))
 
     def _gone(self, ref):
-        """True only when the ask file is certainly not there: nobody can read an answer to it. In doubt it is there."""
+        """True only when the ask is certainly gone or taken back: nobody reads an answer to it. In doubt it is there."""
         try:
             return self._ask_of(ref) is None
         except Exception:
@@ -408,7 +419,7 @@ class Broker:
         except OSError:
             return "not_run"
 
-    def _take(self, ref, create):
+    def _take(self, ref, create, ended):
         with self._lock:
             job = self._job
             if self._closed or ref in self._done or (job is not None and job.ref == ref):
@@ -442,8 +453,13 @@ class Broker:
             status = "" if got.verdict == "created" else "too_long" if got.reason == "text too long to show" else "not_run"
         except Exception:
             status = "not_run"
-        if status:
-            self._finish(job, "asked", status)
+        if status:  # its row may be out already
+            self._end(job, status, ended)
+
+    def _end(self, job, status, ended):
+        """End a card nobody tapped, and have a row that is out closed on the screen."""
+        if self._finish(job, "asked", status) and ended is not None and job.card_id is not None:
+            ended(job.card_id)
 
     def seen(self, ref, card_id, state):
         """A card row of ref went out: the first gives the card's id, a last one without approval ends the ask."""
@@ -560,7 +576,9 @@ class Broker:
         return passed is True and type(reason) is str and not reason
 
     def _ask_of(self, ref):
-        return _read(os.path.join(self._box, ref + ".ask.json"), MAX_ASK)
+        """The ask's bytes, None when it is not there or was taken back."""
+        data = _read(os.path.join(self._box, ref + ".ask.json"), MAX_ASK)
+        return data if _read(os.path.join(self._box, ref + ".gone"), 0) is None else None
 
     def _finish(self, job, state, status, text=""):
         """End job with this answer if it is still in state; True when this call ended it."""
@@ -578,6 +596,7 @@ class Broker:
         if not sent and not os.path.isfile(os.path.join(self._box, ref + ".out.json")):
             return  # no answer is out: ask and mark stay, so the next start of the service can tell what happened
         if _drop(os.path.join(self._box, ref + ".ask.json")):
+            _drop(os.path.join(self._box, ref + ".gone"))
             _drop(self._mark(ref))  # last: an ask that stays keeps its mark
 
     def close(self):

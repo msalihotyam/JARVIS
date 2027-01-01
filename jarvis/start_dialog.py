@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,8 +51,12 @@ def _keep(item, folder, db, request, at):
 def _card_text(run, plan_hash, db, brief_path):
     if not Path(db).is_file():
         return "no_db", {}  # never create a ledger
-    core = open_core(db)
-    plan, brief = Plan.from_dict(work_intake._planning(core, run).get("plan")), work_intake._read_brief(brief_path)
+    with open(db, "rb") as held:  # on Windows nobody can remove or rename the ledger while it is open
+        if not os.fstat(held.fileno()).st_size:
+            return "no_db", {}  # an empty file is no ledger: opening it would make one
+        core = open_core(db)
+        plan = Plan.from_dict(work_intake._planning(core, run).get("plan"))
+    brief = work_intake._read_brief(brief_path)
     if plan.plan_hash != plan_hash:  # without a brief contract_text refuses
         return "no_text", {}
     text = work_contract.contract_text(brief, plan)

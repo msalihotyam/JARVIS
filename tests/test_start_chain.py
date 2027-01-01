@@ -3,6 +3,7 @@ service_host.build builds. The children run their real code in this process, onl
 no test of it writes a brief file.
 AC7ACCEPT2: from a run that waits for his word on its result to the delivered row."""
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -303,6 +304,47 @@ class StartChainTest(ChainCase):
         self.assertEqual(end("item-unknown", plan_hash, db, brief), (1, "failed"))
         self.assertEqual(end(run, plan_hash, str(gone), brief), (1, "no_db"))
         self.assertFalse(gone.exists())  # no ledger was made
+
+    def test_neg_the_card_text_child_never_makes_an_empty_ledger(self):
+        self.to_readback()
+        self.say("evet")
+        self.assertTrue(until(lambda: self.view().open_cards), self.texts())
+        run, plan_hash, db, brief = self.kids.texts[0][1:8:2]
+        report, ledger = self.root / "text-report.json", self.root / "other.db"
+
+        def end(db):
+            report.unlink(missing_ok=True)
+            parts = (run, plan_hash, str(db), brief, str(report))
+            code = start_dialog.main([x for pair in zip(start_dialog._TEXT, parts) for x in pair])
+            return code, json.loads(report.read_text(encoding="utf-8"))["end"]
+
+        ledger.write_bytes(b"x")
+        real, removed = Path.is_file, []
+
+        def is_file(path, *args, **kw):
+            there = real(path, *args, **kw)
+            if path == ledger and there:
+                ledger.unlink()  # someone removes it between the look and the open
+                removed.append(path)
+            return there
+        with mock.patch.object(Path, "is_file", is_file):
+            self.assertEqual(end(ledger), (1, "failed"))
+        self.assertEqual((removed, ledger.exists()), ([ledger], False))
+
+        ledger.write_bytes(b"")
+        self.assertEqual(end(ledger), (1, "no_db"))
+        self.assertEqual(ledger.stat().st_size, 0)  # no tables were written into it
+
+        opened, real_open = [], start_dialog.open_core
+
+        def open_core(path):
+            with self.assertRaises(PermissionError):
+                os.unlink(path)  # held: nobody can remove it before it is open
+            opened.append(path)
+            return real_open(path)
+        with mock.patch.object(start_dialog, "open_core", open_core):
+            self.assertEqual(end(db), (0, "text"))
+        self.assertEqual(opened, [db])
 
     def test_neg_the_real_child_process_reports_a_missing_ledger(self):
         report, gone = self.root / "text-report.json", self.root / "gone.db"
