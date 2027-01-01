@@ -425,19 +425,22 @@ class RemoteService:
             self._follows = rows is True
             self._forget_pick()  # a window that begins again reads anew
             if self._thread is not None and self._view is not None and self._view.sent_ids is not None:
-                self._pick_due = True  # the running poll reads it when its wait ends
-                self._pick_ready.clear()
+                self._want_pick()  # the running poll reads it when its wait ends
 
     def brain_ahead(self):
         """The pick the poll read for the view now shown; for a read no person asked for (a pool thread asks).
 
         Beside a running poll nothing is asked: this waits for the poll's own read, however late it ends, and what
-        the poll was refused is not asked again. Only with no poll running and nothing read is this brain_pick()."""
+        the poll was refused is not asked again. Only with no poll running and nothing read is this brain_pick().
+        A slow or failed round does not end the wait: nobody else tells the window that a later read landed. A link
+        still down at the bound does: the window asks anew when it is back, and its other reads queue behind this."""
         with self._lock:
             idle = self._key is None or self._view is None or self._view.sent_ids is None  # brain_pick() says why
             most = CONNECT_TIMEOUT if self._thread is None else PICK_WAIT
-        if not idle and not self._pick_ready.wait(most):
-            raise ServiceUnavailable("no brain pick")
+        while not idle and not self._pick_ready.wait(most):
+            with self._lock:  # a paired poll that still runs reads it yet
+                if self._thread is None or self._key is None or self._failed:
+                    raise ServiceUnavailable("no brain pick")
         with self._lock:
             pick, asks = self._pick, self._pick_read or self._thread is not None
         if idle or not asks:
@@ -451,18 +454,32 @@ class RemoteService:
         self._pick, self._pick_read = None, False
         self._pick_at = self._pick_from = self._pick_asks
 
-    def _plan_pick(self, view):
-        """Under the lock, before the view is shown: whether the poll reads the pick for it. view None: no change."""
-        old, now = self._view, view if view is not None else self._view
-        if self._follows is None or now is None or now.sent_ids is None:  # an older service has no pick
-            return
-        up = old is None or self._failed or self._key is None  # the first view, or the link is back
-        if up or self._follows and _last_row(now) != _last_row(old):
+    def _want_pick(self):
+        """Under the lock: the poll reads the pick after its next answer; a closed service asks nothing more."""
+        if not self._stop.is_set():
             self._pick_due = True
             self._pick_ready.clear()
 
+    def _drop_pick(self):
+        """Under the lock: a read that is due is not made, and whoever waits for it ends."""
+        self._pick_due = False
+        self._pick_ready.set()
+
+    def _plan_pick(self, view):
+        """Under the lock, before the view is shown: whether the poll reads the pick for it. view None: no change."""
+        old, now = self._view, view if view is not None else self._view
+        if self._follows is None or now is None:
+            return
+        if now.sent_ids is None:  # an older service has no pick
+            return self._drop_pick()
+        up = old is None or self._failed or self._key is None  # the first view, or the link is back
+        if up or self._follows and _last_row(now) != _last_row(old):
+            self._want_pick()
+
     def _read_ahead(self, key):
         with self._lock:
+            if key != self._key:  # replaced or refused since the poll's answer: the read stays due for the key in use
+                return
             due, self._pick_due = self._pick_due, False
             begun = self._pick_asks
         if not due:
@@ -556,6 +573,7 @@ class RemoteService:
             self._refusals, self._again, self._held = 0, False, False
             self._view, self._boot, self._version = None, None, 0  # PK5NET1: nothing of the old pairing is shown
             self._forget_pick()
+            self._pick_due = False  # it was due for the old pairing; the new one's first view asks for its own
             self._wake.set()
 
     def ask_again(self):
@@ -580,9 +598,10 @@ class RemoteService:
 
     def close(self):
         """Stop the long poll; the thread ends after its current request."""
-        self._stop.set()
-        self._wake.set()  # after _stop: the poll clears _wake before it reads _stop
-        self._pick_ready.set()  # no read comes any more: whoever waits for it ends
+        with self._lock:
+            self._stop.set()
+            self._wake.set()  # after _stop: the poll clears _wake before it reads _stop
+            self._drop_pick()
 
     # -- long poll ---------------------------------------------------------------------------------
 

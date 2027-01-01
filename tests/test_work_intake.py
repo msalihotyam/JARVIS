@@ -1325,13 +1325,38 @@ class IntakeCardAgainTests(IntakeBase):
         self.assertEqual("building", self.approve(plan_hash, phone_switch=self.switch(b"on"))["end"])
         self.assertEqual(sessions + 1, len(self.memory.list_sessions(50)))
 
-    def test_neg_a_session_that_cannot_be_saved_never_reports_building(self):
-        """PK6NET1: the session follows the saved yes, so its failure is told as the missing tasks it leaves."""
+    def test_neg_a_session_that_cannot_be_saved_leaves_the_card_to_be_pressed_again(self):
+        """PK6NET1FIX F1: no yes is saved without its session, from either window; the same card then builds."""
         plan_hash = self.intake()["plan_hash"]
-        with mock.patch.object(AgentCore, "start_session", side_effect=OSError("disk")):
-            report = self.approve(plan_hash, phone_switch=self.switch(b"on"))
-        self.assertEqual({"end": "tasks_incomplete", "run": RUN}, report)
-        self.assertIs(RunState.BUILDING, self.state())
+        sessions = len(self.memory.list_sessions(50))
+        for error in (sqlite3.OperationalError("database is locked"), sqlite3.OperationalError("database or disk is full"),
+                      OSError("disk")):
+            for phone in ({}, {"phone_switch": self.switch(b"on")}):
+                with self.subTest(error=str(error), phone=bool(phone)):
+                    before = self.events()
+                    with mock.patch.object(SQLiteMemoryStore, "save_session", side_effect=error):
+                        self.assertEqual({"end": "approval_refused"}, self.approve(plan_hash, **phone))
+                    self.assertEqual(before, self.events())
+                    self.assertIs(RunState.AWAITING_APPROVAL, self.state())
+        self.assertEqual(sessions, len(self.memory.list_sessions(50)))
+        self.assertNoTasks()
+        self.assertEqual("building", self.approve(plan_hash, phone_switch=self.switch(b"on"))["end"])
+        self.assertEqual(sessions + 1, len(self.memory.list_sessions(50)))
+
+    def test_neg_a_switch_turned_off_while_the_session_is_saved_still_stops_the_approval(self):
+        """PK6NET1FIX F1: the session save can wait for the database, so the switch is read once more after it."""
+        plan_hash, path = self.intake()["plan_hash"], self.switch(b"on")
+        before, real = self.events(), AgentCore.start_session
+
+        def start(core, goal):
+            session = real(core, goal)
+            Path(path).write_bytes(b"")  # what the host's phone_off() does to the file
+            return session
+        with mock.patch.object(AgentCore, "start_session", start):
+            self.assertEqual({"end": "phone_off"}, self.approve(plan_hash, phone_switch=path))
+        self.assertEqual(before, self.events())
+        self.assertIs(RunState.AWAITING_APPROVAL, self.state())
+        self.assertEqual("building", self.approve(plan_hash, phone_switch=self.switch(b"on"))["end"])
 
     def test_neg_the_switch_flag_is_taken_only_for_a_decision_and_never_names_the_report(self):
         plan_hash = self.intake()["plan_hash"]

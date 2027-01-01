@@ -506,6 +506,12 @@ def _approve(core, pairs, clock, facts):
     if not _phone_on(pairs):
         return "phone_off"  # nothing at all is written for a press the switch stopped
     try:
+        if not _phone_on(pairs):  # nothing waits between this read and the session: a press stopped by now leaves none
+            return "phone_off"
+        try:
+            session = core.start_session(plan.goal)
+        except Exception:  # noqa: BLE001 - locked or full: the run still waits, so the same card can be pressed again
+            return "approval_refused"
         if not _phone_on(pairs):  # read last: every wait of this child lies before it, only the ledger write follows
             return "phone_off"
         _back_to_card(core, run, boot, at)
@@ -515,7 +521,6 @@ def _approve(core, pairs, clock, facts):
         return "approval_refused"
     facts["run"] = run_id
     try:
-        session = core.start_session(plan.goal)  # after the saved yes: a stopped or refused press leaves no empty one
         core.create_project_slice_tasks(session.id, run_id, at=at)
         if core.memory.latest_work_run(run_id).state is not RunState.BUILDING:
             return "tasks_incomplete"  # another boot marked it interrupted meanwhile
