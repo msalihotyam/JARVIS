@@ -21,6 +21,7 @@ from jarvis.face import keystore, net_client, net_server, port, service_config, 
 from jarvis.memory import SQLiteMemoryStore  # noqa: E402
 from tests import test_face_service_host as tsh  # noqa: E402
 from tests import test_live_mark  # noqa: E402
+from tests import test_live_resume as tlr  # noqa: E402
 from tests.test_face_net_server import TAIL  # noqa: E402
 from tests.test_start_chain import NOW  # noqa: E402
 from tests.test_work_plan import example  # noqa: E402
@@ -291,6 +292,45 @@ class OwnWindowTests(WindowCase):
         window.refresh()
         self.assertIs(window._vm.can_start, True)
         self.assertIs(window.startAvailable, False)
+
+    def test_both_buttons_work_from_the_own_window_over_loopback(self):
+        """VZPACK1: "Devam et" on the row of a cut run, then his answer on the card of its stuck step."""
+        run, root = tlr.RUN, self.temp / "after"
+        (root / "talk" / "state").mkdir(parents=True)
+        (root / "talk" / "state" / "remaining.json").write_text(
+            json.dumps({"v": 1, "title": "Kalanlar", "updated": tsh.START_NOW, "rows": []}), encoding="utf-8")
+        tlr.ResumeCase.ledger(root)
+        tsh.put_brief(root, run[5:])
+        self.patch(job_sources, "reviewer_present", return_value=True)
+        self.serve(root=root, work=tlr.Children((run,)))
+        window, (far, _paired) = self.own, self.nitro()
+        go = {"name": "work_go", "job_id": run}
+        self.assertEqual(self.need(window, lambda: self.shown(window, run).get("go"), "Devam et"), tlr.CUT_ASK)
+        self.need(far, lambda: self.shown(far, run), "the row in the other window")
+        self.assertNotIn("go", self.shown(far, run))
+        self.assertIs(type(far._service.submit(go)), port.Refusal)
+        self.assertEqual((self.work.asked, self.runs()), ([], []))
+
+        window.goJob(run)
+        self.need(window, self.runs, "the run goes on")
+        self.assertEqual((self.work.asked, len(self.runs())), ([("resume", run)], 1))
+        tlr.report(self.runs()[-1]).write_text(json.dumps(
+            {"end": "failed", "runs": [run], "reason": "live: paused", "stuck": tlr.STUCK}), encoding="utf-8")
+        self.work.children[-1].close()
+
+        card = next(iter(self.need(window, lambda: window._vm.open_cards, "the stuck step asks")))
+        self.need(window, lambda: window._cards.get(card), "the card is drawn")
+        self.settle(far)
+        self.assertNotIn(card, far._vm.open_cards)
+        got = far._service.submit({"name": "card_tap", "card_id": card, "choice": "approve"})
+        self.assertIs(type(got), port.Refusal)
+        self.assertEqual(self.work.asked, [("resume", run)])
+
+        window.cardTap(card, "approve")
+        self.need(window, lambda: len(self.runs()) == 2, "one more round")
+        self.settle(window)
+        self.assertEqual((self.work.asked, len(self.runs())), ([("resume", run), ("again", run)], 2))
+        self.assertNotIn(card, window._vm.open_cards)
 
 
 class OtherWindowTests(WindowCase):

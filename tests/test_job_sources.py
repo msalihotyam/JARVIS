@@ -1794,6 +1794,153 @@ class ResumeClickTest(Base):
             self.assertIsNone(src._checked_report({**good, "cut": cut}), cut)
 
 
+class PausedStepTest(Base):
+    """VZPACK1: again_paused() and stop_paused(), with children that only leave a report behind."""
+
+    BOOT, RUN, OTHER, HASH = TrialMarkTest.BOOT, TrialMarkTest.RUN, TrialMarkTest.OTHER, TrialMarkTest.HASH
+    ROW, ROW2 = ResumeClickTest.ROW, ResumeClickTest.ROW2
+    runs, live_runs, click_runs = TrialMarkTest.runs, TrialMarkTest.live_runs, ResumeClickTest.click_runs
+    DONE = {"end": "done", "runs": [RUN]}
+    REASONS = (("the run is not paused", "not_paused"), ("it is stuck for the second time", "stuck_twice"),
+               ("the ledger refused the move", "ledger_refused"), ("approval refused: the time is over", "approval refused"),
+               ("it was tried again already", "it was tried again already"), ("a word nobody knows", None),
+               ("the operator stopped it: now", "the operator stopped it"))
+
+    def setUp(self):
+        ResumeClickTest.setUp(self)
+        self.reports.update(again=self.DONE, stop=self.DONE)
+        (self.state / "work_runs").mkdir(parents=True)  # the "recover" child of each service start makes it
+
+    def again(self, runs, run=None, **more):
+        self.modes.clear()
+        return runs.again_paused(run or self.RUN, self.HASH, "medium", **more)
+
+    def open_notes(self):
+        return [row.text for row in work_inbox.read(self.state / "work_runs", self.RUN)]
+
+    def test_neg_a_bad_run_id_asks_no_child(self):
+        runs = self.click_runs()
+        for bad in ("r", "item-1", None, 7, [self.RUN], self.RUN.encode(), self.RUN + "\n", "../" + self.RUN):
+            self.assertEqual(runs.again_paused(bad, self.HASH, "medium"), src.Refused("bad run id"), bad)
+            self.assertEqual(runs.stop_paused(bad), src.Refused("bad run id"), bad)
+        self.assertEqual(self.modes, [])
+
+    def test_neg_a_closed_or_not_live_service_asks_no_child(self):
+        closed, plain = self.click_runs(), self.runs()
+        closed.close_all()
+        for runs in (closed, plain):
+            self.assertEqual(self.again(runs), src.Refused("closed"))
+            self.assertEqual(runs.stop_paused(self.RUN), src.Refused("closed"))
+        self.assertEqual(self.modes, [])
+
+    def test_neg_a_sure_no_gives_the_round_back(self):
+        """Each refusal has its word, leaves no mark and no open sentence; then the same service takes the answer."""
+        runs = self.click_runs()
+        self.reviewer.return_value = False
+        self.assertEqual((self.again(runs, text="önce tarih"), self.modes), (src.Refused("no_reviewer"), []))
+        self.reviewer.return_value = True
+        got = self.again(runs, text="x" * (work_inbox.TEXT_CAP + 1))
+        self.assertEqual((type(got), self.modes), (src.Refused, []))
+        with mock.patch.object(src, "write_trial", return_value=src.Refused("io")):
+            self.assertEqual((self.again(runs, text="önce tarih"), self.modes), (src.Refused("io"), []))
+        cases = [({"end": "busy", "runs": []}, "lease_held"), ({"end": "unknown_run", "runs": []}, "unknown_run")]
+        cases += [({"end": "failed", "runs": [], "reason": why}, word or "resume_failed") for why, word in self.REASONS]
+        for report, word in cases:
+            with self.subTest(str(report)[:60]):
+                self.reports["again"] = report
+                self.assertEqual(self.again(runs, text="önce tarih"), src.Refused(word))
+                self.assertEqual((self.modes, self.children, self.open_notes()), (["again"], [], []))
+                self.assertFalse(self.mark.exists())
+        self.reports["again"] = self.DONE
+        self.assertIs(type(self.again(runs, text="önce tarih")), str)
+        self.assertEqual((self.modes, self.open_notes()), (["again", "run"], ["önce tarih"]))
+        self.assertEqual(json.loads(self.mark.read_bytes())["size"], "medium")
+
+    def test_neg_the_round_stays_taken_when_nobody_knows_how_far_it_came(self):
+        for name, report in (("no report", None), ("another run", {"end": "done", "runs": [self.OTHER]}),
+                             ("no run", {"end": "done", "runs": []}), ("it raises", self.DONE)):
+            with self.subTest(name):
+                self.reports["again"] = report
+                runs = self.click_runs()
+                raising = mock.patch.object(runs, "_ask", side_effect=RuntimeError("after the act"))
+                with raising if name == "it raises" else contextlib.nullcontext():
+                    self.assertEqual(self.again(runs), src.Refused("resume_failed"))
+                self.assertFalse(self.mark.exists())
+                self.assertEqual((self.again(runs), self.modes, self.children), (src.Refused("once"), [], []))
+
+    def test_neg_two_answers_take_one_round(self):
+        """The second caller comes between the claim and the end of the first child."""
+        runs, got = self.click_runs(), []
+        self.hooks["again"] = lambda: got.extend((
+            runs.again_paused(self.RUN, self.HASH, "medium"), runs.again_paused(self.OTHER, self.HASH, "medium"),
+            runs.stop_paused(self.RUN), runs.resume_trial(self.OTHER), runs.start(self.OTHER)))
+        self.assertIs(type(self.again(runs)), str)
+        self.assertEqual(got, [src.Refused("busy")] * 5)
+        self.assertEqual((self.modes, len(self.children)), (["again", "run"], 1))
+        self.assertEqual(self.again(runs), src.Refused("busy"))  # it runs now
+        self.assertEqual(runs.stop_paused(self.RUN), src.Refused("busy"))
+        self.assertEqual(self.modes, [])
+
+    def test_neg_a_stop_says_it_ended_only_when_its_child_did(self):
+        runs = self.click_runs()
+        cases = [(None, "stop_failed"), ({"end": "done", "runs": []}, "stop_failed"),
+                 ({"end": "done", "runs": [self.OTHER]}, "stop_failed"), ({"end": "busy", "runs": []}, "lease_held"),
+                 ({"end": "unknown_run", "runs": []}, "unknown_run")]
+        cases += [({"end": "failed", "runs": [], "reason": why}, word or "stop_failed") for why, word in self.REASONS]
+        for report, word in cases:
+            with self.subTest(str(report)[:60]):
+                self.reports["stop"] = report
+                self.assertEqual(runs.stop_paused(self.RUN), src.Refused(word))
+        with mock.patch.object(runs, "_ask", side_effect=RuntimeError("after the act")):
+            self.assertEqual(runs.stop_paused(self.RUN), src.Refused("stop_failed"))
+        self.reports["stop"] = self.DONE
+        self.modes.clear()
+        self.assertEqual(runs.stop_paused(self.RUN), self.RUN)  # it may be asked again after a refusal
+        self.assertEqual((self.modes, self.children, self.mark.exists()), (["stop"], [], False))
+
+    def test_a_stop_may_run_beside_another_job_but_not_twice_at_once(self):
+        runs, got = self.click_runs(), []
+        self.assertIsNone(runs.open_trial(self.OTHER, self.HASH, "small"))
+        self.assertIs(type(runs.start(self.OTHER)), str)
+        self.hooks["stop"] = lambda: got.append(runs.stop_paused(self.RUN))
+        self.assertEqual(runs.stop_paused(self.RUN), self.RUN)
+        self.assertEqual((got, self.modes), ([src.Refused("busy")], ["run", "stop"]))
+
+
+class SavedBriefTest(Base):
+    """VZPACK1: what a row reads from the saved brief, and that a bad file is only "not known"."""
+
+    def put(self, **more):
+        path = self.dir / "brief.json"
+        got = {"goal": "tarif  saklamak\nve bulmak", "users": "ben", "platform": "Windows",
+               "target_location": str(self.dir / "tarif"), "definition_of_done": "tarif aranıyor", "constraints": "yok",
+               "out_of_scope": "bulut", "data_sensitivity": "düşük", "outgoing_or_money": False, **more}
+        path.write_text(json.dumps(got), "utf-8")
+        return path
+
+    def test_neg_a_brief_that_cannot_be_read_says_nothing(self):
+        path = self.dir / "brief.json"
+        self.assertIsNone(src.brief_goal(path))  # not there
+        self.assertIsNone(src.brief_folder(path))
+        for raw in (b"", b"[]", b"null", b"7", b"{", b"\xff", b'{"goal": 7}', b'{"target_location": ["tarif"]}'):
+            path.write_bytes(raw)
+            self.assertIsNone(src.brief_goal(path), raw)
+            self.assertIsNone(src.brief_folder(path), raw)
+        self.put(constraints="x" * src.BRIEF_CAP)
+        self.assertIsNone(src.brief_goal(path))
+        self.assertIsNone(src.brief_folder(path))
+
+    def test_neg_a_folder_that_is_no_plain_local_path_is_not_named(self):
+        for target in ("tarif", "\\\\server\\share\\tarif", "", None):
+            self.assertIsNone(src.brief_folder(self.put(target_location=target)), target)
+
+    def test_a_good_brief_names_its_goal_and_folder(self):
+        path = self.put()
+        self.assertEqual(src.brief_goal(path), "tarif saklamak ve bulmak")
+        self.assertEqual(src.brief_folder(path), str(self.dir / "tarif"))
+        self.assertEqual(len(src.brief_goal(self.put(goal="a" * 300))), 80)
+
+
 class DayJournalTest(unittest.TestCase):
     """AC9JOURNALWIRE1: ended jobs go to the day journal; day_rows gives each job of the day once."""
 

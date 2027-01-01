@@ -1,0 +1,440 @@
+"""VZPACK1: "Devam et" for a run a restart cut, his answer for a stuck step, and the plan whose folder is taken.
+
+Everything runs on service_host.build over a temporary root. The children are fakes: no Claude, no Codex, no network."""
+import json
+import threading
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+
+from jarvis import job_sources
+from jarvis.face import net_server, port, service_host
+from tests import test_face_service_host as tsh
+from tests import test_live_mark
+from tests.test_face_net_server import TAIL
+from tests.test_face_service_host import HASH, START_NOW, until
+
+ITEMS = tuple(digit * 16 for digit in "abcdef")
+RUNS = tuple(f"item-{item}" for item in ITEMS)
+RUN = RUNS[0]
+CUT_ASK = ("Claude bu işe kaldığı yerden devam edecek ve testlerini bu bilgisayarda çalıştıracak. "
+           "Devam etsin mi?")
+NAME = "tarif saklamak"  # the goal of the brief: what the row of a cut run is called
+TITLE = "Tarif defteri"  # the line of the list that a run started in this service came from
+STUCK = [1, 1, "review"]
+
+
+def report(argv):
+    return Path(argv[argv.index("--report") + 1])
+
+
+class Children(tsh.WorkLaunch):
+    """The work children. cut: the runs a restart cut; told[mode]: what resume, again and stop answer; hold: their gate."""
+
+    def __init__(self, cut=()):
+        super().__init__()
+        self.cut, self.told, self.hold, self.asked = list(cut), {}, None, []
+
+    def __call__(self, argv, *a, **k):
+        mode = argv[argv.index("--mode") + 1]
+        if mode not in ("cut", "resume", "again", "stop"):
+            return super().__call__(argv, *a, **k)
+        self.calls.append(argv)
+        if mode == "cut":
+            told = {"end": "done", "cut": [{"run": run, "plan_hash": HASH, "size": "small"} for run in self.cut]}
+        else:
+            run = argv[argv.index("--run") + 1]
+            self.asked.append((mode, run))
+            told = self.told.get(mode, {"end": "done", "runs": [run]})
+            if self.hold is not None:
+                self.hold.wait(30)
+        if isinstance(told, Exception):
+            raise told
+        report(argv).write_text(json.dumps({"runs": [], **told}), encoding="utf-8")
+        self.children.append(tsh.OwnedChild())  # over at once
+        return self.children[-1]
+
+
+class ResumeCase(test_live_mark.LiveCase):
+    texts = tsh.StartHostTest.texts
+
+    def setUp(self):
+        super().setUp()
+        self.patch(job_sources, "reviewer_present", return_value=True)
+
+    def cut_boot(self, *runs, briefs=True, **more):
+        """The service after "Yeniden Başlat": the ledger names these runs as cut."""
+        root = self.temp / f"after{len(list(self.temp.glob('after*')))}"
+        (root / "talk" / "state").mkdir(parents=True)
+        (root / "talk" / "state" / "remaining.json").write_text(
+            json.dumps({"v": 1, "title": "Kalanlar", "updated": START_NOW, "rows": []}), encoding="utf-8")
+        self.ledger(root)
+        for run in runs if briefs else ():
+            tsh.put_brief(root, run[5:])
+        self.work = Children(runs)
+        self.boot(root=root, work=self.work, **more)
+        if runs:
+            self.assertTrue(until(lambda: all(self.row(run) for run in runs)), self.texts())
+
+    @staticmethod
+    def ledger(root):
+        """Only its name counts: the children are fakes and nobody opens it."""
+        db = Path(root).joinpath(*job_sources.WORK_DB)
+        db.parent.mkdir(parents=True, exist_ok=True)
+        db.touch()
+
+    def modes(self):
+        return [mode for mode, _run in self.work.asked]
+
+    def jobs(self, run=RUN):
+        """The started children that drive this run."""
+        return [call for call in self.runs() if run in call]
+
+    def end(self, **told):
+        """The running child leaves this report and is over."""
+        report(self.runs()[-1]).write_text(json.dumps({"end": "failed", **told}), encoding="utf-8")
+        self.work.children[-1].close()
+
+    def cards(self):
+        return tuple(self.view().open_cards)
+
+    def question(self, known=()):
+        """The one open question that is not in known."""
+        self.assertTrue(until(lambda: set(self.cards()) - set(known)), self.texts())
+        card, = set(self.cards()) - set(known)
+        return card
+
+    def hears(self, words):
+        self.assertTrue(until(lambda: any(words in text for text in self.texts())), (words, self.texts()[-3:]))
+
+    def tap(self, card, choice):
+        return self.press("card_tap", card_id=card, choice=choice)
+
+    def stuck(self, **more):
+        """A real run that came to a stuck step: (run, its question)."""
+        self.boot(work=Children(), **more)
+        run = self.offered()
+        self.click(run)
+        self.assertTrue(until(self.runs))
+        self.end(runs=[run], reason="live: paused", stuck=STUCK)
+        return run, self.question()
+
+    def quiet(self, run, jobs, asked):
+        """Nothing more was started or asked, also after the clock of the queue ran."""
+        for _ in range(3):
+            self.starts._pump()
+        self.assertEqual((len(self.jobs(run)), self.modes()), (jobs, asked))
+
+
+class CutRowTest(ResumeCase):
+    """PART 1: the row of a run that a restart cut."""
+
+    def test_neg_no_click_no_resume(self):
+        self.cut_boot(RUN)
+        self.assertEqual((self.row(RUN)["go"], "Yarım kaldı" in self.row(RUN)["title"]), (CUT_ASK, True))
+        self.assertIn(NAME, self.row(RUN)["title"])
+        self.now += 7200.0
+        self.quiet(RUN, 0, [])
+        self.assertIsNone(self.mark())
+
+    def test_the_click_in_the_built_service_launches_mode_resume(self):
+        self.cut_boot(RUN)
+        self.work.hold = threading.Event()
+        self.addCleanup(self.work.hold.set)
+        self.click(RUN)  # comes back while the child still works: it is off this thread
+        self.noted(RUN, "Kaldığı yerden başlatılıyor")
+        self.assertTrue(until(lambda: self.modes() == ["resume"]))
+        self.assertEqual((self.row(RUN).get("go"), self.jobs()), (None, []))
+        self.work.hold.set()
+        self.assertTrue(until(self.jobs), self.texts())
+        self.assertTrue(until(lambda: not self.row(RUN)))
+        self.refused(RUN, "running")
+        self.quiet(RUN, 1, ["resume"])
+
+    def test_neg_two_clicks_start_one_child(self):
+        self.cut_boot(RUN)
+        self.work.hold, gate, got = threading.Event(), threading.Barrier(8), []
+        self.addCleanup(self.work.hold.set)
+
+        def click():
+            gate.wait(10)
+            got.append(self.press("work_go", job_id=RUN))
+        threads = [threading.Thread(target=click) for _ in range(8)]
+        for one in threads:
+            one.start()
+        for one in threads:
+            one.join(30)
+        refusals = [one for one in got if isinstance(one, port.Refusal)]
+        self.assertEqual((len(got), refusals), (8, [port.Refusal("going")] * 7))
+        self.work.hold.set()
+        self.assertTrue(until(self.jobs))
+        self.quiet(RUN, 1, ["resume"])
+
+    def test_neg_another_paired_window_and_the_phone_have_no_button_and_are_refused(self):
+        own = {}
+        self.cut_boot(RUN, own=own)
+        registry = self.host._registry
+        other = registry.pair(registry.issue_code(START_NOW), "Nitro", START_NOW)
+        for device in (other.device.id, None):
+            self.assertNotIn("go", self.row(RUN, self.host._service.view(device)))
+        self.assertEqual(self.row(RUN, self.host._service.view(own["local"]))["go"], CUT_ASK)
+        want = (200, port.Refusal("local_only"))
+        for peer in (net_server.LOOPBACK, TAIL):
+            self.assertEqual(self.ask(other.key, peer, "work_go", job_id=RUN), want)
+            with mock.patch.object(net_server, "REMOTE_COMMANDS", net_server.REMOTE_COMMANDS | net_server._OWN_COMMANDS):
+                self.assertEqual(self.ask(other.key, peer, "work_go", job_id=RUN), want)
+        self.assertEqual(tuple(self.starts.card_rows()), ())
+        self.quiet(RUN, 0, [])
+
+    def test_neg_a_finished_or_stopped_run_has_no_button(self):
+        run, card = self.stuck()
+        self.tap(card, "reject")
+        self.hears(f"“{TITLE}” durduruldu.")
+        self.assertEqual(self.row(run), {})
+        self.refused(run, "not_offered")
+        self.quiet(run, 1, ["stop"])
+        self.host.stop(5.0)
+        self.cut_boot(RUNS[1])  # the ledger names only the cut one
+        self.assertEqual(self.row(RUN), {})
+        self.refused(RUN, "not_offered")
+        self.click(RUNS[1])
+        self.assertTrue(until(lambda: self.jobs(RUNS[1])))
+        report(self.jobs(RUNS[1])[0]).write_text(json.dumps({"end": "done", "runs": [RUNS[1]]}), encoding="utf-8")
+        self.work.children[-1].close()
+        self.assertTrue(until(lambda: not self.host._starts._runs.lives(RUNS[1])))
+        self.assertEqual(self.row(RUNS[1]), {})
+        self.refused(RUNS[1], "not_offered")
+
+    def test_neg_a_run_that_cannot_go_on_says_why_once_and_has_no_button(self):
+        for run, told, words in (
+                (RUNS[0], {"end": "failed", "reason": "it is stuck for the second time"}, "İkinci kez takıldı, iş durdu"),
+                (RUNS[1], {"end": "unknown_run"}, ""), (RUNS[2], {"end": "failed", "reason": "x"}, "")):
+            with self.subTest(told=told):
+                self.cut_boot(run)
+                self.work.told["resume"] = told
+                self.click(run)
+                self.assertTrue(until(lambda: self.modes() == ["resume"]))
+                self.assertTrue(until(lambda: "go" not in self.row(run) and "Kaldığı yerden" not in self.row(run)["title"]),
+                                self.row(run))
+                self.assertIn(words, self.row(run)["title"])
+                self.assertNotIn("beklenmeyen", self.row(run)["title"])
+                self.refused(run, "going")
+                self.quiet(run, 0, ["resume"])
+                self.host.stop(5.0)
+                self.temp = self.temp / "next"
+                self.temp.mkdir()
+
+    def test_neg_a_child_that_cannot_be_started_leaves_no_second_way(self):
+        self.cut_boot(RUN)
+        self.patch(self.starts._runs, "resume_trial", side_effect=OSError("x"))
+        self.click(RUN)
+        self.noted(RUN, job_sources.LIVE_OTHER.rstrip("."))
+        self.assertNotIn("go", self.row(RUN))
+        self.refused(RUN, "going")
+
+    def test_a_busy_ledger_leaves_the_button(self):
+        self.cut_boot(RUN)
+        self.work.told["resume"] = {"end": "busy"}
+        before = self.row(RUN)["title"]
+        self.click(RUN)  # the button is there again with the sentence of the refusal, never before it
+        self.assertTrue(until(lambda: self.row(RUN).get("go") and self.row(RUN)["title"] != before), self.row(RUN))
+        self.assertEqual(self.modes(), ["resume"])
+        del self.work.told["resume"]
+        self.click(RUN)
+        self.assertTrue(until(self.jobs), self.texts())
+
+    def test_neg_a_cut_run_without_its_brief_has_no_button(self):
+        self.cut_boot(RUN, briefs=False)
+        self.noted(RUN, "Planın bilgileri okunamadı; işi Kalanlar'a başka sözlerle yeniden ekle")
+        self.assertNotIn("go", self.row(RUN))
+        self.refused(RUN, "going")
+        self.quiet(RUN, 0, [])
+
+    def test_a_cut_run_taken_off_the_list_stays_where_it_is(self):
+        self.cut_boot(RUN)
+        self.assertNotIsInstance(self.press("stop_job", job_id=RUN), port.Refusal)
+        self.hears("listeden çıkarıldı; kaldığı yerde duruyor")
+        self.assertEqual(self.row(RUN), {})
+        self.refused(RUN, "not_offered")
+        self.quiet(RUN, 0, [])
+
+    def test_a_list_that_cannot_be_read_is_said(self):
+        with mock.patch.object(job_sources.WorkRuns, "cut_runs", return_value=job_sources.Refused("cut_failed")):
+            self.cut_boot()
+            self.hears("Yarım kalan işler listelenemedi")
+
+
+class StuckTest(ResumeCase):
+    """PART 2: a stuck project step asks him."""
+
+    def test_again_in_the_built_service_gives_one_more_round(self):
+        run, card = self.stuck()
+        self.assertTrue(any("bir daha dene" in text and "durdur" in text for text in self.texts()), self.texts()[-2:])
+        self.quiet(run, 1, [])
+        self.tap(card, "approve")
+        self.hears(f"“{TITLE}” bir kez daha deneniyor.")
+        self.assertTrue(until(lambda: len(self.jobs(run)) == 2), self.texts())
+        self.assertEqual(self.cards(), ())
+        self.quiet(run, 2, ["again"])
+
+    def test_a_typed_sentence_goes_with_the_round(self):
+        run, _card = self.stuck()
+        with mock.patch.object(job_sources.work_inbox, "append", wraps=job_sources.work_inbox.append) as kept:
+            self.press("send_text", text="Bir daha dene: önce tarih alanını düzelt")
+            self.assertTrue(until(lambda: len(self.jobs(run)) == 2), self.texts())
+        (_root, whose, _ident, text), _more = kept.call_args
+        self.assertEqual((kept.call_count, whose, text), (1, run, "önce tarih alanını düzelt"))
+        self.quiet(run, 2, ["again"])
+
+    def test_stop_ends_the_run(self):
+        for typed in (False, True):
+            with self.subTest(typed=typed):
+                run, card = self.stuck()
+                if typed:
+                    self.press("send_text", text="durdur")
+                else:
+                    self.tap(card, "reject")
+                self.hears(f"“{TITLE}” durduruldu.")
+                self.assertEqual(self.cards(), ())
+                self.quiet(run, 1, ["stop"])
+                self.host.stop(5.0)
+
+    def test_neg_a_second_again_is_refused(self):
+        run, card = self.stuck()
+        self.tap(card, "approve")
+        self.assertTrue(until(lambda: len(self.jobs(run)) == 2))
+        self.end(runs=[run], reason="live: stuck_twice")  # the child ended the run
+        self.assertTrue(until(lambda: not self.starts._runs.lives(run)))
+        self.work.told["again"] = {"end": "failed", "reason": "it was tried again already"}  # the ledger's rule
+        facts = self.starts._facts[run]
+        got = self.starts._runs.again_paused(run, facts["plan_hash"], facts["size"], datetime.fromtimestamp(START_NOW, timezone.utc))
+        self.assertEqual(got, job_sources.Refused("it was tried again already"))
+        self.tap(card, "approve")
+        self.assertEqual(self.cards(), ())
+        self.quiet(run, 2, ["again", "again"])  # the second one is the call of this test, not of the card
+
+    def test_neg_stuck_a_second_time_has_no_question_and_says_so(self):
+        run, card = self.stuck()
+        self.work.told["again"] = {"end": "failed", "reason": "it is stuck for the second time"}
+        self.tap(card, "approve")
+        self.hears("İkinci kez takıldı, iş durdu")
+        self.assertEqual(self.cards(), ())
+        self.quiet(run, 1, ["again"])
+
+    def test_neg_an_answer_for_a_closed_card_does_nothing(self):
+        run, card = self.stuck()
+        self.tap(card, "reject")
+        self.hears("durduruldu")
+        for choice in ("approve", "reject"):
+            self.tap(card, choice)
+        self.press("send_text", text="bir daha dene")
+        self.quiet(run, 1, ["stop"])
+
+    def test_neg_two_answers_at_once_count_once(self):
+        run, card = self.stuck()
+        self.work.hold = threading.Event()
+        self.addCleanup(self.work.hold.set)
+        self.tap(card, "approve")
+        self.assertTrue(until(lambda: self.modes() == ["again"]))
+        self.tap(card, "reject")
+        self.tap(card, "approve")
+        self.work.hold.set()
+        self.assertTrue(until(lambda: len(self.jobs(run)) == 2))
+        self.quiet(run, 2, ["again"])
+
+    def test_neg_another_window_and_the_phone_cannot_answer(self):
+        own = {}
+        run, card = self.stuck(own=own)
+        registry = self.host._registry
+        other = registry.pair(registry.issue_code(START_NOW), "Nitro", START_NOW)
+        self.assertNotIn(card, self.host._service.view(other.device.id).open_cards)
+        self.assertIn(card, self.host._service.view(own["local"]).open_cards)
+        _status, got = self.ask(other.key, TAIL, "card_tap", card_id=card, choice="approve")
+        self.assertIsInstance(got, port.Refusal)
+        self.assertEqual(tuple(self.starts.card_rows()), ())
+        press = {"origin": "phone", "card_id": card, "choice": "approve"}
+        self.assertIsNone(self.starts.phone_tap(press, lambda _card: TITLE, lambda: True))
+        self.assertEqual(self.cards(), (card,))
+        self.quiet(run, 1, [])
+
+    def test_a_refusal_that_can_pass_asks_again(self):
+        run, card = self.stuck()
+        for choice, mode in (("reject", "stop"), ("approve", "again")):
+            self.work.told[mode] = {"end": "busy"}
+            self.tap(card, choice)
+            card = self.question(known=(card,))
+        self.assertNotIn("beklenmeyen", " ".join(self.texts()))
+        self.quiet(run, 1, ["stop", "again"])
+
+    def test_neg_a_raise_is_not_asked_again(self):
+        run, card = self.stuck()
+        self.patch(self.starts._runs, "again_paused", side_effect=OSError("x"))
+        self.tap(card, "approve")
+        self.hears(job_sources.LIVE_OTHER.rstrip("."))
+        self.assertEqual(self.cards(), ())
+        self.quiet(run, 1, [])
+
+    def test_a_cut_run_that_waits_at_a_stuck_step_opens_its_question(self):
+        self.cut_boot(RUN)
+        self.work.told["resume"] = {"end": "failed", "reason": "it waits at a stuck slice"}
+        self.click(RUN)
+        card = self.question()
+        self.assertNotIn("go", self.row(RUN))
+        self.tap(card, "approve")
+        self.assertTrue(until(self.jobs), self.texts())
+        self.quiet(RUN, 1, ["resume", "again"])
+
+    def test_two_stuck_runs_are_not_answered_by_one_word(self):
+        self.cut_boot(*RUNS[:2])
+        self.work.told["resume"] = {"end": "failed", "reason": "it waits at a stuck slice"}
+        self.click(RUNS[0])
+        first = self.question()
+        self.click(RUNS[1])
+        self.question(known=(first,))
+        self.press("send_text", text="durdur")
+        self.assertEqual(len(self.cards()), 2)
+        self.assertEqual(self.modes(), ["resume", "resume"])
+
+    def test_neg_durdur_is_about_the_running_job_while_one_runs(self):
+        self.cut_boot(*RUNS[:2])
+        self.work.told["resume"] = {"end": "failed", "reason": "it waits at a stuck slice"}
+        self.click(RUNS[0])
+        card = self.question()
+        self.work.told.clear()
+        self.click(RUNS[1])
+        self.assertTrue(until(lambda: self.jobs(RUNS[1])), self.texts())
+        self.assertTrue(until(lambda: self.view().jobs["running"]), self.texts())
+        self.press("send_text", text="durdur")
+        self.hears("Çalışan işi durdurayım mı?")
+        self.assertEqual((self.cards(), self.modes()), ((card,), ["resume", "resume"]))
+
+
+class TakenFolderTest(ResumeCase):
+    """PART 3: an approved plan whose project folder is there already."""
+
+    def test_neg_a_plan_for_an_existing_folder_has_no_button_and_says_why(self):
+        self.boot(work=Children())
+        run = self.offered()
+        folder = self.root / "tarif-defteri"
+        folder.mkdir()
+        self.starts._refresh()
+        self.noted(run, "Bu adda bir klasör zaten var; yeni bir klasör seçip işi yeniden ekle")
+        self.assertNotIn("go", self.row(run))
+        self.refused(run, "not_offered")
+        self.nothing_runs()
+        folder.rmdir()
+        self.starts._refresh()
+        self.assertTrue(until(lambda: self.row(run).get("go")), self.row(run))
+        folder.write_text("x", encoding="utf-8")  # a file of that name takes the place too
+        self.starts._refresh()
+        self.assertTrue(until(lambda: "go" not in self.row(run)), self.row(run))
+
+    def test_every_answer_of_the_two_methods_has_its_own_turkish_text(self):
+        for word in ("not_paused", "stop_failed", "lease_held", "once", "stuck_twice", "ledger_refused", "unknown_run",
+                     "resume_failed", "cut_failed", "no_reviewer", *job_sources.PAUSED_WHY):
+            self.assertNotIn("beklenmeyen", service_host._row_why(word), word)
+
+
+if __name__ == "__main__":
+    unittest.main()

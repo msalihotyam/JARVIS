@@ -503,6 +503,8 @@ Item {
                                 { key: "jobPreview", label: qsTr("Önizleme"), value: tab.text(detail.preview) }
                             ].filter(line => line.value !== "")
                             readonly property bool offered: tab.canStart && modelData.id !== "" && modelData.go !== ""
+                            // the row carries one question only; the service words it for a run that goes on (_CUT_ASK)
+                            readonly property string goLabel: modelData.go.endsWith("Devam etsin mi?") ? qsTr("Devam et") : qsTr("Gerçekten çalıştır")
                             height: baseHeight + detailBlock.height + goBlock.height
                             function startReal() {
                                 tab.asking = ""
@@ -641,7 +643,7 @@ Item {
                                     height: tab.tk.size_control_min
                                     activeFocusOnTab: true
                                     Accessible.role: Accessible.Button
-                                    Accessible.name: qsTr("Gerçekten çalıştır") + " " + jobRow.modelData.title
+                                    Accessible.name: jobRow.goLabel + " " + jobRow.modelData.title
                                     Accessible.onPressAction: tab.asking = jobRow.modelData.id
                                     Keys.onSpacePressed: tab.asking = jobRow.modelData.id
                                     Keys.onReturnPressed: tab.asking = jobRow.modelData.id
@@ -652,7 +654,7 @@ Item {
                                         objectName: "jobGoText"
                                         width: jobGo.width
                                         height: jobGo.height
-                                        text: qsTr("Gerçekten çalıştır")
+                                        text: jobRow.goLabel
                                         textFormat: Text.PlainText
                                         horizontalAlignment: Text.AlignHCenter
                                         verticalAlignment: Text.AlignVCenter

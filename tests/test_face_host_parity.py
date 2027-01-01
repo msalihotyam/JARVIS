@@ -274,6 +274,15 @@ def probe_work_go(_run, _side, view):
     return type(jobs) is dict and any("go" in job for job in jobs.get("queued", ()))
 
 
+def probe_work_cut(_run, _side, view):
+    jobs = getattr(view, "jobs", None)
+    return type(jobs) is dict and any(job.get("go", "").endswith("Devam etsin mi?") for job in jobs.get("queued", ()))
+
+
+def probe_work_stuck(_run, _side, view):
+    return "Bu iş takıldığı adımda bekliyor" in repr([row.text for row in view.rows])
+
+
 def probe_phone_ready(_run, _side, view):
     return view.phone_ready is True
 
@@ -324,6 +333,12 @@ ROWS = (
     Row("work_go", "parts['starts'] -> WorkStarts.offers -> the queued row's question (VXMARK1); shown live, with the remote "
         "window's refusal, in test_live_mark", "an approved small plan's row carries its question",
         "this config names no live folders: no row offers a real run", None, probe_work_go),
+    Row("work_cut", "parts['starts'] -> WorkStarts.offers -> the cut row's question (VZPACK1); shown live, with the refusal of "
+        "the other windows, in test_live_resume, and over loopback in test_own_window", "a run that a restart cut offers Devam et",
+        "this config names no live folders: no run was ever cut", None, probe_work_cut),
+    Row("work_stuck", "parts['cards'] + parts['starts'] -> WorkStarts.answer -> the question of a stuck step (VZPACK1); shown "
+        "live in test_live_resume, and over loopback in test_own_window", "a run at a stuck step asks him",
+        "this config names no live folders: no run stands at a stuck step", None, probe_work_stuck),
     Row("card_line", "parts['starts'] -> the service's own log line before the card (AC2WIRE2)",
         "each open card has one card-line row of its own above it", None, None, probe_card_line),
     Row("output_file", "parts['output_folder'] + brain.outputs_for -> output_get -> the asking device's outbox (CHATFILEWIRE1)",
@@ -439,6 +454,7 @@ class HostParityTests(ParityCase):
                           "workbook_state",
                           "attachments", "csv_table", "local_answer", "day_answer", "job_detail", "work_starts",
                           "work_go",  # CHANGED ASSERT (VXMARK1FIX): the click on "Gerçekten çalıştır"
+                          "work_cut", "work_stuck",  # CHANGED ASSERT (VZPACK1): "Devam et" and the stuck step's question
                           "card_line", "phone_ready", "topics", "alert", "output_file", "phone_pictures",
                           "work_page"}, set(names))  # CHANGED ASSERT (AC7ACCEPT4-PS): the summary page of a delivered run
         for row in ROWS:

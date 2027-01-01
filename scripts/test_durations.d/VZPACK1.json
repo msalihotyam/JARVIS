@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_live_resume.CutRowTest": 9.0, "tests.test_live_resume.StuckTest": 11.0, "tests.test_live_resume.TakenFolderTest": 2.0, "tests.test_job_sources.PausedStepTest": 0.5, "tests.test_job_sources.SavedBriefTest": 0.2}}

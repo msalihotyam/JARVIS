@@ -1399,6 +1399,10 @@ class LocalService:
                 return self._voice_say(command, _VOICE_ASK_RESUME, ("resume",), key)
             return None
         if type(action) is voice_cmd.Ask:
+            if action == voice_cmd.ASK_CANCEL and pending is None and pane is not None and not pane.get("running"):
+                done = self._start_answer(command, key, None)  # VZPACK1: no job runs, so "durdur" may answer a stuck step
+                if done is not None:
+                    return done
             return self._voice_say(command, action.text, _VOICE_ASKS.get(action), key)
         if type(action) is voice_cmd.StatusText:
             return self._voice_say(command, action.text)
@@ -1760,12 +1764,13 @@ class LocalService:
             return False
 
     def _start_answer(self, command, key, word):
-        """AC7WIRE1: a message typed here may answer the open dialog of a Kalanlar row; None: it is not for the dialog."""
-        take = getattr(self._starts, "answer", None)
+        """AC7WIRE1: a message typed here may answer the open dialog of a Kalanlar row; None: it is not for the dialog.
+        VZPACK1: word None offers it to the question of a stuck step alone."""
+        take = getattr(self._starts, "answer" if word is not None else "answer_stuck", None)
         if not self._is_own(key):
             return None
         try:
-            got = take(command.text, word, self._screened)
+            got = take(command.text, self._screened) if word is None else take(command.text, word, self._screened)
             text = {"taken": _ANSWER_TAKEN, "wait": _ANSWER_WAIT, "screened": DORA_NOTE}.get(got)
         except Exception:  # noqa: BLE001 - a start object without answer, or a broken one, never blocks the chat
             return None

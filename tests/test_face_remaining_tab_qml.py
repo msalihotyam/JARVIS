@@ -21,7 +21,7 @@ from PySide6.QtGui import QFont, QFontMetricsF, QGuiApplication, QImage  # noqa:
 from PySide6.QtQuick import QQuickView  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 
-from jarvis.face import port, view, wire  # noqa: E402
+from jarvis.face import port, service_host, view, wire  # noqa: E402
 from jarvis.face.tokens import as_qml_dict  # noqa: E402
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each  # noqa: E402
 
@@ -165,6 +165,17 @@ class StaticContractTests(unittest.TestCase):
         """CLREV F5: the same job, back in the list later, must not open with the old question."""
         self.assertIn('onQueuedChanged: if (!tab.queued.some(job => job.id === tab.asking)) tab.asking = ""',
                       no_comments(self.text))
+
+    def test_the_button_of_a_cut_run_says_continue(self):
+        """VZPACK1: one button, two labels; the question's own last words choose, and only the cut run ends with them."""
+        text = no_comments(self.text)
+        self.assertIn('readonly property string goLabel: modelData.go.endsWith("Devam etsin mi?") ? qsTr("Devam et") '
+                      ': qsTr("Gerçekten çalıştır")', text)
+        self.assertIn("text: jobRow.goLabel\n", text)
+        self.assertIn('Accessible.name: jobRow.goLabel + " " + jobRow.modelData.title', text)
+        self.assertTrue(service_host._CUT_ASK.endswith("Devam etsin mi?"))
+        real = service_host._go_question({"folder": "x", "sessions": "10", "corrections": "2", "size": "large"})
+        self.assertFalse(real.endswith("Devam etsin mi?"))
 
     def test_nothing_clickable_or_hoverable(self):  # CHANGED ASSERT (FACEJOBS1C, REMAININGADD1Q): the three buttons
         text = no_comments(self.text)
