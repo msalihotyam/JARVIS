@@ -1016,7 +1016,7 @@ class StillTests(PictureCase):
         """Which cells of the table are there as text."""
         return [n for n in names if any(i.isVisible() and n in str(i.property("text") or "")
                                         for i in walk(self.win.contentItem())
-                                        if i.metaObject().indexOfProperty("readOnly") >= 0)]
+                                        if has_property(i, "readOnly"))]
 
     def test_a_table_and_a_chart_are_pictures_in_that_row(self):
         self.push(row(3, text=self.BEFORE), self.turn())
