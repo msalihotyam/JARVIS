@@ -997,6 +997,7 @@ def _why_not_again(core, pairs, run):
     from jarvis.job_sources import run_job_prefix
     from jarvis.work_controls import budget_for
     from jarvis.work_ledger import RunState
+    from jarvis.work_live_ports import run_sessions
     from jarvis.work_plan import Plan
     from jarvis.work_regress import RETRY_CAP, root_cause_ok
 
@@ -1041,7 +1042,8 @@ def _why_not_again(core, pairs, run):
     caps, used = Plan.from_dict(bound["plan"]).budgets, run_usage(pairs["--db"], run_id)
     sessions = caps.worker_sessions if size == "large" \
         else min(caps.worker_sessions, budget_for(size, model_calls=0).sessions)
-    if used is None or used.sessions >= sessions or used.model_calls >= caps.model_calls:
+    count = run_sessions(used, events)  # writers and reviews, as the stop counts them before the next session
+    if count is None or count >= sessions or max(used.model_calls, count) >= caps.model_calls:
         return no("the budget is spent")
     said = work_inbox.read(Path(pairs["--state"]) / "work_runs", run_id)
     if type(said) is not tuple:

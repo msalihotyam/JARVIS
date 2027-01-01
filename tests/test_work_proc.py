@@ -3381,20 +3381,52 @@ class OneMoreRoundTest(LiveChildTest):
             with self.subTest(sessions=sessions, calls=calls), mock.patch.object(
                     work_proc, "run_usage", return_value=dataclasses.replace(used, sessions=sessions, model_calls=calls)):
                 self.refused("the budget is spent")
-        with mock.patch.object(work_proc, "run_usage", return_value=dataclasses.replace(
-                used, sessions=cap - 1, model_calls=plan.model_calls - 1)):
+        with mock.patch.object(work_proc, "run_usage", return_value=dataclasses.replace(  # the one review counts too
+                used, sessions=cap - 2, model_calls=plan.model_calls - 1)):
             self.assertEqual("done", self.tap()["end"])
+
+    def test_neg_no_more_round_at_the_combined_cap(self):
+        """LIVEBIND1FIX2: one writer and one review are the two sessions of this plan. The stop refuses the next
+        session, so the tap is refused and the one round of the slice is not spent."""
+        self.plan = dataclasses.replace(
+            self.plan, budgets=dataclasses.replace(self.plan.budgets, worker_sessions=2))
+        self.paused()
+        self.assertEqual(1, work_proc.run_usage(self.db, tlc.RUN).sessions)
+        self.refused("the budget is spent")
+        self.assertEqual(([], RunState.PAUSED), (self.markers(), self.states()[0]))
+
+    def test_neg_no_more_round_when_the_sessions_are_all_the_calls(self):
+        """A session is at least one model call, as the stop counts it: two writers and one review are all three calls of this plan."""
+        self.plan = dataclasses.replace(
+            self.plan, budgets=dataclasses.replace(self.plan.budgets, model_calls=3))
+        self.paused()
+        used = work_proc.run_usage(self.db, tlc.RUN)
+        with mock.patch.object(work_proc, "run_usage", return_value=dataclasses.replace(used, sessions=2, model_calls=2)):
+            self.refused("the budget is spent")
+        self.assertEqual(([], RunState.PAUSED), (self.markers(), self.states()[0]))
+
+    def test_a_round_with_room_is_given(self):
+        """One writer and one review are used, and the plan has room for exactly one more of each: both run."""
+        self.paused()
+        self.assertEqual(4, self.plan.budgets.worker_sessions)
+        self.assertEqual("done", self.tap()["end"])
+        self.assertEqual(1, len(self.markers()))
+        self.assertEqual("done", self.round()["end"])
+        self.assertEqual((2, 2), (len(self.claude.started), len(self.codex.started)))
 
     def test_neg_the_cap_of_the_size_holds_also_under_a_larger_plan(self):
         from jarvis.work_controls import budget_for
         cap = budget_for("small", model_calls=0).sessions
         self.plan = dataclasses.replace(
-            self.plan, budgets=dataclasses.replace(self.plan.budgets, worker_sessions=cap + 2))
+            self.plan, budgets=dataclasses.replace(  # calls enough, a session counts as one
+                self.plan.budgets, worker_sessions=cap + 2, model_calls=cap + 2))
         self.paused()
         used = work_proc.run_usage(self.db, tlc.RUN)
         with mock.patch.object(work_proc, "run_usage", return_value=dataclasses.replace(used, sessions=cap)):
             self.refused("the budget is spent")
         with mock.patch.object(work_proc, "run_usage", return_value=dataclasses.replace(used, sessions=cap - 1)):
+            self.refused("the budget is spent")  # with the one review it is the cap
+        with mock.patch.object(work_proc, "run_usage", return_value=dataclasses.replace(used, sessions=cap - 2)):
             self.assertEqual("done", self.tap()["end"])
 
     def test_neg_an_unreadable_use_is_no_budget(self):
@@ -4417,6 +4449,17 @@ class ChangedBriefTest(LiveChildTest):
                     mock.patch.object(work_proc, "_first_click", return_value=click), \
                     mock.patch.object(work_proc, "_utc_now", return_value=now):
                 self.assertEqual(word, live._budget_word())
+        live.release()
+
+    def test_no_click_and_used_up_sessions_have_their_word(self):
+        """A run without its first click has no time to ask, and its used up sessions are still named."""
+        self.ready()
+        live = work_proc._Live(dict(zip(self.argv()[::2], self.argv()[1::2])), {})
+        used, late = work_proc.run_usage(self.db, tlc.RUN), tlc.NOW + timedelta(seconds=7200)
+        with mock.patch.object(work_proc, "run_usage", return_value=dataclasses.replace(used, sessions=4)), \
+                mock.patch.object(work_proc, "_first_click", return_value=None), \
+                mock.patch.object(work_proc, "_utc_now", return_value=late):
+            self.assertEqual("sessions_used_up", live._budget_word())
         live.release()
 
     def test_a_word_the_host_does_not_know_shows_its_general_sentence(self):
