@@ -19,6 +19,7 @@ import stat
 import tempfile
 import threading
 import time
+import unicodedata
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,7 +56,10 @@ DRIVE_FORM = re.compile(r"[A-Za-z]:[\\/][^:]*")
 MOUNT_POINT = 0xA0000003  # reparse tag of a junction; the name in ``stat`` exists on Windows only
 # Events that carry neither an answer nor a failure: only these are skipped with a key twice.
 NOISE_EVENTS = frozenset({"thread.started", "turn.started", "turn.completed", "item.started", "item.updated"})
-EVENT_START = re.compile(r"[^!-~]*\{")
+# Terminal sequences: CSI, OSC, two-character. None of them takes a brace or a quote, so none hides an event.
+ANSI = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ !#-&(-/]*[@-z|}~]|\x1b\][^\x07\x1b{\"']*(?:\x07|\x1b\\)"
+                  r"|\x1b[ !#-&(-/]*[0-Z\\^-z|}~]")
+OBJECT_START = re.compile(r"\{\\*[\"']")  # a brace and a quoted key, also inside an escaped string
 STOP_POLLS, STOP_POLL_S = 50, 0.1 # how long stop() waits for a killed program to end
 
 
@@ -173,13 +177,26 @@ def _noise(line: str) -> bool:
 
 
 def _event_line(line: str) -> bool:
-    """Whether ``line`` is meant as an event: its first visible ASCII character is a brace, after a BOM too."""
-    return EVENT_START.match(line) is not None
+    """Whether ``line`` is meant as an event or holds one: its visible text starts with a brace, or has an
+    object with a quoted key anywhere. Terminal sequences, blanks, control and format characters (a BOM too)
+    and U+FFFD are not visible; a letter of any script is."""
+    visible = "".join(c for c in ANSI.sub("", line) if c != "\ufffd" and unicodedata.category(c)[0] not in "CZ")
+    return visible.startswith("{") or OBJECT_START.search(visible) is not None
 
 
 def _has_event(output: str) -> bool:
-    """Whether the program got as far as an event line, a cut or odd one too. It refuses its arguments before."""
-    return any(map(_event_line, output.split("\n")))
+    """Whether the program got as far as an event line, a cut or odd one too. It refuses its arguments before.
+
+    A readable list or string is no event line here, whatever it holds.
+    """
+    for line in filter(_event_line, output.split("\n")):
+        try:
+            if type(json.loads(line)) is not dict:
+                continue
+        except (ValueError, RecursionError):
+            pass
+        return True
+    return False
 
 
 def _answer(output: str) -> tuple[str, bool]:
@@ -200,7 +217,8 @@ def _answer(output: str) -> tuple[str, bool]:
         except ValueError:  # other text is skipped
             failed = failed or _event_line(line)
             continue
-        if type(event) is not dict:
+        if type(event) is not dict:  # a list or a string can hold an event too
+            failed = failed or _event_line(line)
             continue
         if event.get("type") in ("turn.failed", "error"):
             failed = True

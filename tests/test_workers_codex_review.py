@@ -697,6 +697,16 @@ class CodexReviewWorkerTests(unittest.TestCase):
                "raw control": '{"type":"turn.failed","m":"a\x01b"}'}
         for mark in ("\ufeff", "\ufffd", "\x00", "\x1e", "\u200b", "\xa0", " \t\ufeff "):
             bad[f"mark {mark!a}"] = mark + event
+        for mark in ("\x1b[0m", "\x1b[1;31m", "\x9b0m", "\x1b(B", "\x1b]0;title\x07", "\x1b]0;title\x1b\\", "\ufeff\x1b[2K "):
+            bad[f"sequence {mark!a}"] = mark + event
+            bad[f"sequence {mark!a}, brace only"] = mark + "{"
+        for text in ("warning: ", "\x1b[33mwarning:\x1b[0m ", "\u8b66\u544a ", "2027-01-01T00:00:00Z ERROR ", "data:", "[", "x\x1b[",
+                     "\x1b]0;", "{} ", "a { b "):
+            bad[f"text {text!a}"] = text + event
+        bad |= {"text, other key first": 'warning: {"n":1,"type":"turn.failed"}', "text, cut": 'warning: {"type":"turn.fa',
+                "text, single quotes": "warning: {'type':'turn.failed'}", "text, blank in the brace": 'warning: { \t"type":"error"}',
+                "text, colour in the brace": 'warning: {\x1b[34m"type"\x1b[0m:"error"}', "text, escaped": "warning: " + json.dumps(event),
+                "text, escape before the quote": 'warning: {\x1b"type":"error"}'}
         for name, line in bad.items():
             for output in (line, line + "\n" + message(REVIEW), message(REVIEW) + "\r\n" + line):
                 with self.subTest(name=name, end=output[-10:]):
@@ -705,8 +715,17 @@ class CodexReviewWorkerTests(unittest.TestCase):
             with self.subTest(name=name, code=1):  # it got as far as an event, so its arguments were fine
                 self.assertNotIn(ARGUMENTS_REFUSED, self.finish(line, code=1).evidence)
 
+    def test_neg_a_readable_list_or_string_that_holds_an_event_is_a_failed_review(self):
+        event = '{"type":"turn.failed"}'
+        for line in (f"[{event}]", f"[1, [{event}]]", json.dumps(event)):
+            for output in (line + "\n" + message(REVIEW), message(REVIEW) + "\n" + line):
+                with self.subTest(line=line, end=output[-10:]):
+                    self.assertEqual(self.finish(output).status, "failed")
+
     def test_odd_output_lines_are_skipped(self):
-        odd = ["", "not json", "\ufeffnot json {", "\ufeff", "[1]", "null", '{"type":"item.completed","item":3}',
+        odd = ["", "not json", "\ufeffnot json {", "\ufeff", "[1]", "null", "\u8b66\u544a {",
+               "\x1b[33m\u8b66\u544a\x1b[0m {", "\u0443\u0432\u0430\u0433\u0430 {", "\xe7\u0131kt\u0131 {x}", "warning: {", "\x1b[0m", "\x1b[0mtext",
+               'set {name} to "x"', '"text"', '{"type":"item.completed","item":3}',
                '{"type":"item.completed","item":{"type":"agent_message","text":5}}',
                '{"type":"item.completed","item":{"type":"reasoning","text":"no"}}',
                '{"type":"item.started","item":{"type":"agent_message","text":"no"}}']
