@@ -33,7 +33,7 @@ from pathlib import Path
 
 from jarvis import app_home, clarify, work_planner
 from jarvis.core import AgentCore
-from jarvis.memory import SQLiteMemoryStore
+from jarvis.memory import SQLiteMemoryStore, for_job_child
 from jarvis.registry import ToolRegistry
 from jarvis.work_ledger import RunSize, RunState, StepState, WorkLedgerError, step_key
 from jarvis.work_plan import Plan, Refusal, classify
@@ -305,7 +305,7 @@ def _work(pairs, plan_model, clock, facts):
         if said != "not_known":
             facts.update(run=pairs["--run"], plan_hash=pairs["--plan-hash"])
         return said
-    core = AgentCore(ToolRegistry(), SQLiteMemoryStore(db))
+    core = AgentCore(ToolRegistry(), for_job_child(SQLiteMemoryStore(db)))
     if mode == "intake":
         return _intake(core, pairs, plan_model, clock, facts)
     if mode == "show":

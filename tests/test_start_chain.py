@@ -23,7 +23,7 @@ from tests import test_live_chain as chain  # the module, never its test class b
 from tests import test_live_mark as live  # the same rule
 from tests import test_face_service_host as host  # not the name of its test class: the loader would run it here
 from tests.test_face_net_server import TAIL
-from tests.test_face_service_host import START_NOW, FakeConn, OwnedChild, WorkLaunch, known_usage, req, until
+from tests.test_face_service_host import START_NOW, FakeConn, OwnedChild, WorkLaunch, known_usage, req
 from tests.test_work_clarify_dialog import REST, ROUND1
 from tests.test_work_plan import example
 from tests.test_work_planner import FakePlanner, covering
@@ -32,6 +32,30 @@ from tests.test_work_proc import write_usage
 NOW = datetime.fromtimestamp(START_NOW, timezone.utc)
 PART1, PART2, CHANGE = "tarif saklamak, ben, Windows", "geri kalanlar", "platform yanlış"
 OTHER = "bugün hava nasıl"
+POLLS = 12_000  # of 10 ms: at least two minutes, spent only by a wait that fails
+
+
+def until(check):
+    """True as soon as check() holds. FLAKE1: the 5 s of host.until were too short for a turn on a slow CI runner."""
+    for _ in range(POLLS):
+        if check():
+            return True
+        threading.Event().wait(0.01)
+    return False
+
+
+class GatedChild(OwnedChild):
+    """Started at once like a real child, alive until the gate opens; then it does its turn and is over."""
+
+    def __init__(self, gate, turn):
+        super().__init__(live=True)
+        self.gate, self.turn = gate, turn
+
+    def alive(self):
+        if super().alive() and self.gate.is_set():
+            self.turn()
+            self.close()
+        return super().alive()
 
 
 class Children:
@@ -47,6 +71,10 @@ class Children:
         return {PART1: {"goal": "tarif saklamak", "users": "ben", "platform": "Windows", "target_location": self.target or str(self.root)},
                 PART2: self.rest, CHANGE: {"platform": "?"}, "Linux": {"platform": "Linux"}}.get(context["text"])
 
+    def turn(self, rest):
+        if self.model:
+            start_dialog.main(rest, propose=self.propose, now=lambda: NOW)
+
     def __call__(self, argv):
         code, rest = argv[3], argv[4:]
         if code == job_sources.DIALOG_CODE and rest[0] == "--text-of":
@@ -56,9 +84,8 @@ class Children:
         elif code == job_sources.DIALOG_CODE:
             self.turns.append(json.loads(Path(rest[7]).read_text(encoding="utf-8"))["text"])
             if self.gate is not None:
-                self.gate.wait(20)
-            if self.model:
-                start_dialog.main(rest, propose=self.propose, now=lambda: NOW)
+                return GatedChild(self.gate, lambda: self.turn(rest))
+            self.turn(rest)
         else:
             assert code == job_sources.INTAKE_CODE
             self.intakes.append(rest)
@@ -73,6 +100,9 @@ class ChainCase(unittest.TestCase):
 
     def setUp(self):
         known_usage(self)
+        patch = mock.patch.object(host, "until", until)  # item() waits with the name of its own module
+        patch.start()
+        self.addCleanup(patch.stop)
         self.kids = Children()
         self.service = self.boot(intake=self.kids, work=WorkLaunch(), own={})
         self.kids.root = self.root

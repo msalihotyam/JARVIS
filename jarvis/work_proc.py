@@ -1255,6 +1255,13 @@ def _row(memory, run_id, job_id, redact, git):
                                redact=redact, blocked=blocked, preview=preview)
 
 
+def _child_store(db):
+    """The store this child writes the ledger with: it waits longer for a slow disk than the window does."""
+    from jarvis.memory import SQLiteMemoryStore, for_job_child
+
+    return for_job_child(SQLiteMemoryStore(db))
+
+
 def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None, held=None, finish=None,
           answer=None, notes=None, live=None):
     notes = {} if notes is None else notes  # what the report says besides the end word
@@ -1269,11 +1276,10 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
         notes["reason"] = "live: no_finish"  # ports alone would write a program that nobody gets
         return "failed", []
     from jarvis.core import AgentCore
-    from jarvis.memory import SQLiteMemoryStore
     from jarvis.registry import ToolRegistry
     from jarvis.work_ledger import EventKind, RunState, WorkLedgerError, advance_run
 
-    core = AgentCore(ToolRegistry(), SQLiteMemoryStore(db))
+    core = AgentCore(ToolRegistry(), _child_store(db))
     boot = pairs["--boot"]
     if pairs["--mode"] == "recover":
         runs = core.recover_project_runs(boot, now=datetime.now(timezone.utc))
@@ -1786,9 +1792,7 @@ class _Live:
 
     def _store(self):
         if self._kept is None:
-            from jarvis.memory import SQLiteMemoryStore
-
-            self._kept = SQLiteMemoryStore(Path(self._pairs["--db"]))
+            self._kept = _child_store(Path(self._pairs["--db"]))
         return self._kept
 
     def _mark(self, run_id):

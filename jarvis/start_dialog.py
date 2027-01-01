@@ -17,7 +17,7 @@ _TEXT = ("--text-of", "--plan-hash", "--db", "--brief", "--report")
 
 
 def open_core(db):
-    return AgentCore(ToolRegistry(), memory.SQLiteMemoryStore(db))
+    return AgentCore(ToolRegistry(), memory.for_job_child(memory.SQLiteMemoryStore(db)))
 
 
 def _no_plan(context):
