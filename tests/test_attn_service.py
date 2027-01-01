@@ -5,6 +5,7 @@ import http.client
 import io
 import queue
 import threading
+import time
 import urllib.parse
 from pathlib import Path
 from types import SimpleNamespace
@@ -1197,6 +1198,12 @@ class RingTest(RingWorld):
                 self.assertEqual(self.sender.urls(), [MESSAGES_URL])
 
 
+def real_later(seconds):
+    """The time that no clock change moves stands still, this many seconds from now."""
+    at = time.monotonic() + seconds
+    return mock.patch.object(attn_service, "time", SimpleNamespace(monotonic=lambda: at))
+
+
 class RingStopTest(RingWorld):
     def test_neg_an_open_alert_keeps_ringing(self):
         service = self.rung()
@@ -1225,7 +1232,8 @@ class RingStopTest(RingWorld):
                 self.setUp()
                 service = self.rung()
                 self.assertIs(service.seen(A), True)
-                service._pass(NOW + later)
+                with real_later(max(later, 0)):
+                    service._pass(NOW + later)
                 self.assertEqual((self.sender.urls(), service._ringing), (urls, None))
 
     def test_clock_set_back_does_not_drop_the_receipt(self):
@@ -1286,7 +1294,8 @@ class RingStopTest(RingWorld):
         self.assertIs(service.seen(A), True)
         self.sender.stop = http_error(429)
         self.assertEqual(service._pass(NOW + 1)[1], ["pushover:stop_client_error"])
-        self.assertEqual((service._pass(NOW + push_ring.EXPIRE_S)[1], service._ringing), ([], None))
+        with real_later(push_ring.EXPIRE_S):
+            self.assertEqual((service._pass(NOW + push_ring.EXPIRE_S)[1], service._ringing), ([], None))
         self.assertEqual(self.sender.urls(), [MESSAGES_URL, CANCEL_URL])
 
     def test_neg_a_stop_refused_for_good_is_named_once_and_dropped(self):
@@ -1385,6 +1394,10 @@ class RingLimitTest(RingWorld):
         self.addCleanup(self.free.set)
 
     def limit(self):
+        # the service sees no time go by: a worker that a busy machine starts late still makes its call
+        frozen = real_later(0)
+        frozen.start()
+        self.addCleanup(frozen.stop)
         return mock.patch.object(attn_service, "RING_CALL_S", 0.05)
 
     def test_slow_drip_answer_ends_at_the_total_limit(self):
@@ -1489,7 +1502,9 @@ class RingClockTest(RingWorld):
         self.assertEqual((service._pass(NOW + 6)[1], self.sender.urls()), ([], [MESSAGES_URL]))
 
     def test_neg_a_ring_that_ended_by_a_right_clock_is_never_stopped(self):
-        service = self.jumped(NOW + push_ring.EXPIRE_S)
+        service = self.rung()
+        self.real += push_ring.EXPIRE_S
+        self.assertEqual((service._pass(NOW + push_ring.EXPIRE_S)[1], service._ringing, service._late), ([], None, {}))
         self.assertIs(service.seen(A), True)
         for later in (0, 1, 60):
             self.assertEqual(service._pass(NOW + push_ring.EXPIRE_S + later)[1], [])
@@ -1549,6 +1564,42 @@ class RingClockTest(RingWorld):
         for later in (5, 6):
             self.assertEqual(service._pass(NOW + later)[1], [])
         self.assertEqual(self.sender.urls(), [MESSAGES_URL, CANCEL_URL])
+
+    def test_clock_that_only_jumps_forward_sends_the_stop(self):
+        for jump in (push_ring.EXPIRE_S, 3000, push_ring.DAY_S):
+            with self.subTest(jump=jump):
+                self.setUp()
+                self.real += 5
+                service = self.jumped(NOW + jump)
+                self.assertIs(service.seen(A), True)
+                for later in (1, 2):  # once, and not again
+                    self.assertEqual(service._pass(NOW + jump + later)[1], [])
+                    self.assertEqual(self.sender.urls(), [MESSAGES_URL, CANCEL_URL])
+
+    def test_seen_before_the_clock_jumps_forward_sends_the_stop(self):
+        service = self.rung()
+        self.assertIs(service.seen(A), True)
+        self.assertEqual((service._pass(NOW + 3000)[1], service._ringing, service._late), ([], None, {}))
+        self.assertEqual(self.sender.urls(), [MESSAGES_URL, CANCEL_URL])
+
+    def test_a_small_step_back_after_the_start_sends_the_stop(self):
+        service = self.rung()
+        for at in (NOW + 100, NOW + 50, NOW + 3000):  # the step back stays after the begin: nothing notices it
+            self.assertEqual(service._pass(at)[1], [])
+        self.assertEqual((self.sender.urls(), service._ringing), ([MESSAGES_URL], None))
+        self.assertIs(service.seen(A), True)
+        self.assertEqual(service._pass(NOW + 3001)[1], [])
+        self.assertEqual(self.sender.urls(), [MESSAGES_URL, CANCEL_URL])
+
+    def test_neg_the_stop_of_a_late_ring_leaves_the_next_ring_alone(self):
+        service = self.rung()
+        self.urgent("money:m1", at=NOW + 1)
+        self.assertEqual(service._pass(NOW + 3000)[1], [])  # the phone counts as free: the next one rings
+        runs = ("money:m1", RECEIPT, NOW + 3000)
+        self.assertEqual((self.sender.urls(), service._ringing), ([MESSAGES_URL] * 2, runs))
+        self.assertIs(service.seen(A), True)
+        self.assertEqual(service._pass(NOW + 3001)[1], [])
+        self.assertEqual((self.sender.urls(), service._ringing), ([MESSAGES_URL] * 2 + [CANCEL_URL], runs))
 
     def test_a_clock_known_to_be_wrong_stays_known(self):
         service = self.jumped(NOW + push_ring.DAY_S, NOW + 5, NOW + 2 * push_ring.DAY_S)  # seen only after all of it
@@ -1627,7 +1678,7 @@ class RingAnswerTest(RingWorld):
         limit = attn_service.RING_CALL_S
         for slow, left in ((0, limit), (limit / 4, limit * 3 / 4), (limit, 0), (limit + 9, 0)):
             with self.subTest(slow=slow):
-                clock, waits = [50.0], []
+                clock, waits, sent = [50.0], [], []
 
                 class Slow:  # its start takes that long, then the worker is done at once
                     def __init__(self, target, **_):
@@ -1644,8 +1695,13 @@ class RingAnswerTest(RingWorld):
 
                 with mock.patch.object(attn_service, "time", SimpleNamespace(monotonic=lambda: clock[0])), \
                         mock.patch.object(attn_service, "threading", SimpleNamespace(Thread=Slow, Event=Done)):
-                    self.assertEqual(attn_service._in_time(lambda *_: Answer())(object(), 10).status, 200)
-                self.assertEqual(waits, [left])
+                    call = attn_service._in_time(lambda *_: sent.append(1) or Answer())
+                    if left:
+                        self.assertEqual(call(object(), 10).status, 200)
+                    else:
+                        self.assertRaises(TimeoutError, call, object(), 10)
+                # the limit is used up: no request goes out, since nobody would keep its receipt
+                self.assertEqual((waits, sent), ([left], [1] if left else []))
 
 
 class RingRaceTest(RingWorld):
