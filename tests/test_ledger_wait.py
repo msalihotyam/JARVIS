@@ -5,9 +5,12 @@ a fake clock passes a moment. Nothing really waits and no real clock is read.
 """
 
 import ast
+import json
+import os
 import sqlite3
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -41,6 +44,7 @@ class Disk:
         self.tries = 0
         self.sleeps = []
         self.error = None  # raised instead of "busy"
+        self.on_busy = lambda: None  # what happens elsewhere while this writer waits
         self.raised = []
 
     def monotonic(self):
@@ -68,6 +72,7 @@ class Disk:
             self.now = self.until
             return
         self.now += wait_s
+        self.on_busy()
         busy = sqlite3.OperationalError("database is locked")
         busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
         self.raised.append(busy)
@@ -299,6 +304,106 @@ class ShortLimitTest(_Case):
                     "JOB_CHILD_BUSY", "for_job_child", "_child_store", "_ledger_busy"):
                 found.add((file, where))
             self._users(child, file, inner, found)
+
+
+class PhoneDecisionTest(_Case):
+    """LEDGERWAIT1FIX: the real child entry, and a writer that takes the ledger right after the last switch read."""
+
+    # An interrupted run has one more ledger write before the decision.
+    CASES = (("approve", False), ("approve", True), ("reject", False), ("reject", True))
+    READS = {"approve": 3, "reject": 1}  # how often the child asks for the switch before its ledger write
+
+    def setUp(self):
+        super().setUp()
+        self.dir = Path(os.path.realpath(self.db.parent))  # TEMP can be a short 8.3 spelling
+        self.switch = self.dir / "switch.on"
+        self.plan = replace(_plan(), project_root=str(self.dir / "proj"))
+        self.runs = 0
+
+    def waiting(self, interrupted):
+        """The id of a new run that waits for its card."""
+        self.runs += 1
+        self.disk.lock(0)
+        run_id, core = f"item-{self.runs:016x}", _core(SQLiteMemoryStore(self.db))
+        core.create_project_run(run_id, self.plan, project_root=self.plan.project_root, jarvis_repo=False,
+                                size=RunSize.LARGE, boot_id="a" * 16, at=T0)
+        core.advance_project_run(run_id, RunState.AWAITING_APPROVAL, boot_id="a" * 16, at=T0)
+        if interrupted:
+            core.recover_project_runs("b" * 16, now=T0)
+        self.assertIs(core.memory.latest_work_run(run_id).state,
+                      RunState.INTERRUPTED if interrupted else RunState.AWAITING_APPROVAL)
+        return run_id
+
+    def decide(self, mode, run_id, lock_s, *, phone):
+        """The end the child reports; the ledger is locked for ``lock_s`` from its last switch read on."""
+        self.disk.lock(0)
+        report = self.dir / "report.json"
+        argv = ["--mode", mode, "--db", str(self.dir / self.db.name), "--boot", "b" * 16, "--report", str(report),
+                "--run", run_id, "--plan-hash", self.plan.plan_hash]
+        if phone:
+            self.switch.write_bytes(work_intake.PHONE_ON)
+            argv += [work_intake.PHONE_SWITCH, str(self.switch)]
+        real, reads = work_intake._phone_on, []
+
+        def phone_on(pairs):
+            reads.append(real(pairs))
+            if len(reads) == self.READS[mode]:
+                self.disk.lock(lock_s)
+            return reads[-1]
+
+        with mock.patch.object(work_intake, "_phone_on", phone_on):
+            work_intake.main(argv, clock=lambda: T0)
+        self.assertEqual(reads, [True] * self.READS[mode])
+        return json.loads(report.read_text(encoding="ascii"))["end"]
+
+    def test_neg_a_phone_decision_does_not_wait_longer_than_before(self):
+        for mode, interrupted in self.CASES:
+            run_id = self.waiting(interrupted)
+            before = self.counts()
+            self.assertEqual(self.decide(mode, run_id, FOREVER, phone=True), "failed")
+            self.assertAlmostEqual(self.disk.waited, SHORT_S, places=2)
+            self.assertLessEqual(self.disk.waited, SHORT_S + 0.001)
+            self.assertEqual(self.counts(), before)
+            # The same decision made at the PC waits on and is saved.
+            self.assertEqual(self.decide(mode, run_id, 40, phone=False),
+                             {"approve": "building", "reject": "rejected"}[mode])
+            self.assertAlmostEqual(self.disk.waited, 40, places=2)
+
+    def test_neg_the_switch_closed_while_the_ledger_is_locked_leaves_no_decision(self):
+        self.disk.on_busy = lambda: self.switch.write_bytes(b"")
+        for mode, interrupted in self.CASES:
+            run_id = self.waiting(interrupted)
+            before = self.counts()
+            self.assertEqual(self.decide(mode, run_id, SHORT_S + 5, phone=True), "failed")
+            self.assertEqual(self.switch.read_bytes(), b"")
+            self.disk.lock(0)
+            self.assertEqual(self.counts(), before)
+            store = SQLiteMemoryStore(self.db)
+            self.assertIn(store.latest_work_run(run_id).state, (RunState.AWAITING_APPROVAL, RunState.INTERRUPTED))
+            said = [json.loads(event.payload_json) for event in store.work_events(run_id)]
+            self.assertFalse([p for p in said if "approval" in p or "rejected" in p])
+
+
+class RefusedArgumentTest(_Case):
+    def test_neg_the_store_class_is_refused(self):
+        self.addCleanup(setattr, SQLiteMemoryStore, "_ledger_busy", None)
+        for wrong in (SQLiteMemoryStore, type("Other", (SQLiteMemoryStore,), {}), None, SimpleNamespace(), str(self.db)):
+            with self.subTest(repr(wrong)[:80]), self.assertRaisesRegex(TypeError, "SQLiteMemoryStore instance"):
+                memory.for_job_child(wrong)
+        self.assertIsNone(SQLiteMemoryStore._ledger_busy)
+        self.assertEqual(memory.for_job_child(SQLiteMemoryStore(self.db))._ledger_busy, JOB_CHILD_BUSY)
+
+    def test_neg_no_attempt_is_refused(self):
+        connection = sqlite3.connect(self.db)
+        self.addCleanup(connection.close)
+        for attempts in (0, -1):
+            with self.subTest(attempts), self.assertRaisesRegex(ValueError, "at least one attempt"):
+                memory._begin_immediate(connection, (attempts, LONG_S))
+            self.assertFalse(connection.in_transaction)
+        with mock.patch.object(memory, "_WRITE_BUSY_ATTEMPTS", 0), self.assertRaises(ValueError):
+            memory._begin_immediate(connection)
+        memory._begin_immediate(connection, (1, LONG_S))
+        self.assertTrue(connection.in_transaction)
 
 
 if __name__ == "__main__":

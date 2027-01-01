@@ -305,7 +305,10 @@ def _work(pairs, plan_model, clock, facts):
         if said != "not_known":
             facts.update(run=pairs["--run"], plan_hash=pairs["--plan-hash"])
         return said
-    core = AgentCore(ToolRegistry(), for_job_child(SQLiteMemoryStore(db)))
+    store = SQLiteMemoryStore(db)
+    if PHONE_SWITCH not in pairs:  # a longer wait after the last read of the switch lets a stopped press through
+        store = for_job_child(store)
+    core = AgentCore(ToolRegistry(), store)
     if mode == "intake":
         return _intake(core, pairs, plan_model, clock, facts)
     if mode == "show":
