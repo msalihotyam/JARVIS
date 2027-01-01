@@ -1331,5 +1331,19 @@ class SendIdTests(unittest.TestCase):
             self.assertFalse(port.is_device(bad), repr(bad))
 
 
+class AsPictureRowTests(unittest.TestCase):
+    """ASIMAGE2: a row says whether its reply was asked for as a picture; anything but the real True is False."""
+
+    def test_the_field_is_false_until_it_is_said(self):
+        self.assertIs(port.Row(1, "text", "JARVIS", "", "x", "").as_picture, False)
+        rows = view([entry(id="a"), entry(id="b", as_picture=True), entry(id="c", as_picture=False)]).rows
+        self.assertEqual([r.as_picture for r in rows], [False, True, False])
+
+    def test_neg_only_the_real_true_counts(self):
+        for value in (None, 1, 0, "true", "", [], [True], {}, 1.0):
+            with self.subTest(repr(value)):
+                self.assertIs(view([entry(id="a", as_picture=value)]).rows[0].as_picture, False)
+
+
 if __name__ == "__main__":
     unittest.main()

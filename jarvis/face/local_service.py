@@ -19,6 +19,7 @@ import threading
 import time
 from pathlib import Path
 
+import jarvis.as_picture as as_picture
 import jarvis.brain_local as brain_local
 import jarvis.conv_request as conv_request
 import jarvis.correction_target as correction_target
@@ -593,8 +594,11 @@ def _entries(model, notes=None, codes=None):
 
     FAILCODE1: a failed reply row also carries "fail_code" (codes: entry -> code, "internal" when absent);
     port.present reads named keys only, so the code never reaches a Row or the wire.
+    ASIMAGE2: a reply row carries "as_picture": did the message it answers ask for a picture. A retry holds the id
+    of the message it asks again, so that message decides; one that is not in the model decides nothing.
     """
     rows = []
+    asked = {turn["id"]: turn["text"] for turn in model.get("turns", ())}
     for turn in model.get("turns", ()):
         ident, kind = turn["id"], turn["kind"]
         if kind != "refused" and turn["text"] == DORA_NOTE:  # N5DORAGATE1FIX: a gated turn is one system row
@@ -608,7 +612,9 @@ def _entries(model, notes=None, codes=None):
             stop = turn["state"] == "reply" and turn["reply"] == STOP_WORD  # HONEYTOK1: never a jarvis row
             who = "jarvis" if turn["state"] == "reply" and turn["reply"] != DORA_NOTE and not stop else "system"
             rows.append({"id": "reply:" + ident, "kind": "text", "who": who,
-                         "text": STOP_ROW if stop else turn["reply"], "failed": turn["state"] == "failed"})
+                         "text": STOP_ROW if stop else turn["reply"], "failed": turn["state"] == "failed",
+                         "as_picture": who == "jarvis" and as_picture.wants_picture(
+                             asked.get(turn["text"] if kind == "retry" else ident))})
             if turn["state"] == "failed":
                 code = (codes or {}).get("in:pc:" + ident)
                 rows[-1]["fail_code"] = "internal" if code is None else code

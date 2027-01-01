@@ -310,8 +310,10 @@ class Chip(_Record):
 
 
 class Row(_Record):
-    __slots__ = ("entry_id", "kind", "who", "label", "text", "time", "chips", "card_id", "buttons", "failed")
-    _defaults = {"chips": (), "card_id": None, "buttons": (), "failed": False}
+    __slots__ = ("entry_id", "kind", "who", "label", "text", "time", "chips", "card_id", "buttons",
+                 "as_picture",  # ASIMAGE2: Salih asked in words for this reply as a picture
+                 "failed")
+    _defaults = {"chips": (), "card_id": None, "buttons": (), "as_picture": False, "failed": False}
 
 
 class Transcript(_Record):
@@ -457,7 +459,8 @@ def _row(entry):
     is_open = card_id is not None and _known(entry.get("state", "PENDING"), ("PENDING",))
     return Row(
         entry_id, kind, WHO[who], label, clean(entry.get("text")), time, chips,
-        card_id, BUTTONS if is_open else (), entry.get("failed") is True,  # only the real True singleton
+        card_id, BUTTONS if is_open else (), entry.get("as_picture") is True,
+        entry.get("failed") is True,  # only the real True singleton
     )
 
 

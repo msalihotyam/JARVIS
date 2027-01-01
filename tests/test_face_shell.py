@@ -83,6 +83,7 @@ LOCAL_SERVICE_IMPORTS = {"jarvis.face.voice_cmd", "jarvis.router_tr", "__future_
                          "jarvis.correction_target",  # AC3WIRE1: decides only, from a closed list of phrases
                          "jarvis.brain_local",  # E1LOCALWIRE1: answers the time and the date, reads and starts nothing
         "jarvis.face.proposals",
+        "jarvis.as_picture",  # ASIMAGE2: pure words check, does his message ask for the answer as a picture
         "jarvis.output_file"}  # CHATFILEWIRE1: reads the one file of a reply for output_get
 
 

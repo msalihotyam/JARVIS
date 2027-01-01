@@ -20,6 +20,7 @@ Column {
     property Item scroller: null                        // the large table, moved by wheel and keys
     property real grain: 1                              // BLOCKPNG1: canvas pixels per unit, so a picture of a chart stays sharp
     property bool painted: false                        // its canvas has drawn once
+    property bool still: false                          // ASIMAGE2: this copy is only drawn to become a picture in the chat
     signal openAsked(int blockIndex, Item from, Item back)
     signal menuAsked(int blockIndex, Item from, real x, real y)
     activeFocusOnTab: large
@@ -165,13 +166,28 @@ Column {
             readonly property real gap: parent ? parent.gap : 0
             readonly property var block: parent ? parent.modelData : null
             readonly property int blockIndex: parent ? parent.index : -1
-            implicitHeight: gap + load.height
+            // ASIMAGE2: he asked for a picture. The live block stays until the picture is there, and when there can be none.
+            readonly property bool pictured: picture.item?.ready === true
+            implicitHeight: gap + (pictured ? picture.height : load.height)
+            Loader {
+                id: picture
+                active: well.block?.asPicture === true   // stillOf decides; this only spares the work
+                y: well.gap
+                width: well.width
+                sourceComponent: BlockMenu.Still {
+                    entryId: root.entryId
+                    blockIndex: well.blockIndex
+                    block: well.block
+                    hitMin: root.hitMin
+                }
+            }
             Loader {
                 id: load
                 readonly property var modelData: well.block   // each block reads parent.modelData
                 readonly property int blockIndex: well.blockIndex
                 y: well.gap
                 width: well.width
+                visible: !well.pictured
                 sourceComponent: root.pick(well.block)
             }
             Keys.onPressed: (event) => {                // also reached from a cell that holds the focus
@@ -537,7 +553,7 @@ Column {
             contentWidth: root.large ? Math.floor(full + side) : full
             contentHeight: root.large ? natural : grid.height
             height: root.large ? Math.min(natural, root.largeHeight) : natural
-            Component.onCompleted: if (root.large) root.scroller = box
+            Component.onCompleted: if (root.large || root.still) root.scroller = box
             T.ScrollBar.horizontal: SideBar { hitMin: root.hitMin }
             T.ScrollBar.vertical: DownBar { hitMin: root.hitMin; visible: root.large && size < 1; bottomPadding: root.hitMin }
             Column {

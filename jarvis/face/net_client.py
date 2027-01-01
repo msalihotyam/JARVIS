@@ -609,7 +609,7 @@ class RemoteService:
         with self._lock:
             query = "since=%d" % self._version + ("&boot=" + self._boot if self._boot is not None else "")
         status, data = self._call("GET", "/view", None, {wire.VIEW_WAITS_HEADER: "1", wire.VIEW_SENDS_HEADER: "1",
-                                                         wire.VIEW_STARTS_HEADER: "1"},
+                                                         wire.VIEW_STARTS_HEADER: "1", wire.VIEW_PICTURES_HEADER: "1"},
                                   wire.MAX_VIEW_BYTES, VIEW_TIMEOUT, key, query)
         if status == wire.STATUS_NO_CHANGE:
             with self._lock:

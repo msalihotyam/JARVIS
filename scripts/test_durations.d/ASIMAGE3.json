@@ -1,0 +1,13 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_as_picture.PictureSetupTests": 4.0,
+  "tests.test_as_picture.WantsPictureTest": 1.6,
+  "tests.test_face_block_view_qml.StillTests": 19.7,
+  "tests.test_face_local_service.AsPictureTests": 0.1,
+  "tests.test_face_net_server.PictureRouteTests": 0.3,
+  "tests.test_face_port.AsPictureRowTests": 0.1,
+  "tests.test_face_view.StillStateTests": 0.1,
+  "tests.test_face_wire.AsPictureWireTests": 0.1
+ }
+}

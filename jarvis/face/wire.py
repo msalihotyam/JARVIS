@@ -207,8 +207,8 @@ def _chip(data):
 
 
 def _row(data):
-    slots = set(port.Row.__slots__)  # "failed" is optional: absent means False (FACEROWFAILED1)
-    _check(type(data) is dict and slots - {"failed"} <= set(data) <= slots, "row")
+    slots = set(port.Row.__slots__)  # "failed" (FACEROWFAILED1) and "as_picture" are optional: absent means False
+    _check(type(data) is dict and slots - {"failed", "as_picture"} <= set(data) <= slots, "row")
     entry_id, card, time = data["entry_id"], data["card_id"], data["time"]
     ok = (
         (entry_id is None or type(entry_id) is int or _shown(entry_id, port.MAX_LABEL_CHARS, False) and entry_id != "")
@@ -222,7 +222,8 @@ def _row(data):
     buttons = tuple(tuple(b) if type(b) is list else b for b in data["buttons"])
     _check(buttons in ((), port.BUTTONS) and (card is not None or not buttons), "row")
     chips = tuple(_chip(c) for c in data["chips"])
-    return port.Row(**{**data, "chips": chips, "buttons": buttons, "failed": data.get("failed") is True})
+    return port.Row(**{**data, "chips": chips, "buttons": buttons, "failed": data.get("failed") is True,
+                       "as_picture": data.get("as_picture") is True and data["who"] == port.WHO["jarvis"]})
 
 
 def _chip_data(chip):
@@ -237,6 +238,8 @@ def _row_data(row):
     data = {**_record(row), "chips": [_chip_data(c) for c in row.chips], "buttons": [list(b) for b in row.buttons]}
     if not row.failed:
         del data["failed"]  # omitted at the default: rows of a reply that did not fail stay byte-identical
+    if not row.as_picture:
+        del data["as_picture"]  # ASIMAGE2: likewise
     return data
 
 
@@ -348,6 +351,7 @@ def decode_view(body):
 VIEW_WAITS_HEADER = "X-Face-Waits"  # TURNLANE1FIX F7: a window that reads "waiting" sends it as "1"
 VIEW_SENDS_HEADER = "X-Face-Sends"  # NITROONCE1FIX: a window that reads "sent_ids" sends it as "1"
 VIEW_STARTS_HEADER = "X-Face-Starts"  # OWNWIN1: a window that reads "can_start" sends it as "1"
+VIEW_PICTURES_HEADER = "X-Face-Pictures"  # ASIMAGE2: a window that reads a row's "as_picture" sends it as "1"
 VIEW_BRAIN_HEADER = "X-Face-Brain"  # BRAINPICK4: GET /view with it as "1" answers the brain pick, not the view
 MAX_BRAIN_BYTES = 4096
 _BRAIN_WORD = re.compile(r"[a-z]{1,16}")
@@ -374,10 +378,18 @@ def encode_brain(pick):
 
 
 @_public
+def without_pictures(view):
+    """The view for a window that does not send VIEW_PICTURES_HEADER: it would refuse a row with a new field."""
+    rows = tuple(port.Row(**{**_record(r), "as_picture": False}) if r.as_picture is True else r for r in view.rows)
+    return port.ViewModel(**{**_record(view), "rows": rows})
+
+
+@_public
 def encode_view(boot, version, view, waits=True, sends=True, starts=True):
     """Canonical view envelope; WireError("too_large") past MAX_VIEW_BYTES (server answers 500)."""
     _check(type(view) is port.ViewModel and type(view.rows) is tuple and type(view.open_cards) is frozenset, "view")
     _check(all(type(r) is port.Row and type(r.chips) is tuple and type(r.failed) is bool for r in view.rows), "view")
+    _check(all(type(r.as_picture) is bool for r in view.rows), "view")  # ASIMAGE2: 1 == True would hide a non-bool
     _check(all(type(c) is port.Chip for r in view.rows for c in r.chips), "view")
     _check(type(view.draft_chips) is tuple and all(type(c) is port.Chip for c in view.draft_chips), "view")
     _check(type(view.transcripts) is tuple and all(type(t) is port.Transcript for t in view.transcripts), "view")

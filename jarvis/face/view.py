@@ -157,9 +157,12 @@ def row_dict(row):
     who = WHO.get(row.who, "jarvis")
     words = len(row.text.split()) if who == "jarvis" else 0
     chips = [chip_dict(c) for c in row.chips if type(c) is port.Chip] if type(row.chips) in (tuple, list) else []
+    blocks = blocks_of(who, row.text)
+    if row.as_picture is True:                          # ASIMAGE2: he asked for a picture, so its tables and charts are drawn still
+        blocks = [{**b, "asPicture": True} if b["t"] in ("table", "chart") else b for b in blocks]
     return {"entryId": row.entry_id, "kind": row.kind, "who": who, "sourceLabel": row.label, "time": row.time,
             "voiceSeconds": -1, "readMinutes": math.ceil(words / WORDS_PER_MINUTE) if words > READ_AFTER_WORDS else 0,
-            "blocks": blocks_of(who, row.text), "cardId": row.card_id if type(row.card_id) is str else "",
+            "blocks": blocks, "cardId": row.card_id if type(row.card_id) is str else "",
             "chips": chips, "system": row.who not in ("Salih", "JARVIS")}
 
 
@@ -447,6 +450,7 @@ class FaceView(QObject):
     dictChanged = Signal()  # talkAvailable / levels
     ringChanged = Signal()
     linkRequested = Signal(str)  # http(s) only; this object opens nothing
+    stillMade = Signal(str, int)  # ASIMAGE2: stillOf of this block has a new answer
     copyRequested = Signal(str)  # a known turn's text; the shell copies it, this object writes nowhere
     exportChanged = Signal()     # FACEEXPORT1: setConnection decides whether this window may save a file
     pictureChanged = Signal()    # BLOCKPNG1: a picture of a block is being made or waits for its file name
@@ -504,6 +508,7 @@ class FaceView(QObject):
         self._c = composer.Composer(link="unreachable")
         self._vm, self._link, self._t0 = None, "unknown", None
         self._cache, self._texts = {}, {}
+        self._stills, self._still_jobs, self._live = {}, {}, set()   # ASIMAGE2: by (entry id, block index)
         self.last_refusal = None
         self._mode = self._address = self._reason = self._older = self._status_hint = ""  # setConnection and the last service failure
         self._status = {}
@@ -665,6 +670,9 @@ class FaceView(QObject):
             cache = {d["entryId"]: self._cache[d["entryId"]] for d in new if d["entryId"] in self._cache}
             texts = {k: v[0].text for k, v in cache.items()}
             self._cache, self._texts = cache, texts  # before apply: a row-signal handler's copyText sees the new rows
+            self._stills = {k: s for k, s in self._stills.items() if self._shown_block(*k) == s["block"]}
+            self._still_jobs = {k: j for k, j in self._still_jobs.items() if self._shown_block(*k) == j["block"]}
+            self._live = {k for k in self._live if k[0] in cache}
             self._rows.apply(new)
             self._first_text(cache)
             # the cache holds exactly the shown rows: the folded "earlier" row and hidden records get no notice;
@@ -2171,6 +2179,7 @@ class FaceView(QObject):
     # before anything is drawn, every end lets it go, and an answer for a job that is gone is dropped.
     PICTURE_SCALE = 2                       # times the size of the large view
     PICTURE_SIDE = 8000                     # px
+    STILLS = 24                             # pictures kept in the chat; the oldest goes back to the live block
     PICTURE_BYTES = 20 * 1024 * 1024
     _PICTURE_ENDS = {"png": (".png",), "jpg": (".jpg", ".jpeg")}
     _PICTURE_LARGE = "Görsel çok büyük, kaydedilmedi"
@@ -2205,6 +2214,65 @@ class FaceView(QObject):
             self._refuse("internal")
             return {}
 
+    def _grab(self, item, ratio):
+        """The one grab of a drawn block (a download, a still in the chat); None when the picture would be too large."""
+        wide, high = (-int(-side * self.PICTURE_SCALE // 1) for side in (item.width(), item.height()))
+        if max(wide, high) > self.PICTURE_SIDE:
+            return None
+        return item.grabToImage(QSize(round(wide / ratio), round(high / ratio)))   # Qt multiplies it by ratio
+
+    # ASIMAGE2: a table or chart he asked for as a picture stands in the chat as one still picture. It lives in memory
+    # only. Until it is made, and whenever it cannot be made, Blocks.qml shows the live block.
+
+    @Slot(str, int, result="QVariantMap")
+    def stillOf(self, entry_id, block_index):
+        """{"wanted", "url" ("" = none yet), "wide" (the column it was made for), "grain"} of one shown block."""
+        key, block = (entry_id, block_index), self._shown_block(entry_id, block_index)
+        if block is None or block.get("asPicture") is not True or key in self._live:
+            return {"wanted": False, "url": "", "wide": 0, "grain": self.PICTURE_SCALE}
+        still = self._stills.get(key) or {"url": "", "wide": 0}
+        return {"wanted": True, "url": still["url"], "wide": still["wide"], "grain": self.PICTURE_SCALE}
+
+    @Slot(str, int, QObject, float, float)
+    def stillGrab(self, entry_id, block_index, item, ratio, column):
+        """The drawn item of one wanted still, made for a reading column this wide; stillMade follows."""
+        key = (entry_id, block_index)
+        if not self.stillOf(entry_id, block_index)["wanted"]:
+            return
+        try:
+            shot = self._grab(item, ratio)
+            mark = object()                 # a shot its own connection holds is never freed, so that one gets only this
+            job = {"block": self._shown_block(entry_id, block_index), "shot": shot, "wide": column, "mark": mark}
+            shot.ready.connect(lambda: self._still_shot(key, mark))
+            self._still_jobs[key] = job     # a newer grab of the same block wins
+        except Exception:                   # too large, or not drawn: the live block stays
+            self.showLive(entry_id, block_index)
+
+    def _still_shot(self, key, mark):
+        job = self._still_jobs.get(key)
+        if job is None or job["mark"] is not mark:
+            return
+        del self._still_jobs[key]
+        image = job["shot"].image()
+        if image.isNull() or max(image.width(), image.height()) > self.PICTURE_SIDE:
+            return self.showLive(*key)
+        self._stills.pop(key, None)         # made again: it is the newest now
+        self._stills[key] = {**job, "url": job["shot"].url().toString()}   # the url lives as long as the shot
+        self.stillMade.emit(*key)
+        if len(self._stills) > self.STILLS:
+            self.showLive(*next(iter(self._stills)))
+
+    @Slot(str, int)
+    def showLive(self, entry_id, block_index):
+        """"Canlı göster": this one block is live from now on."""
+        key = (entry_id, block_index)
+        if self._shown_block(entry_id, block_index) is None:
+            return
+        self._live.add(key)
+        self._stills.pop(key, None)
+        self._still_jobs.pop(key, None)
+        self.stillMade.emit(entry_id, block_index)
+
     @Slot(QObject, float)
     def pictureGrab(self, item, ratio):
         """The drawn item of the claimed job on a screen of this pixel ratio; pictureReady or pictureFailed follows."""
@@ -2213,10 +2281,9 @@ class FaceView(QObject):
             return
         try:
             job["shot"] = None
-            wide, high = (-int(-side * self.PICTURE_SCALE // 1) for side in (item.width(), item.height()))
-            if max(wide, high) > self.PICTURE_SIDE:
+            shot = self._grab(item, ratio)
+            if shot is None:
                 return self._picture_end(self._PICTURE_LARGE)
-            shot = item.grabToImage(QSize(round(wide / ratio), round(high / ratio)))   # Qt multiplies it by ratio
             job["shot"] = shot              # kept: the result dies with its last reference
             shot.ready.connect(lambda: self._picture_shot(job))
         except Exception:                   # nothing was saved, so the next click may try again

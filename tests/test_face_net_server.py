@@ -1612,3 +1612,21 @@ class SendIdRouteTests(unittest.TestCase):
         raw = json.dumps({**good, "name": "wake_toggle", "fields": {"send_id": "a" * 32}}).encode("utf-8")
         self.assertEqual((400, b""), h.ask(req("POST", "/command", raw, key=key)))
         self.assertEqual(([], []), (h.service.commands, h.service.devices))
+
+
+class PictureRouteTests(unittest.TestCase):
+    def test_neg_a_window_that_does_not_ask_gets_no_new_field(self):  # ASIMAGE2: it would refuse the whole view
+        rows = port.present([{"id": 1, "kind": "text", "who": "jarvis", "text": "| a |\n|---|\n| 1 |",
+                              "as_picture": True}], {"ring": "idle"}, None, port.MODES[0], "large").rows
+        view = port.ViewModel(**{**{s: getattr(VIEW, s) for s in port.ViewModel.__slots__}, "rows": rows})
+        h = Harness(self, local=True, service=DeviceFake((view,)))
+        _device, nitro = h.pair("Nitro")
+        for key, peer in ((nitro, TAIL), (h.local[1], net_server.LOOPBACK)):
+            for extra, want in (("", False), ("X-Face-Pictures: 0\r\n", False), ("X-Face-Pictures: true\r\n", False),
+                                ("X-Face-Waits: 1\r\nX-Face-Sends: 1\r\nX-Face-Starts: 1\r\n", False),
+                                ("X-Face-Pictures: 1\r\n", True)):
+                with self.subTest(peer=peer, extra=extra):
+                    status, body = h.ask(req("GET", "/view?since=0", key=key, extra=extra), peer)
+                    self.assertEqual(200, status)
+                    self.assertEqual(want, "as_picture" in json.loads(body)["view"]["rows"][0])
+                    self.assertIs(wire.decode_view(body)[2].rows[0].as_picture, want)

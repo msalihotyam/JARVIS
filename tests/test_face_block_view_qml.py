@@ -4,10 +4,12 @@ The whole window is loaded offscreen with a FakeService. No real data, clipboard
 used: what a copy would put on the clipboard is read from ``FaceView.copyRequested``.
 """
 
+import gc
 import os
 import re
 import tempfile
 import unittest
+import weakref
 from pathlib import Path
 from unittest import mock
 
@@ -986,3 +988,219 @@ class ContractTests(unittest.TestCase):
         for name in ("BlockMenu.qml", "BlockView.qml"):
             with self.subTest(name=name):
                 self.assertEqual(qml_contract.check_file(QML / name), [])
+
+
+class StillTests(PictureCase):
+    """ASIMAGE2: he asked for the answer as a picture. FaceView.stillOf is the state; nothing here saves or sends."""
+
+    BEFORE = f"Yolla.\n\n{TABLE}\n\n```python\nx = 1\n```\n\n- bir\n- iki"
+
+    def setUp(self):
+        super().setUp()
+        self.first = self.chat()[0].height()
+
+    def stills(self):
+        found = [i for i in self.shown("stillPicture") if i.height() > 0]
+        return sorted(found, key=lambda i: i.mapToScene(QPointF(0, 0)).y())
+
+    def turn(self, text=None, **kw):
+        return row(2, text=self.TEXT if text is None else text, **{"as_picture": True, **kw})
+
+    def asked(self, count=2, *rows):
+        self.push(*(rows or (self.rows[0], self.turn())))
+        self.until(lambda: len(self.stills()) == count, f"{len(self.stills())} pictures")
+        self.settle()
+
+    def live(self, *names):
+        """Which cells of the table are there as text."""
+        return [n for n in names if any(i.isVisible() and n in str(i.property("text") or "")
+                                        for i in walk(self.win.contentItem())
+                                        if i.metaObject().indexOfProperty("readOnly") >= 0)]
+
+    def test_a_table_and_a_chart_are_pictures_in_that_row(self):
+        self.push(row(3, text=self.BEFORE), self.turn())
+        self.until(lambda: len(self.stills()) == 2, "no pictures")
+        self.settle()
+        self.assertEqual(self.live("Önce.", "Sonra."), ["Önce.", "Sonra."])   # its text did not change
+        self.assertEqual(self.live("elma armut"), ["elma armut"])             # the other row's table is live
+        for index in (1, 3):
+            self.assertNotEqual(self.face.stillOf("2", index)["url"], "")
+        for entry, index in (("2", 0), ("2", 2), ("3", 1), ("3", 2), ("3", 3)):
+            self.assertEqual(self.face.stillOf(entry, index)["wanted"], False)
+        for still, index in zip(self.stills(), (1, 3), strict=True):
+            image = self.face._stills[("2", index)]["shot"].image()
+            self.edge_is_solid(image)
+            self.assertAlmostEqual(image.width(), 2 * still.width(), delta=2)  # the reading column, at the drawing's grain
+            self.assertAlmostEqual(still.height() / still.width(), image.height() / image.width(), delta=0.01)
+            colours = {image.pixel(x, y) for x in range(0, image.width(), 5) for y in range(0, image.height(), 5)}
+            self.assertGreaterEqual(len(colours), 4, "an empty picture")
+        self.assertEqual((self.ready, self.copied, list(self.folder.iterdir())), ([], [], []))
+
+    def test_a_finished_still_is_freed(self):
+        self.asked()
+        ends = {1: lambda: self.face.showLive("2", 1), 3: lambda: self.push(self.rows[0])}
+        for index, end in ends.items():
+            with self.subTest(index):
+                shot = weakref.ref(self.face._stills[("2", index)]["shot"])
+                self.assertIsNotNone(shot())
+                end()
+                self.settle()
+                gc.collect()
+                self.assertIsNone(shot(), "the picture is still in memory")
+
+    def test_a_still_reads_only_its_own_news(self):
+        self.asked()
+        both = [s.parentItem() for s in self.stills()]
+        before = [s.property("news") for s in both]
+        self.face.stillMade.emit("2", 1)
+        self.face.stillMade.emit("1", 3)
+        self.assertEqual([s.property("news") - n for s, n in zip(both, before, strict=True)], [1, 0])
+
+    def test_neg_a_still_without_a_width_is_not_drawn_again(self):
+        self.asked()
+        url = self.face.stillOf("2", 1)["url"]
+        self.stills()[0].parentItem().parentItem().setWidth(0)   # the loader: it gives the still its width
+        QTest.qWait(300)
+        self.assertEqual((self.face.stillOf("2", 1)["wanted"], self.face.stillOf("2", 1)["url"]), (True, url))
+
+    def test_neg_an_old_row_stays_live(self):
+        self.push(self.rows[0], self.turn(as_picture=False))
+        QTest.qWait(200)
+        self.assertEqual((self.stills(), self.live("elma armut")), ([], ["elma armut"]))
+        self.assertEqual(self.chat()[0].height(), self.first)
+        self.open_menu(0)
+        self.assertEqual(self.shown("blockMenuLive"), [])
+
+    def test_neg_a_picture_too_large_stays_live(self):
+        with mock.patch.object(type(self.face), "PICTURE_SIDE", 200):
+            self.push(self.rows[0], self.turn())
+            self.until(lambda: not any(self.face.stillOf("2", i)["wanted"] for i in (1, 3)), "still wanted")
+            self.settle()
+        self.assertEqual((self.stills(), self.live("elma armut")), ([], ["elma armut"]))
+        self.assertEqual(self.chat()[0].height(), self.first)                 # not an empty place
+        self.assertEqual((self.failed, self.face.property("pictureBusy")), ([], False))
+
+    def test_neg_a_block_that_never_paints_stays_live(self):
+        with mock.patch.object(type(self.face), "PICTURE_SCALE", -1):         # a canvas without a size never paints
+            self.push(self.rows[0], self.turn(text=fence(body())))
+            self.assertTrue(wait_until(lambda: not self.face.stillOf("2", 0)["wanted"], 30_000))
+        self.assertEqual((self.stills(), len(self.chat())), ([], 1))
+
+    def test_neg_a_picture_that_is_still_being_drawn_leaves_the_live_block(self):
+        with mock.patch.object(type(self.face), "_still_shot"):               # drawn, but it never arrives
+            self.push(self.rows[0], self.turn())
+            self.until(lambda: len(self.face._still_jobs) == 2, "nothing was drawn")
+            self.settle()
+            self.assertEqual([self.face.stillOf("2", i)["wanted"] for i in (1, 3)], [True, True])
+            self.assertEqual((self.stills(), self.live("elma armut")), ([], ["elma armut"]))
+            self.assertEqual(self.chat()[0].height(), self.first)             # not an empty place
+
+    def test_a_column_without_a_width_yet_does_not_cost_the_picture(self):
+        column = self.chat()[0]
+        while column.objectName() != "answerBlocks":
+            column = column.parentItem()
+        column.setProperty("width", 0)
+        self.push(self.rows[0], self.turn())
+        self.settle()
+        QTest.qWait(200)
+        self.assertEqual([self.face.stillOf("2", i)["wanted"] for i in (1, 3)], [True, True])
+        column.setProperty("width", 560)
+        self.until(lambda: len(self.stills()) == 2, "no pictures")
+
+    def test_live_again_for_one_block(self):
+        self.asked()
+        self.assertEqual(self.live("elma armut"), [])
+        self.open_menu(0)
+        self.click(self.at(self.shown("blockMenuLive")[0]))
+        self.until(lambda: len(self.stills()) == 1, "both or none are pictures")
+        self.settle()
+        self.assertFalse(self.menu.property("visible"))
+        self.assertEqual(self.live("elma armut"), ["elma armut"])
+        self.assertEqual([self.face.stillOf("2", i)["wanted"] for i in (1, 3)], [False, True])
+        self.push(row(1, "Salih", "merhaba"), self.turn(), row(4, text="yeni"))
+        self.assertEqual((len(self.stills()), self.live("elma armut")), (1, ["elma armut"]))   # a new row does not undo it
+        self.open_menu(0)
+        self.assertEqual(self.shown("blockMenuLive"), [])
+        self.assertEqual(len(self.shown("blockMenuExport")), 1)
+
+    def test_the_menu_of_a_picture(self):
+        self.asked()
+        names = ("blockMenuCopy", "blockMenuExport", "blockMenuPng", "blockMenuJpg", "blockMenuLive")
+        for mode, wanted in (("local", [names[0], *names[2:]]), ("remote", [names[0], names[4]])):
+            for which in (0, 1):
+                with self.subTest(mode=mode, which=which):
+                    self.face.setConnection(mode, "" if mode == "local" else "10.0.0.5")
+                    self.open_menu(which)
+                    entries = [self.shown(n)[0] for n in names if self.shown(n)]
+                    self.assertEqual([e.objectName() for e in entries], wanted)
+                    tops = [e.y() for e in entries]
+                    self.assertEqual(tops, [TOKENS["space_6"] + i * entries[0].height() for i in range(len(entries))])   # no gap, no overlap
+                    self.assertEqual(self.menu.property("height"), entries[0].height() * len(entries) + 2 * TOKENS["space_6"])
+                    entries[0].forceActiveFocus()
+                    for entry in entries[1:]:
+                        self.key(Qt.Key_Down)
+                        self.assertTrue(entry.hasActiveFocus(), entry.objectName())
+                    for entry in reversed(entries[:-1]):
+                        self.key(Qt.Key_Up)
+                        self.assertTrue(entry.hasActiveFocus(), entry.objectName())
+                    self.shut(self.menu)
+
+    def test_copy_of_a_pictured_table_is_still_its_text(self):
+        self.asked()
+        board = mock.Mock()
+        with mock.patch.object(QGuiApplication, "clipboard", return_value=board):
+            self.open_menu(0)
+            self.click(self.at(self.shown("blockMenuCopy")[0]))
+        text, = self.copied
+        self.assertIn("elma armut", text)
+        self.assertEqual(self.win.property("notice"), shell.COPY_NOTICE)
+        self.assertEqual([c[0] for c in board.method_calls], ["setText"])
+        self.assertEqual(board.setText.call_args.args, (text,))
+
+    def test_download_of_a_picture(self):
+        self.asked()
+        self.open_menu(0)
+        self.click(self.at(self.shown("blockMenuJpg")[0]))
+        self.wait_dialog()
+        self.assertEqual(self.ready, [("tablo.jpg", "jpg")])
+        self.assertFalse(QImage(str(self.answer("a.jpg"))).isNull())
+        self.assertEqual(len(self.stills()), 2)
+
+    def test_the_picture_follows_the_column_and_the_text(self):
+        self.asked()
+        old = {i: self.face.stillOf("2", i) for i in (1, 3)}
+        self.push(row(1, "Salih", "merhaba"), self.turn(), row(4, text="yeni"))
+        self.assertEqual({i: self.face.stillOf("2", i) for i in (1, 3)}, old)  # nothing changed: nothing is drawn again
+        column = self.stills()[0]
+        while column.objectName() != "answerBlocks":
+            column = column.parentItem()
+        width = 560
+        column.setProperty("width", width)        # what the full view does to the column
+        self.until(lambda: all(self.face.stillOf("2", i)["wide"] == width for i in (1, 3)), "not drawn for the new width")
+        self.until(lambda: len(self.stills()) == 2)
+        url = self.face.stillOf("2", 1)["url"]
+        self.push(row(1, "Salih", "merhaba"), self.turn(text=self.TEXT.replace("elma", "nar")), row(4, text="yeni"))
+        self.until(lambda: self.face.stillOf("2", 1)["url"] not in ("", url), "the old table is still shown")
+        self.until(lambda: len(self.stills()) == 2)
+
+    def test_a_wide_table_is_shown_whole(self):
+        self.asked(1, self.rows[0], self.turn(text=WIDE))
+        still, = self.stills()
+        image = self.face._stills[("2", 0)]["shot"].image()
+        self.edge_is_solid(image)
+        self.assertGreater(image.width(), 2 * still.width() + 20)             # scaled down, not cut
+        self.assertEqual(still.width(), self.face.stillOf("2", 0)["wide"])
+
+    def test_a_menu_closes_when_the_block_changes_its_kind(self):
+        self.asked()
+        self.open_menu(0)
+        self.face.showLive("2", 3)                                            # another block: this menu stays
+        self.assertTrue(self.menu.property("visible"))
+        self.face.showLive("2", 1)
+        self.until(lambda: not self.menu.property("visible"), "the menu of a picture stands over a live table")
+
+    def test_a_click_on_the_picture_opens_the_live_large_view(self):
+        self.asked()
+        self.open_view(0)
+        self.assertEqual(self.live("elma armut"), ["elma armut"])
+        self.assertEqual(len(self.stills()), 2)

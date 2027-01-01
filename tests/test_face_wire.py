@@ -1084,5 +1084,56 @@ class HoloWireTests(WireCase):
                 self.assertReason("view", wire.encode_view, "b", 1, port.ViewModel(**{**fields, "holo": value}))
 
 
+class AsPictureWireTests(WireCase):
+    """ASIMAGE2: "as_picture" travels like "failed", and only to a window that asks for it."""
+
+    def setUp(self):
+        self.view = port.present([{"id": 1, "kind": "text", "who": "salih", "text": "a"},
+                                  {"id": 2, "kind": "text", "who": "jarvis", "text": "b", "as_picture": True},
+                                  {"id": 3, "kind": "text", "who": "jarvis", "text": "c"}],
+                                 {"ring": "idle"}, "Odak", "sesli", "large", "ok")
+
+    def mutated(self, value, at=2):
+        data = json.loads(wire.encode_view("b", 1, self.view))
+        data["view"]["rows"][at]["as_picture"] = value
+        return json.dumps(data, ensure_ascii=False).encode("utf-8")
+
+    def test_round_trip_and_only_a_true_one_is_written(self):
+        out = wire.encode_view("b", 1, self.view)
+        self.assertEqual(wire.decode_view(out), ("b", 1, self.view))
+        rows = json.loads(out)["view"]["rows"]
+        self.assertEqual([r.get("as_picture") for r in rows], [None, True, None])
+
+    def test_neg_a_row_without_it_or_with_a_non_bool_is_false(self):
+        self.assertIs(wire.decode_view(self.mutated(True))[2].rows[2].as_picture, True)
+        for value in (None, 1, 0, "true", "", [], [True], {}):
+            with self.subTest(repr(value)):
+                self.assertIs(wire.decode_view(self.mutated(value))[2].rows[2].as_picture, False)
+
+    def test_neg_only_a_row_of_jarvis_is_a_picture(self):
+        for who in ("Salih", "Sistem"):
+            with self.subTest(who):
+                data = json.loads(self.mutated(True))
+                data["view"]["rows"][2]["who"] = who
+                raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+                self.assertEqual([r.as_picture for r in wire.decode_view(raw)[2].rows], [False, True, False])
+
+    def test_neg_a_view_for_a_window_that_does_not_ask_is_the_old_one(self):
+        plain = port.ViewModel(**{**{s: getattr(self.view, s) for s in port.ViewModel.__slots__}, "rows": tuple(
+            port.Row(**{**{s: getattr(r, s) for s in port.Row.__slots__}, "as_picture": False}) for r in self.view.rows)})
+        out = wire.encode_view("b", 1, wire.without_pictures(self.view))
+        self.assertNotIn(b"as_picture", out)
+        self.assertEqual(out, wire.encode_view("b", 1, plain))
+        self.assertEqual(wire.decode_view(out)[2], plain)
+
+    def test_neg_a_non_bool_is_not_sent(self):
+        for value in (None, 1, 0, "true", [True]):
+            row = port.Row(1, "text", "JARVIS", "", "x", "", as_picture=value)
+            bad = port.ViewModel((row,), "idle", "", port.MODES[0], "large")
+            for name, sent in (("asks", bad), ("does not ask", wire.without_pictures(bad))):
+                with self.subTest(value=repr(value), window=name):
+                    self.assertReason("view", wire.encode_view, "b", 1, sent)
+
+
 if __name__ == "__main__":
     unittest.main()

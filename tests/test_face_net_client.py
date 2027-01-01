@@ -1580,6 +1580,7 @@ class SendIdTests(_Base):  # NITROONCE1: the id goes out, and an older service t
         heads = {k.lower(): v for k, v in fake.seen("/view")[0]["headers"].items()}
         self.assertEqual(heads.get("x-face-sends"), "1")  # the field is asked for
         self.assertEqual(heads.get("x-face-starts"), "1")  # OWNWIN1: so is can_start
+        self.assertEqual(heads.get("x-face-pictures"), "1")  # ASIMAGE2: and as_picture
 
     def test_neg_no_answer_to_a_post_is_sent_again_or_takes_the_id_off(self):
         for status in (400, 401, 404, 409, 429, 500, 503):  # CDX F2: a 400 may come from the transport

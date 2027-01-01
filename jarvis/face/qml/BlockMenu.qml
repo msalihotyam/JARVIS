@@ -14,9 +14,10 @@ Popup {
     property bool copied: false
     property real wantX: 0
     property real wantY: 0
-    readonly property bool canExport: block.t === "table" && face.exportAvailable === true
+    property bool still: false                          // ASIMAGE2: the block stands in the chat as a picture
+    readonly property bool canExport: showExport && face.exportAvailable === true
     readonly property bool canPicture: (block.t === "table" || block.t === "chart") && face.exportAvailable === true
-    readonly property bool showExport: block.t === "table"   // V2NOTICETEXT1: greyed, with the reason, where it cannot save
+    readonly property bool showExport: !still && block.t === "table"   // V2NOTICETEXT1: greyed, with the reason, where it cannot save
     property var block: ({})
     signal exportAsked(string entryId, int blockIndex)
     signal pictureAsked(string entryId, int blockIndex, string kind)
@@ -27,6 +28,7 @@ Popup {
             return
         const at = from.mapToItem(parent, x, y)
         block = found
+        still = face.stillOf(entry, index).url !== ""
         entryId = entry
         blockIndex = index
         back = focused || null
@@ -48,6 +50,18 @@ Popup {
         else
             copied = face.copyTable(entryId, blockIndex)
     }
+    function pickLive() {
+        close()
+        face.showLive(entryId, blockIndex)
+    }
+    readonly property Connections made: Connections {
+        target: face
+        enabled: menu.visible
+        function onStillMade(entry, index) {            // the block changed its kind under the open menu
+            if (entry === menu.entryId && index === menu.blockIndex && (face.stillOf(entry, index).url !== "") !== menu.still)
+                menu.close()
+        }
+    }
     function pickExport() {
         close()
         exportAsked(entryId, blockIndex)
@@ -60,7 +74,7 @@ Popup {
     x: Math.max(t.space_6, Math.min(wantX, parent.width - width - t.space_6))
     y: Math.max(t.space_6, Math.min(wantY, parent.height - height - t.space_6))
     width: t.size_attach_menu_w
-    height: copyEntry.height * (1 + (showExport ? 1 : 0) + (canPicture ? 2 : 0)) + 2 * t.space_6
+    height: copyEntry.height * (1 + (showExport ? 1 : 0) + (canPicture ? 2 : 0) + (still ? 1 : 0)) + 2 * t.space_6
     padding: 0
     modal: true                                         // a click outside only closes it
     dim: false
@@ -89,7 +103,7 @@ Popup {
             text: menu.copied ? qsTr("Kopyalandı") : qsTr("Kopyala")
             onClicked: menu.pickCopy()
             onHoveredChanged: if (!hovered && menu.copied) menu.close()   // "for a moment": until the pointer goes
-            KeyNavigation.down: menu.canExport ? exportEntry : pngEntry
+            KeyNavigation.down: menu.canExport ? exportEntry : menu.canPicture ? pngEntry : liveEntry
         }
         Entry {
             id: exportEntry
@@ -120,6 +134,16 @@ Popup {
             text: qsTr("JPG olarak indir")
             onClicked: menu.pickPicture("jpg")
             KeyNavigation.up: pngEntry
+            KeyNavigation.down: liveEntry
+        }
+        Entry {
+            id: liveEntry
+            objectName: "blockMenuLive"
+            visible: menu.still
+            y: menu.canPicture ? jpgEntry.y + jpgEntry.height : pngEntry.y
+            text: qsTr("Canlı göster")
+            onClicked: menu.pickLive()
+            KeyNavigation.up: menu.canPicture ? jpgEntry : copyEntry
         }
     }
 
@@ -158,6 +182,95 @@ Popup {
             color: !entry.enabled ? menu.t.color_text3
                  : entry.hovered || entry.visualFocus ? menu.t.color_text1 : menu.t.color_text2
             font.pixelSize: menu.t.type_control_size
+        }
+    }
+
+    // ASIMAGE2: one block as a still picture in the chat. FaceView.stillOf says whether it is wanted and holds the picture,
+    // which was made here, in memory. ready is false until it is there, and for good when it cannot be drawn.
+    component Still: Item {
+        id: shown
+        property string entryId
+        property int blockIndex: -1
+        property var block: null
+        property int hitMin
+        readonly property var tk: face.tokens
+        readonly property int lastFrame: 300            // a copy that is not drawn by then stays live
+        property int news: 0
+        readonly property var made: news >= 0 ? face.stillOf(entryId, blockIndex) : ({})
+        readonly property bool ready: made.wanted === true && picture.status === Image.Ready
+        implicitHeight: picture.height
+        Connections {
+            target: face
+            function onStillMade(entry, index) {
+                if (entry === shown.entryId && index === shown.blockIndex)
+                    shown.news += 1
+            }
+        }
+        Image {
+            id: picture
+            objectName: "stillPicture"
+            visible: shown.ready
+            width: shown.width
+            height: implicitWidth > 0 ? width * implicitHeight / implicitWidth : 0
+            source: shown.made.url || ""
+            cache: false
+            mipmap: true
+            Accessible.role: Accessible.Graphic
+            Accessible.name: shown.block !== null && shown.block.t === "chart" ? qsTr("Grafik") : qsTr("Tablo")
+        }
+        Item {                                          // the same easel as a download's, at the width of the reading column
+            clip: true
+            enabled: false
+            Loader {
+                active: shown.made.wanted === true && shown.width > 0 && shown.made.wide !== shown.width
+                asynchronous: true
+                sourceComponent: stillSheet
+            }
+        }
+        Component {
+            id: stillSheet
+            Rectangle {
+                id: sheet
+                readonly property real column: shown.width
+                readonly property Item copy: drawn.item
+                width: drawn.width + 2 * shown.tk.space_16
+                height: drawn.height + 2 * shown.tk.space_16
+                color: shown.tk.color_canvas
+                function fit() {
+                    if (copy === null)
+                        return
+                    copy.width = column - 2 * shown.tk.space_16
+                    frames.still = frames.seen = 0
+                    frames.start()
+                }
+                onColumnChanged: fit()
+                Loader {
+                    id: drawn
+                    x: shown.tk.space_16
+                    y: shown.tk.space_16
+                    onLoaded: sheet.fit()
+                    // by url: Blocks shows this component, so it cannot be named here as a type
+                    Component.onCompleted: setSource("Blocks.qml", {still: true, grain: shown.made.grain, hitMin: shown.hitMin, blocks: [shown.block]})
+                }
+                FrameAnimation {
+                    id: frames
+                    property int still: 0
+                    property int seen: 0
+                    onTriggered: {
+                        const copy = sheet.copy
+                        if (copy.scroller !== null && copy.scroller.contentWidth > copy.width) {
+                            copy.width = Math.ceil(copy.scroller.contentWidth)   // a wide table is shown whole
+                            still = 0
+                        } else if (copy.scroller !== null || copy.painted)
+                            still += 1
+                        seen += 1
+                        if (still === 2 || seen > shown.lastFrame) {
+                            stop()
+                            face.stillGrab(shown.entryId, shown.blockIndex, still === 2 ? sheet : null, sheet.Screen.devicePixelRatio, sheet.column)
+                        }
+                    }
+                }
+            }
         }
     }
 }

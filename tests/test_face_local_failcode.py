@@ -21,7 +21,8 @@ from tests.test_face_host_parity import Transcriber, _speaking_tts
 from tests.test_face_local_service import until
 from tests.test_face_net_server import TAIL, FakeConn, req
 
-ROW_SLOTS = ("entry_id", "kind", "who", "label", "text", "time", "chips", "card_id", "buttons", "failed")
+ROW_SLOTS = ("entry_id", "kind", "who", "label", "text", "time", "chips", "card_id", "buttons", "as_picture",
+             "failed")
 COUNTERS = brain_port.Counters(0, 0.0, 0, 0)
 Refused = namedtuple("Refused", "code")  # a refusal shape with a code, as a brain port may answer
 # question text -> what the fake brain port answers (a Failure code, a Refused, a raise, a non-str code)

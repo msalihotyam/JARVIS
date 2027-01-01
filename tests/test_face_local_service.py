@@ -3815,5 +3815,36 @@ class SendOnceTests(Case):
         self.assertEqual(svc._claims, {})
 
 
+class AsPictureTests(Case):
+    """ASIMAGE2: the row of a reply says whether the message it answers asked for a picture."""
+
+    ASK = "tabloyu resim olarak ver"
+
+    @staticmethod
+    def turn(ident, said, kind="text", state="reply", reply="cevap"):
+        return {"id": ident, "kind": kind, "text": said, "state": state, "reply": reply}
+
+    def flagged(self, *turns, held=()):
+        return [e["id"] for e in ls._entries({"held": list(held), "turns": list(turns)}) if e.get("as_picture")]
+
+    def test_the_flag_reaches_only_the_reply_to_that_message(self):
+        svc = self.service()
+        for said in ("merhaba", self.ASK, "tabloyu ver"):
+            svc.send(text(said))
+            self.assertTrue(until(lambda said=said: "ok:" + said in " ".join(self.texts(svc))))
+        rows = svc.view().rows
+        self.assertEqual([(r.who, r.as_picture) for r in rows],
+                         [("Salih", False), ("JARVIS", False), ("Salih", False), ("JARVIS", True),
+                          ("Salih", False), ("JARVIS", False)])
+
+    def test_a_retry_answers_the_message_it_asks_again(self):
+        self.assertEqual(self.flagged(self.turn("a", self.ASK, state="failed"), self.turn("b", "merhaba"),
+                                      self.turn("c", "a", kind="retry"), self.turn("d", "b", kind="retry")),
+                         ["reply:c"])   # "a" failed: a row of the system is never a picture
+
+    def test_neg_a_question_that_is_not_known_decides_nothing(self):
+        self.assertEqual(self.flagged(self.turn("c", "gone", kind="retry"), self.turn("d", self.ASK, kind="retry")), [])
+
+
 if __name__ == "__main__":
     unittest.main()

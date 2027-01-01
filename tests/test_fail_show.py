@@ -52,7 +52,8 @@ COMMAND_NAMES = ['alert_seen', 'attach_blob', 'attach_file', 'attach_screenshot'
                  'resize', 'send_text', 'send_to_phone',
                  'set_mode', 'show_newest', 'show_older', 'speak_request', 'speak_stop', 'stop_job', 'talk_cancel',
                  'talk_start', 'talk_stop', 'topic_open', 'transcript_clear', 'view_close', 'view_open', 'work_go']
-ROW_SLOTS = ("entry_id", "kind", "who", "label", "text", "time", "chips", "card_id", "buttons", "failed")
+ROW_SLOTS = ("entry_id", "kind", "who", "label", "text", "time", "chips", "card_id", "buttons", "as_picture",
+             "failed")
 
 
 class ShowBrain:
@@ -225,7 +226,7 @@ class FailShowAcceptanceTest(ShowHost):
         rows = json.loads(wire.encode_view("boot", 1, self.host._service.view(port.LOCAL_DEVICE)))["view"]["rows"]
         failed, good = next(r for r in rows if r.get("failed")), next(r for r in rows if r["text"] == "pong")
         self.assertEqual(set(failed) - {"failed"}, set(good))  # no new wire field: the word is the row text
-        self.assertEqual(set(failed), set(ROW_SLOTS))
+        self.assertEqual(set(failed), set(ROW_SLOTS) - {"as_picture"})  # ASIMAGE2: written only when true
         self.assertNotIn(b"fail_code", self.remote()[1])
 
 

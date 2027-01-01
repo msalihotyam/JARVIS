@@ -3977,5 +3977,166 @@ class OwnWindowStartTest(unittest.TestCase):
         self.assertIs(self.face(True, "local")[0].startAvailable, False)
 
 
+class FakeShot:
+    """A grabToImage result whose answer comes when the test says so."""
+
+    def __init__(self, side=10, name="u"):
+        self.side, self.name, self.calls = side, name, []
+        self.ready = SimpleNamespace(connect=self.calls.append)
+
+    def image(self):
+        return SimpleNamespace(name=self.name, isNull=lambda: not self.side, width=lambda: self.side, height=lambda: 5)
+
+    def url(self):
+        return SimpleNamespace(toString=lambda: "itemgrabber:" + self.name)
+
+    def come(self):
+        for call in self.calls:
+            call()
+
+
+class FakeItem:
+    def __init__(self, shot, wide=100, high=50):
+        self.shot, self.size, self.asked = shot, (wide, high), []
+
+    def width(self):
+        return self.size[0]
+
+    def height(self):
+        return self.size[1]
+
+    def grabToImage(self, size):
+        self.asked.append((size.width(), size.height()))
+        return self.shot
+
+
+class StillStateTests(unittest.TestCase):
+    """ASIMAGE2: which shown blocks are still pictures, and every way back to the live block."""
+
+    TABLE = "| a | b |\n|---|---|\n| 1 | 2 |"
+
+    def face(self, *views):
+        views = views or (vm(row(1, text=self.TABLE), row(2, text="x\n\n" + self.TABLE, as_picture=True)),)
+        face = view.FaceView(port.FakeService(views=list(views)), Clock())
+        self.made = []
+        face.stillMade.connect(lambda entry, index: self.made.append((entry, index)))
+        return face
+
+    def grabbed(self, face, name="u", side=10, come=True, key=("2", 1), column=700.0):
+        shot = FakeShot(side, name)
+        item = FakeItem(shot)
+        face.stillGrab(*key, item, 1.0, column)
+        if come:
+            shot.come()
+        return shot, item
+
+    def test_only_the_tables_and_charts_of_that_row_are_wanted(self):
+        face = self.face()
+        self.assertEqual([[b.get("asPicture") for b in r["blocks"]] for r in face.rows.rows], [[None], [None, True]])
+        self.assertNotIn("asPicture", face.rows.rows[0]["blocks"][0])
+        wanted = [face.stillOf(*key)["wanted"] for key in (("1", 0), ("2", 0), ("2", 1), ("2", 2), ("9", 0), ("2", -1))]
+        self.assertEqual(wanted, [False, False, True, False, False, False])
+
+    def test_a_made_still_is_shown(self):
+        face = self.face()
+        self.assertEqual(face.stillOf("2", 1)["url"], "")
+        _shot, item = self.grabbed(face)
+        self.assertEqual(item.asked, [(200, 100)])
+        self.assertEqual(face.stillOf("2", 1), {"wanted": True, "url": "itemgrabber:u", "wide": 700.0,
+                                                "grain": view.FaceView.PICTURE_SCALE})
+        self.assertEqual(self.made, [("2", 1)])
+
+    def test_neg_a_block_nobody_asked_for_is_not_drawn(self):
+        face = self.face()
+        for key in (("1", 0), ("2", 0), ("9", 0)):
+            self.assertEqual(self.grabbed(face, key=key)[1].asked, [])
+        self.assertEqual((face._stills, face._still_jobs, face._live, self.made), ({}, {}, set(), []))
+
+    def test_neg_an_older_drawing_never_replaces_a_newer_one(self):
+        face = self.face()
+        old, _item = self.grabbed(face, "old", come=False)
+        self.grabbed(face, "new")
+        old.come()
+        self.assertEqual(face.stillOf("2", 1)["url"], "itemgrabber:new")
+        face = self.face()
+        old, _item = self.grabbed(face, "old", come=False)
+        new, _item = self.grabbed(face, "new", come=False)
+        old.come()  # the newer drawing is not ready: nothing is kept and nothing is said
+        self.assertEqual((face._stills, self.made, list(face._still_jobs)), ({}, [], [("2", 1)]))
+        new.come()
+        self.assertEqual((face.stillOf("2", 1)["url"], self.made), ("itemgrabber:new", [("2", 1)]))
+
+    def test_neg_a_picture_that_is_not_there_leaves_the_live_block(self):
+        big = view.FaceView.PICTURE_SIDE
+        for name, side, size in (("null", 0, (100, 50)), ("too large pixels", big + 1, (100, 50)),
+                                 ("too large item", 10, (big, 50)), ("not drawn", None, (100, 50))):
+            with self.subTest(name):
+                face = self.face()
+                shot = None if side is None else FakeShot(side)
+                item = FakeItem(shot, *size)
+                face.stillGrab("2", 1, item, 1.0, 700.0)
+                if shot is not None:
+                    shot.come()
+                self.assertEqual(item.asked, [] if name == "too large item" else [(200, 100)])
+                self.assertFalse(face.stillOf("2", 1)["wanted"])
+                self.assertEqual((face._stills, self.made), ({}, [("2", 1)]))
+
+    def test_live_again_ends_the_still_and_the_running_drawing(self):
+        face = self.face()
+        self.grabbed(face)
+        late, _item = self.grabbed(face, "late", come=False)
+        face.showLive("2", 1)
+        late.come()
+        self.assertFalse(face.stillOf("2", 1)["wanted"])
+        self.assertEqual(face.stillOf("2", 1)["url"], "")
+        self.assertEqual(self.made, [("2", 1), ("2", 1)])
+
+    def test_the_oldest_still_goes_back_to_live(self):
+        most = view.FaceView.STILLS
+        self.assertEqual(most, 24)
+        face = self.face(vm(*(row(n, text=self.TABLE, as_picture=True) for n in range(1, most + 2))))
+        keys = [(str(n), 0) for n in range(1, most + 2)]
+        for key in (*keys[:most], keys[0]):           # the first one again: no new one, and now the newest
+            self.grabbed(face, key=key)
+        self.assertEqual((len(face._stills), face._live), (most, set()))
+        self.made.clear()
+        self.grabbed(face, key=keys[most])
+        self.assertEqual(self.made, [keys[most], keys[1]])
+        self.assertEqual([k for k in keys if not face.stillOf(*k)["wanted"]], [keys[1]])
+        self.assertEqual(sorted(face._stills), sorted(k for k in keys if k != keys[1]))
+
+    def test_neg_live_for_a_block_that_is_not_there_is_nothing(self):
+        face = self.face()
+        for key in (("9", 0), ("2", 7), ("2", -1)):
+            face.showLive(*key)
+        self.assertEqual((face._live, self.made), (set(), []))
+
+    def test_a_block_that_changed_or_left_takes_its_still_along(self):
+        first = vm(row(2, text=self.TABLE, as_picture=True))
+        grown = vm(row(2, text=self.TABLE + "\n| 3 | 4 |", as_picture=True))
+        for after in (grown, vm(row(3))):
+            for come in (True, False):
+                with self.subTest(rows=after.rows[0].entry_id, come=come):
+                    face = self.face(first, first, after)
+                    shot, _item = self.grabbed(face, key=("2", 0), come=come)
+                    face.refresh()
+                    self.assertEqual(len(face._stills) + len(face._still_jobs), 1)   # the same block keeps it
+                    face.refresh()
+                    self.assertEqual((face._stills, face._still_jobs), ({}, {}))
+                    shot.come()
+                    self.assertEqual(face._stills, {})
+
+    def test_live_is_kept_while_the_row_is_shown_and_forgotten_with_it(self):
+        first, there = vm(row(2, text=self.TABLE, as_picture=True)), row(2, text=self.TABLE, as_picture=True)
+        face = self.face(first, vm(there, row(3)), vm(row(3)), vm(there, row(3)))
+        face.showLive("2", 0)
+        face.refresh()
+        self.assertFalse(face.stillOf("2", 0)["wanted"])
+        face.refresh()
+        self.assertEqual(face._live, set())
+        face.refresh()
+        self.assertTrue(face.stillOf("2", 0)["wanted"])
+
+
 if __name__ == "__main__":
     unittest.main()

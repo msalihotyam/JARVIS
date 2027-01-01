@@ -439,7 +439,8 @@ class Server:
                 return (*self._brain(query), found)
             return (*self._view(query, found, _bearer(headers), headers.get("x-face-waits") == "1",
                                 headers.get("x-face-sends") == "1",
-                                local and headers.get("x-face-starts") == "1"), found)
+                                local and headers.get("x-face-starts") == "1",
+                                headers.get("x-face-pictures") == "1"), found)
         body = self._body(conn, deadline, path, headers, rest)
         if path == "/command":
             return wire.STATUS_OK, self._command(body, "local" if local else "remote", found), found
@@ -615,7 +616,7 @@ class Server:
         except Exception:  # noqa: BLE001 - no such source, no pick, or one the window would not read
             raise _Bad(wire.STATUS_NOT_FOUND) from None
 
-    def _view(self, query, device, key=None, waits=False, sends=False, starts=False):
+    def _view(self, query, device, key=None, waits=False, sends=False, starts=False, pictures=False):
         try:
             since, boot = wire.parse_view_query(query)
         except wire.WireError:
@@ -638,6 +639,8 @@ class Server:
                     self._forget(device)
                     raise _Bad(wire.STATUS_UNAUTHORIZED)
                 if version > since:
+                    if not pictures:
+                        view = wire.without_pictures(view)  # ASIMAGE2: only a window that asks gets the field
                     return wire.STATUS_OK, wire.encode_view(self._boot, version, view, waits, sends, starts)
                 if waiter["released"] or self._stop.is_set() or self._monotonic() >= end:
                     return wire.STATUS_NO_CHANGE, b""
