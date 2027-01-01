@@ -7,6 +7,7 @@ import io
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -96,6 +97,30 @@ class PathTests(unittest.TestCase):
         self.assertEqual("D:\\real\\a.txt", co.local_path("C:\\d\\abs\\a.txt"))
         self.assertEqual("C:\\e\\a.txt", co.local_path("C:\\d\\rel\\a.txt"))
         self.assertEqual("C:\\f\\a.txt", co.local_path("C:\\d\\root\\a.txt"))
+
+    def test_a_link_to_a_drive_without_a_root_is_refused(self):
+        # "C:other" means a folder that depends on the process, not C:\\docs\\other
+        for target in ("C:other", "c:other\\x", "C:", "C:..\\other", "D:other", "\\\\?\\C:other"):
+            with self.subTest(target=target):
+                disk = FakeDisk(self, {"C:\\docs\\link": target}, {"C:\\": 3, "D:\\": 3})
+                self.assertEqual(BAD, co.local_path("C:\\docs\\link\\a.txt"))
+                self.assertEqual(("readlink", "C:\\docs\\link"), disk.calls[-1])
+        FakeDisk(self, {"/a/l": "C:other"})
+        with mock.patch.object(co.os, "name", "posix"):
+            self.assertEqual("/a/C:other/f", co.local_path("/a/l/f"))      # an ordinary name there
+
+    def test_no_links_refuses_any_link_and_does_not_read_it(self):
+        for target in ("C:\\real", "\\\\?\\C:\\real", "..\\d\\real", "\\\\srv\\share", "\\\\?\\Volume{1}\\"):
+            for path in ("C:\\d\\link\\a.txt", "C:\\d\\link\\sub\\a.txt"):
+                with self.subTest(target=target, path=path):
+                    disk = FakeDisk(self, {"C:\\d\\link": target})
+                    self.assertEqual(co.Refused("read_failed"), co.read_checked(path, 9, no_links=True))
+                    self.assertEqual([("drive", "C:\\"), ("lstat", "C:\\d"), ("lstat", "C:\\d\\link")], disk.calls)
+        for kind, tag in ((stat.S_IFLNK, 0), (stat.S_IFLNK, 0xA000000C), (stat.S_IFDIR, 0xA0000003)):
+            st = SimpleNamespace(st_mode=kind, st_reparse_tag=tag)
+            with self.subTest(kind=kind, tag=tag), mock.patch.object(co.os, "lstat", return_value=st):
+                self.assertEqual(co.Refused("read_failed"), co.read_checked("C:\\d\\a.txt", 9, no_links=True))
+        self.assertEqual(BAD, co.read_checked("C:a.txt", 9, no_links=True))      # a bad text keeps its own word
 
     def test_at_most_sixteen_links(self):
         disk = FakeDisk(self, {f"C:\\l{n}": f"C:\\l{n + 1}" for n in range(17)})
@@ -322,6 +347,76 @@ class ReadTests(unittest.TestCase):
             for opened, text in (("C:\\d\\back~.txt", "C:\\d\\back~.txt"), ("C:\\u~1\\A.txt", "c:\\U~1\\a.txt")):
                 with self.subTest(text=text), mock.patch.object(co, "_opened_path", return_value=opened):
                     self.assertTrue(co._is_walked(3, text))
+
+    def test_case_counts_only_in_a_folder_that_keeps_case_apart(self):
+        asked = []
+
+        def keeps(folder):
+            asked.append(folder)
+            return folder in ("C:\\keeps", "C:\\keeps\\in")
+        with mock.patch.object(co.os, "name", "nt"), mock.patch.object(co, "_keeps_case", keeps):
+            for opened, text, want in (
+                    ("C:\\keeps\\Docs\\a.txt", "C:\\keeps\\docs\\a.txt", False),
+                    ("C:\\keeps\\in\\A.txt", "C:\\keeps\\in\\a.txt", False),
+                    ("C:\\keeps\\docs\\a.txt", "C:\\KEEPS\\docs\\a.txt", True),
+                    ("C:\\keeps\\docs\\a.txt", "c:\\keeps\\docs\\A.TXT", True)):
+                with self.subTest(opened=opened, text=text), mock.patch.object(co, "_opened_path", return_value=opened):
+                    self.assertIs(want, co._is_walked(3, text))
+            self.assertEqual(["C:\\keeps", "C:\\keeps\\in", "C:\\", "C:\\keeps\\docs"], asked)
+            asked.clear()
+            for opened, text, want in (("C:\\keeps\\a", "C:\\keeps\\a", True), ("C:\\keeps\\a", "C:\\keeps\\b", False)):
+                with mock.patch.object(co, "_opened_path", return_value=opened):
+                    self.assertIs(want, co._is_walked(3, text))
+            self.assertEqual([], asked)                     # nothing differs by case alone: no folder is opened
+
+    @unittest.skipUnless(WINDOWS, "a case twin needs the folder flag of Windows")
+    def test_real_case_twin_behind_a_late_link_is_refused(self):
+        import _winapi
+        base = self.tmp.resolve() / "Keeps"
+        base.mkdir()
+        self.assertFalse(co._keeps_case(str(base)))
+        self.assertFalse(co._keeps_case(str(base / "missing")))     # cannot be read: the compare stays as it was
+        self.assertFalse(co._keeps_case(str(self.file)))
+        flag = subprocess.run(["fsutil", "file", "setCaseSensitiveInfo", str(base), "enable"], capture_output=True)
+        if flag.returncode:
+            return                                          # this volume has no such flag; the test above has the rule
+        self.assertTrue(co._keeps_case(str(base)))
+        for name in ("docs", "Docs"):
+            (base / name).mkdir()
+            (base / name / "a.txt").write_bytes(name.encode())
+        upper = str(base / "docs" / "a.txt").replace("Keeps", "KEEPS")
+        self.assertEqual(b"docs", co.read_checked(upper, 10))       # the folder above does not keep case apart
+        real = Path.lstat
+
+        def late(path):
+            if (base / "docs").exists() and not (base / "away").exists():
+                (base / "docs").rename(base / "away")
+                _winapi.CreateJunction(str(base / "Docs"), str(base / "docs"))
+            return real(path)
+        with mock.patch.object(Path, "lstat", late):
+            self.assertEqual(co.Refused("changed"), co.read_checked(base / "docs" / "a.txt", 10))
+        self.assertTrue((base / "away").exists())           # the swap did happen
+
+    @unittest.skipUnless(WINDOWS, "a junction exists on Windows only")
+    def test_real_case_twin_above_the_bmp_is_refused_in_any_folder(self):
+        import _winapi
+        base = self.tmp.resolve()
+        small, big = base / "x\U00010428", base / "x\U00010400"     # two folders on NTFS, one to ntpath.normcase
+        for folder, data in ((small, b"own"), (big, b"twin")):
+            folder.mkdir()
+            (folder / "a.txt").write_bytes(data)
+        self.assertEqual(b"own", co.read_checked(base / f"X{small.name[1:]}"
+                                                 / "A.TXT", 10))    # plain letters still fold
+        real = Path.lstat
+
+        def late(path):
+            if not (base / "away").exists():
+                small.rename(base / "away")
+                _winapi.CreateJunction(str(big), str(small))
+            return real(path)
+        with mock.patch.object(Path, "lstat", late):
+            self.assertEqual(co.Refused("changed"), co.read_checked(small / "a.txt", 10))
+        self.assertTrue((base / "away").exists())           # the swap did happen
 
     def test_kernel_text_needs_a_whole_answer(self):
         for count, good in ((0, False), (co._LONGEST, False), (co._LONGEST + 9, False), (1, True)):

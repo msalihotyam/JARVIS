@@ -431,7 +431,8 @@ def _pick(path, root, home):
     link = Path(local)
     # shortcut: the walk, the link check, resolve() and the replace are separate steps, so a same-user process that
     # swaps in a link or junction between them can redirect the save (it can already reach those files; no privilege
-    # is crossed); the read is checked again on its own handle (jarvis/face/checked_open.py)
+    # is crossed). After the answer the attach read is not redirected: this path is resolved, so read_checked refuses
+    # every link it then meets (no_links) and reads only when the open file lies at this path
     if link.is_symlink() or getattr(link, "is_junction", lambda: False)():
         return "bad_path"                               # the last component is a link: never followed
     target = link.resolve()
@@ -466,7 +467,8 @@ def attach_file(path, client, root=ROOT, home=None):
             return "file_" + target
         if target.suffix.lower().lstrip(".") not in view.port.CHIP_KINDS:
             return "file_kind"
-        data = read_checked(target, FILE_LIMIT, one_name=True)   # FILEATT1FIX: a hard link may name a protected file
+        # one_name: a hard link may name a protected file (FILEATT1FIX); no_links: target is resolved, a link is new
+        data = read_checked(target, FILE_LIMIT, one_name=True, no_links=True)
         if type(data) is not bytes:
             return _READ_WORDS.get(data.reason, "file_read_failed")
         if not data:

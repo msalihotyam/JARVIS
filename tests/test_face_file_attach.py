@@ -153,6 +153,42 @@ class FileAttachReaderTests(unittest.TestCase):
         self.assertEqual(b"baskasi", path.read_bytes())         # the swap did happen
         self.assertEqual([], client.calls)
 
+    @unittest.skipUnless(os.name == "nt", "a junction exists on Windows only")
+    def test_folder_swapped_for_a_junction_after_the_pick_is_refused(self):
+        import _winapi
+        real = shell._pick
+        for number, (secret, linked) in enumerate((("repo/data", "in"), ("home/.jarvis", "in"), ("repo", "."),
+                                                   ("away", "in"))):
+            top = self.tmp / "docs" / f"top{number}"
+            (top / "in").mkdir(parents=True)
+            (top / "in" / "a.txt").write_bytes(b"secilen")
+            goal = top / "away" if secret == "away" else self.tmp / secret      # away: even the picked file's own folder
+            away, swapped = top.with_name(f"old{number}") if linked == "." else top / "away", top / linked
+            if secret != "away":
+                hidden = goal / "in" if linked == "." else goal
+                hidden.mkdir(exist_ok=True)
+                (hidden / "a.txt").write_bytes(b"PROTECTED")
+
+            def late(*args, goal=goal, away=away, swapped=swapped):
+                target = real(*args)
+                swapped.rename(away)
+                _winapi.CreateJunction(str(goal), str(swapped))
+                return target
+            client = FakeClient()
+            with self.subTest(secret=secret, linked=linked), mock.patch.object(shell, "_pick", late), \
+                    mock.patch.object(checked_open, "_open", wraps=checked_open._open) as opened:
+                self.assertEqual("file_read_failed", self.attach(str(top / "in" / "a.txt"), client))
+                self.assertEqual([], client.calls)
+                opened.assert_not_called()
+                self.assertTrue(away.is_dir() and swapped.is_junction())        # the swap did happen
+
+    @unittest.skipUnless(os.name == "nt", "a junction exists on Windows only")
+    def test_a_file_picked_through_a_local_junction_is_still_attached(self):
+        import _winapi
+        self.put("a.txt")
+        _winapi.CreateJunction(str(self.tmp / "docs"), str(self.tmp / "way"))
+        self.assertEqual("eklendi", self.attach(str(self.tmp / "way" / "a.txt")))
+
     def test_card_swapped_after_check_refused(self):
         store = shell.FileStore(self.tmp.resolve() / "ring.json")
         card = store.path.with_name("card.json")
