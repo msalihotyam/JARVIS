@@ -24,7 +24,8 @@ CONVEYOR_ROOTS = ("write_key1", "key1_header", "key1_refusal", "key1_validated",
                   "Conveyor.save_lanes", "Conveyor.save_pager", "Conveyor.write_atomic",
                   "Conveyor.ci_runs", "Conveyor.push_gate", "Conveyor.autopilot",
                   "Conveyor.ci_rerun_claim", "Conveyor.ci_rerun_accepted",
-                  "Conveyor.ci_rerun_again", "Conveyor.ci_rerun_refused", "Conveyor.write_prompt")
+                  "Conveyor.ci_rerun_again", "Conveyor.ci_rerun_refused", "Conveyor.write_prompt",
+                  "Conveyor.ci_rerun_late", "Conveyor.ci_step_answer")
 API_ROOTS = ("main_checkout",)  # conveyor_api.py, imported by key1_check.py
 WHOLE_MODULES = ("key1_check.py",)  # scanned in full
 
@@ -172,7 +173,9 @@ class StaticScanTests(unittest.TestCase):
                      "conveyor.Conveyor.push_gate", "conveyor.Conveyor.autopilot",
                      "conveyor.Conveyor.ci_rerun_claim", "conveyor.Conveyor.ci_rerun_accepted",
                      "conveyor.Conveyor.ci_rerun_again", "conveyor.Conveyor.ci_rerun_refused",
-                     "conveyor.Conveyor.write_prompt", "conveyor.prompt_bytes"):
+                     "conveyor.Conveyor.write_prompt", "conveyor.prompt_bytes",
+                     "conveyor.Conveyor.ci_rerun_late", "conveyor.Conveyor.ci_step_answer",
+                     "conveyor.write_new"):
             self.assertIn(must, scanned)
         writers = state_writers()  # every lanes/autopilot/push.json writer, found by AST
         self.assertGreaterEqual(writers, {"conveyor.Conveyor.save_lanes", "conveyor.Conveyor.push_gate",
