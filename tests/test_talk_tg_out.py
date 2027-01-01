@@ -1309,14 +1309,37 @@ ODD = "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
 ONE, TWO = "| zqa | zqb |\n| - | - |\n| zq1 |", "| zqc | zqd |\n| - | - |\n| x.com |"  # refused as tables
 
 
+BLANKS = ("\xa0", "\u2003", "\u3000", "\u1680", "\u2009", "\u202f", "\u205f", "\u200b", " \xa0\t")  # no blank line in Markdown
+
+
+def rows_without_header(text):
+    """True when a delimiter row of text is under no header row with as many cells, nor in a table that has one."""
+    lines = [out._visible(line).strip() for line in text.replace("\r\n", "\n").split("\n")]
+    cells = [len(line.strip("|").split("|")) if "|" in line else 0 for line in lines]
+    rule = [bool(cells[i]) and set(line) <= set("|:- ") for i, line in enumerate(lines)]
+    sure = False  # in a table with a header row
+    for i, line in enumerate(lines):
+        sure = sure and bool(cells[i])
+        if i and rule[i] and not sure:  # on the first line it starts no table, in main neither
+            if rule[i - 1] or cells[i - 1] != cells[i]:
+                return True
+            sure = True
+    return False
+
+
 def made_up(rng):
     """One reply of made-up lines, each with a word of its own (zq1, zq2, ...); a refused line holds x.com."""
-    words = iter(f"zq{n}" for n in range(1, 999))
+    words, wild = iter(f"zq{n}" for n in range(1, 999)), rng.random() < 0.3  # rows with no header, blanks that are none
     def table():
-        rows = [f"| {next(words)} | {next(words)} |", rng.choice(("| - | - |", "| --- | :-: |", "| -\u200b | - |"))]
+        head = f"| {next(words)} | {next(words)} |"
+        if wild and rng.random() < 0.3:
+            head = rng.choice(("", f"| {next(words)} |"))
+        rows = [*([head] if head else []), rng.choice(("| - | - |", "| --- | :-: |") * 3 + ("| -\u200b | - |",))]
         for _ in range(rng.randint(1, 2)):  # most tables have a row with too few cells: only those were joined
             rows.append(rng.choice((f"| {next(words)} |", f"| {next(words)} |", f"| {next(words)} | {next(words)} |",
                                     f"| x.com | {next(words)} |", f"| x.com {next(words)} |", f"{next(words)} | 1")))
+        if wild and rng.random() < 0.3:
+            rows += [rng.choice(("", *BLANKS)), f"söz {next(words)}"]
         return rows
     def block():
         fence = rng.choice(("```", "```", "```", "```py", "```| " + next(words), "`\u200b``", "```\u2060"))
@@ -1324,6 +1347,8 @@ def made_up(rng):
         if rng.random() < 0.05:
             body.append(f"{out._CARD_LINE} {next(words)}")
         lines = [fence, *body, rng.choice(("```", "```", "```", f"``` {next(words)}"))]
+        if wild and rng.random() < 0.1:
+            lines[-1] = "```" + rng.choice(BLANKS)
         return rng.choice((lines,) * 30 + (["~~~\u200b", *lines, "~~~"], [f"{next(words)} ```v```"], [f"{next(words)} ```"],
                                           ["", "```v```", next(words)]))
     def chart():
@@ -1344,13 +1369,18 @@ def made_up(rng):
 
 def without_clean_fences(text):
     """text where each code block that opens and closes on lines of its own is plain lines with no cell: what main sends of
-    that is what row 72 lets go. A fence line that is not sure takes the next one with it, as the phone pairs them."""
+    that is what row 72 lets go. A fence line that is not sure takes the next one with it, as the phone pairs them. No
+    block is that when rows have no header row, nor one with text right under the table before it (PK4TGOUT2FIX2)."""
+    if rows_without_header(text):
+        return text
     lines = text.replace("\r\n", "\n").split("\n")
     ticks = [i for i, line in enumerate(lines) if "```" in line]
     while ticks:
         at = ticks.pop(0)
         opens = re.fullmatch(r" *(`{3,})[^`|]*", lines[at])
-        if opens and ticks and lines[ticks[0]].strip() == opens[1]:
+        row = max((i for i in range(at) if "|" in lines[i]), default=at - 1)
+        under = row + 1 < at and lines[row + 1].strip(" \t")
+        if opens and not under and ticks and lines[ticks[0]].strip(" \t") == opens[1]:
             end = ticks.pop(0)
             lines[at:end + 1] = ["", *(line.replace("|", "/") for line in lines[at + 1:end]), ""]
         elif lines[at].count("```") % 2 and ticks:
@@ -1593,6 +1623,63 @@ class LinkMarkTest(unittest.TestCase):
         self.assertTrue(out._apart("\n```\nk\n```\n"))
         for gap in ("k\n```\nk\n```\n", "\n```\nk\n```\nk", "```k```", "\n"):  # text on a line of a table, or no line
             self.assertFalse(out._apart(gap), gap)
+
+    def test_neg_rows_without_a_header_row_are_no_second_table(self):
+        """PK4TGOUT2FIX2 F1: after the block, before it, and next to a third table; what main held stays held."""
+        rule, block = "| - | - |\n| zqrow |", "\n```\nzqkod\n```\n"
+        for rows in (rule, f"\n{rule}", f"söz\n{rule}", f"| - | - |\n{rule}", f"| zqa |\n{rule}", f"| zqa | zqb | zqc |\n{rule}",
+                     f"zqa\n{rule}", f"    | zqa | zqb |\n{rule}", f"| zqa | zqb |\n    {rule}", f"\t| zqa | zqb |\n{rule}",
+                     "- | -\nzqrow | 1", "| :-: |\n| zqrow | 1 |", "|-|\n|zqrow|", f"\u3000| zqa | zqb |\n{rule}",
+                     "| - | -\u200b |\n| zqrow |", "zqa\n| - |\n| zqrow | 1 |", "| zqa | zqb |\n| -\u200b | - |\n| zqrow |",
+                     "zqrow | 5\n- | -\nzqa | 6 | 7", "zqrow | 5\n-- | --\nzqa | 6 | 7", "# zqrow | x\n- | -\nb | 1 | 2",
+                     "> zqrow | x\n|-|-|\n| b |", "- zqrow | x\n|-|-|\n| b |", "1. zqrow | x\n|-|-|\n| b |",
+                     f"{ONE}\n\n{rule}", f"{ONE}\n \n{rule}", f"{TWO}\n\n{rule}"):
+            for text in (f"{TWO}{block}{rows}", f"{rows}{block}{TWO}", f"{TWO}{block}{rows}{block}{ONE}",
+                         f"{ONE}{block}{rows}{block}{TWO}", f"{TWO}{block}{ONE}{block}{rows}", f"{rows}{block}{ONE}{block}{TWO}"):
+                for form in ("\n" + text, ("\n" + text).replace("\n", "\r\n")):
+                    with self.subTest(text=form):
+                        body, = self.sent(form, clean)
+                        self.assertIn(out.LINK_MARK, body["text"])
+                        self.assertNotRegex(body["text"], "zqrow|zqkod|zq1|x.com")
+        # such rows with no fence next to them, which the phone reads as a whole table, join the refused ones too
+        self.assertEqual(out._links(f"| - | - |\n| - | - |\n| zqa | 1 |\n\n{ONE}{block}{TWO}"),
+                         f"| - | - |\n| - | - |\n| zqa | 1 |\n\n{out.LINK_MARK}")
+        # a whole table one blank line below such rows is a table of its own, as in main; the rows stay held
+        self.assertEqual(out._links(f"{TWO}{block}{rule}\n\n{ONE}"), f"{out.LINK_MARK}\n\n{ONE}")
+        self.assertEqual(out._links(f"{TWO}{block}{rule}\n\n{TWO}"), f"{out.LINK_MARK}\n\n{out.LINK_MARK}")
+
+    def test_neg_only_spaces_and_tabs_make_a_line_blank(self):
+        """PK4TGOUT2FIX2 F2: under the first table, and after or before a fence; text under such a line is its row."""
+        for blank in BLANKS:
+            for gap in (f"{blank}\nzqkod\n```\nk\n```", f"{blank}\n```\nzqkod\n```", f"```\nzqkod\n```{blank}",
+                        f"{blank}```\nzqkod\n```", f"```\nzqkod\n{blank}```"):
+                for one, two in ((ONE, TWO), (TWO, ONE)):
+                    for end in ("\n", "\r\n"):
+                        text = f"{one}\n{gap}\n{two}".replace("\n", end)
+                        with self.subTest(text=ascii(text)):
+                            self.assertEqual(out._links(text), out.LINK_MARK)
+        for fence in ("    ```", "\t```", "  \t```"):  # code in Markdown, no fence
+            for gap in (f"\n{fence}\nzqkod\n```", f"\n```\nzqkod\n{fence}"):
+                self.assertEqual(out._links(f"{TWO}\n{gap}\n{ONE}"), out.LINK_MARK, gap)
+        hidden = TWO.replace("| - |", "| -\u200b |")  # a table only without the hidden character
+        self.assertEqual(out._links(f"{hidden}\n\u2060\nzqkod\n```\nk\n```\n{ONE}"), out.LINK_MARK)
+        self.assertNotIn("zqkod", out._links(f"\u2060\n{TWO}\n```\nzqkod\n```\n{ONE}"))  # anywhere in the reply
+
+    def test_what_a_header_row_is(self):
+        for pair, headed in (("| a | b |\n| - | - |", True), ("a | b\n- | -", False), ("| a | b |\n- | -", False),
+                             ("# a | b\n| - | - |", False), ("   | a |\n  |-|", True), ("| a | b |\n| c | d |", False),
+                             ("| a | b |", False), ("| - | - |\n| - | - |", False), ("a\n| - |", False),
+                             ("| a |\n| - | - |", False), ("    | a |\n| - |", False)):
+            with self.subTest(pair=pair):
+                self.assertIs(out._headed(pair.split("\n"), 0), headed)
+
+    def test_a_real_second_table_stays_apart(self):
+        """PK4TGOUT2FIX2: the blank lines, fences and header rows that Markdown knows still part two tables."""
+        for blank in ("", "  ", "\t", " \t "):
+            for gap in (f"{blank}\nzqkod\n```\nk\n```", f"```\nzqkod\n```{blank}", f"   ```\nzqkod\n  ```\n{blank}"):
+                for two in (ONE, f"söz\n{ONE}", ONE.replace("| - | - |", "|:--|--:|"), "   " + ONE):
+                    with self.subTest(gap=gap, two=two):
+                        self.assertEqual(out._links(f"{TWO}\n{gap}\n{two}"), f"{out.LINK_MARK}\n{gap}\n{two}")
 
     def test_neg_a_fence_that_is_not_sure_elsewhere_keeps_two_tables_one(self):
         """PK4TGOUT2FIX: a block opened before the first table is code to its end on the PC; the phone sees the tables."""

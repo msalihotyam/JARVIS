@@ -38,7 +38,7 @@ from os.path import normcase
 from jarvis import talk_boundary as tb
 from jarvis.talk_mirror import plan_mirror
 from jarvis.telegram_out import _invisible, _refuse_links, _Refused, Request, build_request
-from jarvis.tg_format import _tables, to_entities
+from jarvis.tg_format import _cells, _is_rule, _tables, to_entities
 
 SENT, FAILED, UNKNOWN, NONE = "sent", "failed", "unknown", "none"
 HELD_LINE = "[gizli içerik var; PC'de bak]"  # equals the filter's FIXED_LINE (tested)
@@ -66,6 +66,8 @@ _SENTENCE = ".,;:!?)"  # what may stand between a closing star with a dot or que
 _INNER_FIRST, _INNER_LAST = "([\"'`%$#@", ".,;:!?)]\"'`%"  # ASCII signs next to the mark, inside
 _STAND_IN = {"*": "⧆", "_": "⧇"}  # one column wide, no markup, never in a real reply
 _TICKS_RE = re.compile("`+")
+_NEAR_RE = re.compile(r" {0,3}\S")  # a line that is not indented as code is
+_ROW_RE = re.compile(r" {0,3}\|")  # "a | b" and "- | -" can be a heading, a quote or a list item on the PC
 _BREAKS = dict.fromkeys(map(ord, "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"), "\n")  # line ends too
 
 # TGLINKMARK1: the endings shown as "a (.py)"
@@ -269,19 +271,20 @@ def _stays(line):
 
 def _outside(lines):
     """The lines that are in no code block, each opening line too, or None when a "```" line does not open or close one
-    on a line of its own by the rules of the PC and of the phone, or a block stays open (PK4TGOUT2FIX)."""
+    on a line of its own by the rules of the PC and of the phone, or a block stays open (PK4TGOUT2FIX). Only spaces and
+    tabs may stand around the fence, at most 3 spaces before it: more is code in Markdown (PK4TGOUT2FIX2)."""
     out, fence = [], ""  # of the open block
     for line in lines:
         if fence:
             if "```" in line:
-                if line.strip() != fence:
+                if line.strip(" \t") != fence or not _NEAR_RE.match(line):
                     return None
                 fence = ""
             continue
         out.append(line)
         if "```" in line:
             opens = _fence(line)
-            if opens is None:
+            if opens is None or not _NEAR_RE.match(line):
                 return None
             fence = "`" * opens[1]
     return None if fence else out
@@ -289,37 +292,53 @@ def _outside(lines):
 
 def _plain(text):
     """True when a code block in text, a reply as it arrived, may keep two tables apart: each line end is LF or CRLF, no
-    line with "```" holds a character that the guard does not see, each block is sure (_outside), and there is no "~~~",
-    which the phone does not know as a fence, and no card line, which holds the reply with the table it is in."""
+    line with "```", blank line or delimiter row holds a character that the guard does not see, each block is sure
+    (_outside), and there is no "~~~", which the phone does not know as a fence, and no card line, which holds the reply
+    with the table it is in."""
     text = text.replace("\r\n", "\n")
     lines, seen = text.split("\n"), _visible(text)
     return (_flat(text) == text and "~~~" not in seen and not _card_lines(text) and _outside(lines) is not None
-            and not any("```" in shown and shown != line for line, shown in zip(lines, seen.split("\n"))))
+            and not any(shown != line and ("```" in shown or not shown.strip(" \t") or "|" in shown and _is_rule(shown))
+                        for line, shown in zip(lines, seen.split("\n"))))
 
 
 def _apart(gap):
     """True when gap, the text between two tables, is whole lines with sure code blocks and no cell outside them. Text
-    right under the first table is a row of it on the PC."""
+    right under the first table is a row of it on the PC. Only spaces and tabs make a line blank, as in Markdown."""
     first, *lines, last = gap.replace("\r\n", "\n").split("\n") if "\n" in gap else (gap, "-")
     lines = _outside(lines)
-    return bool(not first and not last and lines and (not lines[0].strip() or "```" in lines[0])
+    return bool(not first and not last and lines and (not lines[0].strip(" \t") or "```" in lines[0])
                 and not any("|" in line for line in lines))
+
+
+def _headed(lines, n):
+    """True when line n is the header row of a table and the next line its delimiter row: each starts with a "|" after
+    at most 3 spaces, both have as many cells, and the header is no delimiter row itself."""
+    pair = lines[n:n + 2]
+    return (len(pair) == 2 and all(map(_ROW_RE.match, pair))
+            and not _is_rule(pair[0]) and _is_rule(pair[1]) and len(_cells(pair[0])) == len(_cells(pair[1])))
 
 
 def _table_lines(text, plain):
     """[(first line, line after the last)] of each table in text; the parts of one cut by a code block are one. A code
-    block between two refused tables makes them one too, unless the reply is _plain and the block keeps them _apart."""
-    out, line, at, was = [], 0, 0, False
+    block between two refused tables makes them one too, unless the reply is _plain, the block keeps them _apart and
+    each table in text, refused or not, is _headed: rows without a header row can be a part of any table around them."""
+    lines, spans, line, at = text.split("\n"), [], 0, 0
     for start, (end, pre) in sorted(_tables(text).items()):
         gap = text[at:start]
         first = line + gap.count("\n")
+        plain = plain and _headed(lines, first)
         line = first + text.count("\n", start, end)
-        if out and (first < out[-1][1] or was and pre is None and (
+        at = end
+        spans.append((first, line + 1, pre is None, gap))
+    out, was = [], False
+    for first, end, refused, gap in spans:
+        if out and (first < out[-1][1] or was and refused and (
                 first == out[-1][1] or "```" in gap and not (plain and _apart(gap)))):
-            out[-1] = (out[-1][0], line + 1)
+            out[-1] = (out[-1][0], end)
         else:
-            out.append((first, line + 1))
-        at, was = end, pre is None
+            out.append((first, end))
+        was = refused
     return out
 
 
