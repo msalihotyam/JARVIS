@@ -607,6 +607,19 @@ class QueueWaitTest(Base):
         self.assertGreaterEqual(seen[-1], 1700 + 150 + 130)  # past the 30 minutes, to the end of its own limit
         self.assertLess(seen[-1], 2100)
 
+    def test_a_job_started_just_now_is_not_timed_out(self):
+        now = [0]
+
+        class Late(LimitStt):
+            def engine_limit(self, job):
+                got = super().engine_limit(job)
+                if self.asked == 1:
+                    now[0] = work.WAIT_SECONDS  # the engine takes the job right behind this "still waiting"
+                return got
+
+        entry = self.run_voice(Late([None, 130], [PENDING, PENDING, done("selam")]), clock=lambda: now[0])
+        self.assertEqual((entry.state, entry.reason, entry.item["text"]), ("done", None, "sesli not: selam"))
+
     def test_false_duration_does_not_stretch_the_limit(self):
         for stt in (Stt([PENDING]), LimitStt([130])):
             with self.subTest(type(stt).__name__):
@@ -1442,6 +1455,51 @@ class AlbumWordsTest(Base):
         w, src = self.failed(exe, self.x.gdoc(2, caption="soru", size=work.FILE_MAX + 1))
         with mock.patch.object(src, "_is_stopped", lambda uid: uid == 2):
             self.assertEqual(self.drain(src), [])
+
+    def stopped_leader(self, *riders, caption="bak"):
+        """An album whose first photo the user stops while it downloads; its riders go on."""
+        box = []
+
+        class Stopping(self.x.Mixed):
+            def get_file(self, plan):
+                if not self.seen:
+                    box[0].cancel(1)
+                return super().get_file(plan)
+
+        box.append(self.worker(Stopping(), attach=self.ix, clock=self.tick))
+        w = box[0]
+        self.put(self.x.gphoto(1, caption=caption), *riders)
+        self.steps(w, 1 + len(riders))
+        self.assertEqual(self.q.get(1).reason, "stopped")
+        self.tick.at += work.GROUP_WAIT
+        return work.MediaSource(self.q, Cursor(), stopped=w.stopped, held=w.held)
+
+    def test_stopped_leader_with_riders_leaves_no_fail_line_and_no_caption(self):
+        src = self.stopped_leader(self.x.gphoto(2, caption="soru"), self.x.gphoto(3))
+        items = self.drain(src)
+        body = "\n".join(i["text"] for i in items)
+        self.assertNotIn(work.FILE_FAIL, body)
+        self.assertNotIn("bak", body)
+        self.assertEqual(body.count("soru"), 1)  # what was not stopped is still told
+
+    def test_words_of_a_failed_rider_stay_without_the_stopped_leader(self):
+        src = self.stopped_leader(self.x.gdoc(2, caption="soru", size=work.FILE_MAX + 1))
+        items = self.drain(src)
+        self.assertEqual(len(items), 1)
+        self.assertNotIn("bak", items[0]["text"])
+        self.assertEqual(items[0]["text"].count(work.FILE_FAIL), 1)  # the rider's own line
+        self.assertIn("soru", items[0]["text"])
+
+    def test_leader_marked_stopped_later_leaves_only_its_riders(self):
+        big = work.FILE_MAX + 1
+        d = self.x.gdoc
+        _, src = self.failed(d(1, caption="bak", size=big), d(2, caption="soru", size=big))
+        with mock.patch.object(src, "_is_stopped", lambda uid: uid == 1):
+            items = self.drain(src)
+        self.assertEqual([i["id"] for i in items], ["tg.1"])
+        self.assertNotIn("bak", items[0]["text"])
+        self.assertEqual(items[0]["text"].count(work.FILE_FAIL), 1)
+        self.assertIn("soru", items[0]["text"])
 
 
 if __name__ == "__main__":

@@ -58,6 +58,10 @@ PK5TGIN1: whatever the allowed user sends after a waiting file (a refused kind, 
 forwarded message, an unusable text) puts that file without a caption first, so
 the next text is never joined to it. A text that became its own turn stays one
 when a failed offset save brings it again.
+
+PK6TGIN1: a text that comes after the wait of the file ran out is a new message,
+also when the put of that file failed and it is still held: the file goes without
+a caption and the text gets its own turn.
 """
 
 from __future__ import annotations
@@ -184,7 +188,7 @@ class TgInbox:
             uid = handled.update_id
             kind, text = self._classify(handled.update)
             if text is not None and self._lone is not None:
-                kind, text = self._join(uid, text)
+                kind, text = self._join(uid, text, now)
             self._count(kind)
             if kind == "media_held":
                 self._held.add(uid)
@@ -194,13 +198,17 @@ class TgInbox:
                 items.append({"id": "tg.%d" % uid, "kind": "text", "text": text, "handle": uid})
         if self._lone is not None:  # no text came after it in this batch
             first = self._seen.setdefault(self._lone[0], now)
-            if 0 <= now - first < self._wait:
+            if self._open(first, now):
                 self._held.add(self._lone[0])  # the offset stays: the next take brings it again
                 self._lone = None
             else:
                 self._flush()
         self._advance()  # passes a leading run of non-text updates
         return items
+
+    def _open(self, first, now):
+        """True while a file first held at second first still waits for its words; a clock gone back ends it."""
+        return 0 <= now - first < self._wait
 
     def _flush(self):
         """Put the waiting file without a caption; counted by its own kind."""
@@ -212,10 +220,13 @@ class TgInbox:
         if kind == "media_held":
             self._held.add(uid)
 
-    def _join(self, uid, text):
+    def _join(self, uid, text, now):
         """(kind, text) of a text that follows the waiting file: its caption, or its own turn."""
         # A text handed out before stays a turn when a failed offset save brings it again: as a caption too
-        # it would reach the core twice.
+        # it would reach the core twice. The same for one that came too late, whatever the clock says then.
+        first = self._seen.get(self._lone[0])  # None: the file came in this very poll, or its caption is settled
+        if first is not None and not self._open(first, now):
+            self._alone.add(uid)
         if len(text) > CAPTION_MAX or uid in self._alone:
             self._flush()
             return "text", text
@@ -225,7 +236,8 @@ class TgInbox:
                                            for n, f in rec.__dataclass_fields__.items() if f.init}))
         self._count(kind)
         if kind == "media_held":
-            self._held.add(file)  # both come again: the text is still the file's caption then
+            self._held.add(file)  # both come again: the text is still the file's caption then,
+            self._seen.pop(file, None)  # however long the queue cannot write
             return "caption", None
         # Used as the caption only when the entry the queue gave back holds it: a file that was queued
         # before (a refetch under a held offset, a restart) keeps its old caption and drops this one.

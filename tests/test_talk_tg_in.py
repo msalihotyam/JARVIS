@@ -439,8 +439,8 @@ class StaticTest(unittest.TestCase):
             self.assertNotIn(word, low)
 
 
-class CaptionTurnTest(unittest.TestCase):
-    """PK5TGIN1: what the user sends right after a photo decides whose words the next text is. Negatives first."""
+class CaptionBox(unittest.TestCase):
+    """An inbox with a caption wait, over fakes."""
 
     def box(self, *answers, put=None, store=None):
         from tests import test_talk_tg_media_in as tmi  # it imports this module: only at call time
@@ -459,6 +459,10 @@ class CaptionTurnTest(unittest.TestCase):
 
     def captions(self):
         return [(uid, rec.caption) for uid, rec in self.put.calls]
+
+
+class CaptionTurnTest(CaptionBox):
+    """PK5TGIN1: what the user sends right after a photo decides whose words the next text is. Negatives first."""
 
     def turns(self, middle):
         """(caption of the photo, texts of the turns) for photo, middle, text."""
@@ -531,3 +535,62 @@ class CaptionTurnTest(unittest.TestCase):
         self.assertTrue(box.ack(2))
         box.take(10)
         self.assertEqual((self.store.offset, box._alone), (3, set()))
+
+
+class LateTextTest(CaptionBox):
+    """PK6TGIN1: a text that comes after the album wait ran out is a new message. Negatives first."""
+
+    T0 = 1700000100
+
+    def late(self, *answers, **kw):
+        box = self.box(*answers, **kw)
+        box._clock = SimpleNamespace(at=self.T0)
+        box._clock.now = lambda: box._clock.at
+        return box
+
+    def at(self, box, seconds):
+        box._clock.at = self.T0 + seconds
+        return [(i["id"], i["text"]) for i in box.take(10)]
+
+    def test_late_text_is_not_a_caption(self):
+        for after in (tti.CAPTION_WAIT, tti.CAPTION_WAIT + 100, -5):  # a clock that went back counts as over too
+            with self.subTest(after=after):
+                box = self.late(batch(self.photo()), batch(self.photo(), text(2, "soru")))
+                self.assertEqual(self.at(box, 0), [])
+                self.assertEqual(self.captions(), [])
+                self.assertEqual(self.at(box, after), [("tg.2", "soru")])
+                self.assertEqual(self.captions(), [(1, None)])
+
+    def test_late_text_after_a_failed_put_is_not_a_caption(self):
+        box = self.late(batch(self.photo()), batch(self.photo()), batch(self.photo(), text(2, "soru")))
+        self.put.answers = [self.tmi.mq.Refused("write_failed")]
+        self.assertEqual(self.at(box, 0), [])
+        self.assertEqual(self.at(box, 100), [])  # the wait is over, the put fails: the photo stays held
+        self.assertEqual(self.at(box, 200), [("tg.2", "soru")])
+        self.assertEqual(self.captions(), [(1, None), (1, None)])
+
+    def test_text_inside_the_wait_is_still_a_caption(self):
+        for after in (0, tti.CAPTION_WAIT - 1):
+            with self.subTest(after=after):
+                box = self.late(batch(self.photo()), batch(self.photo(), text(2, "soru")))
+                self.assertEqual(self.at(box, 0), [])
+                self.assertEqual(self.at(box, after), [])
+                self.assertEqual(self.captions(), [(1, "soru")])
+
+    def test_a_caption_whose_put_failed_stays_the_caption_after_the_wait(self):
+        both = batch(self.photo(), text(2, "soru"))
+        box = self.late(batch(self.photo()), both, both)
+        self.put.answers = [self.tmi.mq.Refused("write_failed")]
+        self.assertEqual(self.at(box, 0), [])
+        self.assertEqual(self.at(box, 1), [])  # inside the wait: joined, but the queue could not write
+        self.assertEqual(self.at(box, 200), [])
+        self.assertEqual(self.captions(), [(1, "soru"), (1, "soru")])
+
+    def test_a_late_text_stays_a_turn_when_the_clock_goes_back(self):
+        both = batch(self.photo(), text(2, "soru"))
+        box = self.late(batch(self.photo()), both, both)
+        self.put.answers = [self.tmi.mq.Refused("write_failed")]
+        self.assertEqual(self.at(box, 0), [])
+        self.assertEqual(self.at(box, 100), [("tg.2", "soru")])
+        self.assertEqual(self.at(box, 1), [("tg.2", "soru")])  # the same id: the core's log keeps it once
+        self.assertEqual(self.captions(), [(1, None), (1, None)])

@@ -835,10 +835,11 @@ class Worker:
                 if status != "pending":
                     return self._fail(entry, _reason(res, "failed"), path)
                 if end is None:
+                    now = self._clock()  # read before the question: a job taken while it is asked just started
                     limit = limit_of(job) if callable(limit_of) else 0
                     if limit is not None:
                         end = self._clock() + self._timeout + _engine_seconds(limit)
-                    elif self._clock() >= give_up:
+                    elif now >= give_up:
                         return self._fail(entry, "timeout", path)
                 elif self._clock() >= end:
                     return self._fail(entry, "timeout", path)
@@ -1114,7 +1115,8 @@ class MediaSource:
                         # no rider's file is on this turn, and no words of a rider the user did not stop
                         alone = not any(how == "" or (_words(e) and not self._was_stopped(e.update_id))
                                         for e, how in riders)
-                        if alone and entry.state == "failed" and self._was_stopped(entry.update_id):
+                        stopped = entry.state == "failed" and self._was_stopped(entry.update_id)
+                        if alone and stopped:
                             self._acked.add(entry.update_id)  # a stopped item says nothing anywhere
                             skipped = True
                             continue
@@ -1130,7 +1132,8 @@ class MediaSource:
                                     "text": _with_caption(fail, entry)}
                         parts = [p for p in (_rider_part(e, how) for e, how in riders) if p]
                         if parts:  # one turn for the album: every file's line and caption, in send order
-                            item["text"] = _clip("\n".join([item["text"]] + parts))
+                            own = [] if stopped else [item["text"]]  # a stopped leader only lends its id
+                            item["text"] = _clip("\n".join(own + parts))
                         self._ids[item["id"]] = entry.update_id
                         out.append(item)
                     if len(out) >= limit or len(got) < 200:

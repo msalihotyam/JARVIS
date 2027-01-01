@@ -325,9 +325,20 @@ class OrderTest(unittest.TestCase):  # F6, negatives first
         clock.at = T0 + 4
         self.assertEqual(box.take(10), [])
         self.assertEqual((put.calls, store.offset), ([], 0))
-        clock.at = T0 + 60  # the text is there: it is the caption however late the poll is
-        self.assertEqual(box.take(10), [])
+        self.assertEqual(box.take(10), [])  # the text is there inside the wait: it is the caption
         self.assertEqual([(uid, rec.caption) for uid, rec in put.calls], [(1, "bak")])
+        self.assertEqual(store.offset, 3)
+
+    def test_a_text_of_a_poll_after_the_wait_is_its_own_turn(self):  # PK6TGIN1 row 01: a new message
+        put = FakePut()
+        box, _, store, clock = inbox(batch(photo(1)), batch(photo(1), text(2, "bak")), put=put, wait=5)
+        self.assertEqual(box.take(10), [])
+        self.assertEqual((put.calls, store.offset, box.counts), ([], 0, {"media_wait": 1}))
+        clock.at = T0 + 60
+        self.assertEqual([(item["id"], item["text"]) for item in box.take(10)], [("tg.2", "bak")])
+        self.assertEqual([(uid, rec.caption) for uid, rec in put.calls], [(1, None)])
+        self.assertEqual(store.offset, 2)  # the text is still owed
+        self.assertTrue(box.ack(2))
         self.assertEqual(store.offset, 3)
 
     def test_a_lone_file_goes_alone_after_the_wait(self):
