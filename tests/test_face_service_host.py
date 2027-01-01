@@ -1953,7 +1953,10 @@ class WorkLaunch:
         sweep = argv[argv.index("--mode") + 1] == "recover"  # WorkRuns.recover() waits for this child inside host.start()
         if sweep:
             Path(argv[argv.index("--report") + 1]).write_text(json.dumps({"end": "done", "runs": []}), encoding="utf-8")
-        self.children.append(OwnedChild(live=not sweep))
+        cut = argv[argv.index("--mode") + 1] == "cut"  # VZPACK1: WorkRuns.cut_runs() waits for this child too
+        if cut:
+            Path(argv[argv.index("--report") + 1]).write_text(json.dumps({"end": "done", "runs": [], "cut": []}), encoding="utf-8")
+        self.children.append(OwnedChild(live=not sweep and not cut))
         return self.children[-1]
 
 
@@ -1996,9 +1999,13 @@ def start_parts(intake, work):
                 jobs, root, state, boot, launch=work, available=lambda: True, poll=60, redact=talk_redact.redact)}
 
 
-def put_brief(root, item_id=ITEM, text="{}"):
+def put_brief(root, item_id=ITEM, text=None):
+    """text None: a real finished brief whose project folder does not exist yet (VZPACK1: a start needs that)."""
     folder = Path(root) / "talk" / "state" / "work_briefs"
     folder.mkdir(parents=True, exist_ok=True)
+    if text is None:
+        text = json.dumps({"goal": "tarif saklamak", "users": "ben", "platform": "Windows",
+                           "target_location": str(Path(root) / "tarif-defteri"), **REST}, ensure_ascii=False)
     (folder / f"{item_id}.json").write_text(text, encoding="utf-8")
 
 

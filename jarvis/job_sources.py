@@ -1206,6 +1206,32 @@ def saved_brief_hash(path):
         return None
 
 
+def brief_goal(path):
+    """The goal of the saved brief in one short line, for the row of a run that a restart cut; None when it cannot be read."""
+    got = _report_json(path, BRIEF_CAP)
+    try:
+        goal = clarify.fill_brief(clarify.ProjectBrief(), got).goal if type(got) is dict else None
+        return " ".join(goal.split())[:80] or None
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
+def stuck_words(stuck):
+    """The three checked values of a report's "stuck", in the fixed words of the card."""
+    return work_card.stuck_words(*stuck)
+
+
+def brief_folder(path):
+    """The project folder a saved brief names, or None. Only for what a row says: the child of a real run
+    looks at the folder of the approved plan itself."""
+    got = _report_json(path, BRIEF_CAP)
+    try:
+        folder = clarify.fill_brief(clarify.ProjectBrief(), got).target_location if type(got) is dict else None
+        return folder if app_home.plain_local(folder) else None
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
 # AC7ACCEPT2: a finished run that waits for his yes, or only for its delivery.
 ACCEPT_DIR = "work_accept"
 _ITEM_OF = re.compile("item-([0-9a-f]{16})")
@@ -1443,6 +1469,20 @@ def snapshot_path(reports, job_id):
         return Refused("bad argument")
 
 
+_PAUSED_NO = {"the run is not paused": "not_paused", "it is stuck for the second time": "stuck_twice",
+              "the ledger refused the move": "ledger_refused"}
+
+
+def _paused_no(got, other):
+    """The refusal word for the report of a "stop" or "again" child; other when it says nothing this service knows."""
+    if type(got) is not dict:
+        return other
+    if got["end"] in ("busy", "unknown_run"):
+        return "lease_held" if got["end"] == "busy" else "unknown_run"
+    why = str(got.get("reason")).partition(":")[0]  # "approval refused: <why>"
+    return _PAUSED_NO.get(why) or (why if why in PAUSED_WHY else other)
+
+
 class WorkRuns:
     """JOBPROC1: start, watch, stop and recover work-runs, each in its own job-object child.
 
@@ -1468,6 +1508,7 @@ class WorkRuns:
         # own, so it keeps no mark from its end. No other job starts meanwhile.
         self._resuming, self._dropped = None, False  # _dropped: drop_trial came while resume_trial was at work
         self._resumed = set()  # run ids that went on in this service, or may have: each goes on once
+        self._again = set()  # run ids whose one more round may have been taken: nobody knows how that child ended
         self._asking = threading.Lock()  # one question for the cut runs at a time: they share a report file
         self._unclosed = False  # a child's close failed; it stays set, for a second close of that child says nothing
         try:
@@ -1808,6 +1849,93 @@ class WorkRuns:
                 self._resuming = None
                 if sure:
                     self._resumed.discard(run_id)
+                if (wrote or self._dropped) and type(job) is not str:
+                    self._not_begun(run_id)
+
+    def stop_paused(self, run_id):
+        """His "durdur" on a run that stands at a stuck step: one child ends it. The run id, or a typed refusal.
+
+        It may run beside another live job, and after "stop_failed" it may be asked again: the child ends only a
+        run that still stands. It waits for a child as resume_trial does, so never on a window's thread."""
+        if type(run_id) is not str or not _INTAKE_FACTS["run"].fullmatch(run_id):
+            return Refused("bad run id")
+        if not self.live:
+            return Refused("closed")
+        with self._lock:
+            if self._closed:
+                return Refused("closed")
+            if run_id in self._live or self._resuming is not None:
+                return Refused("busy")
+            self._resuming = (run_id,)
+        try:
+            got = self._ask("stop", self._reports / f"stop-{run_id}-{self._boot}.json", ("--run", run_id))
+        except Exception:  # noqa: BLE001 - nobody knows how far it came
+            got = None
+        finally:
+            with self._lock:
+                self._resuming = None
+        if type(got) is Refused:
+            return got
+        if got is None or got["end"] != "done" or got["runs"] != [run_id]:
+            return Refused(_paused_no(got, "stop_failed"))
+        with self._lock:
+            self._paused.pop(run_id, None)
+        return run_id
+
+    def again_paused(self, run_id, plan_hash, size, at=None, text=None, shown=None):
+        """His "bir daha dene" on a run that stands at a stuck step: exactly one more round of that step.
+
+        The job id, or a typed refusal. Built like resume_trial: the claim comes first, then his sentence (data for
+        the child, in the inbox), then a NEW mark, and only then the child that spends the round. That a step gets
+        one round only is the ledger's rule, not this set: "once" says that nobody knows how an earlier try ended.
+        A sentence the child surely did not take is closed again, so it does not stand in the way of the next one.
+        It waits for a child, so never call it on a window's thread. at: the moment of his answer."""
+        if type(run_id) is not str or not _INTAKE_FACTS["run"].fullmatch(run_id):
+            return Refused("bad run id")
+        if not self.live:
+            return Refused("closed")
+        with self._lock:
+            if self._closed:
+                return Refused("closed")
+            if self._live or self._resuming is not None:
+                return Refused("busy")
+            if run_id in self._again:
+                return Refused("once")
+            self._resuming, self._dropped = run_id, False
+            self._again.add(run_id)
+        sure, wrote, noted, job = True, False, None, None
+        try:
+            if not reviewer_present():
+                return Refused("no_reviewer")
+            if text is not None:
+                ident = f"again-{secrets.token_hex(8)}"  # the same words twice are two answers
+                no = work_inbox.append(self._reports, run_id, ident, text)
+                if no is not None:
+                    return Refused(no.reason)
+                noted = ident
+            with self._lock:
+                no = Refused("closed") if self._closed else write_trial(
+                    self._state, self._boot, run_id, plan_hash, size, at)
+                if no is not None:
+                    return no
+                wrote = True
+                self._marked.discard(run_id)  # as in open_trial
+            sure = False
+            got = self._ask("again", self._reports / f"again-{run_id}-{self._boot}.json", ("--run", run_id))
+            sure = type(got) is Refused or (got is not None and got["end"] != "done")
+            if sure or got is None or got["runs"] != [run_id]:
+                return got if type(got) is Refused else Refused(_paused_no(got, "resume_failed"))
+            job = self._start(run_id, shown, run_id)
+            return job
+        except Exception:  # noqa: BLE001 - nobody knows how far it came: the claim stays
+            return Refused("resume_failed")
+        finally:
+            if sure and noted is not None:
+                work_inbox.ack(self._reports, run_id, noted)
+            with self._lock:
+                self._resuming = None
+                if sure or type(job) is str:
+                    self._again.discard(run_id)
                 if (wrote or self._dropped) and type(job) is not str:
                     self._not_begun(run_id)
 
