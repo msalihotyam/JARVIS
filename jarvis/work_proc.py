@@ -1971,15 +1971,18 @@ def _waiting(pairs):
     Everything is from the ledger, the kept brief and the run's branch; nothing is written but the report.
     The runs of --first come first, so that the cap never leaves out the one the caller asks about.
     The host goes on by itself with a run that needs no answer of his, in a new job that does not know the stop
-    of the job before: a run with a stop mark is left out here, so that nothing he stopped goes on without him."""
+    of the job before: a run with a stop mark is left out here, so that nothing he stopped goes on without him.
+    When the stop marks cannot be read no run is told of, whatever its state: the next scan reads them again."""
     from jarvis import work_intake
 
-    first = _first(pairs)
+    first, why = _first(pairs), {}
     try:
         store = work_intake._ReadOnlyStore(pairs["--db"])
         runs = sorted(store.work_runs_open(), key=lambda run: run.run_id not in first)
         marks = jr.FileStopMarkStore(Path(pairs["--state"])).load()
         end = "done"
+        if type(marks) is not set:
+            runs, end, why = [], "failed", {"reason": "the stop marks cannot be read"}
     except Exception:  # noqa: BLE001 - as main: the report says how it ended
         runs, end = [], "failed"
     known = []
@@ -1987,14 +1990,13 @@ def _waiting(pairs):
         if len(known) == WAITING_CAP:
             break  # the facts of a run are costly
         try:
-            waits = run.state.value in _LAST and _not_stopped(run.run_id, marks) or _swept(store, run, marks) \
-                or run.state.value == "accepting" and type(marks) is not set  # only asked: its child reads them again
+            waits = run.state.value in _LAST and _not_stopped(run.run_id, marks) or _swept(store, run, marks)
             facts = _waiting_facts(pairs, store, run) if waits else None
         except Exception:  # noqa: BLE001 - one torn run hides no other
             continue
         if facts is not None:
             known.append(facts)
-    wrote = work_intake._report(pairs["--report"], end, {"runs": known})
+    wrote = work_intake._report(pairs["--report"], end, {**why, "runs": known})
     return 0 if wrote and end == "done" else 1
 
 

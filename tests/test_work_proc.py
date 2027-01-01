@@ -1224,6 +1224,10 @@ class FinishStepTest(Tmp):
         self.assertEqual(self.calls, [])
 
 
+# The scan for waiting runs when the stop marks cannot be read: its exit code and its report.
+UNREADABLE = (1, {"end": "failed", "reason": "the stop marks cannot be read", "runs": []})
+
+
 class FinishRestartTest(twf.HaltTests.__base__):  # its FinishCase: that module deletes the name
     """AC7PROC1: a child that starts on an ACCEPTING or INTEGRATING run, with the real finish step."""
 
@@ -1242,6 +1246,12 @@ class FinishRestartTest(twf.HaltTests.__base__):  # its FinishCase: that module 
         argv = self.box.argv(db=self.scratch / "finish.sqlite")
         work_proc.main(argv, drive=lambda *_a: {}, steps=lambda _c, _r: list(acts), finish=finish, **more)
         return job_sources.read_work_report(self.box.report)
+
+    def waiting(self):
+        """(exit code, report) of a scan for the runs that wait, with the real facts."""
+        with mock.patch.object(work_proc._Live, "_load", lambda _live, _run: (self.bound, self.brief, self.repo)):
+            code = work_proc.main(self.box.argv(mode="waiting", db=self.scratch / "finish.sqlite"))
+        return code, json.loads(self.box.report.read_text("utf-8"))
 
     def not_accepted(self):
         """The child before died after the run was saved and before its last slice task was: core refuses the slice."""
@@ -1296,16 +1306,15 @@ class FinishRestartTest(twf.HaltTests.__base__):  # its FinishCase: that module 
             (self.box.state / jr.STOPS_FILE).mkdir()
             self.assertIsInstance(jr.FileStopMarkStore(self.box.state).load(), jr.Refused)
 
-        for name, marks, end in (("stopped", stop, "interrupted"), ("unreadable", torn, "failed")):
+        for name, marks, end, scan in (("stopped", stop, "interrupted", (0, {"end": "done", "runs": []})),
+                                       ("unreadable", torn, "failed", UNREADABLE)):
             with self.subTest(name):
                 self.setUp()
                 self.ready()
                 self.interrupt()
                 self.box.state.mkdir(parents=True)
                 marks()
-                with mock.patch.object(work_proc._Live, "_load", lambda _live, _run: (self.bound, self.brief, self.repo)):
-                    self.assertEqual(work_proc.main(self.box.argv(mode="waiting", db=self.scratch / "finish.sqlite")), 0)
-                self.assertEqual(json.loads(self.box.report.read_text("utf-8"))["runs"], [])
+                self.assertEqual(self.waiting(), scan)
                 with mock.patch.object(work_proc, "datetime", NS(now=lambda _tz: twf.NOW + 3 * twf.HOUR)):
                     self.assertEqual(self.child(lambda: None), {"end": end, "runs": []})
                 self.assertIs(self.state(), RunState.INTERRUPTED)
@@ -1336,9 +1345,9 @@ class FinishRestartTest(twf.HaltTests.__base__):  # its FinishCase: that module 
         if torn:  # a folder where the file belongs
             (self.box.state / jr.STOPS_FILE).mkdir()
             self.assertIsInstance(marks.load(), jr.Refused)
-        with mock.patch.object(work_proc._Live, "_load", lambda _live, _run: (self.bound, self.brief, self.repo)):
-            self.assertEqual(work_proc.main(self.box.argv(mode="waiting", db=self.scratch / "finish.sqlite")), 0)
-        told = [(run["run"], run["state"]) for run in json.loads(self.box.report.read_text("utf-8"))["runs"]]
+        code, report = self.waiting()
+        self.assertEqual((code, report), UNREADABLE if torn else (0, {"end": "done", "runs": report["runs"]}))
+        told = [(run["run"], run["state"]) for run in report["runs"]]
         return told, [child(new, delivered=lambda *_a: work_finish.ABSENT) for _run in told]
 
     def test_neg_what_he_stopped_during_its_delivery_is_not_delivered_by_a_restart(self):
@@ -1353,6 +1362,47 @@ class FinishRestartTest(twf.HaltTests.__base__):  # its FinishCase: that module 
         self.assertEqual(self.restarted(torn=True), ([], []))
         self.assertEqual(self.deliveries, [])
         self.assertIs(self.state(), RunState.INTEGRATING)
+
+    def test_neg_a_stop_nobody_could_read_at_the_scan_still_holds_when_all_his_answers_are_there(self):
+        """AC7ACCEPT4FIX3 F1: the host asks for no card then, it starts the next child, which reads only its own mark."""
+        def scan():
+            """What the host does with one scan: a child with his kept answers for each run that is told of."""
+            code, report = self.waiting()
+            return code, report, [self.child(lambda: None, answer=lambda: self.answer(accepted=(2,)))
+                                  for _run in report["runs"]]
+
+        done = {"end": "done", "runs": []}
+        for name, whose, ends in (("he stopped it", "r", []), ("he stopped another run", "other", [done])):
+            with self.subTest(name):
+                self.setUp()
+                self.ready(twf.MANUAL)
+                self.assertEqual(self.child(lambda: None), {**done, "waiting": [2]})
+                self.box.state.mkdir(parents=True, exist_ok=True)
+                marks = jr.FileStopMarkStore(self.box.state)
+                self.assertIsNone(marks.append(job_sources.run_job_prefix(whose) + "0" * 16))
+                kept, aside = self.box.state / jr.STOPS_FILE, self.box.root / "stops aside"
+                os.replace(kept, aside)
+                kept.mkdir()  # a folder where the file belongs
+                self.assertIsInstance(marks.load(), jr.Refused)
+                with mock.patch.object(jr.FileStopMarkStore, "load", autospec=True, side_effect=self.healed(kept, aside)):
+                    self.assertEqual(scan(), (*UNREADABLE, []))  # readable again by the time a child would look
+                self.assertEqual((self.deliveries, self.state()), ([], RunState.ACCEPTING))
+                code, report, children = scan()
+                self.assertEqual((code, [run["run"] for run in report["runs"]], children), (0, ["r"] * len(ends), ends))
+                self.assertEqual(self.deliveries, [("r", self.commit)] * len(ends))
+                self.assertIs(self.state(), RunState.DONE if ends else RunState.ACCEPTING)
+
+    def healed(self, kept, aside):
+        """A read of the stop marks that fails once; then the file is back."""
+        real = jr.FileStopMarkStore.load
+
+        def load(store):
+            got = real(store)
+            if kept.is_dir():
+                kept.rmdir()
+                os.replace(aside, kept)
+            return got
+        return load
 
     def test_a_delivery_he_did_not_stop_is_finished_once_after_a_restart(self):
         for name, stop in (("no stop", None), ("he stopped another run", "other")):
@@ -5456,12 +5506,21 @@ class WaitingRunsTest(Tmp):
         with mock.patch.object(work_proc, "_waiting_facts", facts):
             self.assertEqual(self.ask(), (0, [hand, going]))
             self.assertEqual(sorted(built), [hand, going])
-            built.clear()
-            (self.state / jr.STOPS_FILE).unlink()
-            (self.state / jr.STOPS_FILE).mkdir()  # it cannot be read: only what waits for his own answer is told
-            self.assertIsInstance(marks.load(), jr.Refused)
-            self.assertEqual(self.ask("--first", going), (0, [hand, halted]))
-            self.assertEqual(sorted(built), sorted([hand, halted]))
+            kept, aside = self.state / jr.STOPS_FILE, self.root / "stops aside"
+            for when in ("live", "after a start of the service"):
+                with self.subTest(when):
+                    built.clear()
+                    os.replace(kept, aside)
+                    kept.mkdir()  # it cannot be read: no run is told of, whatever its state
+                    self.assertIsInstance(marks.load(), jr.Refused)
+                    for more in ((), ("--first", going), ("--first", hand)):
+                        self.assertEqual(self.ask(*more), (UNREADABLE[0], None))  # the host takes no run from it
+                        self.assertEqual(json.loads(self.report.read_text("utf-8")), UNREADABLE[1])
+                    self.assertEqual(built, [])
+                    kept.rmdir()
+                    os.replace(aside, kept)
+                    self.assertEqual(self.ask(), (0, [hand, going]))  # the next scan can read it: they waited
+                core.recover_project_runs("next", now=NOW)
 
 
 class AnswersPathTest(Tmp):
