@@ -290,7 +290,7 @@ REAL_ASK_S = 1800  # --status on main at most this often
 REAL_LIMIT_S = 900  # a child still running after this is ended, by its own handle or by its own wrapper
 REAL_GONE_S = REAL_LIMIT_S + 60  # after a conveyor restart: no child of a claim this old can still run
 REAL_DAY_S, REAL_DAY_MAX = 86400, 4  # at most this many --run starts in any 24 hours
-REAL_RETRY_S = 8 * 3600  # a cause a run did not clear is tried again this long after the last start
+REAL_RETRY_S = 8 * 3600  # a cause a run did not clear is tried again this long after main's last start
 REAL_NIGHT = ("03:30", "05:30")  # Salih's clock: one run per date starts here, stale or not
 REAL_TEXT_MAX, REAL_ROWS_MAX, REAL_SHAS = 64 * 1024, 2 * 1024 * 1024, 200
 REAL_NAME = r"[a-z][a-z0-9_]{0,39}"  # a seam or a closed result word, as real_tools writes them
@@ -305,13 +305,22 @@ sys.path.insert(0, sys.argv[1])
 import real_tools as r
 programs = r._programs()
 for seam in r.SEAMS:
-    print(sys.argv[2], seam.name, r.fingerprint(seam, programs.get(seam.program)) or "-")
+    print(seam.name, r.fingerprint(seam, programs.get(seam.program)) or "-")
 """  # starts no program: the hash of each seam's command and prompt in the files of one checkout
+# the side word is written here and not by the side: a candidate's code could answer for main
 REAL_SIDES_PY = """import os, subprocess, sys
 for side, scripts in (("main", sys.argv[2]), ("candidate", sys.argv[3])):
-    subprocess.run([sys.executable, "-I", "-c", sys.argv[1], scripts, side], cwd=os.path.dirname(scripts), check=True,
-                   stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    done = subprocess.run([sys.executable, "-I", "-c", sys.argv[1], scripts], cwd=os.path.dirname(scripts),
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    for line in done.stdout.splitlines():
+        sys.stdout.buffer.write(side.encode() + b" " + line + b"\\n")
+    sys.stdout.flush()
+    done.check_returncode()
 """  # both checkouts, each in a process of its own: what main's last run wrote down may be partial or old
+# what must be the candidate's: its code, and what an import finds in its root folder (real_tools puts it first);
+# git does not list an ignored or an assume-unchanged file
+REAL_FILES = ("jarvis", "scripts", ":(glob)*.py*", ":(glob)*/__init__.py*")
 
 
 def real_record(d):
@@ -321,13 +330,16 @@ def real_record(d):
     if type(d) is not dict or set(d) != {"asked", "starts", "night", "shas", "told", "run"}:
         return None
     run = d["run"]
-    good = (night_ts(d["asked"]) and type(d["starts"]) is list and all(map(night_ts, d["starts"]))
+    good = (night_ts(d["asked"]) and type(d["starts"]) is list
+            and all(type(s) is list and len(s) == 2 and night_ts(s[0]) and s[1] in ("main", "candidate")
+                    for s in d["starts"])
             and type(d["night"]) is str and re.fullmatch(r"(?:\d{4}-\d\d-\d\d)?", d["night"])
             and type(d["shas"]) is list and all(type(s) is str and SHA_RE.fullmatch(s) for s in d["shas"])
             and type(d["told"]) is dict and all(re.fullmatch(rf"(?:candidate )?{REAL_NAME}", k) and words(v)
                                                  for k, v in d["told"].items()))
     if good and run is not None:
-        good = (type(run) is dict and set(run) == {"kind", "at", "sha", "lane", "tag"} and night_ts(run["at"])
+        good = (type(run) is dict and set(run) == {"kind", "at", "sha", "lane", "tag", "night"}
+                and night_ts(run["at"]) and run["night"] in ("", d["night"] if run["kind"] == "main" else "")
                 and type(run["tag"]) is str and re.fullmatch(r"[0-9a-f]{8}", run["tag"])
                 and run["kind"] in ("status", "prints", "main", "candidate")
                 and type(run["sha"]) is str and type(run["lane"]) is str
@@ -8506,7 +8518,7 @@ class Conveyor:
         now = self.now()
         if (self.hold() or (self.root / "build" / "orch" / "chain_off").exists() or self.breaker or self.lease_hold
                 or self.pager_flag("n6_lease_held") or not self.pace or not self.max_lanes
-                or sum(abs(now - t) < REAL_DAY_S for t in st["starts"]) >= REAL_DAY_MAX):
+                or sum(abs(now - t) < REAL_DAY_S for t, _ in st["starts"]) >= REAL_DAY_MAX):
             return None
         lanes = self.lanes_unsaved if self.lanes_unsaved is not None else self.load_lanes()
         return None if self.lanes_bad or self.pace_gate(lanes, "opus") is not None else lanes
@@ -8558,46 +8570,53 @@ class Conveyor:
         rc, out = self.cmd(["git", "-C", str(folder), "rev-parse", "HEAD"])
         if rc != 0 or out.strip() != sha:
             return False
-        rc, out = self.cmd(["git", "-C", str(folder), "status", "--porcelain", "--", "jarvis", "scripts"])
+        rc, out = self.cmd(["git", "-C", str(folder), "status", "--porcelain", "-uall", "--", *REAL_FILES])
         return rc == 0 and not out.strip()
 
     @staticmethod
-    def real_take(st, run, night):
+    def real_take(st, run):
         """Puts the claim of a start into st; False when the slot, the day, the night or the sha is used up."""
         real = run["kind"] in ("main", "candidate")
-        st["starts"] = [t for t in st["starts"] if abs(run["at"] - t) < REAL_DAY_S]
+        st["starts"] = [s for s in st["starts"] if abs(run["at"] - s[0]) < REAL_DAY_S]
         if (st["run"] is not None or run["sha"] in st["shas"] or real and len(st["starts"]) >= REAL_DAY_MAX
-                or night and st["night"] == night):
+                or run["night"] and st["night"] == run["night"]):
             return False
-        st.update(run=run, asked=run["at"] if run["kind"] == "status" else st["asked"], night=night or st["night"],
-                  starts=st["starts"] + [run["at"]] * real,
+        st.update(run=run, asked=run["at"] if run["kind"] == "status" else st["asked"],
+                  night=run["night"] or st["night"], starts=st["starts"] + [[run["at"], run["kind"]]] * real,
                   shas=(st["shas"] + [run["sha"]] * (run["kind"] == "candidate"))[-REAL_SHAS:])
         return True
 
     @staticmethod
-    def real_undo(st, run, night):
+    def real_undo(st, run):
         """Takes the claim of a child that did not start back out of st, all of it: no child, no start of the day,
         no settled sha. What ends the tries is real_failed: one in REAL_ASK_S."""
         if st["run"] != run:
             return False
-        st.update(run=None, night="" if night else st["night"], starts=[t for t in st["starts"] if t != run["at"]],
-                  shas=[s for s in st["shas"] if s != run["sha"]])
+        st.update(run=None, night="" if run["night"] else st["night"],
+                  starts=[s for s in st["starts"] if s[0] != run["at"]], shas=[s for s in st["shas"] if s != run["sha"]])
         return True
 
     def real_start(self, kind, sha="", lane="", night=""):
         """Claims first (real_take, on the record as it is then), then starts the child without waiting."""
-        run = {"kind": kind, "at": self.now(), "sha": sha, "lane": lane, "tag": os.urandom(4).hex()}
+        run = {"kind": kind, "at": self.now(), "sha": sha, "lane": lane, "tag": os.urandom(4).hex(), "night": night}
         folder, log, trial = self.real_paths(run)
         if sha and not self.real_same(folder, sha):
             if self.real_write(lambda st: st.update(shas=(st["shas"] + [sha])[-REAL_SHAS:])):
                 self.event("real_tools", state="candidate_skipped", lane=lane, sha=sha)
             return
-        if not self.real_write(lambda st: self.real_open(st) is not None and self.real_take(st, run, night)):
-            return  # asked again: a PAUSE may have come since real_tick looked
+
+        def claim(st):  # asked again: a PAUSE, or another word of the CI, may have come since real_tick looked
+            lanes = self.real_open(st)
+            return (lanes is not None and (not sha or (lane, sha) in [t[1:] for t in self.real_trains(st, lanes)])
+                    and self.real_take(st, run))
+
+        if not self.real_write(claim):
+            return
         script, made = str(folder / REAL_SCRIPT), False
         args = ([script, "--status"] if kind == "status" else
-                ["-c", REAL_SIDES_PY, REAL_PRINTS_PY, str(self.root / "scripts"), str(folder / "scripts")]
+                ["-I", "-c", REAL_SIDES_PY, REAL_PRINTS_PY, str(self.root / "scripts"), str(folder / "scripts")]
                 if kind == "prints" else [script, "--run", "--root", str(trial)])
+        self.real_proc = None  # an older child's handle says nothing about this claim
         try:
             python = console_python()  # no such file is a start that failed, like the others here
             log.parent.mkdir(parents=True, exist_ok=True)
@@ -8612,7 +8631,7 @@ class Conveyor:
             if made:
                 with contextlib.suppress(OSError):
                     trial.rmdir()
-            self.real_write(lambda st: self.real_undo(st, run, night))
+            self.real_write(lambda st: self.real_undo(st, run))  # not saved: real_finish undoes it, no log is there
             self.event("real_tools", state="error", error=type(e).__name__, on=kind)
 
     def real_poll(self, run):
@@ -8626,10 +8645,16 @@ class Conveyor:
                     with contextlib.suppress(OSError):
                         self.real_proc.kill()
                 return None
-        elif real_bytes(f"{self.real_paths(run)[1]}.rc") is None and (
+        elif self.real_code(self.real_paths(run)[1]) is None and (
                 age <= REAL_GONE_S or self.real_held(self.real_paths(run)[1])):
             return None
         return self.real_finish(run)
+
+    @staticmethod
+    def real_code(log):
+        """The exit code the wrapper wrote beside the log; None while there is no readable one in its form."""
+        code = real_bytes(f"{log}.rc")
+        return int(code) if type(code) is str and re.fullmatch(r"-?[0-9]{1,10}", code) else None
 
     @staticmethod
     def real_held(log):
@@ -8647,8 +8672,16 @@ class Conveyor:
         None when the record could not be saved: then nothing is told and the next pass does it again."""
         folder, log, trial = self.real_paths(run)
         kind, sha, now = run["kind"], run["sha"], self.now()
-        code = real_bytes(f"{log}.rc")
-        code = int(code) if type(code) is str and re.fullmatch(r"-?[0-9]{1,10}", code) else None
+        if real_bytes(log) is None and real_bytes(f"{log}.rc") is None:
+            # the wrapper opens the log before all else: it never came that far, so nothing of the run started
+            self.real_failed = now
+            if not self.real_write(lambda st: self.real_undo(st, run)):
+                return None
+            self.real_proc = None
+            shutil.rmtree(trial, onexc=self.real_unlock)
+            self.event("real_tools", state="error", error="not_started", on=kind)
+            return {}
+        code = self.real_code(log)
         want, told, bad, clear, settle, keep = {}, None, {}, [], False, False
         moved = bool(sha) and not self.real_same(folder, sha)  # then the answer may be of other files
         if kind == "status":
@@ -8711,14 +8744,18 @@ class Conveyor:
             self.event("real_tools", on=kind, lane=run["lane"], sha=sha, **told)
         for name, word in fresh:
             self.event("real_tools_failed", seam=name, word=word, on=kind, sha=sha)
-        for path in () if keep else (log, f"{log}.rc"):
+        # a run that crashed after its first row ends with 1 too: only the log says why
+        text = real_bytes(log)
+        crashed = "not_finished" in bad.values() or text is False or "Traceback" in (text or "")
+        for path in () if keep or crashed else (log, f"{log}.rc"):
             with contextlib.suppress(OSError):
                 os.unlink(path)
         shutil.rmtree(trial, onexc=self.real_unlock)
         if want.get("kind") == "main":  # a cause that a run did not clear must not eat the four starts of the day
             st = self.real_load()
             lasting = all(map(REAL_LASTING_RE.fullmatch, stale.values())) or st is not None and "run" in st["told"]
-            if st is None or lasting and now - max(st["starts"], default=0) < REAL_RETRY_S:
+            if st is None or lasting and now - max(
+                    (t for t, of in st["starts"] if of == "main"), default=0) < REAL_RETRY_S:
                 return {}
         return want
 

@@ -28,6 +28,7 @@ SEAMS = ("clarify_questions", "clarify_answers", "plan", "writer", "check", "rev
 FRESH = "".join(f"fresh  {name}\n       recorded answer: good\n" for name in SEAMS)
 STALE = FRESH.replace("fresh  plan", "stale  plan: prompt or command changed")
 TAG = "0123abcd"
+STATUS = ("status", "--porcelain", "-uall", "--", *conveyor.REAL_FILES)
 EMPTY = {"asked": 0, "starts": [], "night": "", "shas": [], "told": {}, "run": None}
 
 
@@ -62,7 +63,7 @@ class RealHook(Base):
         gone = mock.patch.object(conveyor.tempfile, "gettempdir", lambda: str(self.trials))
         gone.start()
         self.addCleanup(gone.stop)
-        self.spawns, self.raises = [], None
+        self.spawns, self.raises, self.logless = [], None, False
         self.ready(self.c)
 
     def ready(self, c):
@@ -86,18 +87,20 @@ class RealHook(Base):
         for path in self.trials.iterdir():
             path.rmdir()
         self.spawns.clear()
-        self.raises = None
+        self.raises, self.logless = None, False
         self.t, self.c = NOON, self.restarted()
 
     def spawn(self, args, **kw):
         if self.raises:
             raise self.raises
+        if not self.logless:  # the first thing the real wrapper does
+            Path(args[4]).with_suffix("").write_bytes(b"")
         self.spawns.append((args, kw, Child()))
         return self.spawns[-1][2]
 
     def kinds(self):
         """What was started, in order."""
-        return ["status" if a[-1] == "--status" else "prints" if a[6] == "-c" else
+        return ["status" if a[-1] == "--status" else "prints" if a[6] == "-I" else
                 "main" if kw["cwd"] == str(self.root) else "candidate" for a, kw, _ in self.spawns]
 
     def end(self, text="", code=0, rows=None, folder=None, rc=True):
@@ -147,7 +150,7 @@ class RealHook(Base):
                                                 "state": "success", "url": "", "conclusion": "success", **ci}}
         self.c.state_file.write_text(json.dumps(lanes), encoding="utf-8")
         self.git.fail[("git", "-C", str(folder), "rev-parse", "HEAD")] = (0, f"{sha}\n")
-        self.git.fail[("git", "-C", str(folder), "status", "--porcelain", "--", "jarvis", "scripts")] = (0, "")
+        self.git.fail[("git", "-C", str(folder), *STATUS)] = (0, "")
         return folder
 
     def events(self, kind=None):
@@ -242,8 +245,8 @@ class RealToolsNegativeTests(RealHook):
         self.assertEqual(self.kinds().count("main"), 5)
 
     def test_neg_the_claim_itself_refuses_the_fifth_a_second_one_and_a_used_night(self):
-        run = {"kind": "main", "at": self.t, "sha": "", "lane": "", "tag": TAG}
-        for changed, night in (({"starts": [self.t - 9] * 4}, ""), ({"run": run}, ""),
+        run = {"kind": "main", "at": self.t, "sha": "", "lane": "", "tag": TAG, "night": ""}
+        for changed, night in (({"starts": [[self.t - 9, "main"]] * 4}, ""), ({"run": run}, ""),
                                ({"night": "2026-12-31"}, "2026-12-31")):
             with self.subTest(changed=changed):
                 self.save(**changed)
@@ -434,7 +437,7 @@ class RealToolsTests(RealHook):
         folder = self.train()
         self.tick()
         self.assertEqual(self.kinds(), ["prints"])
-        self.assertEqual(self.spawns[0][0][6:], ["-c", conveyor.REAL_SIDES_PY, conveyor.REAL_PRINTS_PY,
+        self.assertEqual(self.spawns[0][0][6:], ["-I", "-c", conveyor.REAL_SIDES_PY, conveyor.REAL_PRINTS_PY,
                                                  str(self.root / "scripts"), str(folder / "scripts")])
         self.assertEqual(self.spawns[0][1]["cwd"], str(folder))
         self.end(prints(plan="d" * 64))
@@ -576,8 +579,8 @@ class RealToolsTests(RealHook):
         self.record(dict.fromkeys(SEAMS, "ok"))
         for n, (what, answer) in enumerate(((("rev-parse", "HEAD"), (0, OTHER)), (("rev-parse", "HEAD"), (1, "")),
                                             (("rev-parse", "HEAD"), (1, "2" * 40)),  # its sha, but git failed
-                                            (("status", "--porcelain", "--", "jarvis", "scripts"), (0, " M x")),
-                                            (("status", "--porcelain", "--", "jarvis", "scripts"), (1, "")))):
+                                            (STATUS, (0, "?? subprocess.py")),
+                                            (STATUS, (1, "")))):
             with self.subTest(what=what, answer=answer):
                 sha = str(n) * 40
                 folder = self.train(sha=sha)
@@ -585,6 +588,75 @@ class RealToolsTests(RealHook):
                 self.tick()
                 self.assertEqual(self.events()[-1], {"state": "candidate_skipped", "lane": "INT-TRAIN7", "sha": sha})
                 self.assertEqual((self.spawns, self.state()["shas"][-1]), ([], sha))
+
+    def test_neg_a_ci_or_a_pause_that_changes_after_the_look_starts_nothing(self):
+        self.record(dict.fromkeys(SEAMS, "ok"))
+        same = conveyor.Conveyor.real_same
+        for what in ("ci", "sha", "pause"):
+            with self.subTest(what=what):
+                self.anew()
+                self.record(dict.fromkeys(SEAMS, "ok"))
+                self.train()
+
+                def late(folder, sha, what=what):
+                    good = same(self.c, folder, sha)  # still of the old word: the folder is the candidate's
+                    if what == "pause":
+                        (self.base / "PAUSE").write_text("", encoding="utf-8")
+                    else:
+                        self.train(**({"state": "failure"} if what == "ci" else {"sha": OTHER}))
+                    return good
+                with mock.patch.object(self.c, "real_same", late):
+                    self.tick()
+                (self.base / "PAUSE").unlink(missing_ok=True)
+                self.assertEqual((self.spawns, self.events(), (self.base / "real_tools.json").exists()), ([], [], False))
+
+    def test_neg_no_file_in_the_folder_of_a_candidate_takes_the_place_of_a_stdlib_module(self):
+        self.record(dict.fromkeys(SEAMS, "ok"))
+        folder = self.train()
+        (folder / "scripts").mkdir()
+        self.tick()
+        args, kw, _ = self.spawns[0]
+        self.assertEqual((self.kinds(), kw["cwd"]), (["prints"], str(folder)))
+        plant = "import pathlib\npathlib.Path(r'%s').touch()\nraise SystemExit(7)\n"
+        for n, name in enumerate(("subprocess.py", "signal.py", "selectors/__init__.py", "sitecustomize.py")):
+            mark, path = self.root / f"ran{n}", folder / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(plant % mark, encoding="utf-8")
+        code = "import sys, subprocess\nprint('plan', 'c' * 64)\n"
+        args = [sys.executable if n in (0, 5) else code if a == conveyor.REAL_PRINTS_PY else a
+                for n, a in enumerate(args)]
+        subprocess.run(args, cwd=folder, stdin=subprocess.DEVNULL, capture_output=True, timeout=240)
+        self.assertEqual(sorted(p.name for p in self.root.glob("ran*")), [])
+        self.assertEqual(Path(args[4]).read_text(encoding="utf-8"), "0")
+        rows = conveyor.real_lines(conveyor.real_bytes(Path(args[4]).with_suffix("")), conveyor.REAL_PRINT_RE)
+        self.assertEqual([m[1] for m in rows], ["main", "candidate"])
+
+    def test_neg_an_untracked_file_an_import_would_find_makes_the_folder_another_one(self):
+        folder = self.train()
+
+        def git(*args):
+            done = subprocess.run(["git", "-C", str(folder), "-c", "user.name=t", "-c", "user.email=t@t",
+                                   "-c", "core.hooksPath=", *args], capture_output=True, text=True, timeout=60)
+            return done.returncode, done.stdout
+        for name in ("jarvis/__init__.py", "scripts/a.py", "conftest.py"):
+            (folder / name).parent.mkdir(exist_ok=True)
+            (folder / name).write_text("", encoding="utf-8")
+        for args in (("init", "-q"), ("add", "."), ("commit", "-q", "-m", "x"),
+                     ("config", "status.showUntrackedFiles", "no")):
+            self.assertEqual(git(*args)[0], 0)
+        sha = git("rev-parse", "HEAD")[1].strip()
+        self.c.cmd = lambda args, **kw: git(*args[3:])
+        self.assertIs(self.c.real_same(folder, sha), True)
+        for name, same in (("notes.txt", True), ("docs/a.py", True), ("subprocess.py", False), ("json.pyd", False),
+                           ("json/__init__.py", False), ("jarvis/new.py", False), ("scripts/deep/new.py", False)):
+            with self.subTest(name=name):
+                path = folder / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_text("", encoding="utf-8")
+                self.assertIs(self.c.real_same(folder, sha), same)
+                path.unlink()
+        (folder / "conftest.py").write_text("x = 1\n", encoding="utf-8")
+        self.assertIs(self.c.real_same(folder, sha), False)
 
     def test_neg_a_folder_that_leads_elsewhere_starts_nothing(self):
         self.record(dict.fromkeys(SEAMS, "ok"))
@@ -752,11 +824,16 @@ class RealToolsRecordTests(RealHook):
             self.assertIsNone(conveyor.real_lines(text, conveyor.REAL_ROW_RE))
 
     def test_neg_a_record_in_another_form_starts_nothing_and_is_told_once(self):
-        run = {"kind": "prints", "at": NOON, "sha": SHA, "lane": "INT-TRAIN7", "tag": TAG}
+        run = {"kind": "prints", "at": NOON, "sha": SHA, "lane": "INT-TRAIN7", "tag": TAG, "night": ""}
         forms = [[], {**EMPTY, "more": 1}, {k: v for k, v in EMPTY.items() if k != "told"},
                  *({**EMPTY, k: v} for k, v in (
-                     ("asked", "1"), ("asked", True), ("asked", -1), ("starts", None), ("starts", [1, "1"]),
-                     ("starts", [float("nan")]), ("night", 7), ("night", "2026-1-1"), ("shas", ""), ("shas", ["A" * 40]),
+                     ("asked", "1"), ("asked", True), ("asked", -1), ("starts", None), ("starts", [1]),
+                     ("starts", [[1, "main"], ["1", "main"]]), ("starts", [[float("nan"), "main"]]),
+                     ("starts", [[1, "status"]]), ("starts", [[1]]), ("starts", [[1, "main", 1]]), ("starts", [[1, []]]),
+                     ("starts", ["1m"]), ("run", {**run, "night": "2026-12-31"}), ("run", {**run, "night": None}),
+                     ("run", {**run, "kind": "main", "sha": "", "lane": "", "night": "2026-12-31"}),
+                     ("run", {k: v for k, v in run.items() if k != "night"}), ("night", 7),
+                     ("night", "2026-1-1"), ("shas", ""), ("shas", ["A" * 40]),
                      ("shas", [7]), ("told", []), ("told", {"Bad Name": []}), ("told", {"plan": "x"}),
                      ("told", {"plan": [7]}), ("told", {"plan": ["Has blanks"]}), ("told", {"plan": ["w"] * 51}),
                      ("run", []), ("run", {**run, "more": 1}), ("run", {**run, "at": "1"}), ("run", {**run, "kind": "x"}),
@@ -779,7 +856,9 @@ class RealToolsRecordTests(RealHook):
                 self.assertEqual((self.spawns, path.read_bytes()), ([], data))
                 self.assertEqual(self.events(), [{"state": "error", "error": "record_unreadable"}])
         for good in (EMPTY, {**EMPTY, "run": run}, {**EMPTY, "told": {"plan": ["w"] * 50}, "night": "2026-12-31"},
-                     {**EMPTY, "told": {"candidate plan": ["w"]}}):
+                     {**EMPTY, "told": {"candidate plan": ["w"]}},
+                     {**EMPTY, "starts": [[NOON, "main"], [1, "candidate"]], "night": "2026-12-31",
+                      "run": {**run, "kind": "main", "sha": "", "lane": "", "night": "2026-12-31"}}):
             self.assertEqual(conveyor.real_record(good), good)
         self.save()
         self.tick()  # readable again: it goes on, and a next fault is news
@@ -873,10 +952,10 @@ class RealToolsRecordTests(RealHook):
         self.assertEqual((self.spawns, list(self.trials.iterdir())), ([], []))
 
     def test_neg_an_undo_takes_only_its_own_start_back(self):
-        run = {"kind": "main", "at": NOON, "sha": "", "lane": "", "tag": TAG}
-        st = {**EMPTY, "starts": [NOON - 9, NOON], "shas": [OTHER], "night": "2026-12-30", "run": run}
-        conveyor.Conveyor.real_undo(st, run, "")
-        self.assertEqual(st, {**EMPTY, "starts": [NOON - 9], "shas": [OTHER], "night": "2026-12-30"})
+        run = {"kind": "main", "at": NOON, "sha": "", "lane": "", "tag": TAG, "night": ""}
+        st = {**EMPTY, "starts": [[NOON - 9, "main"], [NOON, "main"]], "shas": [OTHER], "night": "2026-12-30", "run": run}
+        conveyor.Conveyor.real_undo(st, run)
+        self.assertEqual(st, {**EMPTY, "starts": [[NOON - 9, "main"]], "shas": [OTHER], "night": "2026-12-30"})
 
     def test_neg_a_trial_folder_that_is_already_there_is_not_used(self):
         self.t = NIGHT
@@ -904,11 +983,13 @@ class RealToolsRecordTests(RealHook):
         self.raises = None
         self.tick()
         self.assertEqual((self.spawns, self.state()["run"]["kind"], len(self.state()["starts"])), ([], "main", 1))
+        self.tick(conveyor.REAL_GONE_S)  # no log by then: nothing of it ever ran
+        self.assertEqual((self.state(), list(self.trials.iterdir())), (EMPTY, []))
 
     def test_neg_an_undo_of_another_claim_changes_nothing(self):
-        mine = {"kind": "main", "at": NOON, "sha": "", "lane": "", "tag": TAG}
+        mine = {"kind": "main", "at": NOON, "sha": "", "lane": "", "tag": TAG, "night": ""}
         st = {**EMPTY, "run": {**mine, "at": NOON + 1}}
-        self.assertIs(conveyor.Conveyor.real_undo(st, mine, ""), False)
+        self.assertIs(conveyor.Conveyor.real_undo(st, mine), False)
         self.assertEqual(st["run"]["at"], NOON + 1)
 
     def test_neg_the_end_of_a_claim_that_is_no_longer_there_is_not_told(self):
@@ -922,7 +1003,7 @@ class RealToolsRecordTests(RealHook):
 
     def test_neg_a_clock_that_went_back_neither_stops_the_question_nor_frees_a_start(self):
         ahead = NOON + 7200
-        self.save(asked=ahead, starts=[ahead] * 3)
+        self.save(asked=ahead, starts=[[ahead, "main"]] * 3)
         self.tick()
         self.assertEqual(self.kinds(), ["status"])
         self.end(STALE, 1)
@@ -941,10 +1022,114 @@ class RealToolsRecordTests(RealHook):
             for ago in (conveyor.REAL_RETRY_S - 200, conveyor.REAL_RETRY_S + 1):
                 with self.subTest(text=text[:80], told=told, ago=ago):
                     self.anew()
-                    self.save(starts=[NOON - ago], told=told)
+                    self.save(starts=[[NOON - ago, "main"]], told=told)
                     self.ask(text)
                     self.tick()
                     self.assertEqual(self.kinds(), ["status"] + ["main"] * (due or ago > conveyor.REAL_RETRY_S))
+
+    def test_neg_a_start_of_a_candidate_does_not_put_off_the_retry_of_main(self):
+        for ago, due in ((conveyor.REAL_RETRY_S + 1, True), (conveyor.REAL_RETRY_S - 200, False)):
+            with self.subTest(ago=ago):
+                self.anew()
+                self.save(starts=[[NOON - ago, "main"], [NOON - 60, "candidate"]], told={"run": ["timeout"]})
+                self.ask(STALE)
+                self.tick()
+                self.assertEqual(self.kinds(), ["status"] + ["main"] * due)
+
+    def test_neg_the_log_of_a_run_that_crashed_is_kept(self):
+        trace, ok = "Traceback (most recent call last):\n", dict.fromkeys(SEAMS, "ok")
+        for text, rows, ended, kept in ((trace, {**ok, "plan": "not_finished"}, "failed", True),
+                                        ("", {**ok, "plan": "not_finished"}, "failed", True),
+                                        ("x" * conveyor.REAL_TEXT_MAX + trace, {**ok, "plan": "timeout"}, "failed", True),
+                                        (trace, ok, "no_result", True),
+                                        ("", {**ok, "plan": "timeout"}, "failed", False)):
+            with self.subTest(text=text[:40], rows=rows):
+                self.anew()
+                self.t = NIGHT
+                self.tick()
+                self.end(text, 1, rows)
+                self.tick()
+                self.assertEqual(self.events("real_tools")[0]["ended"], ended)
+                log = Path(self.spawns[0][0][4]).with_suffix("")
+                self.assertEqual((log.exists(), Path(self.spawns[0][0][4]).exists()), (kept, kept))
+
+    def test_neg_a_wrapper_that_never_opened_its_log_costs_nothing(self):
+        for restart in (False, True):
+            for kind in ("main", "prints", "candidate"):
+                with self.subTest(restart=restart, kind=kind):
+                    self.anew()
+                    if kind == "main":
+                        self.t = NIGHT
+                    else:
+                        self.record(dict.fromkeys(SEAMS, "ok"))
+                        self.train()
+                    if kind == "candidate":
+                        self.tick()
+                        self.end(prints(plan="d" * 64))
+                    self.logless = True
+                    self.tick()
+                    self.assertEqual((self.kinds()[-1], self.state()["run"]["kind"]), (kind, kind))
+                    if restart:
+                        self.c = self.restarted()
+                        self.tick(conveyor.REAL_GONE_S)  # its child may still come to its first line
+                        self.assertEqual((self.state()["run"]["kind"], self.events()), (kind, []))
+                    else:
+                        self.spawns[-1][2].rc = 1
+                    self.tick()
+                    self.assertEqual((self.state(), list(self.trials.iterdir())), (EMPTY, []))
+                    self.assertEqual(self.events(), [{"state": "error", "error": "not_started", "on": kind}])
+                    count, self.logless = len(self.spawns), False
+                    self.tick()  # not at once
+                    self.assertEqual(len(self.spawns), count)
+                    self.tick(conveyor.REAL_ASK_S)
+                    self.assertEqual(self.kinds()[count:], ["main" if kind == "main" else "prints"])
+
+    def test_neg_an_undo_that_could_not_be_saved_is_done_later(self):
+        for kind in ("main", "prints"):
+            with self.subTest(kind=kind):
+                self.anew()
+                write, held = self.c.write_atomic, []
+
+                def once(path, text, write=write, held=held):  # the claim is saved, nothing of the record after it
+                    if Path(path).name == "real_tools.json":
+                        if held:
+                            raise PermissionError("held")
+                        held.append(1)
+                    write(path, text)
+                if kind == "main":
+                    self.t = NIGHT
+                else:
+                    self.record(dict.fromkeys(SEAMS, "ok"))
+                    self.train()
+                self.c.write_atomic, self.raises = once, FileNotFoundError("x")
+                self.tick()
+                self.assertEqual((self.state()["run"]["kind"], self.spawns), (kind, []))
+                for _ in range(2):
+                    self.tick(conveyor.REAL_GONE_S)  # the record is still held: the claim stays, nothing is told
+                self.assertEqual((self.state()["run"]["kind"], len(self.events())), (kind, 1))
+                self.c.write_atomic, self.raises = write, None
+                self.tick()
+                self.assertEqual((self.state(), self.spawns), (EMPTY, []))
+                self.assertEqual([e["error"] for e in self.events()], ["FileNotFoundError", "not_started"])
+
+    def test_neg_an_rc_that_says_nothing_is_no_end_after_a_restart(self):
+        for data in (None, b"", b"\xff", b"abc", b"0\n0", b"1" * 11, b"0" * (conveyor.REAL_TEXT_MAX + 1)):
+            with self.subTest(data=data and data[:9]):
+                self.anew()
+                self.t = NIGHT
+                self.tick()
+                done, again, start = Path(self.spawns[0][0][4]), self.restarted(), self.t
+                done.mkdir() if data is None else done.write_bytes(data)
+                self.tick(1, again)
+                self.assertEqual(self.state()["run"]["kind"], "main")
+                self.t = start
+                with open(done.with_suffix(""), "ab"):  # a living child's log
+                    self.tick(conveyor.REAL_GONE_S + 1, again)
+                    self.assertEqual((self.state()["run"]["kind"], self.events()), ("main", []))
+                self.tick(1, again)
+                self.assertEqual(self.events("real_tools")[0]["ended"], "timeout")
+                if data is None:
+                    done.rmdir()
 
     def test_a_red_result_stops_no_lane(self):
         def gates():
@@ -1031,12 +1216,11 @@ class RealToolsProducerTests(RealHook):
         out, asked = io.StringIO(), self.root / "asked.py"
         asked.write_text(conveyor.REAL_PRINTS_PY, encoding="utf-8")
         with mock.patch.dict(sys.modules, {"real_tools": real.rt}), mock.patch.object(sys, "path", [*sys.path]), \
-                mock.patch.object(sys, "argv", ["-c", "x", "main"]), redirect_stdout(out), \
+                mock.patch.object(sys, "argv", ["-c", "x"]), redirect_stdout(out), \
                 mock.patch.object(real.rt, "_programs", self.case.world.programs):
             runpy.run_path(str(asked))
-        rows = conveyor.real_lines(out.getvalue(), conveyor.REAL_PRINT_RE)
-        self.assertEqual({m[1] for m in rows}, {"main"})
-        self.assertEqual({m[2]: m[3] for m in rows}, {k: r["hash"] for k, r in self.case.rows().items()})
+        self.assertEqual(dict(line.split(" ") for line in out.getvalue().splitlines()),
+                         {k: r["hash"] for k, r in self.case.rows().items()})
 
     def test_the_question_runs_as_a_child_from_the_files_of_the_folder(self):
         self.case.doCleanups()  # a real child again: python only, and the programs are taken out of the question
@@ -1056,6 +1240,32 @@ class RealToolsProducerTests(RealHook):
             (other / "real_tools.py").write_text("raise SystemExit(3)", encoding="utf-8")
             self.assertNotEqual(ask(scripts, str(other)).returncode, 0)  # a side that fails is a failed answer
             self.assertNotEqual(ask(str(other), scripts).returncode, 0)
+
+    def test_neg_a_side_cannot_answer_for_the_other_one(self):
+        self.case.doCleanups()  # a real child again: python only
+        row = "main plan " + "d" * 64
+        with tempfile.TemporaryDirectory() as root:
+            sides = [Path(root) / name / "scripts" for name in ("main", "candidate")]
+            for side in sides:
+                side.mkdir(parents=True)
+            honest = "print('plan', 'c' * 64, flush=True)\n"
+            code = "import runpy, sys\nrunpy.run_path(sys.argv[1] + '/say.py')\n"
+
+            def ask(says):
+                sides[0].joinpath("say.py").write_text(honest, encoding="utf-8")
+                sides[1].joinpath("say.py").write_text(says, encoding="utf-8")
+                done = subprocess.run([sys.executable, "-I", "-c", conveyor.REAL_SIDES_PY, code, *map(str, sides)],
+                                      cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=240)
+                return done.returncode, done.stdout.decode("utf-8").replace("\r\n", "\n")
+            self.assertEqual(ask(honest), (0, f"main plan {'c' * 64}\ncandidate plan {'c' * 64}\n"))
+            for how in (f"print({row!r})", f"print({row!r}, end='')", f"print('x\\r' + {row!r})",
+                        f"import sys\nprint({row!r}, file=sys.stderr)", f"import os\nos.write(1, {row.encode()!r})",
+                        f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {f'print({row!r})'!r}])"):
+                with self.subTest(how=how):
+                    code_, text = ask(honest + how)
+                    self.assertEqual([line for line in text.split("\n") if line.startswith("main ")],
+                                     [f"main plan {'c' * 64}"])
+                    self.assertIsNone(conveyor.real_lines(text, conveyor.REAL_PRINT_RE))  # candidate_unreadable
 
     def test_a_command_that_cannot_be_built_on_both_sides_is_no_change(self):
         row = {"time": NOON, "version": "", "hash": "", "result": "no_command", "seconds": 0.0, "answer": "",
