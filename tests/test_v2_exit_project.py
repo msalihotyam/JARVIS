@@ -258,8 +258,9 @@ class SessionLimitTest(TenSlicesCase):  # one class for each test: the runner sh
         card = self.card(f"{REVISED}/{COUNT}. parça", "bir daha dene")
         self.assertEqual(self.judged(), [*self.reviews(REVISED), (REVISED, mark(REVISED))])
         self.says_yes(card)
-        self.waits(lambda: self.live(self.window, "done").get("title", "").endswith(" · İş duraklatıldı"),
-                   "the run stands, and not at a slice")
+        self.waits(lambda: self.live(self.window, "done").get("title", "").endswith(
+            " · Oturumlar bitti; yeniden ekle: küçük adım ya da çok oturum"),
+            "the run stands, and says that its sessions are used up")
         self.assertEqual(self.written(), self.tries(COUNT))
         self.assertEqual(self.reviewed(), self.tries(COUNT))
         self.assertEqual(self.judged(), self.reviews(COUNT))

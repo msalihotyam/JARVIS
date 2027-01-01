@@ -467,10 +467,13 @@ class DialogGoneTests(CardCase, dialog.DialogCase):
 
     def test_neg_a_question_nobody_saw_holds_nothing(self):
         starts, box = self.at("questions")
-        starts._ui = (lambda text: False, *starts._ui[1:])
+        starts._ui = (mock.Mock(side_effect=OSError("no row")), *starts._ui[1:])
         self.assertIsNone(self.say(starts, dialog.MAYBE))  # so the chat answers it
         self.assertEqual(([], []), (starts._talk.doubts, self.sent(box)))
         self.assertIsNone(starts.released())
+        starts._ui = (lambda text: False, *starts._ui[1:])  # HOSTPACK3 F3: the row stands, he only paged away from it
+        self.assertEqual("held", self.say(starts, dialog.MAYBE))
+        self.assertEqual(([dialog.MAYBE], []), (starts._talk.doubts, self.sent(box)))
 
     def test_neg_a_text_held_at_the_end_of_the_dialog_is_named_as_lost(self):
         now = [0.0]

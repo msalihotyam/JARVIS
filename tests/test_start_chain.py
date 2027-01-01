@@ -1164,5 +1164,89 @@ class RealChildTest(live.LiveCase):
         self.assertNotIsInstance(self.press("output_get", entry_id=done.entry_id, index=0, job=host.OUTPUT_JOB), port.Refusal)
 
 
+class KeptYesTests(live.LiveCase):
+    """HOSTPACK3, CDX-V2RESTARTKEEP3 F5 and F6: the record of an approved run that did not start yet."""
+
+    def waiting(self):
+        self.boot()
+        run = self.offered()
+        self.file = self.state / "start_waits" / run[5:21]
+        self.assertTrue(self.file.is_file())
+        return run
+
+    def lines(self, words):
+        return [row.text for row in self.view().rows if words in row.text]
+
+    def again(self):
+        self.host.stop(5.0)
+        self.boot(root=self.root, intake=live.LiveIntake(
+            lambda mode, facts: {"end": "already_taken"} if mode in ("intake", "show") else facts))
+
+    def test_neg_a_start_without_the_real_folders_keeps_the_yes(self):
+        run = self.waiting()
+        was, folders = self.file.read_bytes(), dict(self.folders)
+        self.folders.update(dict.fromkeys(live.ROOTS, ""))
+        self.again()
+        self.assertIsNone(self.starts._live)
+        self.press("remaining_start", item_id=run[5:21])
+        self.nothing_runs()
+        self.assertEqual(was, self.file.read_bytes())
+        self.assertEqual([], self.lines("listeden düştü") + self.lines("onayının süresi doldu"))
+        self.folders.update(folders)
+        self.again()
+        self.assertTrue(until(lambda: self.lines("listeden düştü")), [row.text for row in self.view().rows])
+        self.assertTrue(until(lambda: run[5:] in (self.view().remaining_ids or ())))
+        self.press("remaining_start", item_id=run[5:21])
+        self.assertTrue(until(lambda: self.row(run) is not None and "go" in str(self.row(run))), self.row(run))
+        self.click(run)
+        self.assertTrue(until(self.runs))
+
+    def test_neg_no_yes_is_on_the_disk_when_the_run_starts(self):
+        seen, real = [], job_sources.WorkRuns.start
+
+        def start(runs, run_id, *args, **more):
+            seen.append((self.file.exists(), run_id[5:21] in self.starts._yes))
+            return real(runs, run_id, *args, **more)
+        with mock.patch.object(job_sources.WorkRuns, "start", start):  # the host takes the runner's start when it is built
+            self.click(self.waiting())
+            self.assertTrue(until(self.runs))
+        self.assertEqual([(False, False)], seen)
+        self.assertFalse(self.file.exists())
+
+    def test_neg_a_yes_that_cannot_be_removed_starts_nothing(self):
+        run = self.waiting()
+        real = Path.unlink
+
+        def unlink(path, *args, **more):
+            if path == self.file:
+                raise PermissionError("held")
+            return real(path, *args, **more)
+        with mock.patch.object(Path, "unlink", unlink):
+            self.click(run)
+            self.assertTrue(until(lambda: self.lines("başlatılamadı")), self.row(run))
+        self.nothing_runs()
+        self.assertTrue(self.file.is_file())
+
+    def test_neg_a_yes_that_ran_out_right_before_the_start_is_refused(self):
+        run = self.waiting()
+        with mock.patch.dict(self.starts._facts[run], until=0):  # the queue's own look was a moment earlier
+            self.assertEqual(job_sources.Refused("expired"), self.starts._may(run))
+        self.assertTrue(self.file.is_file())
+        self.assertIn(run[5:21], self.starts._yes)
+        self.nothing_runs()
+
+    def test_neg_a_start_that_raised_keeps_its_yes_used(self):
+        for name, start, left in (("it may have begun", mock.Mock(side_effect=OSError("after the spawn")), False),
+                                  ("it did not begin", lambda *_args: job_sources.Refused("spawn_failed"), True)):
+            with self.subTest(name):
+                with mock.patch.object(job_sources.WorkRuns, "start", start):
+                    run = self.waiting()
+                    self.click(run)
+                    self.assertTrue(until(lambda: self.lines("başlatılamadı")), self.row(run))
+                self.assertEqual(left, self.file.is_file())
+                self.assertEqual(left, run[5:21] in self.starts._yes)
+                self.host.stop(5.0)
+
+
 if __name__ == "__main__":
     unittest.main()

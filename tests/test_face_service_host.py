@@ -5253,7 +5253,7 @@ class StaticTest(unittest.TestCase):
                                           # E3SERVICE1: the attention ladder and its facts
                                           "attn_events", "attn_focus", "attn_ledger", "attn_plan", "attn_run", "attn_service",
                                           "attn_tiers", "ui_input"})
-        self.assertEqual(used["jarvis.face"], {"devices", "dictation", "file_blobs", "keystore", "local_pair",
+        self.assertEqual(used["jarvis.face"], {"devices", "dictation", "file_blobs", "holo_view", "keystore", "local_pair",
                                                "local_service", "md_blocks", "net_server", "service_config", "tg_render",
                                                "board"})  # E3SERVICE1: the quota of the ladder
         each(self, ["subprocess", "os.system", "environ", "getenv", "token", "credential", "jarvis.face.port"],

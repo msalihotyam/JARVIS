@@ -28,7 +28,7 @@ from pathlib import Path
 
 from jarvis import (app_version, attn_events, attn_focus, attn_ledger, attn_plan, attn_run, attn_service, attn_tiers, brain_choice, brain_menu, brain_runtime, brain_standby, card_command, card_flow, clarify, cmd_run, contract_dialog, conv_job_source, conv_request, day_summary, dora_screen, job_sources, model_catalog, n6_sensors, run_registry, shell_card, talk_attach_index, talk_boundary,
                     talk_card, talk_card_source, talk_card_store, talk_tg_in, talk_tg_out, talk_tg_wire, talk_topics, talk_tts, tts_engine, ui_input, voice_decode, work_queue, work_supervisor, work_usage)
-from jarvis.face import board, devices, dictation, file_blobs, keystore, local_pair, local_service, md_blocks, net_server, service_config, tg_render
+from jarvis.face import board, devices, dictation, file_blobs, holo_view, keystore, local_pair, local_service, md_blocks, net_server, service_config, tg_render
 
 LOOPBACK = "127.0.0.1"
 CODE = Path(__file__).resolve().parents[2]  # the checkout this code was loaded from
@@ -357,6 +357,21 @@ def _subject(text):
     return "doubt" if "?" in words or not _ASKING.isdisjoint(word.strip(".!,;:") for word in words.split()) else None
 
 
+def _listed(text):
+    """DIALOGDOUBT1: more than one line, or it starts with the number of a question."""
+    if sum(map(bool, map(str.strip, text.split("\n")))) > 1:
+        return True
+    text = text.strip()
+    rest = text.lstrip("0123456789")
+    if not 1 <= len(text) - len(rest) <= 2:
+        return False
+    mark = rest.lstrip()
+    if mark[:1] == "-":  # "5 -" and "5- "; not "5-6" or "3-boyutlu"
+        return mark != rest or mark[1:2].isspace()
+    said = mark.lstrip(".)")  # "1. ", "1)"; not "1.5"
+    return said != mark and (said[:1].isspace() or said[:1].isalpha())
+
+
 class _Talk:
     """The state of one open dialog, under the lock of WorkStarts. stage None: a turn runs and nothing is taken."""
 
@@ -365,6 +380,7 @@ class _Talk:
         self.mark = None  # job_sources.start_mark of the read-back on screen: the one thing an "evet" approves
         self.doubts, self.began = [], 0.0  # the texts DOUBT_ASK was asked for, oldest first; when the open question began
         self.again = False  # V2DIALOGTEXT1FIX2: the taken text goes to no turn; the read-back is shown again instead
+        self.asked = False  # HOSTPACK3: DOUBT_ASK may stand in the chat though its text went there: no "evet" approves meanwhile
 
     @property
     def held(self):
@@ -395,7 +411,7 @@ def one_queue(runs, gate, memory, titles=None, began=None, may=None):
         no = None if may is None else may(run)
         if no is not None:
             return no
-        got = begin(run) if titles is None else begin(run, titles.get(run))
+        got = begin(run) if titles is None else begin(run, titles.get(run, "İş"))
         if began is not None and type(got) is str and got:
             began[run] = got
         return got
@@ -530,6 +546,7 @@ class WorkStarts:
         # VYSIZE1: the sizes a click may start, fixed for the life of this service; only the plain True opens the other two
         self._go_sizes = ("small", "medium", "large") if trial_passed is True else ("small",)
         self._yes = {}  # row id -> what its file in start_waits keeps of an approved run that did not start
+        self._used = {}  # run -> the yes its start under way has taken out of _yes
         self._sizes = {}  # run -> (plan hash, size word), as read before its project folder existed
         self._facts = {}  # approved run -> plan_hash, size and what the question names (job_sources.INTAKE_MORE)
         self._waits = {}  # approved run that waits for the click -> why its last click started nothing, or ""
@@ -540,6 +557,8 @@ class WorkStarts:
         self._began = {}  # run -> its job id, written by the start under the queue's lock
         self._queue = one_queue(runs, self._gate, self._memory, self._titles, self._began, self._may)  # no callback touches the queue
         self.can_start = type(self._queue) is work_queue.WorkQueue
+        if callable(getattr(runs, "own_rows", None)):  # LIVEROWS1: one job, one row; asked from a window's thread, so no lock
+            runs.own_rows(lambda key: any(job_sources.run_job_prefix(run) == key for run in tuple(self._waits)))
         if type(self._live) is tuple:
             runs.on_end(self._run_ended)
 
@@ -547,9 +566,11 @@ class WorkStarts:
         self._ui = (say, show_card, changed, row_text)
         gone, waited, lapsed = [], {}, []
         for item_id in self._marks():  # read before anything of this run can wait
-            rec = None if self._live is None else job_sources.waiting_yes(self._folder / "start_waits" / item_id)
+            rec = job_sources.waiting_yes(self._folder / "start_waits" / item_id)
             if rec is None:
                 gone.append(item_id)
+            elif self._live is None:  # nothing approved can start here: its file stays for a service that has the folders
+                self._yes[item_id] = rec
             elif self._wall() >= int(rec["until"]):
                 lapsed.append(item_id)
             else:  # nothing waits again by itself: "Başlat" asks the ledger for this yes, as for one whose answer was lost
@@ -648,14 +669,14 @@ class WorkStarts:
         yes, stop = clarify.parse_yes_no(text), clarify.parse_cancel(text)
         note = self._taken(text, word, screen, yes, stop)
         if note in (DOUBT_ASK, LAPSED_NOTE):  # said here, before the next text can come, and outside the lock of this class
-            shown = self._tell(0, note) is True
+            said = self._tell(0, note)
             with self._lock:
-                if note == DOUBT_ASK:
-                    if shown or not any(held is text for held in self._doubted.doubts):
+                if note == DOUBT_ASK:  # False: the row was added and he finds it when he pages on, so the text stays held
+                    if said is not None or not any(held is text for held in self._doubted.doubts):
                         return "held"  # not there: its dialog just ended and said that this text is lost
-                    self._doubted.doubts = [held for held in self._doubted.doubts if held is not text]  # nobody saw the
-                    # question: the text goes to the chat
-                elif not shown:  # it is still owed, unless a new dialog is what a text means now
+                    self._doubted.doubts = [held for held in self._doubted.doubts if held is not text]  # no row that is known of:
+                    self._doubted.asked = True  # the text goes to the chat; the next yes or no may still mean that question
+                elif said is not True:  # it is still owed, unless a new dialog is what a text means now
                     self._lapsed = self._talk is None and not self._closed
             return None
         return note
@@ -696,11 +717,15 @@ class WorkStarts:
                 text, yes = held, None
                 # V2DIALOGTEXT1FIX2: the dialog would read a held "evet?" as the yes to the read-back; it never gets it
                 again = talk.stage == "readback" and clarify.parse_yes_no(held) == "yes"
+            elif talk.asked and yes is not None and not asks and not stop:
+                talk.asked = False
+                if talk.stage == "readback" and yes == "yes":  # to which of the two questions, nobody knows: only a new one approves
+                    yes, again = None, True
             elif (yes is None or asks) and not stop:  # V2DIALOGTEXT1 F4: questions and read-back take only what is meant for them
                 kind = "doubt" if asks else _subject(text)
                 if kind == "other":
                     return None
-                if kind == "doubt":
+                if kind == "doubt" and not (talk.stage == "questions" and not asks and _listed(text)):
                     talk.doubts.append(text)  # another text never answers or replaces it
                     self._doubted = talk
                     return DOUBT_ASK
@@ -846,7 +871,7 @@ class WorkStarts:
         if not over:  # a yes that ran out is worth nothing more
             self._keep(run_id)
         self._refresh()
-        self._tell(0, f"“{self._titles.get(run_id, run_id)}” sıradan çıkarıldı; hiç başlamadı.")
+        self._tell(0, f"“{self._name(run_id)}” sıradan çıkarıldı; hiç başlamadı.")
         self._tell(2)
         return None
 
@@ -858,7 +883,7 @@ class WorkStarts:
         if gone:
             self._runs.drop_trial(run)
             self._refresh()
-            self._tell(0, f"“{self._titles.get(run, run)}” sıradan çıkarıldı.")
+            self._tell(0, f"“{self._name(run)}” sıradan çıkarıldı.")
             self._tell(2)
         return gone
 
@@ -1500,7 +1525,7 @@ class WorkStarts:
             why = got if type(got) is str else "no_report" if got["end"] == "rejected" else got["end"]
             if why in _REFUSED:
                 self._press.undone = True  # the ledger said no: the stored answer is taken back
-            self._tell(0, f"“{self._titles.get(run, run)}” reddi kaydedilemedi: {_why(why)}.")
+            self._tell(0, f"“{self._name(run)}” reddi kaydedilemedi: {_why(why)}.")
             return False
         with self._lock:
             self._unsure.pop(run[5:21], None)  # the No stands: the next "Başlat" makes a new plan
@@ -1527,7 +1552,7 @@ class WorkStarts:
                 return said == "approved"
             if why in _REFUSED:
                 self._press.undone = True  # the ledger said no: the stored answer is taken back
-            self._tell(0, f"“{self._titles.get(run, run)}” onayı işlenemedi: {_why(why)}.")
+            self._tell(0, f"“{self._name(run)}” onayı işlenemedi: {_why(why)}.")
             return False
         with self._lock:
             self._unsure.pop(run[5:21], None)
@@ -1536,7 +1561,7 @@ class WorkStarts:
 
     def _reopen(self, run, plan_hash):
         """The answer to this plan is not in the ledger. An answered card is closed for good, so the plan gets a fresh one."""
-        title = self._titles.get(run, run)
+        title = self._name(run)
         if self._card(run, plan_hash):
             self._tell(0, f"“{title}” için yanıtın kaydedilmedi; plan kartı yeniden açıldı.")
         else:
@@ -1550,7 +1575,7 @@ class WorkStarts:
             self._unsure[run[5:21]] = (run, plan_hash)
         got = self._child("check", "--run", run, "--plan-hash", plan_hash)
         said = _checked(got, run, plan_hash)
-        title = self._titles.get(run, run)
+        title = self._name(run)
         refused = why is not None and (said == "rejected" or said == "still_waiting" and why not in _LOST)  # no lost answer
         if said in ("approved", "rejected") or refused:
             with self._lock:
@@ -1616,7 +1641,7 @@ class WorkStarts:
             self._yes_now(run, {**{key: facts[key] for key in ("plan_hash", "size", "until")}, "run": run, "told": False})
         self._wait(run)
         if run in self._offers:
-            self._tell(0, f"“{self._titles.get(run, run)}” onaylandı; “Gerçekten çalıştır” ile başlar.")
+            self._tell(0, f"“{self._name(run)}” onaylandı; “Gerçekten çalıştır” ile başlar.")
 
     def _wait(self, run, note=""):
         """The run waits (again) for a click; note: why the last one started nothing."""
@@ -1686,7 +1711,7 @@ class WorkStarts:
         self._tell(2)
         for item in self._queue.waiting():
             if item.run_id == run:  # the gate was asked just now and did not let it start
-                self._tell(0, f"“{self._titles.get(run, run)}” şimdi başlayamıyor: {self._why_waits(item)}. Jarvis açık kaldıkça ve "
+                self._tell(0, f"“{self._name(run)}” şimdi başlayamıyor: {self._why_waits(item)}. Jarvis açık kaldıkça ve "
                               "onayın geçerli oldukça sırası gelince kendiliğinden başlar.")
 
     # -- VZPACK1: a run that a restart cut, and a run that stands at a stuck step -------------------------------
@@ -1876,10 +1901,24 @@ class WorkStarts:
         self._tell(2)
 
     def _may(self, run):
-        """The yes is asked once more right before the start: None, or Refused when it ran out. Under the queue's lock."""
-        if self._live is None or self._wall() < int(self._facts[run]["until"]):
-            return None
-        return job_sources.Refused("expired")
+        """The yes is asked once more right before the start, and its record is taken away in the same step: None, or Refused when it
+        ran out or its record cannot go. Under the queue's lock."""
+        if self._live is not None and self._wall() >= int(self._facts[run]["until"]):
+            return job_sources.Refused("expired")
+        item_id = run[5:21]
+        with self._mark_lock:
+            with self._lock:
+                rec = self._yes.get(item_id)
+            if rec is None:
+                return None
+            try:
+                (self._folder / "start_waits" / item_id).unlink(missing_ok=True)
+            except OSError:  # it would say after a restart that the job still waits
+                return job_sources.Refused("not_available")
+            with self._lock:
+                self._used[run] = self._yes.pop(item_id)
+        self._keep_mark(item_id)  # a card of this row may wait
+        return None
 
     def _submit(self, run):
         self._since[run] = int(self._wall())  # a Job takes whole seconds only
@@ -1900,7 +1939,7 @@ class WorkStarts:
             else:
                 self._runs.drop_trial(run)  # the click is over: the run waits for a new one
                 self._wait(run)
-        self._tell(0, f"“{self._titles.get(run, run)}” {what}: {_why(why)}.")
+        self._tell(0, f"“{self._name(run)}” {what}: {_why(why)}.")
 
     def _command(self, ref, digest):
         """The command card's action, on the tap's thread: True only when the command ran and ended."""
@@ -1936,10 +1975,11 @@ class WorkStarts:
         done = self._queue.pump()
         changed = self._refresh()
         for run, got in done:
+            rec = self._used.pop(run, None)
             if type(got) is not str:
+                if rec is not None and _reason(got) not in ("start_error", "busy", "started"):  # those may run: their yes is used
+                    self._yes_now(run, rec)
                 self._not_started(run, _reason(got), "başlatılamadı")
-            else:
-                self._yes_now(run)  # it started: this yes is used
         if changed or done:
             self._tell(2)
 
@@ -1955,7 +1995,7 @@ class WorkStarts:
                     if why is None:
                         offers[run] = _CUT_ASK if run in self._cut else _go_question(self._facts[run])
                     text = why or note or (_CUT_ROW if run in self._cut else _GO_CLOSED)
-                    name = self._titles.get(run, run)
+                    name = self._name(run)
                     room = _ROW_CHARS - len(text) - 3
                     rows.append((run, f"{name if len(name) <= room else name[:room - 1] + '…'} · {text}", self._since[run]))
             self._shown, self._offers = tuple(rows), offers
@@ -1966,7 +2006,7 @@ class WorkStarts:
         return "bellek ya da disk boşluğu bekleniyor" if why.startswith("mem.") else _HOLD.get(why, "boş yer bekleniyor")
 
     def _line(self, item):
-        return f"{self._titles.get(item.run_id, item.run_id)} · {self._why_waits(item)}"
+        return f"{self._name(item.run_id)} · {self._why_waits(item)}"
 
     def _gate(self):
         if self._halt.is_set():
@@ -2216,7 +2256,8 @@ class _Attention:
             return ()  # the pass itself names a broken ledger
         rows, fresh, titles = [], [], {}
         for job in () if self._jobs is None else self._jobs.jobs():
-            if getattr(job, "kind", None) == "work_run" and job.ended is not None and (waits is None or job.title in waits):
+            if getattr(job, "kind", None) == "work_run" and job.ended is not None and (
+                    waits is None or job.title in waits or any(job.id.startswith(job_sources.run_job_prefix(r)) for r in waits)):
                 continue  # it waits for his decision (or nobody knows): only that sentence goes out
             events = getattr(attn_events.job_events([job], now), "events", ())
             for event in events:
@@ -2511,6 +2552,8 @@ class Host:
                                                  files=files, feed=feed, feed_clock=p["clock"], focus=topics,
                                                  **{"attachments": self._attach, "runs": self._work, "tz": p["tz"],
                                                     "day_text": self.day_text, "out_root": out_root,
+                                                    "holo_open": None if out_root is None else (  # E2HOST1: reads under this service's folder only
+                                                        lambda current, kind, name: holo_view.open_view(current, kind, name, str(out_root))),
                                                     "own_device": own_device,  # OWNWIN1: the same id the loopback server gets
                                                     "brain_choice": None if catalog is None else pick.save,
                                                     "brain_pick": None if catalog is None else pick.read,

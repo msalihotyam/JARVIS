@@ -240,7 +240,7 @@ class WholeJobTest(JobCase):
         self.assertIsNone(self.click(window))  # the click is good; the child compares the brief and refuses it
         ended = self.need(window, lambda: self.live(window, "done"), "the run ended")
         self.assertEqual(ended["state"], "başarısız")
-        self.assertTrue(ended["title"].endswith(job_sources.LIVE_OTHER), ended["title"])  # its own word, which the host does not know yet
+        self.assertTrue(ended["title"].endswith(job_sources.LIVE_WHY["brief_changed"]), ended["title"])
         self.settle(window)
         self.assertEqual(len(self.runs()), 1)
         self.nothing_made()

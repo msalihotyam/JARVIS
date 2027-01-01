@@ -4470,8 +4470,9 @@ class ChangedBriefTest(LiveChildTest):
         live.release()
 
     def test_a_word_the_host_does_not_know_shows_its_general_sentence(self):
-        for word in ("brief_changed", "sessions_used_up", "time_used_up"):
-            self.assertEqual(job_sources.LIVE_OTHER, job_sources.live_why(f"live: {word}"))
+        for word in ("brief_changed", "sessions_used_up", "time_used_up"):  # LIVEROWS1: these have their own now
+            self.assertEqual(job_sources.LIVE_WHY[word], job_sources.live_why(f"live: {word}"))
+            self.assertEqual(job_sources.LIVE_OTHER, job_sources.live_why(f"live: {word}_x"))
 
 
 class PutTest(Tmp):

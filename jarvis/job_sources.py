@@ -74,6 +74,7 @@ def _not_stoppable(job):
 
 
 _RUN_JOB = re.compile(r"(work_run-[0-9a-f]{16})-[0-9a-f]{16}")
+_BRIEF_KEY = re.compile(r"[0-9a-f]{16}")  # the part of a run id that names its brief file
 
 
 def run_job_prefix(run_id):
@@ -195,6 +196,9 @@ class Sources:
         self._late = {}  # id -> ended job the day journal has not taken yet, oldest first, at most UNSAVED_CAP
         self._order = {}  # id in _jobs or _late -> number of its last change of state, higher = later; -1 = superseded
         self._count = itertools.count(1)
+        self._cut_rows = set()  # LIVEROWS1: ids of the rows recovered_work made
+        self.run_titles = None  # {run id: the title its recovered row carries}; None = the run id, as a caller without briefs
+        self.own_row = None  # own_row(run job prefix) -> True while the run has a row of its own in the window
 
     def _now(self):
         try:
@@ -361,7 +365,8 @@ class Sources:
     def recovered_work(self, run_ids):
         """JOBPROC1: one terminal "unknown_outcome" work_run row per run the start-up recovery child
         interrupted: its in-flight step's outcome is unknown and it is never retried.
-        The id carries the run key, so day_rows counts the run once. The count memory kept, or Refused."""
+        The id carries the run key, so day_rows counts the run once. The count memory kept, or Refused.
+        run_titles, when set, names the rows: a run it does not know is "İş", never its raw id."""
         if type(run_ids) is not list:
             return Refused("bad runs")
         now = self._now()
@@ -369,12 +374,15 @@ class Sources:
             return Refused("clock_error")
         with self._lock:
             ids, fresh = [], dict.fromkeys(r for r in run_ids if type(r) is str and _RUN_ID.fullmatch(r))
+            names = self.run_titles
             for run_id in fresh:
                 job_id = _new_id("work_run", run_id)
-                job = jr.make_unknown_outcome(job_id, "work_run", title(run_id, "work_run"), now, now)
+                name = title(run_id, "work_run") if names is None else title(names.get(run_id), "İş")
+                job = jr.make_unknown_outcome(job_id, "work_run", name, now, now)
                 if type(job) is jr.Job:
                     self._hold(job)
                     self._record(job)
+                    self._cut_rows.add(job_id)
                     ids.append(job_id)
             self._prune()
             return sum(job_id in self._jobs for job_id in ids)
@@ -428,9 +436,24 @@ class Sources:
             return self._handles.get(job_id)
 
     def jobs(self):
-        """Job records (feed jr.build_view)."""
+        """Job records (feed jr.build_view). LIVEROWS1, one job has one row: the record of a run that a restart cut is
+        left out while that run has its own row in the window or a later job. _jobs and the day keep it."""
         with self._lock:
-            return list(self._jobs.values())
+            jobs = list(self._jobs.values())
+            self._cut_rows &= self._jobs.keys()
+            cut, own = set(self._cut_rows), self.own_row
+        if not cut:
+            return jobs
+        later = {run.group(1) for job in jobs if job.id not in cut and (run := _RUN_JOB.fullmatch(job.id))}
+        return [job for job in jobs if job.id not in cut or not self._doubled(_RUN_JOB.fullmatch(job.id), later, own)]
+
+    @staticmethod
+    def _doubled(run, later, own):
+        """A question that fails hides nothing, and neither does a job of no run."""
+        try:
+            return run.group(1) in later or (own is not None and own(run.group(1) + "-") is True)
+        except Exception:  # noqa: BLE001 - own is the caller's, and run may be None
+            return False
 
     def _talk_ids(self):
         """A copy of the ids begun with talk=True; empty for a subclass that keeps no store of its own."""
@@ -450,7 +473,12 @@ class Sources:
         read."""
         if self._journal is None:
             talk = self._talk_ids()
-            return [(j.title, j.state, j.started, j.ended) for j in self.jobs()
+            jobs, cut = list(self.jobs()), getattr(self, "_cut_rows", ())
+            if cut:  # jobs() may leave these out; the day counts them
+                there = {j.id for j in jobs}
+                with self._lock:
+                    jobs += [job for job_id, job in self._jobs.items() if job_id in cut and job_id not in there]
+            return [(j.title, j.state, j.started, j.ended) for j in jobs
                     if j.kind not in TALK_KINDS and getattr(j, "id", None) not in talk]
         with self._lock:  # one moment for the file, the memory and the subclass rows
             rows, held, late = _stored(self._journal, wall), dict(self._jobs), dict(self._late)
@@ -1004,8 +1032,8 @@ def waiting_yes(path):
     try:
         with open(path, "rb") as file:
             raw = file.read(WAIT_CAP + 1)
-        got = json.loads(raw.decode("utf-8")) if len(raw) <= WAIT_CAP else None
-    except (OSError, ValueError, RecursionError):
+        got = json.loads(raw.decode("utf-8"), object_pairs_hook=jr._no_dupes) if len(raw) <= WAIT_CAP else None
+    except (OSError, TypeError, ValueError, RecursionError):
         return None
     if type(got) is not dict or set(got) != {"run", "plan_hash", "size", "until", "told"} or type(got["told"]) is not bool:
         return None
@@ -1033,13 +1061,13 @@ def keep_yes(path, record):
 
 def _start_trial(state, run_id, boot, now):
     """The run starts now: its mark takes this moment for that of the click, so the time in the queue is none of the job.
-    None, also for a file that is no mark of this run and boot or cannot be read (it stays, and the child, which reads it
-    itself, refuses it); a Refused: the mark still says the click."""
+    None, also for a file that is no mark of this run and boot (it stays, and the child, which reads it itself, refuses it);
+    a Refused: the mark still says the click, or it cannot be read and may say it."""
     with _TRIAL_LOCK:
         try:
             got = _trial(state)
         except (OSError, TypeError, ValueError):
-            return None
+            return Refused("io")
         if got is None or got["run"] != run_id or got["boot"] != boot:
             return None
         try:
@@ -1085,6 +1113,9 @@ LIVE_WHY = {
     "not_waiting": "Bu işin bekleyen bir sonucu yok",
     "plan_invalid": "Plan gerçek çalıştırmaya uymuyor",
     "stuck_twice": "İkinci kez takıldı, iş durdu",
+    "brief_changed": "İşin metni onayından sonra değişti; yeniden ekle ve onayla",
+    "sessions_used_up": "Oturumlar bitti; yeniden ekle: küçük adım ya da çok oturum",
+    "time_used_up": "Süre bitti; yeniden ekle: daha küçük adım ya da çok süre",
 }
 LIVE_OTHER = "Beklenmeyen bir nedenle durdu"
 RESUME_WHY = {  # what resume_trial and cut_runs can answer beside the words a start can end with; for the row (VZRESUME1)
@@ -1094,6 +1125,7 @@ RESUME_WHY = {  # what resume_trial and cut_runs can answer beside the words a s
     "resume_failed": "İş kaldığı yerden sürdürülemedi",
     "at_pause": "Bu iş takıldığı adımda bekliyor; bir daha dene ya da durdur",
     "stuck_twice": LIVE_WHY["stuck_twice"],
+    "brief_changed": LIVE_WHY["brief_changed"],
     "ledger_refused": "Kayıt bu adımı kabul etmedi; yeniden bas",
     "no_reviewer": LIVE_WHY["no_reviewer"],
     "trial_taken": "Başka bir iş gerçek çalıştırma için sırada; bitince yeniden bas",
@@ -1937,6 +1969,7 @@ class WorkRuns:
                 return Refused("lease_held" if end == "busy" else
                                "at_pause" if why == "it waits at a stuck slice" else
                                "stuck_twice" if why == "it is stuck for the second time" else
+                               "brief_changed" if why == "brief_changed" else  # he has to add and approve it again
                                "ledger_refused" if why == "the ledger refused the move" else "resume_failed")
             job = self._start(run_id, shown, run_id)
             return job
@@ -2122,9 +2155,19 @@ class WorkRuns:
             return got
         if got is None or got["end"] != "done":
             return Refused("recover_failed")
+        self._sources.run_titles = {run: self._goal(run) for run in got["runs"] if type(run) is str}
         if type(self._sources.recovered_work(got["runs"])) is Refused:
             return Refused("recover_record_failed")  # K95: the unknown_outcome rows must not vanish silently
         return list(got["runs"])
+
+    def _goal(self, run):
+        """The title of the run's brief; "İş" when it cannot be read or the run has none."""
+        key = run[5:21]
+        return _BRIEF_KEY.fullmatch(key) and brief_goal(self._state / "work_briefs" / f"{key}.json") or "İş"
+
+    def own_rows(self, has_row):
+        """has_row(run job prefix) -> True while the run has its own row (Sources.own_row); it must take no lock."""
+        self._sources.own_row = has_row
 
     def resume(self, run_id):
         """PROJRESUME1: one child puts a build that a restart cut back to BUILDING; resume_trial is the click.

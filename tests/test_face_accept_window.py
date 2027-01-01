@@ -114,10 +114,10 @@ class AcceptWindowTests(test_own_window.WindowCase):
     def test_the_done_row_opens_the_page_in_the_window(self):
         run = self.accepted_with_the_mouse()
         self.need(self.window, lambda: self.items("outputOpen"), "Aç is drawn")
-        self.click(lambda: self.items("outputOpen"), lambda: self.opened, "Aç opens the page")
-        page = self.opened[0]
-        self.assertEqual(page.name, f"teslim-{run}.md")
-        self.assertEqual(page.read_text(encoding="utf-8"), "Teslim özeti: her şey yerinde.")
+        self.click(lambda: self.items("outputOpen"), lambda: self.window._vm.holo is not None, "Aç opens the page as the card")
+        self.assertEqual(self.window._vm.holo,
+                         {"kind": "text", "title": f"teslim-{run}.md", "text": "Teslim özeti: her şey yerinde."})
+        self.assertEqual(self.opened, [])  # the card shows it: Windows opens nothing
 
     def test_the_own_window_over_loopback_accepts_and_opens_the_page(self):
         """No hands on the drawing: what the window of this PC (RemoteService on 127.0.0.1, its own key) may do."""

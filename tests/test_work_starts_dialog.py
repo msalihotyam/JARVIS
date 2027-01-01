@@ -1,14 +1,18 @@
 """V2DIALOGTEXT1: the start dialog takes only what is meant for it (F4) and says when it ended unanswered (F9)."""
+import json
 import threading
 from unittest import mock
 
-from jarvis import clarify
+from jarvis import brain_port, clarify, job_sources
 from jarvis.face import port, service_host, wire
 from tests import test_face_service_host as host
+from tests import test_own_window as own_window
 from tests import test_start_chain as chain
 from tests.test_face_service_host import NO_BRIEF, READBACK, said_by_dialog, until
 
 DOUBT, LAPSED = service_host.DOUBT_ASK, service_host.LAPSED_NOTE
+NINE = "\n".join(f"{n}. {text}" for n, text in enumerate((
+    "kelime saymak", "ben", "Windows, hangi sürüm olursa", "kaç kelime varsa o kadar", "arayüz yok", "nasıl istersen", "yok", "düşük", "hayır"), 1))
 OTHER, MAYBE, FIX = "Bugün ne yaptın?", "bugün hava nasıl", "platform Linux mu olsun acaba"
 QUESTION, CHAT = "Hangi platform?", "Sence bu iyi bir fikir mi?"
 ROW = f"“Tarif defteri”\n{READBACK[0]}"  # the read-back as the window shows it
@@ -98,6 +102,66 @@ class OtherSubjectTest(DialogCase):
         self.assertTrue(until(lambda: self.sent(box) == [MAYBE]), box.texts)
         self.asked(starts, "readback")
         self.assertEqual((self.rows, self.intake.calls if hasattr(self.intake, "calls") else []), ([], []))
+
+    def test_neg_an_open_doubt_question_blocks_every_read_back_yes(self):
+        for name, tell, goes, sent in (("paged away", lambda _text: False, "held", MAYBE),
+                                       ("no row", mock.Mock(side_effect=OSError("no row")), None, None)):
+            with self.subTest(name):
+                starts, box = self.at("readback", said_by_dialog(*READBACK), said_by_dialog(*READBACK))
+                talk, real = starts._talk, starts._ui
+                starts._ui = (tell, *real[1:])
+                self.assertEqual(self.say(starts, MAYBE), goes)
+                starts._ui = real
+                self.assertEqual(self.say(starts, "evet", word=True), "taken")
+                self.assertFalse(talk.approves)  # the yes may mean the question about his text
+                self.assertTrue(until(lambda: self.sent(box) == ([sent] if sent else [])), box.texts)
+                self.asked(starts, "readback")
+                self.assertEqual((talk.doubts, self.rows), ([], []))
+                self.assertEqual(self.say(starts, "evet", word=True), "taken")  # the read-back shown after it is a question of its own
+                self.assertTrue(talk.approves)
+
+    def test_neg_a_text_that_ends_with_a_question_mark_is_no_answer(self):
+        for text in ("1. Windows\n2. hangi dil olsun?", "1) bu hangi proje ？", "5 - kaç kişi? "):
+            with self.subTest(text):
+                starts, box = self.at("questions")
+                self.assertIsNone(self.say(starts, text))
+                self.assertEqual(("questions", [], [], 0), (starts._talk.stage, starts._talk.doubts, self.sent(box), self.told(DOUBT)))
+
+    def test_neg_one_line_with_a_question_word_is_still_asked_about(self):
+        for text in (MAYBE, "1.5 GB mı olsun bilmiyorum", "5-6 kişi, hangi gün belli değil", "3-boyutlu mu düz mü", "\n" + MAYBE + "\n \n",
+                     "2026 yılında hangi dil", "a1. hangi dil", "evet\n?", "hayır\n?", "evet?\n."):
+            with self.subTest(text):
+                starts, box = self.at("questions")
+                self.assertEqual("held", self.say(starts, text))
+                self.assertEqual(([text], [], 1), (starts._talk.doubts, self.sent(box), self.told(DOUBT)))
+                self.said.clear()
+
+    def test_neg_the_read_back_stage_keeps_its_rule(self):
+        for text in (NINE, "1. hangi dil yazdım bilmiyorum"):
+            with self.subTest(text[:20]):
+                starts, box = self.at("readback")
+                self.assertEqual("held", self.say(starts, text))
+                self.assertEqual(([text], False, []), (starts._talk.doubts, starts._talk.approves, self.sent(box)))
+
+    def test_neg_a_screened_numbered_answer_goes_nowhere(self):
+        starts, box = self.at("questions")
+        self.assertEqual("screened", starts.answer(NINE, False, lambda _text: False))
+        self.assertEqual(([], [], 0), (starts._talk.doubts, self.sent(box), self.told(DOUBT)))
+
+    def test_neg_a_number_alone_starts_no_numbered_answer(self):  # DIALOGDOUBT1
+        for text in ("1. a", "1) a", "1)a", "12. a", "5 - a", "5- a", "5 -a", "  3. a", "a\nb"):
+            self.assertIs(service_host._listed(text), True, text)
+        for text in ("", "a", "a\n\n", "1", "1.", "1 a", "1.5 a", "5-6 a", "3-boyutlu", "123. a", ". a", "- a"):
+            self.assertIs(service_host._listed(text), False, text)
+
+    def test_nine_numbered_answers_with_question_words_are_the_answer(self):
+        for text in (NINE, "1. hangi dil olursa", "1) kaç olursa", "5 - nasıl istersen", "5- kim isterse", " 2.Windows, hangi sürüm olursa",
+                     "Windows\nhangi sürüm olursa"):
+            with self.subTest(text[:20]):
+                starts, box = self.at("questions", said_by_dialog("Kim kullanacak?"))
+                self.assertEqual("taken", self.say(starts, text))
+                self.asked(starts, "questions")
+                self.assertEqual(([text], [], 0), (self.sent(box), starts._talk.doubts, self.told(DOUBT)))
 
     def test_neg_another_text_never_ends_the_doubt(self):
         starts, box = self.at("questions", said_by_dialog("Kim kullanacak?"))
@@ -572,3 +636,201 @@ class WindowTest(chain.ChainCase):
         self.stage("readback")
         self.assertEqual((talk.doubts, talk.approves, self.briefs(), self.kids.intakes, self.view().open_cards),
                          ([], False, [], [], frozenset()))
+
+
+class OwnWindowTextTests(own_window.WindowCase):
+    """HOSTPACK3 on this PC's own window over 127.0.0.1."""
+
+    def count(self, words):
+        return sum(words == row.text for row in self.host._service.view(port.LOCAL_DEVICE).rows)
+
+    def test_neg_a_paged_window_keeps_the_text_held(self):
+        small = mock.patch.dict(port.WINDOW_ROWS, {name: 4 for name in port.WINDOW_ROWS if name != "ring"})
+        small.start()
+        self.addCleanup(small.stop)
+        self.serve()
+        self.write_row(self.own)
+        self.press_start(self.own)
+        self.answer(self.own, "evet", "questions")
+        self.answer(self.own, own_window.FACTS, "questions")
+        self.need(self.own, lambda: self.reads(self.own, "definition_of_done"), "the second round")
+        self.answer(self.own, own_window.REST, "readback")
+        talk = self.starts._talk
+        self.settle(self.own)
+        self.own.showOlder()
+        self.need(self.own, lambda: self.own._newer, "the older page")
+        seen, (say, *rest) = [], self.starts._ui
+
+        def paged(text):  # he pages back while the service adds the row: typing alone brings the newest page back
+            inner = self.host._service._inner
+            inner._ends[inner._own] = inner._all_entries()[-2]["id"]  # one row back: all but the newest
+            seen.append(say(text))
+            return seen[-1]
+        self.starts._ui = (paged, *rest)
+        self.type(self.own, MAYBE)
+        self.assertTrue(until(lambda: talk.doubts == [MAYBE]), (talk.doubts, seen))
+        self.settle(self.own)
+        self.assertEqual([False], seen)  # the row was added, and the page he had open did not show it
+        self.assertEqual((0, "readback"), (self.count(MAYBE), self.stage))
+        self.type(self.own, "evet")  # of the window that never showed the question
+        self.assertTrue(until(lambda: not talk.doubts))
+        self.settle(self.own)
+        self.assertEqual((False, 0, ()), (talk.approves, self.count(MAYBE), tuple(self.host._service.view(port.LOCAL_DEVICE).open_cards)))
+
+    def test_nine_numbered_answers_over_the_own_window(self):
+        real = own_window.Kids.propose
+        seen = []
+
+        def propose(kids, kind, context):
+            if kind != "questions":
+                seen.append(context["text"])
+                context = {**context, "text": own_window.FACTS if context["text"] == NINE else context["text"]}
+            return real(kids, kind, context)
+        with mock.patch.object(own_window.Kids, "propose", propose):
+            self.serve()
+            self.write_row(self.own)
+            self.press_start(self.own)
+            self.answer(self.own, "evet", "questions")
+            self.type(self.own, NINE)
+            self.need(self.own, lambda: self.reads(self.own, "definition_of_done"), "the second round")
+            self.settle(self.own)
+        self.assertEqual(([NINE], 0, 0), (seen, self.count(DOUBT), self.count(NINE)))
+        self.assertEqual("questions", self.stage)
+
+
+
+class OwnWindowCardTests(own_window.WindowCase):
+    """E2HOST1: "Aç" in this PC's own window over 127.0.0.1, on the service the host builds."""
+
+    def answered(self, *names):
+        out = self.temp / "cikti"
+        out.mkdir()
+
+        class Writer(host.Brain):
+            def ask(me, *_args, **_more):
+                for name in names:
+                    (out / name).write_bytes(b"# Rapor")
+                return brain_port.Reply("yazdim", False, brain_port.Counters(0, 0.0, 0, 0), outputs=names)
+        self.serve(brain=Writer, output_folder=str(out))
+        self.type(self.own, "yaz")
+        self.need(self.own, lambda: any(row.text == "yazdim" for row in self.own._vm.rows), "the answer")
+        self.opened = []
+        self.own.outputOpenRequested.connect(lambda *args: self.opened.append(args))
+        self.own.setOutputReady(True)
+        return out, next(row.entry_id for row in self.own._vm.rows if row.text == "yazdim")
+
+    def test_open_on_an_answers_file_shows_the_card_on_the_built_service(self):
+        _out, entry = self.answered("rapor.md")
+        self.own.outputOpen(entry, 0)
+        self.need(self.own, lambda: self.own._vm.holo is not None, "the card")
+        self.assertEqual({"kind": "text", "title": "rapor.md", "text": "# Rapor"}, self.own._vm.holo)
+        self.assertEqual([], self.opened)
+
+    def test_a_kind_the_card_cannot_show_falls_back_to_windows(self):
+        out, entry = self.answered("rapor.docx", "bos.md")
+        self.own.outputOpen(entry, 0)
+        self.need(self.own, lambda: self.opened == [(entry, 0)], "Windows opens the document")
+        (out / "bos.md").write_bytes(b"")  # a text with nothing in it is no card
+        self.own.outputOpen(entry, 1)
+        self.need(self.own, lambda: self.opened == [(entry, 0), (entry, 1)], "Windows opens the refused file")
+        self.assertIsNone(self.own._vm.holo)
+
+
+class Recovered(own_window.tlr.Children):
+    """The sweep at start names the cut runs too, as the real child does: their old jobs become rows of this service."""
+
+    def __call__(self, argv, *a, **k):
+        child = super().__call__(argv, *a, **k)
+        if argv[argv.index("--mode") + 1] == "recover":
+            own_window.tlr.report(argv).write_text(json.dumps({"end": "done", "runs": self.cut}), encoding="utf-8")
+        return child
+
+
+class LiveRowTests(own_window.WindowCase, own_window.tlr.ResumeCase):
+    """LIVEROWS1: what the rows of a live job say in this PC's own window, over 127.0.0.1."""
+
+    RUN, NAME = own_window.tlr.RUN, own_window.tlr.NAME
+    quiet = own_window.WindowCase.quiet
+
+    def setUp(self):
+        super().setUp()
+        self.patch(own_window.tlr, "Children", Recovered)
+
+    def cut_window(self, **more):
+        self.cut_boot(self.RUN, store=lambda: self.store, **more)
+        self.own = self.connect(self.remote(self.keep["key"]))
+        self.need(self.own, lambda: self.shown(self.own, self.RUN), "the run's row")
+
+    def rows(self):
+        """Every job row the window holds; the window has the same ones as the view of this PC."""
+        self.settle(self.own)
+        return [row for part in self.own._jobs.values() if isinstance(part, (list, tuple)) for row in part
+                if isinstance(row, dict)]
+
+    def titles(self):
+        return [row.get("title", "") for row in self.rows()]
+
+    def no_raw_id(self):
+        for text in self.titles():
+            self.assertNotRegex(text, r"[0-9a-f]{12}|item-|work_run", text[:80])
+
+    def ended(self, word):
+        """A job that he started in this service ends with this word -> what its row says after the title."""
+        self.boot(work=Recovered(), store=lambda: self.store)
+        self.click(self.offered())
+        self.assertTrue(until(self.runs))
+        self.end(runs=[], reason=f"live: {word}")
+        self.own = self.connect(self.remote(self.keep["key"]))
+        return self.need(self.own, lambda: self.live(self.own, "done").get("title"), "the ended job").split(" · ")[-1]
+
+    def test_neg_no_row_shows_a_raw_id(self):
+        for briefs, name in ((True, self.NAME), (False, "İş")):  # without a brief there is no title to show
+            with self.subTest(briefs=briefs):
+                self.cut_window(briefs=briefs)
+                self.no_raw_id()
+                old, = (job for job in self.host._jobs._jobs.values() if job.id in self.host._jobs._cut_rows)
+                self.assertEqual(old.title, name)
+                self.assertTrue(self.shown(self.own, self.RUN)["title"].startswith(name))
+                self.host.stop(5.0)
+
+    def test_neg_an_unknown_end_word_shows_the_general_sentence(self):
+        self.assertEqual(self.ended("new_word_of_tomorrow"), job_sources.LIVE_OTHER)
+        self.no_raw_id()
+
+    def test_a_changed_brief_says_so(self):
+        says = "İşin metni onayından sonra değişti; yeniden ekle ve onayla"
+        self.assertEqual(self.ended("brief_changed"), says)
+        self.host.stop(5.0)
+        self.cut_window()  # and the same when a restart cut the run and the second click finds it
+        self.work.told["resume"] = {"end": "failed", "reason": "brief_changed"}
+        self.own.goJob(self.RUN)
+        row = self.need(self.own, lambda: says in self.shown(self.own, self.RUN).get("title", "")
+                        and self.shown(self.own, self.RUN), "the sentence")
+        self.assertFalse(row.get("go"))
+        self.assertEqual((self.jobs(self.RUN), self.cards()), ([], ()))
+
+    def test_used_up_sessions_say_why(self):
+        for word, says in (
+                ("sessions_used_up", "Oturumlar bitti; yeniden ekle: küçük adım ya da çok oturum"),
+                ("time_used_up", "Süre bitti; yeniden ekle: daha küçük adım ya da çok süre")):
+            with self.subTest(word):
+                self.assertEqual(self.ended(word), says)
+                self.assertFalse(any(row.get("go") for row in self.rows()))
+                self.assertEqual(self.cards(), ())
+                self.host.stop(5.0)
+                self.temp = self.temp / "next"
+                self.temp.mkdir()
+
+    def test_a_cut_job_has_one_row(self):
+        self.cut_window()
+        self.assertEqual(len(self.host._jobs._cut_rows), 1)  # the old job is there, only not as a second row
+        row, = self.rows()
+        self.assertEqual((row["id"], "Yarım kaldı" in row["title"], bool(row.get("go"))), (self.RUN, True, True))
+        self.own.goJob(self.RUN)
+        self.need(self.own, lambda: self.live(self.own, "running"), "the job goes on")
+        row, = self.rows()
+        self.assertEqual((row["kind"], row["title"].startswith(self.NAME)), ("work_run", True))
+        self.end(runs=[], reason="live: sessions_used_up")
+        self.need(self.own, lambda: self.live(self.own, "done"), "the job ended")
+        row, = self.rows()
+        self.assertTrue(row["title"].startswith(self.NAME), row["title"][:80])

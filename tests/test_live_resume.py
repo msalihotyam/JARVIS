@@ -749,24 +749,24 @@ class GuardTest(ResumeCase):
         self.assertEqual(self.cards(), (card,))
         self.quiet(run, 1, [])
 
-    def test_neg_a_cut_run_whose_brief_was_changed_says_a_general_sentence(self):
-        """LIVEBIND1: the child's word is new; this host has no sentence for it yet, and that is no error."""
+    def test_neg_a_cut_run_whose_brief_was_changed_says_so(self):
+        """LIVEROWS1: no second click can help, so the row says what he has to do and has no button."""
         self.cut_boot(RUN)
         self.work.told["resume"] = {"end": "failed", "reason": "brief_changed"}
         self.click(RUN)
-        self.assertTrue(until(lambda: "sürdürülemedi" in self.row(RUN)["title"]), self.row(RUN))
-        self.assertIn("İş kaldığı yerden sürdürülemedi", self.row(RUN)["title"])
+        self.assertTrue(until(lambda: "metni" in self.row(RUN)["title"]), self.row(RUN))
+        self.assertIn(job_sources.LIVE_WHY["brief_changed"], self.row(RUN)["title"])
         self.assertNotIn("go", self.row(RUN))
         self.quiet(RUN, 0, ["resume"])
 
-    def test_the_new_words_of_a_used_up_plan_show_the_general_sentence(self):
+    def test_the_new_words_of_a_used_up_plan_show_their_own_sentence(self):
         for word in ("brief_changed", "sessions_used_up", "time_used_up"):
             with self.subTest(word):
                 self.boot(work=Children())
                 self.click(self.offered())
                 self.assertTrue(until(self.runs))
                 self.end(runs=[], reason=f"live: {word}")
-                self.assertTrue(until(lambda: any(row.get("title", "").endswith(job_sources.LIVE_OTHER)
+                self.assertTrue(until(lambda: any(row.get("title", "").endswith(job_sources.LIVE_WHY[word])
                                                   for row in self.view().jobs["done"])), self.view().jobs["done"])
                 self.host.stop(5.0)
                 self.temp = self.temp / "next"

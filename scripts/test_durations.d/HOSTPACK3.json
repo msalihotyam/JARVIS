@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_start_chain.KeptYesTests": 10.0,
+    "tests.test_work_starts_dialog.LiveRowTests": 15.0,
+    "tests.test_work_starts_dialog.OwnWindowCardTests": 6.0,
+    "tests.test_work_starts_dialog.OwnWindowTextTests": 8.0
+  }
+}

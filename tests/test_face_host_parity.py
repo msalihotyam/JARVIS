@@ -7,6 +7,7 @@ is present, or absent with the reason the table gives, never silently empty.
 """
 from __future__ import annotations
 
+import _winapi
 import io
 import itertools
 import json
@@ -24,9 +25,9 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"  # before PySide6: BRAINPICK4 builds
 from PySide6.QtGui import QGuiApplication
 
 from jarvis import brain_choice, brain_port, brain_runtime, talk_redact, talk_tg_wire, telegram_client
-from jarvis.face import holo_view, keystore, local_service, md_blocks, net_client, net_server, port, service_config, service_host, wire
+from jarvis.face import keystore, local_service, md_blocks, net_client, net_server, port, service_config, service_host, wire
 from jarvis.face.port import Command
-from jarvis.face.local_service import _PHONE_OFF_AGAIN, LocalService
+from jarvis.face.local_service import _PHONE_OFF_AGAIN
 from jarvis.face.view import FaceView, chip_dict
 from tests.test_brain_menu import ROWS as MENU_ROWS, catalog_file
 from tests.test_brain_runtime import FIXED_NOW
@@ -1467,11 +1468,7 @@ class HoloCardSetupTests(unittest.TestCase):
             def ask(me, text, *_a, **_k):
                 (out / "rapor.md").write_text("# Rapor", encoding="utf-8")
                 return brain_port.Reply("yazdim", False, brain_port.Counters(0, 0.0, 0, 0), outputs=("rapor.md",))
-
-        def opener(current, kind, name):
-            return holo_view.open_view(current, kind, name, str(out))
-        run = self.boot(self.root, self.saved, self.ticks, brain=Writer, output_folder=os.path.realpath(out),
-                        service=lambda *a, **k: LocalService(*a, holo_open=opener, **k))
+        run = self.boot(self.root, self.saved, self.ticks, brain=Writer, output_folder=os.path.realpath(out))
         svc = run.host._service
         svc.send({"name": "send_text", "text": "yaz"}, port.LOCAL_DEVICE)
         self.assertTrue(until(lambda: any(r.text == "yazdim" for r in svc.view(port.LOCAL_DEVICE).rows)))
@@ -1508,6 +1505,39 @@ class HoloCardSetupTests(unittest.TestCase):
         self.assertEqual(port.Refusal("not_available"), svc.send(ask, port.LOCAL_DEVICE))
         self.assertEqual((200, port.Refusal("not_available")), self.post(run, ask, self.saved["key"]))
         self.assertIsNone(svc.view(port.LOCAL_DEVICE).holo)
+
+    def refused_here(self, run, ask, reason):
+        svc = run.host._service
+        self.assertEqual(port.Refusal(reason), svc.send(ask, port.LOCAL_DEVICE))
+        self.assertEqual((200, port.Refusal(reason)), self.post(run, ask, self.saved["key"]))
+        self.assertEqual((None, None), (svc.view(port.LOCAL_DEVICE).holo, self.shown(run, self.saved["key"])))
+
+    def test_neg_a_second_pc_cannot_open_the_card(self):
+        run, ask = self.booted()
+        registry = run.host._registry
+        nitro = registry.pair(registry.issue_code(NOW), "nitro", NOW).key
+        for peer in (TAIL, net_server.LOOPBACK):
+            with self.subTest(peer):
+                self.assertEqual((200, port.Refusal("local_only")), self.post(run, ask, nitro, peer))
+                self.assertIsNone(self.shown(run, nitro, peer))
+        self.assertIsNone(self.shown(run, self.saved["key"]))
+        self.assertEqual((200, None), self.post(run, ask, self.saved["key"]))  # control: this PC's own window may
+
+    def test_neg_a_file_outside_the_output_root_is_not_opened(self):
+        run, ask = self.booted()
+        os.replace(self.out / "rapor.md", Path(self.root) / "rapor.md")  # the same name, one folder above
+        self.refused_here(run, ask, "not_found")
+
+    def test_neg_a_link_in_the_output_root_is_not_followed(self):
+        run, ask = self.booted()
+        away = Path(self.root) / "away"
+        away.mkdir()
+        os.replace(self.out / "rapor.md", away / "rapor.md")
+        _winapi.CreateJunction(str(away), str(self.out / "rapor.md"))  # needs no right of its own, as a symlink does
+        self.refused_here(run, ask, "outside_outputs")
+        os.rmdir(self.out / "rapor.md")
+        os.link(away / "rapor.md", self.out / "rapor.md")
+        self.refused_here(run, ask, "not_available")
 
     def test_neg_a_remote_device_neither_opens_nor_closes_nor_sees_the_card(self):
         run, ask = self.booted()

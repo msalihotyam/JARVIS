@@ -183,7 +183,7 @@ SERVICE_HOST_IMPORTS = {"__future__": {"annotations"}, "argparse": {"argparse"},
                                    "talk_card", "talk_card_source", "talk_card_store",  # AC2WIRE1RL
                                    "model_catalog",  # BRAINPICK4: the path of the catalog
                                    "card_command", "cmd_run", "shell_card"},  # CARDSHELL1
-                        "jarvis.face": {"devices", "dictation", "file_blobs", "keystore", "local_pair", "local_service",
+                        "jarvis.face": {"devices", "dictation", "file_blobs", "holo_view", "keystore", "local_pair", "local_service",
                                         "md_blocks", "net_server", "service_config", "tg_render", "board"}}  # E3SERVICE1: board, the quota
 
 
@@ -1671,13 +1671,24 @@ class OutputsTests(unittest.TestCase):
                 self.assertEqual((face.method_calls, engine.method_calls), ([], []))
 
     def test_loopback_window_opens_original(self):
-        run = self.host()
+        run = self.host({"a.docx": b"# bir"})  # E2HOST1: a .md opens as the card, see the next test
         for setup in ("predator", "loopback"):
             with self.subTest(setup=setup):
                 win = self.window(run, setup)
                 self.assertIsNone(win.face.outputOpen(run.row, 0))
                 self.assertEqual(self.said(win), "Açıldı")
-                self.assertEqual(win.opened, [str(Path(run.out, "a.md"))])
+                self.assertEqual(win.opened, [str(Path(run.out, "a.docx"))])
+                self.assertFalse(win.folder.exists())  # no copy
+
+    def test_a_text_opens_as_the_card_in_the_own_window_and_not_in_windows(self):
+        for setup in ("predator", "loopback"):
+            with self.subTest(setup=setup):
+                run = self.host()
+                win = self.window(run, setup)
+                self.assertIsNone(win.face.outputOpen(run.row, 0))
+                self.until(lambda: win.face.refresh() or win.face._vm.holo is not None)
+                self.assertEqual(win.face._vm.holo, {"kind": "text", "title": "a.md", "text": "# bir"})
+                self.assertEqual((win.opened, win.face.outputNotice), ([], {}))
                 self.assertFalse(win.folder.exists())  # no copy
 
     def test_nitro_window_opens_its_own_copy(self):
@@ -1710,14 +1721,14 @@ class OutputsTests(unittest.TestCase):
             self.assertRegex(job, r"\A[0-9a-f]{32}\Z")
 
     def test_open_without_an_output_folder_fails_in_words(self):
-        run = self.host()
+        run = self.host({"a.docx": b"# bir"})
         win = self.window(run, "predator", output_root=None)
         win.face.outputOpen(run.row, 0)
         self.assertEqual((self.said(win), win.opened), ("İşlem yapılamadı", []))
-        self.assertEqual(win.outputs._work("open", run.row, 0, "a.md", win.service, True), ("failed", None))
+        self.assertEqual(win.outputs._work("open", run.row, 0, "a.docx", win.service, True), ("failed", None))
 
     def test_an_opener_that_fails_is_said(self):
-        run = self.host()
+        run = self.host({"a.docx": b"# bir"})
         win = self.window(run, "predator", opener=lambda _path: False)
         win.face.outputOpen(run.row, 0)
         self.assertEqual(self.said(win), "İşlem yapılamadı")
@@ -1835,7 +1846,7 @@ class OutputsTests(unittest.TestCase):
         return win, steps, step
 
     def test_second_click_in_flight_is_dropped(self):
-        run = self.host()
+        run = self.host({"a.docx": b"# bir", "b.csv": b"x,y"})
         win, steps, step = self.queue(run)
         win.face.outputOpen(run.row, 0)
         win.face.outputOpen(run.row, 0)

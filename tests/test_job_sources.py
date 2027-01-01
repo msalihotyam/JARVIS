@@ -434,6 +434,13 @@ class WaitingYesTest(unittest.TestCase):
             with self.subTest(missing=key):
                 self.assertIsNone(self.read({k: v for k, v in self.GOOD.items() if k != key}))
 
+    def test_neg_a_record_with_a_key_twice_is_none(self):
+        good = json.dumps(self.GOOD)
+        self.assertEqual(self.GOOD, self.read(good.encode()))
+        for key, value in self.GOOD.items():
+            with self.subTest(key):
+                self.assertIsNone(self.read(f"{good[:-1]}, {json.dumps(key)}: {json.dumps(value)}}}".encode()))
+
     def test_neg_a_record_that_cannot_be_written_raises_nothing(self):
         self.path.mkdir(parents=True)
         src.keep_yes(self.path, self.GOOD)
@@ -1379,6 +1386,16 @@ class TrialMarkTest(Base):
                 join_watchers()
                 self.mark.unlink()
 
+    def test_neg_an_unreadable_mark_starts_nothing(self):
+        for fault in (OSError("disk"), ValueError("text")):
+            with self.subTest(type(fault).__name__):
+                runs = self.live_runs()
+                self.assertIsNone(runs.open_trial(self.RUN, self.HASH, "small", self.AT))
+                with mock.patch.object(src, "_trial", side_effect=fault):
+                    self.assertEqual(runs.start(self.RUN, "x"), src.Refused("spawn_failed"))  # no mark at all would start the fixture run
+                self.assertEqual(self.children, [])
+                self.mark.unlink(missing_ok=True)
+
     def test_neg_a_mark_that_cannot_take_the_start_starts_nothing(self):
         for name, where, broken in (("refused", "src", {"return_value": src.Refused("io")}),
                                     ("raises", "src", {"side_effect": OSError("disk")}),
@@ -1604,6 +1621,8 @@ class TrialMarkTest(Base):
     def test_neg_a_mark_that_opens_but_cannot_be_read_is_not_told_as_removed(self):
         runs, real = self.runs(live=tuple(self.dir / name for name in "swd")), open
         self.assertIsNone(self.write())
+        job_id = runs.start(self.RUN, "Tarif defteri")  # HOSTPACK3 F7: a mark that cannot be read starts nothing, so it reads till here
+        self.assertIs(type(job_id), str, job_id)
 
         def torn(path, *args, **kwargs):
             got = real(path, *args, **kwargs)
@@ -1615,7 +1634,10 @@ class TrialMarkTest(Base):
             return held
         with mock.patch.object(src, "open", torn, create=True):
             self.assertIs(src.end_trial(self.state, self.RUN, self.BOOT), False)
-            self.ended(runs, "done")
+            (self.state / "work_runs" / f"{job_id}.json").write_text(json.dumps({"end": "done", "runs": [self.RUN]}), encoding="utf-8")
+            self.children[-1].live = False
+            join_watchers()
+            self.assertEqual(self.record(job_id).state, "done")
             self.assertEqual(runs.start(self.RUN), src.Refused("spawn_failed"))
         self.assertTrue(self.mark.exists())
 
@@ -2317,6 +2339,39 @@ class DayJournalTest(unittest.TestCase):
         self.assertEqual([state for _title, state in self.stored()], ["unknown_outcome"] * 2)
         self.assertEqual(self.rows(), self.stored())
         self.assertEqual(self.rows(self.make()), self.stored())
+
+    def test_neg_a_cut_row_is_hidden_only_while_the_run_has_another_one(self):  # LIVEROWS1
+        self.sources.run_titles = {"r1": "Defteri düzenle"}
+        self.assertEqual(self.sources.recovered_work(["r1", "r2"]), 2)
+        both = [("Defteri düzenle", "unknown_outcome"), ("İş", "unknown_outcome")]  # never the raw id of r2
+
+        def rows():
+            return [(job.title, job.state) for job in self.sources.jobs()]
+
+        def broken(_key):
+            raise RuntimeError("no answer")
+        self.assertEqual(rows(), both)
+        keys = []
+        for answer in (None, False, "yes", 1):  # only an exact True hides
+            with self.subTest(answer=answer):
+                self.sources.own_row = lambda key, answer=answer: keys.append(key) or answer
+                self.assertEqual(rows(), both)
+        self.assertTrue(all(key.startswith("work_run-") and key.endswith("-") for key in keys), keys[:2])
+        self.sources.own_row = broken
+        self.assertEqual(rows(), both)
+        self.sources.own_row = lambda key: key == keys[0]
+        self.assertEqual(rows(), both[1:])
+        self.sources.own_row = lambda _key: False
+        self.assertEqual(rows(), both)  # the run's own row is gone: the record is seen again
+        self.assertIsInstance(self.sources.begin("work_run", "r2", stoppable=True, shown="yeni"), str)
+        self.assertEqual(rows(), [both[0], ("yeni", "running")])  # a later job of the same run is its one row
+
+    def test_neg_the_day_keeps_a_hidden_cut_row(self):  # LIVEROWS1
+        plain = src.Sources(self.sources._engine, lambda: self.now)  # no journal: the day reads memory
+        self.assertEqual(plain.recovered_work(["r1"]), 1)
+        plain.own_row = lambda _key: True
+        self.assertEqual(plain.jobs(), [])
+        self.assertEqual(self.rows(plain), [("r1", "unknown_outcome")])
 
     def test_running_job_and_subclass_rows_stay_in_the_rows(self):
         extra = jr.make_job("conv:1", "conveyor_slice", "hat", "running", None, False, int(self.now * 1000), None)
@@ -3453,10 +3508,20 @@ class RowWordsTest(Base):
         self.stage("write", "2/5")
         self.assertNotEqual(self.look(runs, job_id), old)  # the next look tells it
 
+    def test_neg_a_run_without_a_readable_brief_is_named_by_a_fixed_word(self):  # LIVEROWS1
+        runs = self.click_runs()
+        with mock.patch.object(src, "brief_goal", return_value="Defter") as read:
+            for run in ("r1", "", "work-../../../secret0-1", "work-" + "A" * 16 + "-1"):
+                self.assertEqual(runs._goal(run), "İş", run)
+            self.assertEqual(read.call_count, 0)  # no file is opened for a key that is none
+            self.assertEqual(runs._goal("work-" + "a" * 16 + "-1"), "Defter")
+        self.assertEqual(runs._goal("work-" + "a" * 16 + "-1"), "İş")  # there is no such file
+
     def test_a_refused_resume_names_its_end(self):
         runs = self.click_runs()
         for why, word in (("it waits at a stuck slice", "at_pause"), ("the ledger refused the move", "ledger_refused"),
-                          ("it is stuck for the second time", "stuck_twice"), ("something else", "resume_failed"),
+                          ("it is stuck for the second time", "stuck_twice"), ("brief_changed", "brief_changed"),
+                          ("something else", "resume_failed"),
                           (None, "resume_failed")):
             with self.subTest(why=why):
                 self.reports["resume"] = {"end": "failed", "runs": [], **({} if why is None else {"reason": why})}
