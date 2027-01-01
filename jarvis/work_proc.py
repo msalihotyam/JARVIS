@@ -48,6 +48,7 @@ gives a second round; a slice that is stuck after it ends the run as failed.
 from __future__ import annotations
 
 import builtins
+import contextlib
 import ctypes
 import itertools
 import json
@@ -552,6 +553,18 @@ def _take_over(path, boot, run_id):
     return n6_lease.acquire(path, boot, run_id, DRIVER_TTL_S, now) if n6_lease.release(path, held, now) else None
 
 
+def _patient(step, sleep=time.sleep, tries=20):
+    """What ``step`` gives, asked again while that is nothing: 19 waits of 0.25 s, so less than 5 s. A killed
+    driver needs a moment to die, and a scanner may hold a lease file for one. Every try asks everything anew,
+    so a driver that lives keeps its lease through all of them. An error counts as nothing, but not in the last try."""
+    for _ in range(tries - 1):
+        with contextlib.suppress(OSError):
+            if got := step():
+                return got
+        sleep(0.25)
+    return step()
+
+
 def _resume(core, pairs, notes):
     """PROJRESUME1: put a build that a restart cut back to BUILDING, at its cut slices.
 
@@ -568,7 +581,8 @@ def _resume(core, pairs, notes):
     if memory.latest_work_run(run_id) is None:
         return "unknown_run", []
     path = Path(pairs["--lease-dir"]) / f"{run_id}.json"
-    lease = n6_lease.acquire(path, boot, run_id, DRIVER_TTL_S, time.time()) or _take_over(path, boot, run_id)
+    lease = _patient(lambda: n6_lease.acquire(path, boot, run_id, DRIVER_TTL_S, time.time())
+                     or _take_over(path, boot, run_id))
     if lease is None:
         return "busy", []  # a driver holds the run, or one of which nobody can say that it is dead
     try:
@@ -675,7 +689,7 @@ def _resume(core, pairs, notes):
             return "failed", []
         return "done", [run_id]
     finally:
-        n6_lease.release(path, lease, time.time())
+        _patient(lambda: n6_lease.release(path, lease, time.time()))  # kept, it would stop the run child
 
 
 class _Sending:
@@ -1192,7 +1206,7 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
     if core.memory.latest_work_run(run_id) is None:
         return "unknown_run", []
     path = Path(pairs["--lease-dir"]) / f"{run_id}.json"
-    lease = n6_lease.acquire(path, boot, run_id, DRIVER_TTL_S, time.time())
+    lease = _patient(lambda: n6_lease.acquire(path, boot, run_id, DRIVER_TTL_S, time.time()))
     if lease is None:
         return "busy", []  # another driver holds this run (or held it and died before its TTL)
     _own(path, lease)

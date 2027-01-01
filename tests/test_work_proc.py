@@ -3,6 +3,7 @@ import ast
 import builtins
 import contextlib
 import dataclasses
+import functools
 import inspect
 import io
 import itertools
@@ -125,6 +126,11 @@ def parts_child_main(argv):
         return [step, send]
     given = {"task": lambda _step, _stage, found: list(found), "worker": lambda _route: NS(start=start)}
     return work_proc.main(argv, **{**work_proc._production(argv), "drive": lambda *_a: given, "steps": steps})
+
+
+def no_wait(sleep=lambda _s: None, **tries):
+    """The tries around the lease of a run without their real waits."""
+    return mock.patch.object(work_proc, "_patient", functools.partial(work_proc._patient, sleep=sleep, **tries))
 
 
 class Tmp(unittest.TestCase):
@@ -2961,7 +2967,8 @@ class CutLiveJobTest(LiveChildTest):
         """The resume is refused as busy, writes nothing, and the run stays offered."""
         before = self.lease()
         with self.subTest(why):
-            got = self.mode("resume")
+            with no_wait():
+                got = self.mode("resume")
             self.assertEqual(("busy", []), (got["end"], got["runs"]))
             self.assertEqual(before, self.lease())
             self.assertIs(RunState.INTERRUPTED, self.memory.latest_work_run(tlc.RUN).state)
@@ -2993,7 +3000,7 @@ class CutLiveJobTest(LiveChildTest):
             self.assert_waits(str(change))
             self.owner(**whole)
         lease = self.lease()
-        with mock.patch.object(n6_lease, "release", return_value=False) as ended:  # somebody took it in between
+        with no_wait(tries=1), mock.patch.object(n6_lease, "release", return_value=False) as ended:  # somebody took it in between
             self.assert_waits("not that lease any more")
         ended.assert_called_once()
         self.assertEqual(lease, self.lease())
@@ -5093,7 +5100,8 @@ class SnapshotTest(Tmp):
 
     def test_busy_child_writes_no_snapshot(self):
         self.assertIsNotNone(self.other_lease())
-        self.assertEqual(self.run_child(lambda: None), (1, "busy"))
+        with no_wait():
+            self.assertEqual(self.run_child(lambda: None), (1, "busy"))
         self.assertFalse(self.file.exists())
 
 
@@ -5444,6 +5452,144 @@ class ProjResume1Test(Tmp):
 
 
 ITEM, ITEM2, ITEM3 = ("item-" + c * 16 for c in "123")  # ids as the service gives them; "r" is none
+
+
+class PatientLeaseTest(Tmp):
+    """CUTGO1: the three steps around the lease are tried again for less than 5 s; no test here waits for real."""
+    resume_argv, resume = ProjResume1Test.resume_argv, ProjResume1Test.resume
+    steps, events, unchanged = ProjResume1Test.steps, ProjResume1Test.events, ProjResume1Test.unchanged
+
+    def setUp(self):
+        super().setUp()
+        still_now(self)
+        cut_build(self.db)
+        self.before = self.steps(), self.events(), run_state(self.db)
+        self.path, self.waits = self.leases / "r.json", []
+
+    def waiting(self, number=0, then=None):
+        """Every wait is only counted, and ``then`` happens in wait ``number``."""
+        self.waits.clear()
+
+        def sleep(seconds):
+            self.waits.append(seconds)
+            if len(self.waits) == number:
+                then()
+        return no_wait(sleep)
+
+    def driver(self, **change):
+        """A driver of the boot before holds the run; by its note it is this process."""
+        lease = n6_lease.acquire(self.path, BOOT_B, "r", work_proc.DRIVER_TTL_S, self.clock())
+        work_proc._own(self.path, lease)
+        note = self.path.with_suffix(".owner")
+        note.write_text(json.dumps({**json.loads(note.read_text(encoding="ascii")), **change}), encoding="ascii")
+        return lease
+
+    def marks(self):
+        return [e for e in self.events() if e[0] == EventKind.PROGRESS and "resumed_cut" in e[2]]
+
+    def test_neg_a_live_owner_keeps_its_lease_through_every_try(self):
+        self.driver()
+        held = self.path.read_bytes()
+        with self.waiting(), mock.patch.object(work_proc, "_gone", wraps=work_proc._gone) as asked:
+            self.assertEqual(self.resume(), (1, {"end": "busy", "runs": []}))
+        self.assertEqual((asked.call_count, len(self.waits)), (20, 19))  # it was asked in each try
+        self.assertEqual(self.path.read_bytes(), held)
+        self.unchanged(self.before)
+
+    def test_neg_two_resume_children_never_both_run(self):
+        real, second = work_proc._why_not_cut, []
+
+        def under_the_lease(*args):
+            if not second:
+                second.append(None)
+                second[0] = self.resume()
+            return real(*args)
+        with self.waiting(), mock.patch.object(work_proc, "_why_not_cut", under_the_lease):
+            self.assertEqual(self.resume(), (0, {"end": "done", "runs": ["r"]}))
+        self.assertEqual(second, [(1, {"end": "busy", "runs": []})])
+        self.assertEqual((len(self.waits), len(self.marks())), (19, 1))
+        # a second one that waited until the first was through finds no cut build any more
+        lease = n6_lease.acquire(self.path, BOOT, "r", 60.0, self.clock())
+        with self.waiting(3, lambda: n6_lease.release(self.path, lease, self.clock())):
+            code, said = self.resume()
+        self.assertEqual((code, said["end"], said["runs"], said["reason"]), (1, "failed", [], "not a cut build"))
+        self.assertEqual((len(self.waits), len(self.marks())), (3, 1))
+
+    def test_neg_a_lease_taken_during_the_take_over_stays_with_its_new_owner(self):
+        old, real, other = self.driver(born=OTHER_BIRTH), n6_lease.release, []
+
+        def release(path, lease, now):
+            done = real(path, lease, now)
+            if not other:
+                other.append(self.other_lease())  # after the old lease ended, before the resume takes it
+            return done
+        with self.waiting(), mock.patch.object(n6_lease, "release", release):
+            self.assertEqual(self.resume(), (1, {"end": "busy", "runs": []}))
+        now = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual((now["owner"], now["epoch"], len(self.waits)), ("other", old.epoch + 1, 19))
+        self.unchanged(self.before)
+
+    def test_neg_a_truly_busy_run_still_says_busy(self):
+        self.assertEqual(work_proc._patient.__defaults__, (time.sleep, 20))
+        self.assertIsNotNone(self.other_lease())
+        held, ran = self.path.read_bytes(), []
+        for child in (self.resume, lambda: self.main([lambda: ran.append(1)])):
+            with self.waiting():
+                self.assertEqual(child(), (1, {"end": "busy", "runs": []}))
+            self.assertEqual(self.waits, [0.25] * 19)  # 4.75 s: less than the 5 s of a step
+        self.assertEqual((self.path.read_bytes(), ran), (held, []))
+        self.unchanged(self.before)
+
+    def test_a_driver_that_dies_two_seconds_later_is_taken_over(self):
+        from jarvis.card_command import born_of
+
+        child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        self.addCleanup(child.communicate)
+        self.addCleanup(child.kill)
+        lease = self.driver(pid=str(child.pid), born=born_of(child.pid))
+
+        def dies():
+            child.kill()
+            child.wait(30)
+        with self.waiting(8, dies):
+            self.assertEqual(self.resume(), (0, {"end": "done", "runs": ["r"]}))
+        self.assertEqual(self.waits, [0.25] * 8)
+        now = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual((now["owner"], now["epoch"], len(self.marks())), (BOOT, lease.epoch + 1, 1))
+
+    def test_a_lease_file_held_for_a_moment_is_given_back(self):
+        real, scanner = n6_lease.release, []
+
+        def release(*args):
+            if not scanner:
+                scanner.append(open(self.path, "rb"))  # as long as it is open nobody can replace the file
+                self.addCleanup(scanner[0].close)
+            return real(*args)
+        with self.waiting(3, lambda: scanner[0].close()), mock.patch.object(n6_lease, "release", release):
+            self.assertEqual(self.resume(), (0, {"end": "done", "runs": ["r"]}))
+        self.assertEqual(self.waits, [0.25] * 3)
+        self.assertIsNotNone(self.other_lease())  # free for the run child at once
+
+    def test_the_run_child_waits_for_a_lease_that_is_just_being_freed(self):
+        self.resume()  # the run is building again
+        other, ran = self.other_lease(), []
+        with self.waiting(4, lambda: n6_lease.release(self.path, other, self.clock())):
+            self.assertEqual(self.main([lambda: ran.append(1)]), (0, {"end": "done", "runs": []}))
+        self.assertEqual((self.waits, ran), ([0.25] * 4, [1]))
+
+    def test_an_error_of_the_lock_file_is_tried_again_and_the_last_one_stays_an_error(self):
+        self.resume()  # the run is building again
+        real, refused = n6_lease.acquire, PermissionError(13, "held")
+        for fails, want in ((2, (0, "done")), (20, (1, "failed"))):
+            left = [refused] * fails
+
+            def acquire(*args):
+                if left:
+                    raise left.pop()
+                return real(*args)
+            with self.subTest(fails=fails), self.waiting(), mock.patch.object(n6_lease, "acquire", acquire):
+                code, said = self.main([])
+                self.assertEqual((code, said["end"], left, len(self.waits)), (*want, [], min(fails, 19)))
 
 
 class ProjResume2Test(Tmp):
