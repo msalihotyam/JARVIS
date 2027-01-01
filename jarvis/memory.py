@@ -1253,6 +1253,8 @@ def _begin_immediate(
     """``BEGIN IMMEDIATE`` with the bounded busy retry above; ``busy`` is
     (attempts, total seconds), None the two defaults as they are now."""
     attempts, total_s = busy or (_WRITE_BUSY_ATTEMPTS, _WRITE_BUSY_TOTAL_S)
+    if attempts < 1:  # the caller would go on without a transaction
+        raise ValueError("a write transaction needs at least one attempt")
     started = time.monotonic()
     for attempt in range(1, attempts + 1):
         try:
@@ -12300,5 +12302,7 @@ class SQLiteMemoryStore:
 
 def for_job_child(store: SQLiteMemoryStore) -> SQLiteMemoryStore:
     """This one store's ledger writes wait as long as a job child may (``JOB_CHILD_BUSY``)."""
+    if not isinstance(store, SQLiteMemoryStore):  # on the class it would count for every store
+        raise TypeError("for_job_child takes one SQLiteMemoryStore instance")
     store._ledger_busy = JOB_CHILD_BUSY
     return store
