@@ -689,8 +689,24 @@ class CodexReviewWorkerTests(unittest.TestCase):
                 with self.subTest(bad=bad[:40], later=later[:30]):
                     self.assertEqual(self.finish(bad + "\n" + later).status, "failed")
 
+    def test_neg_an_unreadable_event_line_is_a_failed_review(self):
+        event = '{"type":"turn.failed"}'
+        bad = {"long number": '{"type":"turn.failed","n":' + "9" * 5000 + "}", "cut": '{"type":"turn.failed","error":{"mess',
+               "brace only": "{", "two on a line": event + event, "two with a return": event + "\r" + message(REVIEW),
+               "text behind": event + " end", "single quotes": "{'type':'turn.failed'}", "last comma": '{"type":"turn.failed",}',
+               "raw control": '{"type":"turn.failed","m":"a\x01b"}'}
+        for mark in ("\ufeff", "\ufffd", "\x00", "\x1e", "\u200b", "\xa0", " \t\ufeff "):
+            bad[f"mark {mark!a}"] = mark + event
+        for name, line in bad.items():
+            for output in (line, line + "\n" + message(REVIEW), message(REVIEW) + "\r\n" + line):
+                with self.subTest(name=name, end=output[-10:]):
+                    self.assertEqual(self.finish(output).status, "failed")
+                    self.assertEqual(self.gate(self.worker()).outcome, "review_failed")
+            with self.subTest(name=name, code=1):  # it got as far as an event, so its arguments were fine
+                self.assertNotIn(ARGUMENTS_REFUSED, self.finish(line, code=1).evidence)
+
     def test_odd_output_lines_are_skipped(self):
-        odd = ["", "not json", "[1]", "null", '{"type":"item.completed","item":3}',
+        odd = ["", "not json", "\ufeffnot json {", "\ufeff", "[1]", "null", '{"type":"item.completed","item":3}',
                '{"type":"item.completed","item":{"type":"agent_message","text":5}}',
                '{"type":"item.completed","item":{"type":"reasoning","text":"no"}}',
                '{"type":"item.started","item":{"type":"agent_message","text":"no"}}']

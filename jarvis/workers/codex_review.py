@@ -55,7 +55,8 @@ DRIVE_FORM = re.compile(r"[A-Za-z]:[\\/][^:]*")
 MOUNT_POINT = 0xA0000003  # reparse tag of a junction; the name in ``stat`` exists on Windows only
 # Events that carry neither an answer nor a failure: only these are skipped with a key twice.
 NOISE_EVENTS = frozenset({"thread.started", "turn.started", "turn.completed", "item.started", "item.updated"})
-STOP_POLLS, STOP_POLL_S = 50, 0.1  # how long stop() waits for a killed program to end
+EVENT_START = re.compile(r"[^!-~]*\{")
+STOP_POLLS, STOP_POLL_S = 50, 0.1 # how long stop() waits for a killed program to end
 
 
 def build_argv(exe: str, folder: str) -> list[str]:
@@ -171,15 +172,20 @@ def _noise(line: str) -> bool:
     return len(kinds) == 1 and type(kinds[0]) is str and kinds[0] in NOISE_EVENTS
 
 
+def _event_line(line: str) -> bool:
+    """Whether ``line`` is meant as an event: its first visible ASCII character is a brace, after a BOM too."""
+    return EVENT_START.match(line) is not None
+
+
 def _has_event(output: str) -> bool:
     """Whether the program got as far as an event line, a cut or odd one too. It refuses its arguments before."""
-    return any(line.lstrip().startswith("{") for line in output.split("\n"))
+    return any(map(_event_line, output.split("\n")))
 
 
 def _answer(output: str) -> tuple[str, bool]:
-    """Last agent message, whole, and whether a failure event, a repeated key or a too deep line was seen.
+    """Last agent message, whole, and whether a failure event or a line that may hide one was seen.
 
-    A repeated key in a known noise event does not count.
+    Such a line has a repeated key (not in a known noise event), is too deep, or is an event that cannot be read.
     """
     answer, failed = "", False
     for line in output.split("\n"):  # not splitlines: U+2028 may stand raw inside a JSON string
@@ -191,7 +197,8 @@ def _answer(output: str) -> tuple[str, bool]:
         except RecursionError:  # nobody can say what it holds, a failure event too
             failed = True
             continue
-        except ValueError:
+        except ValueError:  # other text is skipped
+            failed = failed or _event_line(line)
             continue
         if type(event) is not dict:
             continue
