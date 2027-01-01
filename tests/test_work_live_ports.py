@@ -1032,6 +1032,16 @@ class LedgerTests(_Case):
         self.assertEqual((decision.outcome, decision.reason), ("blocked:budget", "session_budget"))
         self.assertEqual(len(self.reviews.starts), 1)
 
+    def test_neg_sessions_of_a_run_that_cannot_be_are_not_a_number(self):
+        self.store.add()
+        events = self.store.work_events("run")
+        self.assertEqual([3, 2], [work_live_ports.run_sessions(Usage(sessions=2), events, own) for own in (0, 1)])
+        self.assertIsNone(work_live_ports.run_sessions(Usage(sessions=2), events, 2))
+        self.assertIsNone(work_live_ports.run_sessions(SimpleNamespace(sessions=2), events))
+        for odd in (None, True, -1, 1.5, "1"):
+            with self.subTest(odd=odd):
+                self.assertIsNone(work_live_ports.run_sessions(odd_usage(sessions=odd), events))
+
     def test_revisions_before_a_restart_count(self):
         for _ in range(6):
             self.store.add(gate="review", passed=False, key=step(2).key)

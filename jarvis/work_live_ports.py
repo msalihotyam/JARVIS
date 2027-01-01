@@ -519,6 +519,26 @@ def _moment(value: object) -> datetime | None:
     return moment if moment.utcoffset() is not None else None
 
 
+def _gate_rows(events: Iterable[Any], gate: str, passed: bool, key: str | None = None) -> int:
+    """Rows of one gate among the events; raises when one cannot be read."""
+    count = 0
+    for event in events:
+        value: Any = json.loads(event.payload_json)
+        if value.get("gate") == gate and value.get("passed") is passed and (key is None or event.step_key == key):
+            count += 1
+    return count
+
+
+def run_sessions(usage: object, events: Iterable[Any], own: int = 0) -> int | None:
+    """Sessions of writer (``usage``) and reviewer (``events``, the ledger of the run) so far, without the ``own``
+    review that is starting; None when the writer's are unknown or no such number can be. The one count of both the
+    stop (``LivePorts``) and its word (``work_proc``). Raises when a row cannot be read."""
+    reviews = _gate_rows(events, "regression", True) - own  # the row of this check precedes a review
+    if type(usage) is Usage and type(usage.sessions) is int and usage.sessions >= 0 and reviews >= 0:
+        return usage.sessions + reviews
+    return None
+
+
 def _tell_step(records: Path, run_id: str, word: str) -> None:
     """The step that begins now, for the row of the job (``job_sources.read_step``); it stops nothing."""
     path = records / f"step-{run_id}.txt"
@@ -745,12 +765,7 @@ class LivePorts:
 
     def _rows(self, gate: str, passed: bool, key: str | None = None) -> int:
         """Rows of one gate in the ledger; raises when one cannot be read."""
-        count = 0
-        for event in self._fixed.store.work_events(self._fixed.run_id):
-            value: Any = json.loads(event.payload_json)
-            if value.get("gate") == gate and value.get("passed") is passed and (key is None or event.step_key == key):
-                count += 1
-        return count
+        return _gate_rows(self._fixed.store.work_events(self._fixed.run_id), gate, passed, key)
 
     def _sessions(self, own: int) -> int:
         """Sessions of writer and reviewer so far, by what is persisted and without the ``own`` review that
@@ -759,12 +774,11 @@ class LivePorts:
         fixed = self._fixed
         try:
             used, start = fixed.usage(fixed.run_id), fixed.started()
-            reviews = self._rows("regression", True) - own  # the row of this check precedes a review
-            if type(used) is Usage and type(used.sessions) is int and used.sessions >= 0 and reviews >= 0 \
-                    and type(used.model_calls) is int and used.model_calls >= 0 \
-                    and max(used.model_calls - own, used.sessions + reviews) < fixed.calls \
+            count = run_sessions(used, fixed.store.work_events(fixed.run_id), own)
+            if count is not None and type(used.model_calls) is int and used.model_calls >= 0 \
+                    and max(used.model_calls - own, count) < fixed.calls \
                     and start is not None and 0 <= (fixed.now() - start).total_seconds() < fixed.wall_s:
-                return used.sessions + reviews
+                return count
         except Exception:
             return fixed.sessions
         return fixed.sessions

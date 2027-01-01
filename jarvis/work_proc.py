@@ -1206,6 +1206,8 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
         marks, run = stops.load(), core.memory.latest_work_run(run_id)
         if not _not_stopped(run_id, marks):
             return "stopped"  # any job of this run has his stop, or the marks cannot be read
+        if run is None:
+            return "unknown_run"  # gone since this child asked for it
         return None if run.state.value in _LAST or _swept(core.memory, run, marks) else "not_waiting"
 
     def claimed(events):
@@ -1713,8 +1715,7 @@ class _Live:
             if brief is None:
                 self._say(BRIEF_CHANGED)
                 raise ValueError("the brief is not the approved one")
-            self._job = Plan.from_dict(bound["plan"]), brief, Path(bound["project_root"])
-            self._pinned = bound["plan_hash"]
+            self._pinned, self._job = bound["plan_hash"], (Plan.from_dict(bound["plan"]), brief, Path(bound["project_root"]))
         return self._job
 
     def other_brief(self, run_id):
@@ -1969,7 +1970,7 @@ class _Live:
         """Why a run stopped at its budget: its model calls, its sessions or its time, as the ledger counts them
         (LIVEBIND1); "paused" when none of them is known to be used up, as for the quota."""
         try:
-            from jarvis.work_live_ports import _moment
+            from jarvis.work_live_ports import _moment, run_sessions
             from jarvis.work_plan import classify
             from jarvis.work_ports import CALLS_USED_UP, model_calls
 
@@ -1980,12 +1981,13 @@ class _Live:
             plan, brief, _ = self._load(run_id)
             facts = _plan_facts(brief)
             size = classify(facts, plan)[0]
-            usage, limit = run_usage(self._pairs["--db"], run_id), live_budget(plan, facts, size)
-            if usage is not None and usage.sessions >= limit.sessions:
-                return "sessions_used_up"
-            start = _moment(_first_click(self._store().work_events(run_id)))
+            limit, events = live_budget(plan, facts, size), self._store().work_events(run_id)
+            start = _moment(_first_click(events))  # the time first: a passed check counts as a review that time may stop
             if start is not None and (_utc_now() - start).total_seconds() >= limit.wall_seconds:
                 return "time_used_up"
+            count = run_sessions(run_usage(self._pairs["--db"], run_id), events)  # as the stop counts them
+            if count is not None and count >= limit.sessions:
+                return "sessions_used_up"
         except Exception:  # noqa: BLE001 - the reason is unknown, the run stays stopped either way
             pass
         return "paused"

@@ -4211,7 +4211,8 @@ class ChangedBriefTest(LiveChildTest):
                                   CutLiveJobTest.second)
     assert_not_resumed = CutLiveJobTest.assert_not_resumed
     paused, states = PausedLiveJobTest.paused, PausedLiveJobTest.states
-    tap, payloads, refused = OneMoreRoundTest.tap, OneMoreRoundTest.payloads, OneMoreRoundTest.refused
+    tap, round = OneMoreRoundTest.tap, OneMoreRoundTest.round
+    payloads, refused = OneMoreRoundTest.payloads, OneMoreRoundTest.refused
 
     def other(self):
         """A whole brief again, but he approved another definition of done."""
@@ -4339,16 +4340,63 @@ class ChangedBriefTest(LiveChildTest):
         self.assertEqual("done", self.child()["end"])
         self.assert_delivered()
 
-    def test_used_up_sessions_have_their_own_word(self):
-        """The review wants one more round, and the sessions are used up by then."""
-        self.scenario(review=tlc.BLOCKER)
-        self.ready()
-        real = work_proc.run_usage
-        with mock.patch.object(work_proc, "run_usage", side_effect=lambda *a: dataclasses.replace(
-                real(*a), sessions=real(*a).sessions + 4 * bool(self.codex.started))):
-            got = self.child()
+    def used_up(self):
+        """Two writers and two reviews are the four sessions of the plan: the first part is sent back once and has
+        its one more round, and the second part finds nothing left. The report of the last child."""
+        self.plan = dataclasses.replace(self.plan, slices=(
+            PlanSlice("S1", "the sum", tlc.TARGETS, ("contract-1",)),
+            PlanSlice("S2", "the notes", ("notes.py",), ("contract-1",))), targets=(*tlc.TARGETS, "notes.py"))
+        self.paused()
+        self.assertEqual("done", self.tap()["end"])
+        return self.round()
+
+    def test_neg_the_stop_and_the_word_count_the_same(self):
+        """At each question of the stop the word counts what it counts, from the first session to the last one."""
+        from jarvis import work_live_ports
+        real, seen = work_live_ports.LivePorts._sessions, []
+
+        def asked(ports, own):
+            live = work_proc._Live(dict(zip(self.argv()[::2], self.argv()[1::2])), {})
+            seen.append((real(ports, 0), live._budget_word() == "sessions_used_up"))
+            live.release()
+            return real(ports, own)
+        with mock.patch.object(work_live_ports.LivePorts, "_sessions", asked):
+            self.used_up()
+        self.assertEqual({(n, n >= 4) for n in range(5)}, set(seen))
+
+    def test_used_up_sessions_of_writer_and_reviewer_have_their_own_word(self):
+        got = self.used_up()
+        self.assertEqual((2, 2), (len(self.claude.started), len(self.codex.started)))
         self.assertEqual("blocked:budget", self.states()[0].value)
         self.assertEqual(("failed", "live: sessions_used_up"), (got["end"], got["reason"]))
+
+    def test_neg_a_run_that_vanished_at_the_door_ends_with_a_word(self):
+        """The run is there when the finish-only child asks first, and gone when its door reads it."""
+        self.ready()
+        self.accepting()
+        store, marks = type(self.core.memory), work_proc.jr.FileStopMarkStore
+        real, load, gone = store.latest_work_run, marks.load, []
+
+        def loaded(stops):
+            gone.append(True)
+            return load(stops)
+        with mock.patch.object(marks, "load", loaded), mock.patch.object(
+                store, "latest_work_run", lambda memory, run_id: None if gone else real(memory, run_id)):
+            got = self.finish_door()
+        self.assertTrue(gone)
+        self.assertEqual(("unknown_run", None), (got["end"], got.get("reason")))
+        self.assertEqual(([], []), (self.claude.started, self.codex.started))
+
+    def test_neg_a_plan_row_without_its_hash_leaves_nothing_behind(self):
+        self.ready()
+        live = work_proc._Live(dict(zip(self.argv()[::2], self.argv()[1::2])), {})
+        bound = work_proc._latest(NS(memory=self.memory), tlc.RUN, "plan")
+        row = {key: value for key, value in bound.items() if key != "plan_hash"}
+        with mock.patch.object(work_proc, "_latest", return_value=row):
+            for _ in range(2):  # the second time reads no half of the first
+                with self.assertRaises(KeyError):
+                    live._load(tlc.RUN)
+        live.release()
 
     def test_a_budget_end_of_an_unknown_kind_keeps_its_word(self):
         """Below every cap, and when the ledger cannot tell: "paused", as it was."""
@@ -4360,6 +4408,7 @@ class ChangedBriefTest(LiveChildTest):
                 ("below", cap - 1, tlc.NOW.isoformat(), late - timedelta(seconds=1), "paused"),
                 ("sessions", cap, tlc.NOW.isoformat(), tlc.NOW, "sessions_used_up"),
                 ("time", 0, tlc.NOW.isoformat(), late, "time_used_up"),
+                ("time and sessions", cap, tlc.NOW.isoformat(), late, "time_used_up"),
                 ("no click", 0, None, late, "paused"),
                 ("no usage", None, tlc.NOW.isoformat(), tlc.NOW, "paused"),
                 ("no usage but the time", None, tlc.NOW.isoformat(), late, "time_used_up")):
