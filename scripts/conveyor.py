@@ -299,14 +299,19 @@ REAL_ROW_RE = re.compile(  # one line of --status
     r"|command cannot be built|prompt or command changed|version of (?:claude|codex|python) (?:unreadable|changed)"
     r"|time of the last run is in the future|older than 36 hours))")
 REAL_LASTING_RE = re.compile(r"last run failed: .+|command cannot be built|version of \w+ unreadable")
-REAL_PRINT_RE = re.compile(rf"({REAL_NAME}) ([0-9a-f]{{64}}|-)")
+REAL_PRINT_RE = re.compile(rf"(main|candidate) ({REAL_NAME}) ([0-9a-f]{{64}}|-)")
 REAL_PRINTS_PY = """import sys
 sys.path.insert(0, sys.argv[1])
 import real_tools as r
 programs = r._programs()
 for seam in r.SEAMS:
-    print(seam.name, r.fingerprint(seam, programs.get(seam.program)) or "-")
-"""  # starts no program: the hash of each seam's command and prompt in a candidate's own files
+    print(sys.argv[2], seam.name, r.fingerprint(seam, programs.get(seam.program)) or "-")
+"""  # starts no program: the hash of each seam's command and prompt in the files of one checkout
+REAL_SIDES_PY = """import os, subprocess, sys
+for side, scripts in (("main", sys.argv[2]), ("candidate", sys.argv[3])):
+    subprocess.run([sys.executable, "-I", "-c", sys.argv[1], scripts, side], cwd=os.path.dirname(scripts), check=True,
+                   stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+"""  # both checkouts, each in a process of its own: what main's last run wrote down may be partial or old
 
 
 def real_record(d):
@@ -319,9 +324,11 @@ def real_record(d):
     good = (night_ts(d["asked"]) and type(d["starts"]) is list and all(map(night_ts, d["starts"]))
             and type(d["night"]) is str and re.fullmatch(r"(?:\d{4}-\d\d-\d\d)?", d["night"])
             and type(d["shas"]) is list and all(type(s) is str and SHA_RE.fullmatch(s) for s in d["shas"])
-            and type(d["told"]) is dict and all(re.fullmatch(REAL_NAME, k) and words(v) for k, v in d["told"].items()))
+            and type(d["told"]) is dict and all(re.fullmatch(rf"(?:candidate )?{REAL_NAME}", k) and words(v)
+                                                 for k, v in d["told"].items()))
     if good and run is not None:
-        good = (type(run) is dict and set(run) == {"kind", "at", "sha", "lane"} and night_ts(run["at"])
+        good = (type(run) is dict and set(run) == {"kind", "at", "sha", "lane", "tag"} and night_ts(run["at"])
+                and type(run["tag"]) is str and re.fullmatch(r"[0-9a-f]{8}", run["tag"])
                 and run["kind"] in ("status", "prints", "main", "candidate")
                 and type(run["sha"]) is str and type(run["lane"]) is str
                 and (bool(SHA_RE.fullmatch(run["sha"]) and TRAIN_RE.fullmatch(run["lane"]))
@@ -2809,6 +2816,7 @@ class Conveyor:
         self.codex_quota = None  # CODEXQUOTA1: () -> codex_state(); set only on the real loop, None = off
         self.real_tools = False  # REALSEAM2: True only on the real loop: the one switch that lets real calls start
         self.real_proc, self.real_bad = None, False  # the child this process started; "unreadable" was said
+        self.real_failed = None  # when a child could not be started
         self.quota_run = None  # the reading under way: {"at", "box", "thread"}; its answer is taken by a later pass
         self.quota_asked = None  # when the last reading began
         self.quota_state, self.quota_why = None, "not read yet"  # the newest reading, or None and the reason
@@ -8457,6 +8465,13 @@ class Conveyor:
         lanes = self.real_open(st) if st else None
         if st is None or lanes is None:
             return
+        if self.real_failed is not None and 0 <= self.now() - self.real_failed < REAL_ASK_S:
+            return  # the last child could not be started: one try in 30 minutes
+        if want and want["kind"] == "candidate" and (want["lane"], want["sha"]) not in [
+                t[1:] for t in self.real_trains(st, lanes)]:
+            want = None  # its CI is no longer green, or it is on origin: looked at again when that changes
+        elif want and want["kind"] == "main":
+            want["night"] = self.real_night(st)
         want = want or self.real_want(st, lanes)
         if want:
             self.real_start(**want)
@@ -8496,8 +8511,8 @@ class Conveyor:
         lanes = self.lanes_unsaved if self.lanes_unsaved is not None else self.load_lanes()
         return None if self.lanes_bad or self.pace_gate(lanes, "opus") is not None else lanes
 
-    def real_want(self, st, lanes):
-        """What is next: the newest green train not looked at yet, the run of the night, or the question."""
+    def real_trains(self, st, lanes):
+        """[(since, lane, sha)] of the green trains that are not settled; none before main has a record."""
         now, trains = self.now(), []
         for name, ln in lanes.items() if self.real_rows(self.root) is not None else ():
             ci = ln.get("ci") if type(ln) is dict and TRAIN_RE.fullmatch(name) else None
@@ -8505,18 +8520,28 @@ class Conveyor:
                     and type(ci.get("sha")) is str and SHA_RE.fullmatch(ci["sha"]) and ci["sha"] not in st["shas"]
                     and night_ts(ci.get("since")) and abs(now - ci["since"]) < REAL_DAY_S):
                 trains.append((ci["since"], name, ci["sha"]))
+        return trains
+
+    def real_night(self, st):
+        """The date whose night run is due now, or "": outside the window, or it had its run."""
+        clock = datetime.fromtimestamp(self.now(), IST)
+        due = REAL_NIGHT[0] <= f"{clock:%H:%M}" < REAL_NIGHT[1] and st["night"] != f"{clock:%Y-%m-%d}"
+        return f"{clock:%Y-%m-%d}" if due else ""
+
+    def real_want(self, st, lanes):
+        """What is next: the newest green train not looked at yet, the run of the night, or the question."""
+        trains, night = self.real_trains(st, lanes), self.real_night(st)
         if trains:
             return {"kind": "prints", "lane": max(trains)[1], "sha": max(trains)[2]}
-        clock = datetime.fromtimestamp(now, IST)
-        if REAL_NIGHT[0] <= f"{clock:%H:%M}" < REAL_NIGHT[1] and st["night"] != f"{clock:%Y-%m-%d}":
-            return {"kind": "main", "night": f"{clock:%Y-%m-%d}"}
-        return None if 0 <= now - st["asked"] < REAL_ASK_S else {"kind": "status"}
+        if night:
+            return {"kind": "main", "night": night}
+        return None if 0 <= self.now() - st["asked"] < REAL_ASK_S else {"kind": "status"}
 
     def real_paths(self, run):
         """(the folder whose files run, the log, the folder of the trial) of a claim."""
         folder = self.root / ".claude" / "worktrees" / run["lane"] if run["sha"] else self.root
         return (folder, self.base / "real-tools" / f"{run['kind']}-{int(run['at'])}.log",
-                Path(tempfile.gettempdir()) / f"jarvis-real-{int(run['at'])}")
+                Path(tempfile.gettempdir()) / f"jarvis-real-{int(run['at'])}-{run['tag']}")
 
     def real_rows(self, folder):
         """{seam: row} of the last run whose code lies in folder, or None while there is no readable one."""
@@ -8551,41 +8576,49 @@ class Conveyor:
 
     @staticmethod
     def real_undo(st, run, night):
-        """Takes the claim of a child that did not start back out of st. The start stays counted, so this ends; a
-        sha whose question did not start is settled."""
+        """Takes the claim of a child that did not start back out of st, all of it: no child, no start of the day,
+        no settled sha. What ends the tries is real_failed: one in REAL_ASK_S."""
         if st["run"] != run:
             return False
-        shas = [s for s in st["shas"] if s != run["sha"]] + [run["sha"]] * (run["kind"] == "prints")
-        st.update(run=None, night="" if night else st["night"], shas=shas[-REAL_SHAS:])
+        st.update(run=None, night="" if night else st["night"], starts=[t for t in st["starts"] if t != run["at"]],
+                  shas=[s for s in st["shas"] if s != run["sha"]])
         return True
 
     def real_start(self, kind, sha="", lane="", night=""):
         """Claims first (real_take, on the record as it is then), then starts the child without waiting."""
-        run = {"kind": kind, "at": self.now(), "sha": sha, "lane": lane}
+        run = {"kind": kind, "at": self.now(), "sha": sha, "lane": lane, "tag": os.urandom(4).hex()}
         folder, log, trial = self.real_paths(run)
         if sha and not self.real_same(folder, sha):
             if self.real_write(lambda st: st.update(shas=(st["shas"] + [sha])[-REAL_SHAS:])):
                 self.event("real_tools", state="candidate_skipped", lane=lane, sha=sha)
             return
-        if not self.real_write(lambda st: self.real_take(st, run, night)):
-            return
-        python, script = console_python(), str(folder / REAL_SCRIPT)
-        args = ([script, "--status"] if kind == "status" else ["-c", REAL_PRINTS_PY, str(folder / "scripts")]
+        if not self.real_write(lambda st: self.real_open(st) is not None and self.real_take(st, run, night)):
+            return  # asked again: a PAUSE may have come since real_tick looked
+        script, made = str(folder / REAL_SCRIPT), False
+        args = ([script, "--status"] if kind == "status" else
+                ["-c", REAL_SIDES_PY, REAL_PRINTS_PY, str(self.root / "scripts"), str(folder / "scripts")]
                 if kind == "prints" else [script, "--run", "--root", str(trial)])
         try:
+            python = console_python()  # no such file is a start that failed, like the others here
             log.parent.mkdir(parents=True, exist_ok=True)
             trial.mkdir()
+            made = True
             self.real_proc = self.popen(
                 [python, "-I", "-c", REAL_RUN_PY, f"{log}.rc", python, *args], cwd=str(folder),
                 env=lane_env(PYTHONUNBUFFERED="1"), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError as e:  # nothing started; any other error keeps the claim, because nobody knows
+            self.real_failed = self.now()
+            if made:
+                with contextlib.suppress(OSError):
+                    trial.rmdir()
             self.real_write(lambda st: self.real_undo(st, run, night))
             self.event("real_tools", state="error", error=type(e).__name__, on=kind)
 
     def real_poll(self, run):
         """None while the claimed child may still run. One over its limit is ended by the handle it was started
-        with; without a handle (conveyor restart) nothing is ended and its own wrapper's limit is waited out."""
+        with; without a handle (conveyor restart) nothing is ended and its own wrapper's limit is waited out, and
+        longer while the wrapper still holds its log: the clock may have jumped."""
         age = abs(self.now() - run["at"])
         if self.real_proc is not None:
             if self.real_proc.poll() is None:
@@ -8593,9 +8626,21 @@ class Conveyor:
                     with contextlib.suppress(OSError):
                         self.real_proc.kill()
                 return None
-        elif age <= REAL_GONE_S and real_bytes(f"{self.real_paths(run)[1]}.rc") is None:
+        elif real_bytes(f"{self.real_paths(run)[1]}.rc") is None and (
+                age <= REAL_GONE_S or self.real_held(self.real_paths(run)[1])):
             return None
         return self.real_finish(run)
+
+    @staticmethod
+    def real_held(log):
+        """True while a process has the log open (Windows refuses to rename it then); one not there is held by none."""
+        try:
+            os.replace(log, log)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        return False
 
     def real_finish(self, run):
         """Reads what an ended child left, frees the slot, tells it. The start that follows from it ({} = none);
@@ -8605,6 +8650,7 @@ class Conveyor:
         code = real_bytes(f"{log}.rc")
         code = int(code) if type(code) is str and re.fullmatch(r"-?[0-9]{1,10}", code) else None
         want, told, bad, clear, settle, keep = {}, None, {}, [], False, False
+        moved = bool(sha) and not self.real_same(folder, sha)  # then the answer may be of other files
         if kind == "status":
             rows = real_lines(real_bytes(log), REAL_ROW_RE)
             stale = {m[2]: m[3] for m in rows or () if m[2]}
@@ -8615,12 +8661,17 @@ class Conveyor:
                 clear = ["status"]
                 want = {"kind": "main"} if stale else {}
         elif kind == "prints":
-            rows, main = real_lines(real_bytes(log), REAL_PRINT_RE), self.real_rows(self.root)
-            keep = not rows or code != 0
-            if not keep and any(m[2].strip("-") != (main or {}).get(m[1], {}).get("hash") for m in rows):
+            sides = {"main": {}, "candidate": {}}
+            for m in real_lines(real_bytes(log), REAL_PRINT_RE) or ():
+                sides[m[1]][m[2]] = m[3]
+            main = sides["main"]
+            keep = not main or not sides["candidate"] or code != 0
+            if moved or keep:
+                settle, told = True, {"state": "candidate_skipped" if moved else "candidate_unreadable"}
+            elif any(main.get(name) != value for name, value in sides["candidate"].items()):  # a new seam too
                 want = {"kind": "candidate", "lane": run["lane"], "sha": sha}
             else:
-                settle, told = True, {"state": "candidate_unreadable" if keep else "unchanged"}
+                settle, told = True, {"state": "unchanged"}
         else:
             seams = {}
             for name, row in (self.real_rows(folder) or {}).items():
@@ -8633,23 +8684,24 @@ class Conveyor:
             ended = ("ok" if code == 0 and seams and not bad else "failed" if code == 1 and bad else "refused"
                      if code == 2 else "timeout" if code is None and abs(now - run["at"]) >= REAL_LIMIT_S
                      else "no_result")
+            if moved:
+                ended, bad = "moved", {}
             keep = ended not in ("ok", "failed")
-            if kind == "main":  # a green candidate does not say that main is well
-                clear = [name for name in seams if name not in bad] + ["run"] * (not keep)
+            clear = [] if moved else [name for name in seams if name not in bad] + ["run"] * (not keep)
             if keep:
                 bad["run"] = ended
             told = {"state": "result", "ended": ended, "seams": seams}
-        fresh = []
+        fresh, whose = [], "candidate " * (kind == "candidate")  # a candidate says nothing about main, well or ill
 
         def change(st):
             if st["run"] != run:
                 return False
             for name in clear:
-                st["told"].pop(name, None)
+                st["told"].pop(whose + name, None)
             for name, word in bad.items():
-                if word not in st["told"].get(name, []):
+                if word not in st["told"].get(whose + name, []):
                     fresh.append((name, word))
-                    st["told"][name] = (st["told"].get(name, []) + [word])[-50:]
+                    st["told"][whose + name] = (st["told"].get(whose + name, []) + [word])[-50:]
             st.update(run=None, shas=(st["shas"] + [sha] * settle)[-REAL_SHAS:])
 
         if not self.real_write(change):
