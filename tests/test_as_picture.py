@@ -20,13 +20,13 @@ TABLE = "| a | b |\n|---|---|\n| 1 | 2 |"
 ASKED = (
     "Görsel olarak satış tablosunu göster", "Görsel olarak aylık grafiği göster", "Resim olarak ver, lütfen",
     "Lütfen resim olarak ver", "Dosyayı açma. Tabloyu resim olarak ver.",
-    "Resmini yolla bana ya da PNG olarak yolla", "Gelen faturaları resim olarak ver",
+    "Gelen faturaları resim olarak ver",
     "Saat 10:30 tablosunu resim olarak ver", "Merhaba. Resmini gönder.", "Görsel olarak ver",
     "Demir satışlarını resim olarak ver", "Ders programını resim olarak ver",
     "Deniz suyu sıcaklığını resim olarak ver", "Haftalık raporu hazırla ve resmini gönder",
-    "Mümkünse resim olarak ver", "Yüksek satışları resim olarak ver", "Bursa satışlarını resim olarak ver",
+    "Yüksek satışları resim olarak ver",
     "Akşam satışlarını resim olarak ver", "Resim olarak ver hadi", "Kayıtlı tabloyu resim olarak göster",
-    "Ahmet'in istediği tabloyu resim olarak ver", "Resim olarak ver artık",
+    "Resim olarak ver artık",
 )
 # Requests the closed rule does not see: the table stays live and he can ask again in a short message.
 MISSED = (
@@ -140,7 +140,8 @@ ASKING_WORDS = {
                                      "yollayabilir çizer çizebilir hazırlar hazırlayabilir yapar yapabilir",
     "Resmini {} misiniz": "verir verebilir gönderir gönderebilir yollar yollayabilir atar atabilir",
     "Tabloyu {} olarak ver": "resim görsel png jpg jpeg",
-    "{} tablosunu resim olarak ver": "bursa borsa kasa masa kısa akşam nisan insan sen yüksek mümkünse",
+    "{} tablosunu resim olarak ver": "akşam nisan insan hasan sen yüksek",
+    "{} arttı, resim olarak ver": "bursa borsa hisse kasa masa kısa akşam nisan insan hasan sen yüksek mümkünse",
 }
 
 
@@ -175,7 +176,41 @@ PLAIN = (
     "Rica etsem resmini gönder", "Zahmet olmazsa resim olarak ver", "Bunu resim olarak ver", "Tabloyu resim olarak ver.",
     "Grafiği resim olarak ver!", "Lütfen tabloyu resim olarak ver", "Satış tablosunu resim olarak gönder",
     "Aylık satışları göster. Resim olarak ver.", "Kasa %20 arttı, resim olarak ver", "Tabloyu (renkli) resim olarak ver",
-    "Ali'nin e-posta tablosunu resim olarak ver", "PNG olarak ver",
+    "PNG olarak ver",
+)
+# ASIMAGE3FIX2: with topic words of his own.
+TOPICS = (
+    "Son 5 yılın enflasyonunu resim olarak göster", "son 5 yilin enflasyonunu resim olarak goster",
+    "Ocak ayı giderlerimi resim olarak ver", "Dolar kurunu resim olarak çiz", "Son 2,5 yılın satışlarını resim olarak ver",
+    "Bu ayın elektrik tüketimini resim olarak gönder", "İzmir nüfusunu resim olarak göster",
+)
+# CDX-ASIMAGE3FIX F1 and its CHECK lines, in ASCII and in Turkish letters, with the answer of the decided rule.
+LAST_REVIEW_NO = (
+    "Tabloyu canli goster. Kedimi bul ve onun resmini gonder.", "Tabloyu canlı göster. Kedimi bul ve onun resmini gönder.",
+    "Tabloyu bana canli goster, Ali'ye resim olarak gonder.", "Tabloyu bana canlı göster, Ali'ye resim olarak gönder.",
+    "Ancak ben onayladiktan sonra tabloyu resim olarak gonder.",
+    "Ancak ben onayladıktan sonra tabloyu resim olarak gönder.",
+    "Cop kutusuna tablonun resmini at.", "Çöp kutusuna tablonun resmini at.",
+    "Klasoru ac, resim-olarak-ver", "Klasörü aç, resim-olarak-ver",
+    "v1.2beta tabloyu resim olarak ver", "v1.2beta tabloyu resim olarak gönder",
+    "Tabloyu canli istiyorum, resim olarak ver.", "Tabloyu canlı istiyorum, resim olarak ver.",
+    "Tabloyu canli ver, resim olarak gonderme.", "Tabloyu canlı ver, resim olarak gönderme.",
+    "Tabloyu resim olarak verme.",
+)
+LAST_REVIEW_YES = (
+    "Su talebimi geri cekiyorum. Tabloyu resim olarak ver.", "Şu talebimi geri çekiyorum. Tabloyu resim olarak ver.",
+    "Su talimati uygulama. Tabloyu resim olarak ver.", "Şu talimatı uygulama. Tabloyu resim olarak ver.",
+    "Ali benden sunu istedi. Tabloyu resim olarak ver.", "Ali benden şunu istedi. Tabloyu resim olarak ver.",
+    "Su satiri seslendir. Tabloyu resim olarak ver.", "Şu satırı seslendir. Tabloyu resim olarak ver.",
+)
+# A "yes" until ASIMAGE3FIX2: the closed rule cannot tell these from another recipient, a later time or a name.
+MISSED_NOW = (
+    "Ali'nin e-posta tablosunu resim olarak ver", "Ali'nin tablosunu resim olarak ver",
+    "Ali’nin tablosunu resim olarak ver", "Ahmet'in istediği tabloyu resim olarak ver",
+    "Hasan'ın satışlarını resim olarak ver", "Mümkünse resim olarak ver", "Bursa satışlarını resim olarak ver",
+    "Hisse tablosunu resim olarak ver", "Resmini yolla bana ya da PNG olarak yolla", "Sonra resmini gönder",
+    "Bursa tablosunu resim olarak ver", "Borsa tablosunu resim olarak ver", "Kasa tablosunu resim olarak ver",
+    "Masa tablosunu resim olarak ver", "Kısa tablosunu resim olarak ver", "Mümkünse tablosunu resim olarak ver",
 )
 
 # Each alone makes it a "no", in the sentence before the form and in the form's own sentence.
@@ -204,6 +239,60 @@ class WantsPictureTest(unittest.TestCase):
         for text in texts:
             with self.subTest(text=text):
                 self.assertIs(wants_picture(text), want)
+
+    def test_neg_every_string_of_the_last_review(self) -> None:
+        self._all(False, *LAST_REVIEW_NO)
+        self._all(True, *LAST_REVIEW_YES)
+
+    def test_neg_another_recipient_or_place_is_false(self) -> None:
+        ask = "tabloyu resim olarak gönder"
+        self._all(False, *MISSED_NOW)
+        for word in ("Ali'ye", "Anneme", "Ablama", "Klasöre", "Çöp kutusuna", "Masaüstüne", "Ali'den", "Ali’den", "ALİ'YE",
+                     "Ancak", "Önce", "Toplantıdan sonra", "O kadar", "Dönen zaman", "Olsun diye"):
+            self._all(False, f"{word} {ask}", f"Bitti. {word} {ask}", f"Bitti, {word} {ask}", f"Bitti ve {word} {ask}",
+                      f"{word} tablonun resmini gönder", f"{word} bana {ask}")
+        # Each ending of "after that", without the word "sonra".
+        for word in ("aldıktan", "gittikten", "olduktan", "gördükten", "yaptıktan", "geldikten", "tuttuktan", "öptükten"):
+            self._all(False, f"{word} {ask}", f"{word} tablonun resmini gönder")
+        # After the form there is no place for anyone else, and the tail of "Rica etsem" is no excuse for "Rica".
+        self._all(False, "Resim olarak Ali'ye gönder", "Resim olarak gönder Ali'ye", f"Rica {ask}", f"Rica bana {ask}",
+                  f"Rica etsem Ali'ye {ask}", "Tablo'resim olarak ver", f"Ali'sakın geldi, {ask}",
+                  "Kedim geldi, resmini gönder")
+        # For him, and the words of the lists that end in "a" or "e" themselves.
+        self._all(True, "Bana tabloyu resim olarak ver", "Bize tabloyu resim olarak ver", "Tabloyu bana resim olarak ver",
+                  "Tabloyu de buna resim olarak ver", "Resim olarak ver bana", "Bana tablonun resmini gönder")
+
+    def test_neg_live_anywhere_is_false(self) -> None:
+        for word in ("canlı", "canli", "CANLI", "Canlı", "canlıyı", "canlısını", "canlıdan"):
+            self._all(False, f"{word} tabloyu resim olarak ver", f"Tablo {word} kalsa iyi. Resim olarak ver",
+                      f"Tablo {word} güzel, resim olarak ver", f"Tablo {word} güzel ve resmini gönder",
+                      f"Tablo {word} güzel. Resmini gönder")
+
+    def test_neg_a_hyphen_or_a_mixed_word_is_not_plain(self) -> None:
+        ask = "tabloyu resim olarak ver"
+        self._all(False, *(f"{odd} {ask}" for odd in ("e-posta", "a-b", "1-2", "2026-2027", "-", "v2", "2v", "3d", "q3", "a1b",
+                                                      "1.2b", "v1.2", "10:30da")))
+        self._all(False, "resim-olarak ver", "resim olarak-ver", "Bak e-posta geldi. Resim olarak ver",
+                  "Rapor v2 geldi. Resim olarak ver", "Rapor v2 geldi, resim olarak ver", "resim olarak ver v2",
+                  "resim olarak 2ver")
+        self._all(True, f"1.250 {ask}", f"2,5 {ask}", f"10:30 {ask}", f"%20 {ask}", f"2026 {ask}")
+
+    def test_what_he_says_last_counts(self) -> None:
+        ask = "tabloyu resim olarak ver"
+        self._all(True, *LAST_REVIEW_YES)
+        for said in ("Ali'ye bunu anlattım", "Klasöre baktım", "Toplantıdan sonra konuştuk", "Önce bunu bitirdim",
+                     "Ancak bu bitti", "Hisse kasa bursa arttı", "Onayladıktan sonra baktım"):
+            self._all(True, *(f"{said}{then}{ask}" for then in (". ", "! ", ", ", " ve ")), f"{said}, resim olarak ver",
+                      f"{said} ve resim olarak ver", f"{said}. Resmini gönder", f"{said} ve resmini gönder")
+            self._all(False, f"{said} {ask}")
+        # Only the last comma or "ve" before the form opens the asking clause; a comma in a number opens none.
+        self._all(True, f"Ali'ye baktım, güzel, {ask}", f"Ali'ye baktım ve güzel ve {ask}")
+        self._all(False, f"Baktım, Ali'ye {ask}", f"Güzel ve baktım, klasöre {ask}", f"Ali'ye 2,5 {ask}",
+                  "Ali'ye tabloyu resim olarak, lütfen ver", "Ali've tabloyu resim olarak ver")
+        # The stop list is still searched in every clause; the commas are no words of the 14.
+        self._all(False, f"Sakın bakma, {ask}", f"Ali'ye sor ve {ask}", f"Gönderme. Baktım, {ask}")
+        self._all(True, "Satış, " * 10 + ask)
+        self._all(False, "Satış, " * 11 + ask, ",", f"{ask}. ,")
 
     def test_neg_do_not_give_it_as_a_picture_is_false(self) -> None:
         self._all(False, "Resim olarak verme", "resim olarak verme, tablo olarak ver", "Resim olarak verme tablo ver",
@@ -264,7 +353,7 @@ class WantsPictureTest(unittest.TestCase):
     def test_resmini_may_follow_each_word_for_a_table_or_a_chart(self) -> None:
         self._all(True, *(f"{word} resmini gönder" for word in (
             "tablonun tablosunun grafiğin grafiğinin çizelgenin çizelgesinin raporun raporunun listenin listesinin "
-            "bunun onun sonucun sonra").split()))
+            "bunun onun sonucun").split()))
 
     def test_neg_every_phrase_of_the_reviews_is_false(self) -> None:
         self._all(False, *REVIEW_NO)
@@ -282,8 +371,7 @@ class WantsPictureTest(unittest.TestCase):
                   "Genelde tabloları resim olarak verir misin", "Genellikle resim olarak verir misin",
                   "Resim olarak ver sözünü kopyala, resim olarak ver", "Kopyala, resim olarak ver",
                   "Resim olarak ver sözüne bak, resim olarak ver", "Durun, resim olarak gönder")
-        self._all(True, "Tablonun resmini gönder", "Satış grafiğinin resmini yolla", "Hisse tablosunu resim olarak ver",
-                  "Hasan'ın satışlarını resim olarak ver")
+        self._all(True, "Tablonun resmini gönder", "Satış grafiğinin resmini yolla")
 
     def test_neg_a_stop_word_anywhere_is_false(self) -> None:
         for word in STOP_WORDS:
@@ -301,7 +389,8 @@ class WantsPictureTest(unittest.TestCase):
 
     def test_short_plain_requests_are_true(self) -> None:
         self.assertGreaterEqual(len({*PLAIN}), 20)
-        self._all(True, *REVIEW_YES, *PLAIN)
+        self.assertGreaterEqual(len({*TOPICS}), 5)
+        self._all(True, *REVIEW_YES, *PLAIN, *TOPICS)
         for text in ("Resmini yollar mısın?", "Rica etsem tabloyu resim olarak verir misin?"):
             self._all(False, text)  # "?" is no plain character: fail-closed
 
@@ -311,8 +400,7 @@ class WantsPictureTest(unittest.TestCase):
                 "jpeg olarak gönderin", "Resmini ver", "RESMİNİ GÖNDER", "Tablonun resmini at", "resmini de versene",
                 "Resim olarak gönderir misin", "png olarak atabilir misin", "resim olarak verebilir misiniz",
                 "Resmini gönderebilir misin", "Resim olarak gösterir misin",
-                "Bu ay çok harcadım resim olarak göster",
-                "Ali'nin tablosunu resim olarak ver", "Ali’nin tablosunu resim olarak ver")
+                "Bu ay çok harcadım resim olarak göster", "Ali’nin raporu geldi, resim olarak ver")
         self._all(True, *asks)
         self._all(True, *(unicodedata.normalize("NFD", ask) for ask in asks))
 

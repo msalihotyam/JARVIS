@@ -1,9 +1,10 @@
 """Does Salih's own message ask for the answer AS A PICTURE? (ASIMAGE1; a small closed rule: ASIMAGE3FIX)
 
 Pure: text in, one bool out; no model, no file, no log. This is no reader of sentences: only a short,
-plain message that ENDS with one of a few asking forms, and holds no stop word, is a yes. Everything
-else (long, decorated, quoted, a question mark, a second line) is False, because False keeps the live
-table and chart, and he can ask again in a short message.
+plain message that ENDS with one of a few asking forms, and holds no stop word, is a yes. What he says
+last counts (ASIMAGE3FIX2): a clause before the asking one is searched for stop words only, and the asking
+clause names nobody and no place else. Everything else (long, decorated, quoted, a question mark, a hyphen,
+a second line) is False, because False keeps the live table and chart, and he can ask again in a short message.
 """
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ MAX_SENTENCES = 2
 
 _FOLD = str.maketrans("İIığĞüÜşŞöÖçÇâÂîÎûÛ’", "iiigguussooccaaiiuu'")
 _LETTERS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
-_MARKS = frozenset(" .,!:%()-'")
+_MARKS = frozenset(" .,!:%()'")
 
 # The form, read from the end of the message: "<picture> olarak" or "resmini", fillers, a verb, a small tail.
 _PICTURE = frozenset({"resim", "gorsel", "png", "jpg", "jpeg"})
@@ -31,8 +32,11 @@ _GAP = frozenset("bana bize lutfen hemen simdi de da bunu buna artik bir renkli 
                  "grafigi grafigini cizelge cizelgesini satis aylik haftalik yillik".split())
 # What "resmini" may follow: "kedinin resmini" and "pasaport resmini" are another picture.
 _OF = frozenset("tablonun tablosunun grafigin grafiginin cizelgenin cizelgesinin raporun raporunun listenin "
-                "listesinin bunun onun sonucun ve sonra etsem olmazsa".split())
+                "listesinin bunun onun sonucun ve etsem olmazsa".split())
 _TAIL = frozenset("lutfen bana bize hemen simdi artik hadi haydi bunu tabloyu grafigi".split())
+# In the asking clause, outside the lists above: somebody or some place else (the dative), or a later time.
+_ELSE = frozenset("ancak once sonra kadar zaman diye".split())
+_ELSE_ENDS = ("a", "e", "diktan", "dikten", "duktan", "dukten", "tiktan", "tikten", "tuktan", "tukten")
 
 # One of these anywhere makes it a no: a refusal, a question, a condition, a task on a text, talk about the phrase.
 _STOP = frozenset(
@@ -44,7 +48,7 @@ _STOP_STARTS = (
     "hangi", "sakin", "vazgec", "istem", "gerek", "olma", "iptal", "unut", "bosver", "verme", "gonderme", "yollama", "cizme",
     "yapma", "atma", "gosterme", "hazirlama", "etme", "cevir", "tercume", "duzelt", "ozetle", "acikla", "yaz", "soyle",
     "soylu", "diy", "dedi", "deme", "deyi", "cumle", "kelime", "ifade", "komut", "buton", "dugme", "tus", "secene",
-    "mesaj", "metin", "metni", "baslik", "basligi", "kisalt", "tekrarla", "kopyala", "buyur", "sozu")
+    "canli", "mesaj", "metin", "metni", "baslik", "basligi", "kisalt", "tekrarla", "kopyala", "buyur", "sozu")
 _STOP_ENDS = ("sa", "se", "sam", "sem", "san", "sen", "sak", "sek", "saniz", "seniz", "salar", "seler",
               "inca", "ince", "unca", "unce")  # a condition, or a later time
 _NO_CONDITION = frozenset("bursa borsa hisse kasa masa kisa aksam nisan insan hasan sen yuksek mumkunse".split())
@@ -52,30 +56,33 @@ _COURTESY = frozenset({("rica", "etsem"), ("zahmet", "olmazsa")})
 
 
 def _sentences(text: str) -> list[list[str]] | None:
-    """The folded words of each sentence, or None when the text is not plain."""
+    """The folded words of each sentence, or None when the text is not plain. A comma is a word of its own,
+    and a word that follows an apostrophe keeps it: "'ye"."""
     out: list[list[str]] = []
     plain: list[str] = []
     for at, char in enumerate(text):
         before, after = text[at - 1:at], text[at + 1:at + 2]
         if char in _LETTERS:
+            if before in _LETTERS and before.isdigit() != char.isdigit():
+                return None  # v2, 3d: a name or a code
             plain.append(char)
         elif char not in _MARKS:
-            return None  # a quote, a backtick, "?", "~", a slash, an emoji, a hidden character, a new line
-        elif char in ".:" and before.isdigit() and after.isdigit():
-            plain.append(char)  # 1.250 and 10:30
+            return None  # a quote, a backtick, "?", "~", a slash, a hyphen, an emoji, a hidden character, a new line
+        elif char in ".,:" and before.isdigit() and after.isdigit():
+            plain.append(char)  # 1.250, 2,5 and 10:30
         elif char == ":":
             return None  # what follows is somebody's text
-        elif char in "-'":
+        elif char == "'":
             if before not in _LETTERS or after not in _LETTERS:
-                return None  # a quote or a list item, not Ali'nin or e-posta
-            plain.append(" ")
+                return None  # a quote, not Ali'nin
+            plain.append(" '")
         elif char in ".!":
             if after not in ("", " "):
                 return None  # a file name
             out.append("".join(plain).split())
             plain = []
         else:
-            plain.append(f" {char} " if char in "()" else " ")
+            plain.append(f" {char} " if char in "()," else " ")
     out.append("".join(plain).split())
     return [words for words in out if words]
 
@@ -84,6 +91,7 @@ def _stops(words: list[str]) -> bool:
     for at, word in enumerate(words):
         if (*words[at - 1:at], word) in _COURTESY:
             continue
+        word = word.removeprefix("'")
         if word in _STOP or word.startswith(_STOP_STARTS) or (word.endswith(_STOP_ENDS) and word not in _NO_CONDITION):
             return True
     return False
@@ -110,13 +118,33 @@ def _form_at(words: list[str]) -> int | None:
     return None
 
 
+def _names_else(sentence: list[str], start: int) -> bool:
+    """Does the asking clause, the words after the last comma or "ve" before the form, name somebody or some
+    place else, or a later time? `start` counts the words without the commas."""
+    clause: list[str] = []
+    for word in sentence:
+        if word == ",":
+            clause = []
+            continue
+        if not start:
+            break
+        start -= 1
+        clause = [] if word == "ve" else [*clause, word]
+    return any(word.startswith("'") or word in _ELSE or word.endswith(_ELSE_ENDS)
+               for at, word in enumerate(clause)
+               if word not in _GAP | _OF | _TAIL and (word, *clause[at + 1:at + 2]) not in _COURTESY)
+
+
 def wants_picture(text: object) -> bool:
-    """True only for a short plain message that ends with an asking form and holds no stop word."""
+    """True only for a short plain message that ends with an asking form, for him, and holds no stop word."""
     if type(text) is not str or len(text) > MAX_CHARS:
         return False
     sentences = _sentences(unicodedata.normalize("NFC", text.strip()).translate(_FOLD).lower())
-    if not sentences or len(sentences) > MAX_SENTENCES or sum(map(len, sentences)) > MAX_WORDS:
+    if not sentences or len(sentences) > MAX_SENTENCES:
         return False
-    *first, last = sentences
+    *first, last = [[word for word in words if word != ","] for words in sentences]
+    if sum(map(len, [*first, last])) > MAX_WORDS:
+        return False
     start = _form_at(last)
-    return start is not None and not any(map(_stops, [*first, last[:start]]))
+    return (start is not None and not any(map(_stops, [*first, last[:start]]))
+            and not _names_else(sentences[-1], start))
