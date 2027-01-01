@@ -1077,6 +1077,7 @@ Report build/reports/{ID}.md (C7) with "PARENT: {PARENT}".
 """
 # REBASEGATE1: a ready member that origin/main moved under goes back as ONE rebase lane, not into a train
 REBASE_READ_MAX = 256 * 1024  # the prompt/report a Run line is read from: other processes' output
+PROMPT_OLD_N = 8  # CONVSTOP2: names tried for the other text of one prompt (.old, .old.old, ...)
 REBASE_LOG_N = 5  # main commits named per stale verdict (git log -n)
 REBASE_MOD_RE = re.compile(r"\btests(?:\.[A-Za-z_][A-Za-z0-9_]*)+")
 # STACKAUTO1: before an RB lane, a model-free replay of the picks onto origin/main in a temporary worktree
@@ -2403,6 +2404,22 @@ def chain_link(st):
     return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
 
 
+def prompt_bytes(path):
+    """CONVSTOP2 (CK09): the bytes of a prompt file, None when there is none. ValueError: a link, no regular
+    file or over the cap, so it cannot be kept; another OSError goes up (nobody knows what stands there)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if chain_link(st) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{path.name} is a link or no regular file")
+    with open(path, "rb") as f:
+        data = f.read(REBASE_READ_MAX + 1)
+    if len(data) > REBASE_READ_MAX:
+        raise ValueError(f"{path.name} is over {REBASE_READ_MAX} bytes")
+    return data
+
+
 def chain_minor_only(text):
     """U1RULE1: the report's finding lines when every one is "F<n> MINOR|NIT" (case-sensitive), the
     report has no non-ASCII letter and names no graver severity; else None (the strict gate decides)."""
@@ -2753,6 +2770,7 @@ class Conveyor:
         self.fetch = fetch  # PHONECMD: ntfy_poll on the real loop only; None -> phone commands off
         self.spawn = spawn  # PHONECMDFIX4: restart_task on the real loop only; None -> restart refused
         self.ci_attempt = self.ci_waiting = None  # set by the last look at a CI run
+        self.ci_claimed = set()  # CONVSTOP2: shas whose first rerun THIS process claimed (and then asked for)
         self.restart_pending = False  # set by "yeniden"; restart_go spawns after the tick's writes
         self.restart_done = False  # PHONECMDFIX2: restart_confirm retried per heartbeat until True
         self.beats = 0  # heartbeats of this pid; the 2nd confirms a phone restart
@@ -9026,7 +9044,7 @@ class Conveyor:
             if st == "GREEN":
                 if self.push_deferred(ap.get("breaker")):
                     ln.pop("ap", None)  # a later pass retries
-                elif train or not self.chain_int_rerun(name, ln, ap):
+                elif train or not self.chain_int_rerun(name, ln, ap, lanes):
                     self.auto_approve(name, ln, lanes, ap)
             elif st == "BLOCKED" and role is None and not name.endswith("-R") and not train:
                 self.fix_or_cede(name, ln, chains, ap)  # N6CEDEWIRE1 R17R18
@@ -9513,6 +9531,36 @@ class Conveyor:
         if n == REBASE_WT_TRIES:
             self.page(f"rebase auto: temporary worktree {name} not removed: {str(out)[:120]}")
 
+    def write_prompt(self, path, text):
+        """CONVSTOP2: write a prompt whose row comes next. Another text already there (a pass that stopped
+        before the row) is first kept beside it: name + ".old", created exclusively, never through a link and
+        never over a file. True = written; False = not now (a later pass tries again); None = it cannot be kept."""
+        try:
+            was, side = prompt_bytes(path), path
+            same = was is None or was.replace(b"\r\n", b"\n") == text.encode("utf-8").replace(b"\r\n", b"\n")
+            for _ in range(0 if same else PROMPT_OLD_N):
+                side = side.with_name(side.name + ".old")
+                kept = prompt_bytes(side)
+                if kept is None:
+                    fd = os.open(side, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+                                 | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(was)
+                        f.flush()
+                        os.fsync(f.fileno())
+                if kept in (None, was):
+                    same = True
+                    break
+            if not same:
+                raise ValueError(f"{path.name} already has {PROMPT_OLD_N} older texts")
+            return self.write_atomic(path, text)
+        except ValueError as e:
+            self.error(f"prompt {path.name} not written: {e}")
+            return None
+        except OSError as e:
+            self.error(f"prompt {path.name} not written: {e}")
+            return False
+
     def rebase_member(self, m, om, since, run, lanes, ap, mods=None):
         """REBASEGATE1: queue ONE "<SRC>RB" lane for a stale ready member (same tier and model, its picks
         replayed onto origin/main as one commit, its Run line rerun); a second stale bounce of the same
@@ -9527,9 +9575,12 @@ class Conveyor:
         nid, slices = f"{root}RB", self.load_backlog()[0]
         s = next((x for x in slices if isinstance(x, dict) and x.get("id") == src), None)
         prompt = f"build/conveyor/prompts/{nid}.md"
-        if nid in lanes or any(isinstance(x, dict) and x.get("id") == nid for x in slices) or (self.root / prompt).exists():
+        known = {str(x.get("id")).upper() for x in slices if isinstance(x, dict)} | {str(x).upper() for x in lanes}
+        if nid.upper() in known:  # Windows knows one prompt file for both spellings
             recs[root] = {"id": nid, "key": m.get("key"), "at": self.now()}  # queued by a pass whose save failed
             return "rebase_exists"
+        if (self.root / prompt).exists():  # CONVSTOP2: a pass stopped between the prompt and its row
+            mods = None  # the replay had its turn before that prompt; both are written again below
         if mods is not None and run and not run_operands(run)[1]:  # F7: an unread operand would leave its test out
             self.event("rebase_auto_skipped", src=src, key=m.get("key"), sha=m.get("sha"), main=om, why="a Run operand cannot be read")
         elif mods is not None:
@@ -9566,10 +9617,13 @@ class Conveyor:
             lst = blob.get("slices") if isinstance(blob, dict) else blob
             if not why and not isinstance(lst, list):
                 why = "backlog.json: no slices list"
+            if not why and any(isinstance(x, dict) and str(x.get("id")).upper() == nid.upper() for x in lst):
+                recs[root] = {"id": nid, "key": m.get("key"), "at": self.now()}  # a row load_backlog left out
+                return "rebase_exists"
             if not why:
                 lst.append(new)
                 (self.root / prompt).parent.mkdir(parents=True, exist_ok=True)
-                if not (self.write_atomic(self.root / prompt, ptxt)
+                if not (self.write_prompt(self.root / prompt, ptxt)
                         and self.write_atomic(f, json.dumps(blob, indent=2, ensure_ascii=False) + "\n")):
                     why = "write failed"
         if why:  # fail closed: the stale member still stays off the train; the orchestrator decides
@@ -10668,20 +10722,26 @@ class Conveyor:
         a.write_text("", encoding="utf-8")
         os.utime(a, (self.now(), self.now()))
 
-    def chain_int_rerun(self, name, ln, ap):
+    def chain_int_rerun(self, name, ln, ap, lanes=None):
         """CONVCHAIN3: a GREEN chain INT whose candidate is no longer a fast-forward of origin/main
         gets ONE rerun <INT>-R<n> (n <= 2): the same prompt (picks, expected files, review evidence)
-        on the current main. Its candidate is never pushed. True when this took the lane."""
+        on the current main. Its candidate is never pushed. True when this took the lane.
+        CONVSTOP2: a prompt there that no row, lane or backlog slice knows is from a pass that stopped
+        before its row was saved: it gets its row now."""
         c = ln.get("ci")
         sha = c.get("sha") if isinstance(c, dict) and c.get("cand") else None
         if not (isinstance(sha, str) and SHA_RE.fullmatch(sha) and name.upper() in chain_int_ids(ap)):
             return False
+        base = re.sub(r"-R\d+$", "", name)
+        mine = f"{base}-R{int(name[len(base) + 2:] or 0) + 1}"
+        if mine.upper() in chain_int_ids(ap):  # CONVSTOP2: its row was saved, a stop lost only the lane's mark
+            ln["rerun"] = mine
+            return True
         try:
             if self.cmd(["git", "fetch", "origin", "main"])[0] != 0 or self.is_ancestor("refs/remotes/origin/main", sha):
                 return False  # unknown, or still a fast-forward: the push gate decides
         except RuntimeError:
             return False
-        base = re.sub(r"-R\d+$", "", name)
         slices = ap.get("chain_slices", [])
         n = 1 + sum(bool(re.fullmatch(re.escape(base) + r"-R\d+", s.get("id", ""), re.I)) for s in slices)
         nid = f"{base}-R{n}"
@@ -10713,11 +10773,18 @@ class Conveyor:
             h, why = check_header(text, main)
             why = why or validate_slice(new) or (None if h and h["lane"] == nid else "rerun header rendered wrong")
             if not why and dest.exists():
-                why = f"{new['prompt']} already exists"
+                rows, errs = self.load_backlog()
+                known = {str(x.get("id")).upper() for x in rows + slices} | {str(x).upper() for x in lanes or ()}
+                if lanes is None or errs or nid.upper() in known:  # an id nobody can rule out is known
+                    why = f"{new['prompt']} already exists"
             if not why:
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                if not self.write_atomic(dest, text):
+                done = self.write_prompt(dest, text)
+                if done is None:
+                    why = f"{new['prompt']} holds another text that cannot be kept"
+                elif not done:
                     raise OSError(f"{new['prompt']} not written")
+            if not why:
                 ap["chain_slices"] = slices + [new]
                 ln["rerun"] = nid
                 self.chain_pending.append(dict(src=base, step="INT-RERUN", id=nid, sha=sha, main=main))
@@ -10733,29 +10800,69 @@ class Conveyor:
                              "roots": sorted({root_id(x[0]) for x in ap.get("bad", [])})}
             self.event("breaker", state="open", reason=reason[:300])
 
-    def ci_rerun_claim(self, name, sha, third=False):
+    def ci_rerun_claim(self, name, sha, third=False, url=None):
         """True once per sha: the automatic CI rerun of `sha` is recorded in autopilot.json
         before gh runs, so no other lane or re-dispatch of the sha gets one (BREAKERFIX F2).
         Unreadable state or a failed write: False, the result stands (fail closed).
         TRAINRERUN1: third = the one more run after a second red by listed tests only; also once per
         sha, and only on top of a rerun gh accepted, so a sha never gets more than 3 runs (the restart of
         a run GitHub never started is counted by itself: ci_queue_claim).
-        TRAINSLOT1: "open" stands in the record until gh accepted that first rerun (ci_rerun_accepted)."""
+        TRAINSLOT1: "open" stands in the record until gh accepted that first rerun (ci_rerun_accepted).
+        CONVSTOP2: the first claim also names the run and the attempt it asks about (ci_rerun_again)."""
+        try:
+            with file_lock(self.base / "ci_rerun.lock"):  # one caller between the look and the save
+                ap = self.auto_state()
+                if ap is None:
+                    return False
+                done, claim = ap.get("ci_rerun", {}).get(sha), {"lane": name, "ts": self.now()}
+                if third:
+                    if done is None or "third" in done or "open" in done:
+                        return False
+                    claim = {**done, "third": claim}
+                elif done is not None:
+                    return False
+                else:
+                    claim.update(open=True, attempt=self.ci_attempt, run=url)
+                # ponytail: ci_rerun is never pruned (one small dict per CI'd sha); prune by ts if it grows
+                ap.setdefault("ci_rerun", {})[sha] = claim
+                if not third:
+                    self.ci_claimed.add(sha)  # before the save: one that failed is no stopped pass
+                return self.ci_claim_save(ap)
+        except OSError as e:
+            self.error(f"ci rerun claim {sha[:7]}: {e}")
+            return False
+
+    def ci_rerun_again(self, name, sha, url):
+        """CONVSTOP2: True once when the claim of `sha` was saved by a process that stopped before gh answered:
+        it is this lane's, still open, has no answer, names this very run, and gh still shows the attempt it
+        was made for. "again" is saved before gh runs, so a second stop asks no more. In doubt False."""
+        if sha in self.ci_claimed:
+            return False  # this process asked; what gh said to it stands
+        try:
+            with file_lock(self.base / "ci_rerun.lock"):
+                ap = self.auto_state()
+                recs = ap.get("ci_rerun") if ap else None
+                rec = recs.get(sha) if isinstance(recs, dict) else None
+                if not isinstance(rec, dict) or rec.get("lane") != name or rec.get("open") is not True:
+                    return False
+                was, now = CI_RUN_RE.search(str(rec.get("run"))), CI_RUN_RE.search(str(url))
+                if "again" in rec or "rc" in rec or not was or not now or was.group(1) != now.group(1):
+                    return False
+                if not type(rec.get("attempt")) is type(self.ci_attempt) is int or rec["attempt"] != self.ci_attempt:
+                    return False
+                rec["again"] = True
+                return self.ci_claim_save(ap)
+        except OSError as e:
+            self.error(f"ci rerun claim {sha[:7]}: {e}")
+            return False
+
+    def ci_rerun_refused(self, sha, rc):
+        """CONVSTOP2: gh answered the first rerun of `sha` with `rc`: it stays claimed and is not asked again."""
         ap = self.auto_state()
-        if ap is None:
-            return False
-        done, claim = ap.get("ci_rerun", {}).get(sha), {"lane": name, "ts": self.now()}
-        if third:
-            if done is None or "third" in done or "open" in done:
-                return False
-            claim = {**done, "third": claim}
-        elif done is not None:
-            return False
-        else:
-            claim["open"] = True
-        # ponytail: ci_rerun is never pruned (one small dict per CI'd sha); prune by ts if it grows
-        ap.setdefault("ci_rerun", {})[sha] = claim
-        return self.ci_claim_save(ap)
+        rec = ap.get("ci_rerun", {}).get(sha) if ap else None
+        if isinstance(rec, dict):
+            rec["rc"] = rc
+            self.ci_claim_save(ap)
 
     def ci_claim_save(self, ap):
         """True = the claim just put into `ap` is recorded in autopilot.json."""
@@ -11206,7 +11313,8 @@ class Conveyor:
         # a record that cannot be read or written is a result (TRAINRERUN1: a red by listed tests only gets run 3)
         ids = self.ci_failed_log(name, ci, url) if state == "failure" else []
         red = {"failed_tests": ids} if ids else {}
-        if state in ("cancelled", "failure") and not ln["ci"].get("rerun") and self.ci_rerun_claim(name, ci["sha"]):
+        if state in ("cancelled", "failure") and not ln["ci"].get("rerun") and (
+                self.ci_rerun_claim(name, ci["sha"], url=url) or self.ci_rerun_again(name, ci["sha"], url)):
             m = CI_RUN_RE.search(url or "")
             try:
                 rc, _ = (self.cmd(["gh", "run", "rerun", m.group(1)] + ["--failed"] * (state == "failure"))
@@ -11221,6 +11329,7 @@ class Conveyor:
                 self.ci_asked(ln["ci"], url)
                 return self.ci_slow(name, ln, f"the {'failed' if state == 'failure' else 'cancelled'} run was "
                                               "re-run once")
+            self.ci_rerun_refused(ci["sha"], rc)
         elif self.flaky_rerun(name, ci, url, ids):  # ids: a failure only
             return self.ci_slow(name, ln, "red only by tests listed in flaky_main.json: run 3 asked for")
         line = f"CI: {url} {state}"
