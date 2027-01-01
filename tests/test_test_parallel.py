@@ -491,9 +491,11 @@ class RedUnitLineTests(unittest.TestCase):
     RED = ("test_a (tests.{0}.X.test_a) ... FAIL\n\n======\nFAIL: test_a (tests.{0}.X.test_a)\nboom\n\n"
            "Ran 1 test in 0.1s\n\nFAILED (failures=1)\n")
 
-    def run_units(self, outputs, *, workers=1, stream=None, on_end=None, hang=()):
+    def run_units(self, outputs, *, workers=1, stream=None, on_end=None, hang=(), locks=None, ui=(),
+                  clock=lambda: 100.0):
         """main() over one fake unit per module of ``outputs`` (red = exit 1), in that order:
-        (exit code, stdout). ``on_end(module)`` is called just before a unit's child ends."""
+        (exit code, stdout). ``on_end(module)`` is called just before a unit's child ends. With ``locks``
+        (a temp folder) the run takes its real pool tokens and UI lock there; ``ui`` names the UI modules."""
         stream = stream or _Stream()
         names = list(outputs)
         ids = [f"tests.{name}.X.test_a" for name in names]
@@ -516,22 +518,24 @@ class RedUnitLineTests(unittest.TestCase):
                              poll=(lambda: None) if name in hang else end, wait=end)
 
         env = {k: v for k, v in os.environ.items() if k not in ("CI", "JARVIS_DB_TRIPWIRE")}
+        pool_for, ui_lock_for = (tp.pool_for, tp.ui_lock_for) if locks else (lambda *a: (None, 0, workers), lambda *a: None)
         with (mock.patch.dict(os.environ, env, clear=True), mock.patch.object(tp, "SHARDED", False),
+              mock.patch.object(tp, "lock_dir", lambda: locks),
               mock.patch.object(tp, "discover", lambda selected: names),
-              mock.patch.object(tp, "ui_modules", lambda found: set()),
+              mock.patch.object(tp, "ui_modules", lambda found: set(ui)),
               mock.patch.object(tp, "discover_tests", lambda python, found, serial: discovery),
               mock.patch.object(tp, "load_durations", lambda path=None, key="classes": records if key == "classes" else {}),
-              mock.patch.object(tp, "pool_for", lambda *a: (None, 0, workers)),
-              mock.patch.object(tp, "ui_lock_for", lambda *a: None),
+              mock.patch.object(tp, "pool_for", pool_for),
+              mock.patch.object(tp, "ui_lock_for", ui_lock_for),
               mock.patch.object(tp, "worker_env", lambda index, bases: {}),
               mock.patch.object(tp, "load_sensitive", lambda: {}),
               mock.patch.object(tp.subprocess, "Popen", popen),
               mock.patch.object(tp.subprocess, "run", lambda *a, **k: None),
               mock.patch.object(tp.os, "killpg", lambda *a: None, create=True),
-              mock.patch.object(tp.time, "monotonic", lambda: 100.0),
+              mock.patch.object(tp.time, "monotonic", clock),
               mock.patch.object(tp, "unit_timeout", lambda unit: 0.0 if unit.module in hang else 400.0),
               contextlib.redirect_stdout(stream)):
-            code = tp.main(["--no-rerun", *names])
+            code = tp.main(["--no-rerun", *(["--workers", "1", "--ui-workers", "1"] if locks else []), *names])
         return code, stream.getvalue()
 
     def test_neg_green_unit_prints_no_failed_line(self):
@@ -1131,6 +1135,185 @@ class UnitLimitTests(unittest.TestCase):
             self.assertIsNone(tp._limit_met(ended, reader, reader, 0.0, 100.0))
             ended.poll = lambda: None
             self.assertEqual(tp._limit_met(ended, reader, reader, 0.0, 100.0)[0], 100.0)
+
+
+class WaitsLineTests(unittest.TestCase):
+    """UILOCKLOG1: one line per run in waits.jsonl. The clock is a number that only the polls and the units move."""
+
+    OTHER = 999991
+    KEYS = ["time", "lane", "train", "ui_wait_s", "ui_held_s", "pool_wait_s", "ui_units", "exit"]
+    GREEN, RED = RedUnitLineTests.GREEN, RedUnitLineTests.RED
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="jarvis-waits-")) / "locks"
+        self.addCleanup(shutil.rmtree, self.dir.parent, True)
+        self.dir.mkdir()
+        self.log = self.dir / "waits.jsonl"
+        self.now, self.polls = 100.0, 0
+        self.patch("pid_alive", lambda pid: pid in (os.getpid(), self.OTHER))
+        self.patch("is_train", lambda folder: False)
+        env = mock.patch.dict(os.environ, {"CONV_LANE": "LANEX"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def patch(self, name, value, target=tp):
+        patch = mock.patch.object(target, name, value)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def run_main(self, outputs, **options):
+        return RedUnitLineTests().run_units(outputs, locks=self.dir, clock=lambda: self.now, **options)
+
+    def rows(self):
+        return [json.loads(line) for line in self.log.read_text(encoding="ascii").split("\n")[:-1]]
+
+    def spend(self, seconds):
+        """on_end: the unit takes ``seconds``, however often its child is asked."""
+        left = [seconds]
+
+        def on_end(name):
+            if left:
+                self.now += left.pop()
+        return on_end
+
+    def other_run_holds(self, pool_polls, ui_polls):
+        """Another run holds every token, then the UI lock; each goes free after that many polls of ours."""
+        (self.dir / "pool.json").write_text(json.dumps({str(self.OTHER): tp.POOL_TOKENS}), encoding="utf-8")
+        (self.dir / "ui.json").write_text(json.dumps({"pid": self.OTHER, "lane": "O", "created": None}), encoding="utf-8")
+
+        def sleep(seconds):
+            if seconds < 1:
+                return
+            self.now += seconds
+            self.polls += 1
+            if self.polls == pool_polls:
+                (self.dir / "pool.json").write_text("{}", encoding="utf-8")
+            if self.polls == pool_polls + ui_polls:
+                (self.dir / "ui.json").write_text("", encoding="utf-8")
+        self.patch("sleep", sleep, tp.time)
+
+    def test_neg_a_line_that_cannot_be_written_changes_nothing(self):
+        clean = [self.run_main({"test_a": text}) for text in (self.GREEN, self.RED)]
+        self.assertEqual([0, 1], [code for code, _ in clean])
+        self.log.unlink()
+        self.log.mkdir()  # no file can be opened there
+        self.assertEqual(clean, [self.run_main({"test_a": text}) for text in (self.GREEN, self.RED)])
+        self.log.rmdir()
+        for error in (OSError("disk full"), ValueError("x")):
+            with self.subTest(error=error), mock.patch.object(tp, "_add_wait", side_effect=error) as add:
+                self.assertEqual(clean[0], self.run_main({"test_a": self.GREEN}))
+                add.assert_called_once()
+
+    def test_neg_a_log_that_stays_locked_is_given_up(self):
+        class Forever(BaseException):
+            pass
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) > 1000:
+                raise Forever
+        self.log.write_bytes(b"old\n")
+        fd = os.open(self.log, os.O_RDWR)
+        try:
+            self.assertTrue(tp._waits_lock(fd))
+            with mock.patch.object(tp.time, "sleep", sleep):
+                tp._add_wait(self.log, b"new\n")
+            tp._waits_unlock(fd)
+        finally:
+            os.close(fd)
+        self.assertEqual(tp.WAITS_TRIES, len(sleeps))
+        self.assertLessEqual(sum(sleeps), 5.01)
+        self.assertEqual(b"old\n", self.log.read_bytes())
+
+    def test_neg_two_runs_at_once_lose_no_line(self):
+        """The first run stops between its read and its write until a second one reads too (under the lock: none)."""
+        self.patch("WAITS_LINES", 3)
+        self.log.write_bytes(b"1\n2\n3\n")
+        tail, entered, second = tp._waits_tail, [], threading.Event()
+
+        def slow(fd):
+            entered.append(fd)
+            got = tail(fd)
+            if len(entered) == 1:
+                second.wait(1)  # a pause, never a verdict
+            else:
+                second.set()
+            return got
+        self.patch("_waits_tail", slow)
+        runs = [threading.Thread(target=tp._add_wait, args=(self.log, line)) for line in (b"a\n", b"b\n")]
+        for run in runs:
+            run.start()
+        for run in runs:
+            run.join()
+        self.assertEqual([b"3", b"a", b"b"], sorted(self.log.read_bytes().split(b"\n")[:-1]))
+
+    def test_neg_no_line_under_ci(self):
+        with mock.patch.object(tp, "_add_wait") as add, mock.patch.object(tp, "_now") as now:
+            tp.log_waits(None, None, 1, 0)
+        add.assert_not_called()
+        now.assert_not_called()  # left at once, not through an error that log_waits hides
+
+    def test_neg_a_long_name_is_cut_to_200_bytes(self):
+        with mock.patch.dict(os.environ, {"CONV_LANE": "\u015f\n" * 5000}):
+            self.assertEqual(0, self.run_main({"test_a": self.GREEN})[0])
+        self.assertEqual("_" * 200, self.rows()[0]["lane"])
+        self.assertLess(self.log.stat().st_size, tp.WAITS_BYTES // tp.WAITS_LINES)
+
+    def test_a_run_that_waited_writes_its_seconds(self):
+        self.other_run_holds(pool_polls=2, ui_polls=3)
+        self.patch("_now", lambda: tp.datetime(2027, 1, 1, 9, 0, tzinfo=tp.timezone.utc))
+        code, text = self.run_main({"test_u": self.GREEN}, ui=["test_u"], on_end=self.spend(7.0))
+        self.assertEqual(0, code, text)
+        row, = self.rows()
+        self.assertEqual(self.KEYS, list(row))
+        self.assertEqual({"time": "2027-01-01T09:00:00+00:00", "lane": "LANEX", "train": False, "ui_wait_s": 6.0,
+                          "ui_held_s": 7.0, "pool_wait_s": 4.0, "ui_units": 1, "exit": 0}, row)
+
+    def test_a_run_cut_while_it_waited_writes_the_wait_and_no_exit_code(self):
+        self.other_run_holds(pool_polls=1, ui_polls=99)
+
+        def wait(lock):
+            self.now += 5.0
+            raise KeyboardInterrupt
+        self.patch("wait", wait, tp.UiLock)
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_main({"test_u": self.GREEN}, ui=["test_u"])
+        row, = self.rows()
+        self.assertEqual((5.0, 0, None), (row["ui_wait_s"], row["ui_held_s"], row["exit"]))
+
+    def test_a_run_without_ui_units_writes_zero(self):
+        self.patch("is_train", lambda folder: True)
+        (self.dir / "ui.json").write_text(json.dumps({"pid": self.OTHER, "lane": "O", "created": None}), encoding="utf-8")
+        with mock.patch.object(tp.UiLock, "try_acquire", side_effect=AssertionError("asked for the UI lock")):
+            code, text = self.run_main({"test_a": self.RED, "test_b": self.GREEN}, on_end=self.spend(7.0))
+        self.assertEqual(1, code, text)
+        row, = self.rows()
+        self.assertEqual((0, 0, 0, 0), tuple(row[k] for k in ("ui_wait_s", "ui_held_s", "pool_wait_s", "ui_units")))
+        self.assertEqual((True, 1), (row["train"], row["exit"]))
+
+    def test_the_file_keeps_its_newest_lines(self):
+        self.assertEqual(5000, tp.WAITS_LINES)
+        self.log.write_bytes(b"".join(b"%d\n" % i for i in range(4999)))
+        tp._add_wait(self.log, b"a\n")
+        self.assertEqual([b"0", b"a"], self.log.read_bytes().split(b"\n")[:-1][::4999])
+        tp._add_wait(self.log, b"b\n")
+        rows = self.log.read_bytes().split(b"\n")
+        self.assertEqual((5001, b"1", [b"4998", b"a", b"b", b""]), (len(rows), rows[0], rows[-4:]))
+
+    def test_a_huge_file_is_read_and_kept_only_at_its_end(self):
+        self.patch("WAITS_BYTES", 10)
+        self.log.write_bytes(b"x" * 50 + b"\n111\n222\n")
+        sizes, read = [], os.read
+        with mock.patch.object(tp.os, "read", lambda fd, size: sizes.append(size) or read(fd, size)):
+            tp._add_wait(self.log, b"new\n")
+        self.assertEqual([10], sizes)
+        self.assertEqual(b"111\n222\nnew\n", self.log.read_bytes())
+
+    def test_a_line_that_was_cut_off_spoils_only_itself(self):
+        self.log.write_bytes(b"1\n{\"ti")
+        tp._add_wait(self.log, b"new\n")
+        self.assertEqual(b"1\n{\"ti\nnew\n", self.log.read_bytes())
 
 
 if __name__ == "__main__":

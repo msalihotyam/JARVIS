@@ -1,0 +1,6 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_test_parallel.WaitsLineTests": 2.0
+ }
+}

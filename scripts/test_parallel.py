@@ -62,6 +62,9 @@ The serial run stays the reference when a result is disputed.
   the UI set's tail then spreads over more processes instead of setting the
   run's critical path. ``--ui-split share`` restores the old cut (UI share kept).
   Not under CI.
+* UILOCKLOG1: a run's last act is one JSON line in ``build/locks/waits.jsonl`` (``log_waits``): how long it
+  waited for the UI lock and the pool tokens and how long it held the lock. Only measured: nothing reads it
+  here, and a line that cannot be written changes nothing. No line under CI.
 
     python scripts/test_parallel.py [--workers N] [--ui-workers K] [--ui-split first|share] [--durations N] [--no-rerun]
                                     [--python PATH] [--shard I/N] [--report PATH] [--no-ui-lock]
@@ -831,6 +834,7 @@ class TestPool:
     def __init__(self, folder: Path, budget: int):
         self.path, self.budget, self.key, self.held = folder / "pool.json", budget, str(os.getpid()), 0
         self.queue, self.told = folder / "pool-queue.json", None
+        self.waited = 0.0  # UILOCKLOG1: seconds acquire() took
         self.train = is_train(ROOT)
         self.entry = {"id": f"{os.getpid()}-{id(self)}", "pid": os.getpid(), "created": _created(os.getpid()),
                       "train": self.train}
@@ -908,12 +912,14 @@ class TestPool:
 
     def acquire(self, want: int) -> int:
         """Up to `want` (>= 1) tokens; waits in the foreground, in line, while none is free."""
+        asked = time.monotonic()
         try:
             while not (got := self.try_acquire(want)):
                 time.sleep(self.poll)
         except BaseException:  # Ctrl+C or an error while waiting: out of the line, so the runs behind go on
             self._leave()
             raise
+        self.waited = time.monotonic() - asked
         return got
 
     def give_back(self) -> None:
@@ -995,6 +1001,10 @@ class UiLock:
                                   "id": self.entry["id"], "started_at": stamp, "command": command[:200], "heartbeat": stamp})
         self.held = False
         self.told = None
+        # UILOCKLOG1: when it was first asked for and taken, and the seconds it was waited for and held
+        self.asked: float | None = None
+        self.taken: float | None = None
+        self.waited = self.held_for = 0.0
 
     def _suite_holder(self) -> str | None:
         """Another session's live full suite (A1 rules: fresh heartbeat, all fields)."""
@@ -1040,6 +1050,8 @@ class UiLock:
             return None, None
 
     def try_acquire(self) -> bool:
+        if self.asked is None:
+            self.asked = time.monotonic()
         if not self.held:  # TESTLOCK: the lock is taken after the non-UI units, so stamp when taken, not when built
             stamp = _now().isoformat(timespec="seconds")
             self.record = json.dumps({**json.loads(self.record), "started_at": stamp, "heartbeat": stamp})
@@ -1049,6 +1061,8 @@ class UiLock:
         if holder is None and ahead is None:
             _cas(self.queue, self._dequeue)
             self.held = True
+            self.taken = time.monotonic()
+            self.waited = self.taken - self.asked
             return True
         if self.told is None or time.monotonic() - self.told >= self.notice:
             _say(f"waiting for the UI test lock {f'held by {holder}' if holder else f'queued behind {ahead}'}")
@@ -1065,8 +1079,11 @@ class UiLock:
 
     def release(self) -> None:
         _cas(self.queue, self._dequeue)
+        if self.taken is None and self.asked is not None:  # the run ended while it still waited
+            self.waited = time.monotonic() - self.asked
         if self.held:
             self.held = False
+            self.held_for = time.monotonic() - (self.taken or 0.0)
             _cas(self.path, lambda text: (None, "" if text == self.record else None))
 
 
@@ -1074,6 +1091,87 @@ def ui_lock_for(args, units: list[Unit]) -> UiLock | None:
     if args.no_ui_lock or os.environ.get("CI") or not any(u.ui for u in units):
         return None
     return UiLock(lock_dir(), " ".join(["test_parallel.py", *sys.argv[1:]]))
+
+
+#: UILOCKLOG1: waits.jsonl keeps its newest lines; a line is under 512 bytes, so more bytes than this are no log of ours.
+WAITS_LINES = 5000
+WAITS_BYTES = WAITS_LINES * 512
+WAITS_TRIES = 100  # of 0.05 s: a log that stays locked costs the run 5 s and its line, never more
+_WAITS_LOCK = 1 << 30  # the locked byte: past any data, below the 2 GB msvcrt.locking can address
+
+
+def _waits_lock(fd: int) -> bool:
+    """One try for the log's OS lock; it goes with the process that holds it."""
+    os.lseek(fd, _WAITS_LOCK, os.SEEK_SET)
+    try:
+        if os.name == "nt":
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _waits_unlock(fd: int) -> None:
+    if os.name == "nt":
+        os.lseek(fd, _WAITS_LOCK, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _waits_tail(fd: int) -> tuple[bytes, bool]:
+    """The log's last WAITS_BYTES at most, from a line's start on, and whether that left anything out."""
+    start = max(0, os.lseek(fd, 0, os.SEEK_END) - WAITS_BYTES)
+    os.lseek(fd, start, os.SEEK_SET)
+    old = os.read(fd, WAITS_BYTES)
+    return (old.partition(b"\n")[2] if start else old), start > 0
+
+
+def _add_wait(path: Path, line: bytes) -> None:
+    """Adds one line (b"\\n" at its end) in one write, under the log's lock; a longer log is cut to WAITS_LINES."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0))
+    try:
+        for _ in range(WAITS_TRIES):
+            if _waits_lock(fd):
+                break
+            time.sleep(0.05)
+        else:
+            return
+        try:
+            old, cut = _waits_tail(fd)
+            if old and not old.endswith(b"\n"):  # a write that was cut off spoils its own line only
+                line = b"\n" + line
+            rows = (old + line).split(b"\n")[:-1]
+            if cut or len(rows) > WAITS_LINES:
+                new = b"\n".join(rows[-WAITS_LINES:]) + b"\n"
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, new)
+                os.ftruncate(fd, len(new))
+            else:
+                os.lseek(fd, 0, os.SEEK_END)
+                os.write(fd, line)
+        finally:
+            _waits_unlock(fd)
+    finally:
+        os.close(fd)
+
+
+def log_waits(pool: TestPool | None, ui_lock: UiLock | None, ui_units: int, code: int | None) -> None:
+    """UILOCKLOG1: the run's line in ``waits.jsonl`` beside its pool file (no pool, so under CI: no line).
+    ``exit`` is null when an exception or Ctrl+C ended the run. Whatever goes wrong here stays here."""
+    if pool is None:
+        return
+    try:
+        row = {"time": _now().isoformat(timespec="seconds"),
+               "lane": _plain(os.environ.get("CONV_LANE") or ROOT.name, 200), "train": pool.train,
+               "ui_wait_s": round(ui_lock.waited, 1) if ui_lock else 0,
+               "ui_held_s": round(ui_lock.held_for, 1) if ui_lock else 0,
+               "pool_wait_s": round(pool.waited, 1), "ui_units": ui_units, "exit": code}
+        _add_wait(pool.path.with_name("waits.jsonl"), json.dumps(row).encode("ascii") + b"\n")
+    except Exception:  # a measurement never changes a run's result
+        pass
 
 
 def worker_env(index: int, bases: list[Path]) -> dict[str, str]:
@@ -1472,9 +1570,12 @@ def main(argv: list[str] | None = None) -> int:
           f" {sum(dispatched.values())} tests dispatched", flush=True)
 
     bases: list[Path] = []
+    ui_lock: UiLock | None = None
+    code: int | None = None
     tripwire = db_snapshot() if os.environ.get("JARVIS_DB_TRIPWIRE") == "1" else None
     try:
-        results, worker_wall, wall, bases = execute(args, units, ui_workers, workers, ui_lock_for(args, units), pool=pool)
+        ui_lock = ui_lock_for(args, units)
+        results, worker_wall, wall, bases = execute(args, units, ui_workers, workers, ui_lock, pool=pool)
         ran = sum(r.ran for r in results)
         skipped = sum(r.skipped for r in results)
         failures = sum(r.failures for r in results)
@@ -1510,12 +1611,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.report:
             _write_report(Path(args.report), shard, units, results, wall, green, rule_d, discovery)
         print("OK" if green else "FAILED", flush=True)
-        return 0 if green else 1
+        code = 0 if green else 1
+        return code
     finally:
         if pool is not None:
             pool.release()
         for base in bases:
             shutil.rmtree(base, ignore_errors=True)
+        log_waits(pool, ui_lock, ui_count, code)
 
 
 def db_snapshot(folder: Path = ROOT / "data") -> dict:
