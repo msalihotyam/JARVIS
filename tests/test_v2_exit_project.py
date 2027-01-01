@@ -17,11 +17,13 @@ from tests import test_start_chain as start
 COUNT = 10
 REVISED, RESTARTED, PAUSED = 3, 6, 8  # the slices something happens to
 DEMO = "ekran okunaklı"
-RIGHT, DRAFT, WRONG = "1", "1  # draft", "2"  # what a try adds in its slice: the last one, one to be refused, a wrong one
 
 # Both programs know the slice by "<<parca NN>>" in the line of its goal, and count its tries in their own log.
 # The writer holds the file "writing" open until its process ends: Windows lets nobody remove it before that.
-# The reviewer logs what the diff it was given adds, so the log tells which try of a slice it read.
+# What a try adds ends in a mark, its slice and its try ("1  # 05 try 1"). The reviewer logs it out of the diff it was
+# given, never out of the goal, so the log tells whose text it read.
+# scenario.json is written before the first writer starts. A writer that hangs goes on once the file "go" exists: it
+# only asks for that name, so making the file can never meet an open one.
 WRITER = '''import json, os, pathlib, re, sys, time
 here = pathlib.Path(__file__).parent
 task = sys.stdin.read()
@@ -30,15 +32,16 @@ log = here / "claude.log"
 tries = [json.loads(line)["slice"] for line in log.read_text("utf-8").splitlines()] if log.exists() else []
 todo = json.loads((here / "scenario.json").read_text("utf-8"))
 held = os.open(here / "writing", os.O_CREAT | os.O_WRONLY)
-adds = todo["first"].get(number, "1") if number not in tries else "1"
+adds = "2" if number in todo["wrong"] and number not in tries else "1"
+mark = f"{adds}  # {number} try {tries.count(number) + 1}"
 for name, text in todo["files"][number].items():
     path = pathlib.Path.cwd() / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text.replace("+ 1", "+ " + adds), "utf-8", newline="")
+    path.write_text(text.replace("+ 1", "+ " + mark), "utf-8", newline="")
 with open(log, "a", encoding="utf-8") as out:
     out.write(json.dumps({"slice": number, "task": task}) + "\\n")
 for _ in range(1200):
-    if number not in json.loads((here / "scenario.json").read_text("utf-8"))["hang"]:
+    if number not in todo["hang"] or os.path.exists(here / "go"):
         break
     time.sleep(0.1)
 print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "done"}))
@@ -62,8 +65,13 @@ def name(number):
     return f"{number:02d}"
 
 
+def mark(number, attempt=1):
+    """What a right try of this slice adds, as the writer puts it there."""
+    return f"1  # {name(number)} try {attempt}"
+
+
 def files(number):
-    """One slice: a module that stands on the one before it, and its test."""
+    """One slice: a module that stands on the one before it, and its test. The writer puts its mark behind the "+ 1"."""
     before = f"from part_{name(number - 1)} import value as before\n\n\n" if number > 1 else ""
     body = f"{before}def value():\n    return {'before()' if before else '0'} + 1\n"
     return {f"part_{name(number)}.py": body,
@@ -102,15 +110,12 @@ class TenSlicesCase(own_window.WindowCase, start.RealChildTest):
         self.plan = self.ten(sessions=24)
 
     def scenario(self, **more):
-        """What the two programs do: wrong and refused count for the first try of a slice only, and each such try
-        has a text of its own."""
+        """What the two programs do: wrong and refused count for the first try of a slice only. Called only while none
+        of them runs: Windows refuses to write over a file that another process has open."""
         finding = {**chain.BLOCKER["findings"][0], "file": f"part_{name(REVISED)}.py"}
-        told = {"files": {name(n): FILES[n] for n in NUMBERS}, "refused": [], "hang": [],
+        told = {"files": {name(n): FILES[n] for n in NUMBERS}, "refused": [], "wrong": [], "hang": [],
                 "yes": chain.PASS, "no": {**chain.BLOCKER, "findings": [finding]}, **more}
-        told["first"] = {**dict.fromkeys(told["refused"], DRAFT), **dict.fromkeys(told.pop("wrong", ()), WRONG)}
-        part = self.fakes / "scenario.part"
-        part.write_text(json.dumps(told), encoding="utf-8")
-        part.replace(self.fakes / "scenario.json")  # a program that reads meanwhile sees the old or the new one
+        (self.fakes / "scenario.json").write_text(json.dumps(told), encoding="utf-8")
 
     def ten(self, sessions):
         targets = tuple(target for n in NUMBERS for target in FILES[n])
@@ -186,7 +191,7 @@ class TenSlicesCase(own_window.WindowCase, start.RealChildTest):
         return [int(entry["slice"]) for entry in self.log("codex")]
 
     def judged(self):
-        """Each review, by its slice and what the text it was given adds."""
+        """Each review: the slice of its goal, and the mark (slice and try) in the text it was given."""
         return [(int(entry["slice"]), *entry["adds"]) for entry in self.log("codex")]
 
     def modes(self):
@@ -202,8 +207,8 @@ class TenSlicesCase(own_window.WindowCase, start.RealChildTest):
         return list(Path(self.folders["live_delivery_root"]).iterdir())
 
     def delivered(self, run, judged):
-        """He accepts the result, which these reviews stand behind -> one folder with all ten parts as they were
-        written, and its page."""
+        """He accepts the result, which these reviews stand behind -> one folder with all ten parts, each as its last
+        review read it, and its page."""
         card = self.card(DEMO)
         self.assertEqual(self.judged(), judged)
         self.assertEqual(self.deliveries, [])  # nothing before his word
@@ -212,10 +217,11 @@ class TenSlicesCase(own_window.WindowCase, start.RealChildTest):
         self.assertEqual(self.ended(run), "done")
         folder, = self.deliveries
         self.assertTrue(folder.name.endswith(f"-teslim-{run}"), folder.name)
-        result = folder / work_deliver.RESULT
+        result, last = folder / work_deliver.RESULT, dict(judged)
         for number in NUMBERS:
             for path, text in FILES[number].items():
-                self.assertEqual((result / path).read_bytes().decode("utf-8"), text, path)
+                self.assertEqual((result / path).read_bytes().decode("utf-8"),
+                                 text.replace("+ 1", "+ " + last[number]), path)
         self.assertEqual({p.relative_to(result).as_posix() for p in result.rglob("*.py")},
                          {path for number in NUMBERS for path in FILES[number]})
         self.assertEqual((self.out / f"teslim-{run}.md").read_bytes(), (folder / work_deliver.PAGE).read_bytes())
@@ -229,9 +235,11 @@ class TenSlicesCase(own_window.WindowCase, start.RealChildTest):
         return [n for n in range(1, number) for _ in range(2 if n == REVISED else 1)]
 
     @staticmethod
-    def reviews(number):
-        """The reviews before this slice: the refused try of slice 3, and of every slice the text that is right."""
-        return [(n, adds) for n in range(1, number) for adds in ((DRAFT, RIGHT) if n == REVISED else (RIGHT,))]
+    def reviews(number, unread=None):
+        """The reviews before this slice: both tries of slice 3, the second one of the slice whose first one no
+        reviewer got to read, the only one of every other."""
+        return [(n, mark(n, attempt)) for n in range(1, number)
+                for attempt in ((1, 2) if n == REVISED else (2,) if n == unread else (1,))]
 
 
 class LogTest(unittest.TestCase):
@@ -248,7 +256,7 @@ class SessionLimitTest(TenSlicesCase):  # one class for each test: the runner sh
         self.scenario(refused=[name(REVISED)])
         run = self.begun()
         card = self.card(f"{REVISED}/{COUNT}. parça", "bir daha dene")
-        self.assertEqual(self.judged(), [*self.reviews(REVISED), (REVISED, DRAFT)])
+        self.assertEqual(self.judged(), [*self.reviews(REVISED), (REVISED, mark(REVISED))])
         self.says_yes(card)
         self.waits(lambda: self.live(self.window, "done").get("title", "").endswith(" · İş duraklatıldı"),
                    "the run stands, and not at a slice")
@@ -268,12 +276,12 @@ class DeliveryTest(TenSlicesCase):
         self.assertEqual(self.refusals(), [])
         self.scenario(refused=[name(REVISED)], wrong=[name(PAUSED)])
         run = self.begun()
-        for number, its_own in ((REVISED, [(REVISED, DRAFT)]), (PAUSED, [])):  # a failed check has no review
+        for number, its_own in ((REVISED, [(REVISED, mark(REVISED))]), (PAUSED, [])):  # a failed check has no review
             card = self.card(f"{number}/{COUNT}. parça", "bir daha dene")
             self.assertEqual(self.written(), [*self.tries(number), number])  # it waits for him, no later slice began
             self.assertEqual(self.judged(), [*self.reviews(number), *its_own])
             self.says_yes(card)
-        self.delivered(run, self.reviews(COUNT + 1))  # of 3 and 8 the accepted review is that of the corrected try
+        self.delivered(run, self.reviews(COUNT + 1, unread=PAUSED))  # of 3 and 8 it accepted the second try
         self.assertEqual(self.written(), [1, 2, 3, 3, 4, 5, 6, 7, 8, 8, 9, 10])
         self.assertEqual(self.reviewed(), [1, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10])  # the failed check of 8 had no review
         self.assertEqual(self.modes().count("again"), 2)
@@ -281,10 +289,10 @@ class DeliveryTest(TenSlicesCase):
 
 class RestartTest(TenSlicesCase):
     def cut(self):
-        """Ends the driver; its writer, which no job object ends with it, ends by itself at the word of the scenario."""
+        """Ends the driver; its writer, which no job object ends with it, ends by itself once "go" is there."""
         self.end_children()
         self.assertFalse(self.writer_ended(), "no writer was left to write")
-        self.scenario()
+        (self.fakes / "go").touch(exist_ok=False)
         self.assertTrue(self.pump(self.window, self.writer_ended, 60.0), "the writer lives on")
 
     def writer_ended(self):
@@ -305,7 +313,7 @@ class RestartTest(TenSlicesCase):
         self.assertEqual(self.waits(lambda: self.shown(self.window, run).get("go"), "the cut run"), tlr.CUT_ASK)
         self.assertEqual(self.written(), [1, 2, 3, 4, 5, 6])  # nothing goes on by itself
         self.go(run)
-        self.delivered(run, [(number, RIGHT) for number in NUMBERS])
+        self.delivered(run, [(n, mark(n, 2 if n == RESTARTED else 1)) for n in NUMBERS])  # the cut try had no review
         self.assertEqual(self.written(), [1, 2, 3, 4, 5, 6, 6, 7, 8, 9, 10])
         self.assertEqual(self.reviewed(), list(NUMBERS))
         self.assertEqual(self.modes().count("resume"), 1)
