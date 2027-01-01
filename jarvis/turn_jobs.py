@@ -9,7 +9,8 @@ whether a turn's job root was stopped. Before a line would pass the file cap the
 file is written new without the rows of turns that ended more than KEEP_S ago; an
 open or unknown turn keeps its rows (LONGCAPS1). The full file stays as OLD_FILE until
 every row of it that the new one lacks is durable there; a reader takes both files as
-one, and the next writer finishes what a cut left (PK5JOBS1FIX). A turn id is the record key K44
+one, and the next writer finishes what a cut left (PK5JOBS1FIX); when that does not fit, it first leaves out the
+rows of ended turns there too (PK6JOBS1). A turn id is the record key K44
 "in:pc:<id>": a window turn "<boot hex>-<n>", a phone turn "tg.<uid>".
 No network, nothing sent. No public function raises: a failure is Refused.
 """
@@ -20,7 +21,9 @@ import os
 import re
 import threading
 import time
-from collections import Counter
+from bisect import bisect_left
+from collections import Counter, defaultdict
+from contextlib import contextmanager
 
 from jarvis import job_registry as jr
 from jarvis import talk_boundary as tb
@@ -101,6 +104,54 @@ def _less(lines, other):
     return out
 
 
+def _roots(lines):
+    """{turn: its roots in order} of the lines that are whole."""
+    out = defaultdict(list)
+    for got in filter(None, map(_link, lines)):
+        out[got[0]].append(got[1])
+    return out
+
+
+def _lacks(old, live):
+    """(the lines of old that live still lacks, in order; the turns that have a newer row in live).
+
+    live took over every row of a turn or none, and a replay writes them in order: so its rows of a turn are
+    the first ones of old, or one of them came later and then live alone counts for that turn."""
+    had, has = _roots(old), _roots(live)
+    newer = {turn for turn, roots in has.items() if had.get(turn, [])[:len(roots)] != roots}
+    junk, seen, out = Counter(line for line in live if _link(line) is None), Counter(), []
+    for line in old:
+        got = _link(line)
+        if got is None:
+            if junk[line]:
+                junk[line] -= 1
+            else:
+                out.append(line)
+        elif got[0] not in newer:
+            seen[got[0]] += 1
+            if seen[got[0]] > len(has.get(got[0], ())):
+                out.append(line)
+    return out, newer
+
+
+def _joined(old, live):
+    """The lines of both files as one, the last row of a turn being its newest.
+
+    A line that a cut replay left half written is the start of a row that live lacks: the whole row counts."""
+    lacks, newer = _lacks(old, live)
+    junk = _less([line for line in live if _link(line) is None], old)
+    whole = sorted(line for line in lacks if _link(line) is not None)
+    torn = []
+    for line in junk:
+        at = bisect_left(whole, line[:-1])
+        if line.endswith(b"\xff") and at < len(whole) and whole[at].startswith(line[:-1]):
+            torn.append(line)
+    # a turn that lacks nothing but has a corrupt line in live alone: what stands last in live counts
+    newer |= _named(_less(junk, torn)) - set(_roots(lacks)) - _named(lacks)
+    known = [line for line in live if (got := _link(line)) is not None and got[0] not in newer]
+    return torn + old + _less(live, known + torn + [line for line in old if _link(line) is None])
+
+
 def _named(lines):
     """The turns that the corrupt ones of these lines name."""
     return {t.decode("ascii") for line in lines if _link(line) is None for t in _NAMED.findall(line)}
@@ -173,6 +224,7 @@ class FileTurnLinks:
 
     def __init__(self, talk_state, clock=time.time):
         self._dir, self._clock = talk_state, clock
+        self._held = None  # the locked link file while _locked is open
 
     def _path(self, *name):
         return os.path.join(os.fspath(self._dir), *(name or (LINKS_FILE,)))
@@ -210,29 +262,45 @@ class FileTurnLinks:
 
     def _write(self, line):
         """None once line is durable at the end of the file, or Refused; the caller holds the lock file."""
+        with self._locked() as fd:
+            if isinstance(fd, Refused):
+                return fd
+            size = os.fstat(fd).st_size
+            if size > 0:
+                os.lseek(fd, size - 1, os.SEEK_SET)
+                if os.read(fd, 1) != b"\n":
+                    line = b"\xff\n" + line  # close a torn tail; it stays corrupt, never a live link
+            if size + len(line) > jr.FILE_CAP:
+                return Refused("too large")
+            if os.write(fd, line) != len(line):
+                return Refused("short write")
+            os.fsync(fd)
+            if os.fstat(fd).st_size != size + len(line):
+                return Refused("io")  # truncated by a writer that ignores the lock
+        return None
+
+    @contextmanager
+    def _locked(self):
+        """fd of the link file under its own lock, which older builds take too, or Refused; inside it, the same fd.
+
+        Only under _APPEND_LOCK and the lock file."""
+        if self._held is not None:
+            yield self._held
+            return
         fd = jr._open_plain(self._path(), os.O_RDWR | os.O_APPEND | os.O_CREAT)
         if isinstance(fd, Refused):
-            return fd
+            yield fd
+            return
         try:
             jr._lock(fd)
+            self._held = fd
             try:
-                size = os.fstat(fd).st_size
-                if size > 0:
-                    os.lseek(fd, size - 1, os.SEEK_SET)
-                    if os.read(fd, 1) != b"\n":
-                        line = b"\xff\n" + line  # close a torn tail; it stays corrupt, never a live link
-                if size + len(line) > jr.FILE_CAP:
-                    return Refused("too large")
-                if os.write(fd, line) != len(line):
-                    return Refused("short write")
-                os.fsync(fd)
-                if os.fstat(fd).st_size != size + len(line):
-                    return Refused("io")  # truncated by a writer that ignores the lock
+                yield fd
             finally:
+                self._held = None
                 jr._unlock(fd)
         finally:
             os.close(fd)
-        return None
 
     def _renew(self):
         """True once the file is in place without the rows of long ended turns; False when no row may go.
@@ -314,51 +382,82 @@ class FileTurnLinks:
         The caller holds the lock file. A row that only OLD_FILE holds came while the file was replaced, or it
         is of a turn that ended long ago (over) and was left out: that one is not brought back. A row of a turn
         that has a newer row in the link file is not either, the last row of a turn counts."""
-        if not self._twin():
-            old = self._bytes(OLD_FILE, 2 * jr.FILE_CAP)  # full, and what a writer that ignores the cap put behind it
-            if old is None or isinstance(old, Refused):
-                return old
-            live = self._bytes(LINKS_FILE, jr.FILE_CAP)
-            if isinstance(live, Refused):
-                return live
-            old, live = _lines(old), _lines(live or b"")
-            gone = _less(old, live)
-            if gone:
-                told = (self._ended() if over is None else over) - _named(old)
-                told |= {got[0] for got in map(_link, _less(live, old)) if got is not None}
-                rows = [line for line in gone if (got := _link(line)) is None or got[0] not in told]
-                out = self._write(b"\n".join(rows) + b"\n") if rows else None
-                if out is not None:
-                    return out
+        live, old = self._names()
+        if old is not None and live != old:
+            over = self._ended() if over is None else over  # the long read comes before the lock
+            with self._locked() as fd:  # one lock from the read to the replay: no older build gets a row in between
+                out = fd if isinstance(fd, Refused) else self._replay(fd, over)
+            if out is not None:
+                return out
         _retry_busy(lambda: self._drop(OLD_FILE))  # a reader may have it open
         return None
 
-    def _swap(self, raw, data, over):
-        """True once data is in the place of a file that still holds raw; False when it holds something else."""
-        new = self._path(NEW_FILE)
+    def _replay(self, fd, over):
+        """None once every row that only OLD_FILE holds is durable in the locked link file fd, or Refused."""
+        old = self._bytes(OLD_FILE, 2 * jr.FILE_CAP)  # full, and what a writer that ignores the cap put behind it
+        if old is None or isinstance(old, Refused):
+            return old
+        os.lseek(fd, 0, os.SEEK_SET)
+        live = _whole(fd, jr.FILE_CAP)
+        if len(live) > jr.FILE_CAP:
+            return Refused("too large")
+        old, live = _lines(old), _lines(live)
+        lacks, _ = _lacks(old, live)
+        over = over - _named(old + live)
+        rows = [line for line in lacks if (got := _link(line)) is None or got[0] not in over]
+        if not rows:
+            os.fsync(fd)  # they were found there, but a writer that was cut may not have synced them
+            return None
+        out = self._write(b"\n".join(rows) + b"\n")
+        if out != Refused("too large"):
+            return out
+        rows = [line for line in live if (got := _link(line)) is None or got[0] not in over] + rows
+        data = b"\n".join(rows) + b"\n"
+        if len(data) > jr.FILE_CAP:
+            return out
+        made = self._make(data)
+
+        def put():
+            self._check(made)
+            os.replace(self._path(NEW_FILE), self._path(OLD_FILE))
+        _retry_busy(put)
+        os.ftruncate(fd, 0)  # OLD_FILE holds every row now; a cut from here on is an unfinished replay
+        return self._write(data)
+
+    def _make(self, data):
+        """The stat of NEW_FILE, written new with data and synced."""
         self._drop(NEW_FILE)  # what a cut left behind
-        with open(new, "xb") as handle:
+        with open(self._path(NEW_FILE), "xb") as handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
             made = os.fstat(handle.fileno())
-            if made.st_size != len(data):
-                raise OSError("short write")
+        if made.st_size != len(data):
+            raise OSError("short write")
+        return made
+
+    def _check(self, made):
+        """OSError when NEW_FILE is not the file that _make wrote."""
+        fd = jr._open_plain(self._path(NEW_FILE), os.O_RDONLY)
+        if fd is None or isinstance(fd, Refused):
+            raise OSError("new file is gone or not plain")
+        try:
+            st = os.fstat(fd)
+        finally:
+            os.close(fd)
+        if (st.st_ino, st.st_dev, st.st_size) != (made.st_ino, made.st_dev, made.st_size):
+            raise OSError("not the file that was written")
+
+    def _swap(self, raw, data, over):
+        """True once data is in the place of a file that still holds raw; False when it holds something else."""
+        new, made = self._path(NEW_FILE), self._make(data)
 
         def put():
             if self._twin():
                 self._drop(OLD_FILE)  # of the try before
             if self._raw() != raw:
                 return False
-            fd = jr._open_plain(new, os.O_RDONLY)
-            if fd is None or isinstance(fd, Refused):
-                raise OSError("new file is gone or not plain")
-            try:
-                st = os.fstat(fd)
-            finally:
-                os.close(fd)
-            if (st.st_ino, st.st_dev, st.st_size) != (made.st_ino, made.st_dev, made.st_size):
-                raise OSError("not the file that was written")
+            self._check(made)
             os.link(self._path(), self._path(OLD_FILE))  # from here a new writer is refused: not a plain file
             os.replace(new, self._path())
             return True
@@ -449,8 +548,7 @@ class FileTurnLinks:
         live = self._bytes(LINKS_FILE, jr.FILE_CAP, twin)
         if isinstance(live, Refused):
             return live
-        old, live = _lines(old or b""), _lines(live or b"")
-        return old + _less(live, old)
+        return _joined(_lines(old or b""), _lines(live or b""))
 
 
 def turn_state(talk_state, turn):

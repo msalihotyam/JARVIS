@@ -690,7 +690,7 @@ class Cut(BaseException):
     """The process dies here."""
 
 
-class CutTest(TwoWriters):
+class CutSteps(TwoWriters):
     """The process dies between two steps of the replace; another writer's late row is in OLD_FILE alone."""
 
     LATE = row("in:pc:late", "job-late")
@@ -719,6 +719,8 @@ class CutTest(TwoWriters):
         log.append("in:pc:late", {"key": "in:pc:late", "kind": "text", "text": "selam", "time": YOUNG})
         return tj.recover_at_start(log, mock.Mock(), self.dir, False)
 
+
+class CutTest(CutSteps):
     def test_a_kill_after_the_replace_loses_no_late_row(self):
         self.cut(first=row("in:pc:open"))
         self.next(row("in:pc:open") + self.LATE)  # and no row of an ended turn comes back
@@ -882,6 +884,185 @@ class CutTest(TwoWriters):
         self.assertLessEqual({repr(s) for s in seen}, {"'job-late'", repr(tj.Refused("io")), repr(tj.Refused("not a plain file"))})
         self.assertLessEqual({repr(w) for w in wrote}, {"None", repr(tj.Refused("io"))})  # a reader may hold it open
         self.assertEqual(self.links.load()[0]["in:pc:late"], "job-late")
+
+
+class CrashStateTest(CutSteps):
+    """PK6JOBS1: what a turn's state is after a crash in the replay, and a replay that does not fit."""
+
+    LATE_TURN = "in:pc:late"
+
+    def both(self, old, live):
+        self.old.write_bytes(old)
+        self.file.write_bytes(live)
+
+    def root(self):
+        return self.links.load()[0].get(self.LATE_TURN)
+
+    def test_neg_a_torn_replay_behind_a_complete_row_is_not_unknown(self):
+        self.assertIsNone(jr.FileStopMarkStore(self.dir).append("job-late"))
+        for size in range(1, len(self.LATE)):
+            for end in (b"", b"\xff\n"):  # as the cut left it, and closed by a writer that was cut as well
+                with self.subTest(size=size, end=end):
+                    self.both(self.LATE, self.LATE[:size] + end)
+                    self.assertEqual(self.links.load(), ({self.LATE_TURN: "job-late"}, 1))
+                    self.assertEqual(tj.turn_state(self.dir, self.LATE_TURN), tj.STOPPED)
+        self.assertEqual(self.asked(), [(self.LATE_TURN, tj.STOPPED)])
+        self.both(self.LATE, self.LATE[:-1] + b"\xff\n" + self.LATE)  # replayed again, .old still there
+        self.assertEqual(self.links.load(), ({self.LATE_TURN: "job-late"}, 1))
+
+    def test_neg_a_torn_row_that_is_no_replay_stays_unknown(self):
+        new = row(self.LATE_TURN, "job-new")[:-3]
+        for live in (new, new + b"\xff\n", self.LATE + new, self.LATE[:-1] + b"!\n"):
+            with self.subTest(live=live):
+                self.both(self.LATE, live)
+                self.assertEqual(tj.turn_state(self.dir, self.LATE_TURN), tj.UNKNOWN)
+        bad = self.LATE[:-2] + b"\n"
+        for old, live in ((self.LATE + bad, self.LATE), (self.LATE + bad, self.LATE + bad), (bad, b"")):
+            with self.subTest(old=old, live=live):
+                self.both(old, live)
+                self.assertEqual(tj.turn_state(self.dir, self.LATE_TURN), tj.UNKNOWN)
+
+    def test_neg_a_corrupt_row_before_the_rows_of_live_hides_no_late_row(self):
+        a, b = row(self.LATE_TURN, "job-a"), row(self.LATE_TURN, "job-b")
+        bad, other = row(self.LATE_TURN, "job-x")[:-2] + b"\n", row(self.LATE_TURN, "job-y")[:-2] + b"\n"
+        for old, want in ((a + b, tj.NOT_STOPPED), (a + other, tj.UNKNOWN)):
+            with self.subTest(old=old):
+                self.both(old, bad + a)
+                self.assertEqual(tj.turn_state(self.dir, self.LATE_TURN), tj.UNKNOWN)  # never job-a
+                self.assertIsNone(self.links.append("in:pc:now", "job-now"))
+                self.assertEqual(tj.turn_state(self.dir, self.LATE_TURN), want)
+                self.assertEqual(self.root(), "job-b" if want == tj.NOT_STOPPED else None)
+
+    def test_neg_a_link_file_that_is_not_plain_is_named_so(self):
+        self.old.write_bytes(self.LATE)
+        self.file.mkdir()
+        want = jr._open_plain(self.file, os.O_RDWR | os.O_APPEND | os.O_CREAT)
+        self.assertIsInstance(want, tj.Refused)
+        self.assertEqual(self.links._recover(set()), want)
+        self.assertEqual(self.old.read_bytes(), self.LATE)
+
+    def test_neg_a_torn_replay_of_a_turn_that_ended_since_is_not_unknown(self):
+        self.both(self.LATE, self.LATE[:-3])
+        self.say(reply(self.LATE_TURN))
+        self.assertIsNone(self.links.append("in:pc:now", "job-now"))
+        self.assertEqual(self.root(), "job-late")
+        self.alone()
+
+    def test_neg_a_b_a_keeps_its_order(self):
+        a, b, c = (row(self.LATE_TURN, "job-" + x) for x in "abc")
+        for old, live, want in (
+                (a + b + a, a, "job-a"), (a + b + a, a + b, "job-a"), (a + b + a, b"", "job-a"), (a, a + b + a, "job-a"),
+                (a + b + a, a + b + b + a, "job-a"),  # b and a came after the replace
+                (a + b, a + a + b, "job-b"), (a + b, a + c + b, "job-b"),
+                (a + b + a, b, "job-b")):  # the first rows had been left out, b is new
+            with self.subTest(old=old, live=live):
+                self.both(old, live)
+                self.assertEqual(self.root(), want)
+                self.assertIsNone(self.links.append("in:pc:now", "job-now"))
+                self.assertEqual(self.root(), want)
+                self.alone()
+
+    def test_neg_a_writer_between_the_two_reads_of_recovery_loses_no_row(self):
+        newer, real = row(self.LATE_TURN, "job-newer"), tj._whole
+        for cap in (self.CAP, 2 * self.CAP):  # behind the read of the link file, and of .old
+            with self.subTest(cap=cap):
+                self.both(self.LATE, b"")
+                waits = []
+
+                def older():
+                    """An older build: it takes the lock of the link file only."""
+                    with self.file.open("r+b") as handle:
+                        try:
+                            with jr._lock_deadline(0):
+                                jr._lock(handle.fileno())
+                        except OSError:
+                            waits.append(1)
+                            return
+                        handle.seek(0, os.SEEK_END)
+                        handle.write(newer)
+                        handle.flush()
+                        jr._unlock(handle.fileno())
+
+                def read(fd, limit):
+                    raw = real(fd, limit)
+                    if limit == cap and not waits:
+                        older()
+                    return raw
+                with mock.patch.object(tj, "_whole", read):
+                    self.assertIsNone(self.links.append("in:pc:now", "job-now"))
+                self.assertEqual(waits, [1])
+                older()  # its turn comes
+                self.assertEqual(self.file.read_bytes(), self.LATE + self.NOW_ROW + newer)
+                self.assertEqual(self.root(), "job-newer")
+                self.alone()
+
+    def test_neg_the_old_copy_stays_when_the_sync_fails(self):
+        for live in (self.LATE, b""):  # the row is there already; it is written now
+            with self.subTest(live=live):
+                self.both(self.LATE, live)
+                with mock.patch.object(tj.os, "fsync", side_effect=OSError):
+                    self.assertEqual(self.links.append("in:pc:now", "job-now"), tj.Refused("io"))
+                self.assertEqual(self.old.read_bytes(), self.LATE)
+                self.next(self.LATE)
+
+    def too_large(self, ended=True):
+        """A link file that is full, and a row that only .old holds."""
+        keep = row("in:pc:open") + row("in:pc:torn")[:-4] + b"\xff\n"
+        data = self.fill(keep, ended)
+        self.both(data + self.LATE, data)
+        return keep, data
+
+    def test_a_row_after_too_large_is_written(self):
+        keep, _ = self.too_large()
+        self.next(keep + self.LATE)
+
+    def test_neg_a_replay_that_no_ended_turn_makes_room_for_stays_refused(self):
+        _, data = self.too_large(ended=False)
+        self.assertEqual(self.links.append("in:pc:now", "job-now"), tj.Refused("too large"))
+        self.assertEqual((self.file.read_bytes(), self.old.read_bytes(), self.new.exists()), (data, data + self.LATE, False))
+
+    def test_neg_a_link_file_past_the_cap_is_refused(self):
+        data = self.fill() + self.NOW_ROW * 2
+        self.both(self.LATE, data)
+        self.assertEqual(self.links.append("in:pc:now", "job-now"), tj.Refused("too large"))
+        self.assertEqual((self.file.read_bytes(), self.old.read_bytes()), (data, self.LATE))
+
+    def test_neg_a_cut_at_each_step_of_making_room_loses_no_row(self):
+        names = ("replace", "ftruncate", "write", "fsync", "unlink")
+        for name in names:
+            for after in (False, True):
+                for error in (Cut, OSError):
+                    with self.subTest(name=name, after=after, error=error):
+                        keep, _ = self.too_large()
+                        real = getattr(os, name)
+
+                        def stop(*args):
+                            if after:
+                                real(*args)
+                            raise error
+                        with mock.patch.object(tj.os, name, stop):
+                            if error is Cut:
+                                with self.assertRaises(Cut):
+                                    self.links.append("in:pc:now", "job-now")
+                            else:
+                                self.assertEqual(self.links.append("in:pc:now", "job-now"), tj.Refused("io"))
+                        links = self.links.load()[0]
+                        self.assertEqual((links[self.LATE_TURN], links["in:pc:open"]), ("job-late", "job-1"))
+                        self.assertEqual(tj.turn_state(self.dir, "in:pc:torn"), tj.UNKNOWN)
+                        self.next(keep + self.LATE)
+
+    def test_neg_a_swapped_new_file_never_takes_the_place_of_the_old_copy(self):
+        _, data = self.too_large()
+        make = self.links._make
+
+        def made(raw):
+            got = make(raw)
+            self.new.unlink()
+            self.new.write_bytes(b"")
+            return got
+        with mock.patch.object(self.links, "_make", made):
+            self.assertEqual(self.links.append("in:pc:now", "job-now"), tj.Refused("io"))
+        self.assertEqual((self.file.read_bytes(), self.old.read_bytes()), (data, data + self.LATE))
 
 
 class LongReplyTest(LongUse):
