@@ -624,6 +624,30 @@ class TgRenderTextTests(unittest.TestCase):
             self.assertEqual(len({d[0] for d in mine}), 3)
         self.assertEqual(len([d for d in dots if d[2] == 11 and d[3] == COLOR["surface1"]]), 2)
 
+    def test_neg_a_null_never_writes_a_number_or_a_word(self) -> None:
+        for kind in ("line", "bar"):
+            (texts, fills, dots, _), (plain, *_) = _drawn(_body([-4, None, 2], kind=kind), _body([-4, 2, 2], ["l0", "l1", "l2"], kind))
+            with self.subTest(kind=kind):
+                self.assertEqual([t[0] for t in texts], [t[0] for t in plain])  # the axis of the numbers that are there
+                self.assertIsInstance(tg_render.render(_chart(_body([-4, None, 2], kind=kind))), bytes)
+            if kind == "bar":  # two bars in their own places, none in the middle
+                (_, full, *_), = _drawn(_body([-4, 2, 2]))
+                self.assertEqual(fills, [full[0], full[2]])
+            else:
+                self.assertEqual([d[2] for d in dots if d[3] == COLOR["accent"]], [5, 14, 8])  # one halo, at the end
+
+    def test_a_null_is_a_gap_in_a_line_on_the_phone(self) -> None:
+        def ink(values: list) -> list[int]:
+            (_, _, dots, _), = _drawn(_body([2] * len(values), kind="line"))
+            at = sorted({round(d[0]) for d in dots})
+            half = (at[1] - at[0]) // 2 - 20
+            png = base64.b64encode(tg_render.render(_chart(_body(values, kind="line")))).decode()
+            seen = _child(_PIXELS, [[png, (x - half, 100, x + half, 600), [COLOR["accent"]]] for x in at])
+            return [count for (count, *_), in seen]
+        self.assertTrue(all(ink([1, 2, 2, 2, 1])))
+        self.assertEqual([n > 0 for n in ink([1, 2, None, 2, 1])], [True, True, False, True, True])
+        self.assertEqual([n > 0 for n in ink([None, 3, None, None, 2, None])], [False, True, False, False, True, False])
+
     def test_line_curve_is_on_the_image(self) -> None:
         png = tg_render.render(_chart(LINE))
         ((count, x0, y0, x1, y1),), = _child(_PIXELS, [[base64.b64encode(png).decode(), PLOT, [COLOR["accent"]]]])

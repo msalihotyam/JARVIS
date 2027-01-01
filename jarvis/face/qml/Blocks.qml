@@ -992,48 +992,55 @@ Column {
                             ctx.fillRect(gx, Math.round(chart.yAt(chart.grid[0] + g)), chart.dash[0], 1)
                     var bw = chart.slot / (count + 1), base = yOf(0)
                     for (var s = 0; s < count; s++) {
-                        var v = chart.values(chart.series[s]), tone = chart.tones[s % chart.tones.length], pts = []
+                        var v = chart.values(chart.series[s]), tone = chart.tones[s % chart.tones.length], pieces = [], open = false
                         for (var k = 0; k < v.length && k < chart.labels.length; k++) {
-                            if (typeof v[k] !== "number" || !isFinite(v[k]))
+                            if (typeof v[k] !== "number" || !isFinite(v[k])) {
+                                open = false                    // a null ends the piece; a bar's place stays empty
                                 continue
+                            }
                             ctx.fillStyle = tone
-                            if (line)
-                                pts.push([chart.slot * k + chart.slot / 2, yOf(v[k])])
-                            else
+                            if (line) {
+                                if (!open)
+                                    pieces.push([])
+                                open = true
+                                pieces[pieces.length - 1].push([chart.slot * k + chart.slot / 2, yOf(v[k])])
+                            } else
                                 bar(ctx, chart.slot * k + bw / 2 + bw * s, bw, base, yOf(v[k]))
                         }
-                        if (pts.length < 1)
-                            continue
-                        var c = chart.controls(pts)
-                        if (s === 0 && pts.length > 1) {        // area under the first series: tone fading into the surface
-                            ctx.save()
-                            ctx.globalAlpha = chart.areaAlpha
-                            var fade = ctx.createLinearGradient(0, 0, 0, plot.height)
-                            fade.addColorStop(0, tone)
-                            fade.addColorStop(1, root.tk.color_surface1)
-                            ctx.fillStyle = fade
-                            trace(ctx, pts, c)
-                            ctx.lineTo(pts[pts.length - 1][0], plot.height)
-                            ctx.lineTo(pts[0][0], plot.height)
-                            ctx.closePath()
-                            ctx.fill()
-                            ctx.restore()
-                        }
-                        ctx.strokeStyle = tone
-                        ctx.lineWidth = chart.strokeWidth
-                        ctx.lineJoin = "round"
-                        ctx.lineCap = "round"
-                        trace(ctx, pts, c)
-                        ctx.stroke()
-                        for (k = 0; k < pts.length; k++) {
-                            var r = chart.dotRadius(k, pts.length)
-                            if (k === pts.length - 1) {         // the last point: halo, a surface-coloured ring, then the dot
+                        for (var p = 0; p < pieces.length; p++) {
+                            var pts = pieces[p]
+                            var c = chart.controls(pts)
+                            if (s === 0 && pts.length > 1) {        // area under the first series: tone fading into the surface
+                                ctx.save()
                                 ctx.globalAlpha = chart.areaAlpha
-                                dot(ctx, pts[k], r + root.tk.space_4, tone)
-                                ctx.globalAlpha = 1
-                                dot(ctx, pts[k], r + 2, root.tk.color_surface1)
+                                var fade = ctx.createLinearGradient(0, 0, 0, plot.height)
+                                fade.addColorStop(0, tone)
+                                fade.addColorStop(1, root.tk.color_surface1)
+                                ctx.fillStyle = fade
+                                trace(ctx, pts, c)
+                                ctx.lineTo(pts[pts.length - 1][0], plot.height)
+                                ctx.lineTo(pts[0][0], plot.height)
+                                ctx.closePath()
+                                ctx.fill()
+                                ctx.restore()
                             }
-                            dot(ctx, pts[k], r, tone)
+                            ctx.strokeStyle = tone
+                            ctx.lineWidth = chart.strokeWidth
+                            ctx.lineJoin = "round"
+                            ctx.lineCap = "round"
+                            trace(ctx, pts, c)
+                            ctx.stroke()
+                            for (k = 0; k < pts.length; k++) {
+                                var end = p === pieces.length - 1 && k === pts.length - 1   // of the series, not of a piece
+                                var r = chart.dotRadius(k, end ? pts.length : pts.length + 1)
+                                if (end) {                      // the last point: halo, a surface-coloured ring, then the dot
+                                    ctx.globalAlpha = chart.areaAlpha
+                                    dot(ctx, pts[k], r + root.tk.space_4, tone)
+                                    ctx.globalAlpha = 1
+                                    dot(ctx, pts[k], r + 2, root.tk.color_surface1)
+                                }
+                                dot(ctx, pts[k], r, tone)
+                            }
                         }
                     }
                 }

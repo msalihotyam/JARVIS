@@ -627,5 +627,14 @@ class ChartValueTests(unittest.TestCase):
         self.refused("[null, null]")
 
     def test_neg_a_text_value_in_a_chart_is_refused(self):
-        for values in ('["1", 2]', '["", 2]', '["null", 2]', "[true, 2]", "[[], 2]", "[NaN, 2]", "[1e999, 2]"):
+        for values in ('["1", 2]', '["", 2]', '["null", 2]', "[true, 2]", "[[], 2]", "[NaN, 2]", "[1e999, 2]",
+                       '["1", null]', '[null, "null"]', "[true, null]", "[null, NaN]", "[null, 1e999]", "[null, {}]"):
             self.refused(values)
+
+    def test_a_null_beside_a_number_is_kept_as_no_value(self):
+        for values, want in (("[null, 2]", (None, 2.0)), ("[1, null]", (1.0, None))):
+            for kind in ("line", "bar"):
+                body = '{"type": "%s", "title": "T", "labels": ["a", "b"], "series": [{"name": "s", "values": %s}]}' % (kind, values)
+                with self.subTest(kind=kind, values=values):
+                    block, = md.parse(fence("chart", body)).blocks
+                    self.assertEqual((block.kind, block.series), ("chart", (("s", want),)))

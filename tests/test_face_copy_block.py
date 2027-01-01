@@ -104,6 +104,12 @@ class CopyTableTests(unittest.TestCase):
         self.blocks[3] = dict(chart, series=[{"name": "x", "values": [1]}])     # fewer numbers than labels
         self.assertEqual(port.Refusal("internal"), self.face.copy_table("1", 3))
 
+    def test_a_null_is_copied_as_an_empty_cell(self):
+        text = fence(body(labels=["a", "b"], series=[{"name": "x", "values": [None, 2]}, {"name": "y", "values": [1, None]}]))
+        self.blocks[3], = view.blocks_of("jarvis", text)
+        self.assertIs(self.face.copyTable("1", 3), True)
+        self.assertEqual(["\tx\ty\na\t\t1\nb\t2\t"], self.copied)
+
     def test_neg_copy_refuses_foreign_ids_and_other_blocks(self):
         for entry_id, index, reason in (("1", 0, "not_table"), ("1", 2, "not_table"), ("2", 0, "not_table"),
                                         ("9", 1, "unknown_entry"), ("1", 4, "unknown_entry"),

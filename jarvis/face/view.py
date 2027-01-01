@@ -286,7 +286,9 @@ def _file_name(title):
 
 
 def _tab_number(value):
-    """A chart value with the decimal comma the chart shows and no grouping; never in exponent form."""
+    """A chart value with the decimal comma the chart shows and no grouping; never in exponent form; a null is an empty cell."""
+    if value is None:
+        return ""
     digits, _, power = repr(value).partition("e")
     whole, _, rest = digits.lstrip("-").partition(".")
     power = int(power or 0)

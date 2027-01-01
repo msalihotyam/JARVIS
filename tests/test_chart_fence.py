@@ -15,6 +15,8 @@ from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, deep_
 from tests.test_face_reading_qml import jarvis
 from tests.test_talk_tg_out import S, Clock, clean, ports, reply
 
+from PySide6.QtGui import QColor  # noqa: E402  (after the offscreen setup of the window tests)
+
 LINE = "[grafik: PC'de]"
 BASE = {"type": "bar", "title": "Satış", "labels": ["Oca", "Şub"], "series": [{"name": "2026", "values": [3, 4.5]}]}
 NL = chr(10)
@@ -82,7 +84,7 @@ INVALID = (  # (rule, body text): every one stays today's code block
     ("values long", body(**series({"name": "a", "values": [1, 2, 3]}))),
     ("value bool", body(**series({"name": "a", "values": [True, 2]}))),
     ("value str", body(**series({"name": "a", "values": ["1", 2]}))),
-    ("value null", body(**series({"name": "a", "values": [None, 2]}))),
+    ("value null", body(**series({"name": "a", "values": [None, None]}))),
     ("value list", body(**series({"name": "a", "values": [[1], 2]}))),
     ("value NaN", body()[:-1].replace("[3, 4.5]", "[NaN, 4.5]") + "}"),
     ("value Infinity", body().replace("[3, 4.5]", "[Infinity, 4.5]")),
@@ -170,7 +172,7 @@ class MdChartTest(unittest.TestCase):
 
         def number(v):
             try:
-                text = body(**series({"name": "a", "values": [v, 1]}))
+                text = body(**series({"name": "a", "values": [v, None if v is None else 1]}))
             except (ValueError, OverflowError):
                 return
             got = parsed(fence(text))[0]
@@ -256,6 +258,34 @@ class QmlChartTest(unittest.TestCase):
                 self.load([jarvis("j0", view.blocks_of("jarvis", text))])
                 self.assertGreaterEqual(self.ink_rows(), rows)
                 self._close()
+
+    def line_ink(self, values, others=()):
+        """Per label, how many pixels of its slot's middle half hold the first line's colour in the window."""
+        names = [{"name": n, "values": v} for n, v in zip("abc", (values, *others))]
+        text = fence(body(type="line", labels=[f"l{i}" for i in range(len(values))], series=names))
+        self.load([jarvis("j0", view.blocks_of("jarvis", text))])
+        box = self.one("chartBlock")
+        plot, tone = self.one("chartPlot", box), QColor(self.js(box, "String(tones[0])"))
+        img, at = self.view.grabWindow(), plot.mapToScene(reading.QPointF(0, 0))
+        dpr, slot = img.devicePixelRatio(), plot.property("width") / len(values)
+        rows = range(round(at.y() * dpr), round((at.y() + plot.property("height")) * dpr))
+        got = [sum(img.pixelColor(x, y) == tone for y in rows
+                   for x in range(round((at.x() + slot * (i + 0.25)) * dpr), round((at.x() + slot * (i + 0.75)) * dpr)))
+               for i in range(len(values))]
+        self._close()
+        return got
+
+    def test_a_null_is_a_gap_in_a_line_in_the_window(self):
+        whole, cut = self.line_ink([1, 2, 2, 2, 1]), self.line_ink([1, 2, None, 2, 1])
+        self.assertTrue(all(whole), whole)
+        self.assertEqual(cut[2], 0)
+        self.assertTrue(all(cut[:2] + cut[3:]), cut)
+        self.assertEqual(self.line_ink([None, 2, 1])[0], 0)  # a null at an end
+        self.assertEqual(self.line_ink([2, 1, None])[2], 0)
+
+    def test_a_lone_point_between_nulls_is_visible(self):
+        got = self.line_ink([1, None, 3, None, 2])
+        self.assertEqual([n > 0 for n in got], [True, False, True, False, True])
 
     def test_a_long_series_name_is_elided_inside_a_narrow_legend(self):  # CDX F5
         text = fence(body(series=[{"name": "W" * 40, "values": [1, 2]}, {"name": "b", "values": [2, 1]}]))  # CHARTPOL1: legend needs 2

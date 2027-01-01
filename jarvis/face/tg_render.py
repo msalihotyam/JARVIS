@@ -96,7 +96,10 @@ def _fence(doc: dict) -> str:
     def dumps(value) -> str:
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
-    series = ",".join(f'{{"name":{dumps(one["name"])},"values":[{",".join(map(_num, one["values"]))}]}}' for one in doc["series"])
+    def values(one: dict) -> str:
+        return ",".join("null" if value is None else _num(value) for value in one["values"])
+
+    series = ",".join(f'{{"name":{dumps(one["name"])},"values":[{values(one)}]}}' for one in doc["series"])
     fields = [f'"{key}":{_num(value) if key in ("headline", "delta") else dumps(value)}'
               for key, value in doc.items() if key != "series"]
     return "{" + ",".join([*fields, f'"series":[{series}]']) + "}"
@@ -394,8 +397,8 @@ def _draw(spec: dict) -> bytes:
         painter.drawRoundedRect(box.adjusted(0, 0, 0, r) if up else box.adjusted(0, -r, 0, 0), r, r)  # cut at the baseline
         painter.setClipping(False)
 
-    def line(painter: QPainter, pts: list[tuple[float, float]], plot: QRectF, color: QColor, area: bool) -> None:
-        """The curve with a dot on every point, so one point alone is seen too; the last dot stands in a halo."""
+    def line(painter: QPainter, pts: list[tuple[float, float]], plot: QRectF, color: QColor, area: bool, end: bool) -> None:
+        """One unbroken curve with a dot on every point, so one point alone is seen too; the series' end stands in a halo."""
         path = [QPointF(*pts[0])]
         for (x0, y0), (ax, ay, bx, by), (x, y) in zip(pts, _controls(pts), pts[1:]):
             for t in (k / CURVE_STEPS for k in range(1, CURVE_STEPS + 1)):
@@ -419,7 +422,7 @@ def _draw(spec: dict) -> bytes:
             painter.drawPolyline(path)
         painter.setPen(Qt.PenStyle.NoPen)
         for i, point in enumerate(pts):
-            last = i == len(pts) - 1
+            last = end and i == len(pts) - 1
             halo = [(14, color, 0.28), (11, tone["surface1"], 1.0)] if last else []
             for r, fill, alpha in [*halo, (8 if last else 5, color, 1.0)]:
                 painter.setOpacity(alpha)
@@ -432,7 +435,7 @@ def _draw(spec: dict) -> bytes:
         painter.setPen(QPen(tone["line1"], 2))
         painter.drawRect(QRectF(1, 1, WIDTH - 2, CHART_HEIGHT - 2))
         heading(painter)
-        values = [v for one in series for v in one["values"]] + ([0.0] if spec["type"] == "bar" else [])  # bars stand on 0
+        values = [v for one in series for v in one["values"] if v is not None] + ([0.0] if spec["type"] == "bar" else [])  # bars stand on 0
         first, last, step = _grid(min(values), max(values), 1.0 if unit == "count" else 0.0)
         places = 0 if step >= 1 else min(10, 1 - Decimal(repr(step)).adjusted())
         ticks = [_fmt((first + k) * step, unit, places) for k in range(int(last - first) + 1)]
@@ -460,10 +463,20 @@ def _draw(spec: dict) -> bytes:
             if spec["type"] == "bar":
                 bar_w = slot / (len(series) + 1)
                 for i, v in enumerate(one["values"]):
+                    if v is None:
+                        continue  # an empty place
                     x = plot.left() + i * slot + bar_w / 2 + s * bar_w
                     bar(painter, QRectF(x, min(y_of(v), y_of(0)), bar_w, abs(y_of(v) - y_of(0))), y_of(0), color)
             else:
-                line(painter, [(plot.left() + (i + 0.5) * slot, y_of(v)) for i, v in enumerate(one["values"])], plot, color, s == 0)
+                pieces: list[list[tuple[float, float]]] = [[]]  # a null ends a piece
+                for i, v in enumerate(one["values"]):
+                    if v is None:
+                        pieces.append([])
+                    else:
+                        pieces[-1].append((plot.left() + (i + 0.5) * slot, y_of(v)))
+                pieces = [pts for pts in pieces if pts]
+                for k, pts in enumerate(pieces):
+                    line(painter, pts, plot, color, s == 0, k == len(pieces) - 1)
             if len(series) > 1:  # one series needs no legend
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(color)

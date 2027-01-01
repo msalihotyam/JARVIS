@@ -78,7 +78,7 @@ class Block:
     chart: str = ""  # chart: bar | line
     title: str = ""  # chart
     labels: tuple[str, ...] = ()  # chart: one per point
-    series: tuple[tuple[str, tuple[float, ...]], ...] = ()  # chart: (name, values), len(values) == len(labels)
+    series: tuple[tuple[str, tuple[float | None, ...]], ...] = ()  # chart: (name, values), one value or None (null) per label
     headline: float | None = None  # chart, CHARTPOL1: the big value, None when absent
     delta: float | None = None  # chart: the change badge, None when absent
     range_label: str = ""  # chart: the range text at the right, "" when absent
@@ -373,7 +373,8 @@ def _chart(text: str, language: str) -> Block | None:
     """CHARTFENCE1: a closed chart fence -> chart Block, all or nothing; any rule broken -> None (code).
 
     Body: {type, title, labels, series}; type bar|line; title str <= 80; labels <= 50 str <= 40;
-    series 1..4 of exactly {name str <= 40, values}: finite int/float (never bool), one per label.
+    series 1..4 of exactly {name str <= 40, values}: finite int/float (never bool) or null
+    (no value there), one per label; a series of nothing but nulls is refused.
     CHARTPOL1 optional keys: headline and delta finite int/float (never bool), range_label str <= 40,
     unit one of CHART_UNITS; any other key or a bad value refuses the whole block.
     The size cap is on the UTF-8 bytes, before json.loads; duplicate keys and NaN/Infinity are refused.
@@ -414,9 +415,11 @@ def _chart(text: str, language: str) -> Block | None:
             values = one["values"]
             if type(values) is not list or len(values) != len(labels):
                 return None
-            if not all(type(v) in (int, float) and math.isfinite(v) for v in values):
+            if not all(v is None or type(v) in (int, float) and math.isfinite(v) for v in values):
                 return None
-            out.append((one["name"], tuple(float(v) for v in values)))
+            if values and all(v is None for v in values):
+                return None  # nothing to draw
+            out.append((one["name"], tuple(None if v is None else float(v) for v in values)))
         return Block("chart", chart=kind, title=title, labels=tuple(labels), series=tuple(out), **extra)
     except Exception:  # RecursionError, OverflowError (a huge int), ValueError: no partial drawing
         return None
