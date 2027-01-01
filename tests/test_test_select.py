@@ -27,6 +27,17 @@ TREE = {
     "tests/test_other.py": "from tests import helpers\nimport tool\n",
 }
 ALL = ["tests.test_leaf", "tests.test_mid", "tests.test_other"]
+# tests/test_conveyor.py loads the script by path, as the real one does: no import edge to it.
+CONVEYOR = {
+    "scripts/conveyor.py": "Z = 3\n",
+    "tests/test_conveyor.py": "import importlib.util\nfrom pathlib import Path\n"
+                              "SPEC = importlib.util.spec_from_file_location(\n"
+                              "    'conveyor', Path(__file__).parents[1] / 'scripts' / 'conveyor.py')\n",
+    "tests/test_gate.py": "from tests.test_conveyor import SPEC\n",
+    "tests/test_gate_child.py": "from tests import test_gate\n",
+    "tests/test_ui.py": "import sys\nCMD = [sys.executable, '-c', 'pass']\n\n\ndef pump(): ...\n",
+    "tests/test_window.py": "from tests.test_ui import pump\n",
+}
 
 
 class TestSelectTest(unittest.TestCase):
@@ -136,6 +147,45 @@ class TestSelectTest(unittest.TestCase):
                 ids, reason = test_select.select(self.root, ["jarvis/other.py"])
             self.assertEqual(ids, ALL)
             self.assertTrue(reason.startswith("ALL: read error"), reason)
+
+    def test_neg_a_jarvis_change_does_not_pull_the_importers_of_ui_helpers(self) -> None:
+        # the opaque tests name the changed jarvis module too, and still bring nobody in
+        self.write(CONVEYOR | {"tests/test_ui.py": CONVEYOR["tests/test_ui.py"] + "# other, tool\n"})
+        ids, reason = test_select.select(self.root, ["jarvis/other.py"])
+        self.assertEqual(ids, ["tests.test_conveyor", "tests.test_other", "tests.test_ui"])
+        self.assertNotIn("in because", reason)
+
+    def test_neg_an_opaque_test_that_does_not_name_the_script_brings_nobody(self) -> None:
+        # a longer word, or the name of a test that imports the script, is not the script's name
+        self.write(CONVEYOR | {"tests/test_ui.py": CONVEYOR["tests/test_ui.py"] + "# conveyors, test_static\n",
+                               "tests/test_static.py": "import conveyor\n"})
+        self.assertNotIn("tests.test_window", self.select("scripts/conveyor.py"))
+
+    def test_neg_nothing_selected_before_drops_out(self) -> None:
+        self.write(CONVEYOR)
+        with mock.patch.object(test_select, "_naming", return_value=set()):  # the selection before the rule
+            before = {path: set(self.select(path)) for path in (TREE | CONVEYOR)}
+        grown = {path for path, old in before.items() if set(self.select(path)) != old}
+        for path, old in before.items():
+            with self.subTest(path=path):
+                self.assertLessEqual(old, set(self.select(path)))
+        self.assertEqual(grown, {"scripts/conveyor.py"})
+
+    def test_a_conveyor_change_selects_the_modules_that_import_its_test(self) -> None:
+        self.write(CONVEYOR)
+        ids, reason = test_select.select(self.root, ["scripts/conveyor.py"])
+        self.assertIn("tests.test_gate", ids)
+        self.assertIn("2 module(s) in because they import a dynamic-load test of a changed script: "
+                      "tests.test_gate, tests.test_gate_child", reason)
+
+    def test_an_importer_of_an_importer_is_selected(self) -> None:
+        self.write(CONVEYOR)
+        self.assertEqual(self.select("scripts/conveyor.py"), ["tests.test_conveyor", "tests.test_gate",
+                                                              "tests.test_gate_child", "tests.test_ui"])
+
+    def test_a_script_behind_the_changed_script_counts_too(self) -> None:
+        self.write(CONVEYOR | {"scripts/part.py": "P = 1\n", "scripts/conveyor.py": "import part\n"})
+        self.assertIn("tests.test_gate", self.select("scripts/part.py"))
 
     def test_git_diff_failure_selects_all(self) -> None:  # CDXINT139 F6
         for exc in (subprocess.CalledProcessError(128, ["git"]), FileNotFoundError("git")):
