@@ -718,6 +718,60 @@ class GuardTest(ResumeCase):
             self.hears("Hangi işi durdurayım?")
         self.assertEqual((self.cards(), self.modes()), ((card,), ["resume", "resume"]))
 
+    def test_a_bare_answer_is_taken_whatever_the_secret_screen_says(self):
+        """The screen is for a sentence of his own; the two fixed words hold none."""
+        for words, asked in (("durdur", "stop"), ("bir daha dene", "again")):
+            with self.subTest(words):
+                run, _card = self.stuck()
+                screen = mock.Mock(return_value=False)
+                self.assertEqual(self.starts.answer_stuck(words, screen), "taken")
+                screen.assert_not_called()
+                self.assertTrue(until(lambda: self.modes() == [asked]), self.texts()[-3:])
+                self.host.stop(5.0)
+                self.temp = self.temp / "next"
+                self.temp.mkdir()
+
+    def test_neg_durdur_during_another_question_leaves_the_stuck_card(self):
+        run, card = self.stuck()
+        self.press("send_text", text="devam et")
+        self.hears("Konveyöre devam edeyim mi?")
+        self.press("send_text", text="durdur")
+        self.hears("Hangi işi durdurayım?")
+        self.assertEqual(self.cards(), (card,))
+        self.quiet(run, 1, [])
+
+    def test_neg_another_word_that_asks_back_is_not_offered_to_the_stuck_card(self):
+        run, card = self.stuck()
+        offered = self.patch(self.starts, "answer_stuck", wraps=self.starts.answer_stuck)
+        self.press("send_text", text="yeni konu")
+        self.hears("Yeni konunun adı ne olsun?")
+        offered.assert_not_called()
+        self.assertEqual(self.cards(), (card,))
+        self.quiet(run, 1, [])
+
+    def test_neg_a_cut_run_whose_brief_was_changed_says_a_general_sentence(self):
+        """LIVEBIND1: the child's word is new; this host has no sentence for it yet, and that is no error."""
+        self.cut_boot(RUN)
+        self.work.told["resume"] = {"end": "failed", "reason": "brief_changed"}
+        self.click(RUN)
+        self.assertTrue(until(lambda: "sürdürülemedi" in self.row(RUN)["title"]), self.row(RUN))
+        self.assertIn("İş kaldığı yerden sürdürülemedi", self.row(RUN)["title"])
+        self.assertNotIn("go", self.row(RUN))
+        self.quiet(RUN, 0, ["resume"])
+
+    def test_the_new_words_of_a_used_up_plan_show_the_general_sentence(self):
+        for word in ("brief_changed", "sessions_used_up", "time_used_up"):
+            with self.subTest(word):
+                self.boot(work=Children())
+                self.click(self.offered())
+                self.assertTrue(until(self.runs))
+                self.end(runs=[], reason=f"live: {word}")
+                self.assertTrue(until(lambda: any(row.get("title", "").endswith(job_sources.LIVE_OTHER)
+                                                  for row in self.view().jobs["done"])), self.view().jobs["done"])
+                self.host.stop(5.0)
+                self.temp = self.temp / "next"
+                self.temp.mkdir()
+
 
 if __name__ == "__main__":
     unittest.main()

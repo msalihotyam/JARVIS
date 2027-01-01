@@ -12,6 +12,7 @@ import random
 import re
 import runpy
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2723,7 +2724,7 @@ class LiveChildTest(tlc.Chain):
     def test_a_brief_that_is_not_there_is_an_ending_with_a_word(self):
         self.ready()
         (self.state / "work_briefs" / f"{tlc.ITEM}.json").unlink()
-        self.assert_untouched(self.child(), "live: ports_failed: ValueError")
+        self.assert_untouched(self.child(), "live: brief_changed")
 
     def test_a_refused_or_broken_boot_port_starts_no_program(self):
         self.ready()
@@ -3147,7 +3148,7 @@ class CutLiveJobTest(LiveChildTest):
         for name, raw in (("empty", b""), ("no brief", b"{}"), ("torn", whole[:-20]), ("missing", None)):
             with self.subTest(name):
                 brief.unlink() if raw is None else brief.write_bytes(raw)
-                self.assert_not_resumed("the brief is not ready")
+                self.assert_not_resumed("brief_changed")
         brief.write_bytes(whole)
         self.goes_on()  # the refusals took nothing from it
 
@@ -4198,6 +4199,180 @@ class OneMoreRoundTest(LiveChildTest):
         self.assertEqual(3, len(list(work_proc._payloads(rows))))
         self.assertEqual(({"step": "k", "attempt": 1}, True), work_proc._round(rows, "k"))
         self.assertEqual([], work_proc._gate_rows(rows, "k"))
+
+
+class ChangedBriefTest(LiveChildTest):
+    """LIVEBIND1: only the brief he approved is run, whatever way leads into the child."""
+
+    for _name in [name for name in dir(LiveChildTest) if name.startswith("test")]:
+        locals()[_name] = None  # as in CutLiveJobTest: those tests run once, in their own class
+    del _name
+    cut, mode, goes_on, second = (CutLiveJobTest.cut, CutLiveJobTest.mode, CutLiveJobTest.goes_on,
+                                  CutLiveJobTest.second)
+    assert_not_resumed = CutLiveJobTest.assert_not_resumed
+    paused, states = PausedLiveJobTest.paused, PausedLiveJobTest.states
+    tap, payloads, refused = OneMoreRoundTest.tap, OneMoreRoundTest.payloads, OneMoreRoundTest.refused
+
+    def other(self):
+        """A whole brief again, but he approved another definition of done."""
+        path = self.state / "work_briefs" / f"{tlc.ITEM}.json"
+        brief = {**json.loads(path.read_text("utf-8")), "definition_of_done": "another job"}
+        path.write_text(json.dumps(brief), encoding="utf-8")
+
+    def unbound(self):
+        """The run's plan row without the hash of the brief."""
+        from jarvis.work_ledger import event_payload_json
+        with contextlib.closing(sqlite3.connect(self.db)) as db, db:
+            rows = [(seq, json.loads(text)) for seq, text in db.execute(
+                "SELECT rowid, payload_json FROM work_event WHERE run_id = ?", (tlc.RUN,))]
+            [(seq, row)] = [(seq, row) for seq, row in rows if "brief_hash" in row and "plan" in row]
+            del row["brief_hash"]
+            db.execute("UPDATE work_event SET payload_json = ? WHERE rowid = ?", (event_payload_json(row), seq))
+
+    def assert_not_run(self, act, reason="live: brief_changed"):
+        """This child ends with the word: no program, no ports, no stage folder, not a row in the run."""
+        from jarvis import work_live_ports
+
+        def all_there_is():
+            return (self.states(), self.payloads(), len(self.claude.started), len(self.codex.started),
+                    sorted(map(str, (self.root / "stages").rglob("*"))), snap.read_bytes() if snap.exists() else None)
+        snap = self.state / "work_runs" / "work_run-1.snap.json"
+        before = all_there_is()
+        with mock.patch.object(work_live_ports, "live_ports") as ports:
+            got = act()
+        ports.assert_not_called()
+        self.assertEqual(("failed", reason), (got["end"], got.get("reason")))
+        self.assertEqual(before, all_there_is())
+
+    def accepting(self):
+        self.core.advance_project_run(tlc.RUN, RunState.ACCEPTING, boot_id=BOOT, at=tlc.NOW)
+
+    def finish_door(self):
+        argv = [*self.argv(), "--finish-only", "1"]
+        work_proc.main(argv, **work_proc._production(argv))
+        return job_sources.read_work_report(self.report)
+
+    def test_neg_a_changed_brief_is_not_run_by_resume_again_or_finish(self):
+        """The ways in beside the first start, each from a job of its own."""
+        ways = (self.resume_way, self.again_way, self.finish_way)
+        for n, way in enumerate(ways):
+            with self.subTest(way=way.__name__):
+                if n:
+                    self.doCleanups()
+                    self.setUp()
+                way()
+
+    def resume_way(self):
+        self.cut()
+        kept = (self.state / "work_briefs" / f"{tlc.ITEM}.json").read_bytes()
+        self.other()
+        self.assert_not_resumed("brief_changed")
+        (self.state / "work_briefs" / f"{tlc.ITEM}.json").write_bytes(kept)
+        self.goes_on()
+        self.other()  # after the resume and before its child
+        self.assert_not_run(lambda: self.child(boot=BOOT_B))
+
+    def again_way(self):
+        self.paused()
+        kept = (self.state / "work_briefs" / f"{tlc.ITEM}.json").read_bytes()
+        self.other()
+        self.refused("the brief is not ready")
+        (self.state / "work_briefs" / f"{tlc.ITEM}.json").write_bytes(kept)
+        self.assertEqual("done", self.tap()["end"])
+        job_sources.end_trial(self.state, tlc.RUN, BOOT)
+        self.assertIsNone(self.mark(boot=BOOT_B))
+        self.other()  # after the tap and before its round
+        self.assert_not_run(lambda: self.child(boot=BOOT_B))
+
+    def finish_way(self):
+        self.ready()
+        self.accepting()
+        self.other()
+        self.assert_not_run(self.finish_door)
+
+    def test_neg_the_brief_is_looked_at_before_the_time(self):
+        """Nothing is said of the time of a job whose size is not known."""
+        self.cut()
+        self.other()
+        self.pass_time(30000)
+        self.assert_not_resumed("brief_changed")
+
+    def test_neg_the_brief_is_looked_at_before_the_time_of_one_more_round(self):
+        self.paused()
+        self.other()
+        self.pass_time(30000)
+        self.refused("the brief is not ready")
+
+    def test_neg_a_changed_brief_is_not_run_by_the_first_start(self):
+        self.ready()
+        self.other()
+        self.assert_not_run(self.child)
+        self.assert_untouched(self.child(), "live: brief_changed")
+
+    def test_neg_a_run_without_a_bound_hash_is_not_run(self):
+        self.ready()
+        self.unbound()
+        self.assert_not_run(self.child)
+
+    def test_neg_a_run_without_a_bound_hash_is_not_finished(self):
+        self.ready()
+        self.accepting()
+        self.unbound()
+        self.assert_not_run(self.finish_door)
+
+    def test_neg_a_run_without_a_plan_row_is_not_run(self):
+        self.ready()
+        with mock.patch.object(work_proc, "_latest", side_effect=StopIteration):
+            self.assert_not_run(self.child)
+
+    def test_neg_a_brief_behind_a_link_is_not_run(self):
+        from jarvis import work_brief_store as store
+        self.ready()
+        real = store._plain
+        for kind in (stat.S_ISDIR, stat.S_ISREG):
+            with self.subTest(kind=kind.__name__), mock.patch.object(
+                    store, "_plain", side_effect=lambda path, asked: asked is not kind and real(path, asked)):
+                self.assert_not_run(self.child)
+
+    def test_the_approved_brief_is_run(self):
+        self.ready()
+        self.assertEqual("done", self.child()["end"])
+        self.assert_delivered()
+
+    def test_used_up_sessions_have_their_own_word(self):
+        """The review wants one more round, and the sessions are used up by then."""
+        self.scenario(review=tlc.BLOCKER)
+        self.ready()
+        real = work_proc.run_usage
+        with mock.patch.object(work_proc, "run_usage", side_effect=lambda *a: dataclasses.replace(
+                real(*a), sessions=real(*a).sessions + 4 * bool(self.codex.started))):
+            got = self.child()
+        self.assertEqual("blocked:budget", self.states()[0].value)
+        self.assertEqual(("failed", "live: sessions_used_up"), (got["end"], got["reason"]))
+
+    def test_a_budget_end_of_an_unknown_kind_keeps_its_word(self):
+        """Below every cap, and when the ledger cannot tell: "paused", as it was."""
+        self.ready()
+        live = work_proc._Live(dict(zip(self.argv()[::2], self.argv()[1::2])), {})
+        used = work_proc.run_usage(self.db, tlc.RUN)
+        late, cap = tlc.NOW + timedelta(seconds=7200), 4
+        for name, sessions, click, now, word in (
+                ("below", cap - 1, tlc.NOW.isoformat(), late - timedelta(seconds=1), "paused"),
+                ("sessions", cap, tlc.NOW.isoformat(), tlc.NOW, "sessions_used_up"),
+                ("time", 0, tlc.NOW.isoformat(), late, "time_used_up"),
+                ("no click", 0, None, late, "paused"),
+                ("no usage", None, tlc.NOW.isoformat(), tlc.NOW, "paused"),
+                ("no usage but the time", None, tlc.NOW.isoformat(), late, "time_used_up")):
+            usage = None if sessions is None else dataclasses.replace(used, sessions=sessions)
+            with self.subTest(name), mock.patch.object(work_proc, "run_usage", return_value=usage), \
+                    mock.patch.object(work_proc, "_first_click", return_value=click), \
+                    mock.patch.object(work_proc, "_utc_now", return_value=now):
+                self.assertEqual(word, live._budget_word())
+        live.release()
+
+    def test_a_word_the_host_does_not_know_shows_its_general_sentence(self):
+        for word in ("brief_changed", "sessions_used_up", "time_used_up"):
+            self.assertEqual(job_sources.LIVE_OTHER, job_sources.live_why(f"live: {word}"))
 
 
 class PutTest(Tmp):

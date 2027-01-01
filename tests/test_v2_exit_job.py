@@ -154,6 +154,7 @@ class JobCase(own_window.WindowCase):
     def click(self, window):
         """"Gerçekten çalıştır"; what the service said to it."""
         window.last_refusal = None
+        self.assertEqual(self.runs(), [])  # nothing runs before it
         window.goJob(self.run_id)
         self.need(window, lambda: self.runs() or window.last_refusal, "the click is answered")
         return window.last_refusal
@@ -167,7 +168,17 @@ class JobCase(own_window.WindowCase):
         self.kids.by_hand = self.folders["trial_passed"] = True  # a check by hand makes it a job of the large size
         window = self.approved()
         self.assertIsNone(self.click(window))
-        return window, self.need(window, lambda: self.accept_card(window), "the accept card")
+        card = self.need(window, lambda: self.accept_card(window), "the accept card")
+        self.checks_passed()
+        return window, card
+
+    def checks_passed(self):
+        """The ledger holds one round, and every gate of it is green: the checks, the review and the delivery."""
+        with contextlib.closing(sqlite3.connect(self.root / "data" / "jarvis.db")) as db:
+            rows = [json.loads(text) for text, in db.execute(
+                "SELECT payload_json FROM work_event WHERE run_id = ? ORDER BY rowid", (self.run_id,))]
+        self.assertEqual([(row["gate"], row["passed"]) for row in rows if "passed" in row],
+                         [(gate, True) for gate in ("scope", "checks", "regression", "review", "apply")])
 
     def again(self, window):
         """One more "Gerçekten çalıştır" for a job that is under way or done: the service says no and starts nothing."""
@@ -177,7 +188,7 @@ class JobCase(own_window.WindowCase):
         self.settle(window)
         self.assertEqual(len(self.runs()), calls)
 
-    def delivered_once(self, window, writers=1):
+    def delivered_once(self, window, writers=1, reviews=1):
         """The row, its page and the one folder, with the files that the writer wrote."""
         row = self.need(window, lambda: next((r for r in window._vm.rows if "teslim edildi" in r.text and r.chips), None), "delivered")
         folder, = self.delivered.iterdir()
@@ -187,7 +198,7 @@ class JobCase(own_window.WindowCase):
         self.assertEqual((self.out / page).read_bytes(), (folder / work_deliver.PAGE).read_bytes())
         got = window._service.send({"name": "output_get", "entry_id": row.entry_id, "index": 0, "job": tsh.OUTPUT_JOB})
         self.assertNotIsInstance(got, port.Refusal)
-        self.assertEqual(self.writers(), writers)
+        self.assertEqual((self.writers(), len(self.log("codex.log"))), (writers, reviews))
 
 
 class WholeJobTest(JobCase):
@@ -214,6 +225,22 @@ class WholeJobTest(JobCase):
         self.assertIsNone(self.click(window))  # the click is good; the child reads the plan again and refuses it
         ended = self.need(window, lambda: self.live(window, "done"), "the run ended")
         self.assertEqual(ended["state"], "başarısız")
+        self.assertTrue(ended["title"].endswith(job_sources.LIVE_WHY["unfinished"]), ended["title"])
+        self.settle(window)
+        self.assertEqual(len(self.runs()), 1)
+        self.nothing_made()
+
+    def test_neg_a_changed_brief_is_not_run(self):
+        """His approval is of this brief: another definition of done, written later, starts no worker."""
+        window = self.approved()
+        path = self.state / "work_briefs" / f"{self.item_id}.json"
+        brief = json.loads(path.read_text(encoding="utf-8"))
+        brief["definition_of_done"] = "baska bir is"
+        path.write_text(json.dumps(brief, ensure_ascii=False), encoding="utf-8")
+        self.assertIsNone(self.click(window))  # the click is good; the child compares the brief and refuses it
+        ended = self.need(window, lambda: self.live(window, "done"), "the run ended")
+        self.assertEqual(ended["state"], "başarısız")
+        self.assertTrue(ended["title"].endswith(job_sources.LIVE_OTHER), ended["title"])  # its own word, which the host does not know yet
         self.settle(window)
         self.assertEqual(len(self.runs()), 1)
         self.nothing_made()
@@ -222,6 +249,7 @@ class WholeJobTest(JobCase):
         _, first = self.to_the_result()
         self.assertEqual((self.writers(), self.results()), (1, []))
         window = self.restart()  # while the result waits for him
+        self.assertEqual(len(self.runs()), 1)
         card = self.need(window, lambda: self.accept_card(window), "the accept card again")
         self.assertNotEqual(card, first)
         self.again(window)
@@ -229,7 +257,9 @@ class WholeJobTest(JobCase):
         window.cardTap(card, "approve")
         self.delivered_once(window)
         made = self.results()
+        runs = len(self.runs())
         window = self.restart()  # after the delivery
+        self.assertEqual(len(self.runs()), runs)
         self.again(window)
         self.assertEqual((self.writers(), self.results()), (1, made))
         self.assertFalse(window._vm.open_cards)
@@ -248,21 +278,25 @@ class WholeJobTest(JobCase):
         window.goJob(self.run_id)
         self.delivered_once(window, writers=2)
 
-    def test_a_small_job_goes_from_words_to_the_delivery_folder(self):
+    def test_a_job_with_a_check_by_hand_goes_from_words_to_the_delivery_folder(self):
         window, card = self.to_the_result()
         self.assertEqual((self.results(), list(self.out.iterdir())), ([], []))  # shown, not taken: nothing is delivered
         self.assertFalse(job_sources.answers_path(self.state, self.run_id).exists())
         window.cardTap(card, "approve")
         self.delivered_once(window)
         self.assertIsNone(window.last_refusal)
-        self.assertTrue(job_sources.answers_path(self.state, self.run_id).exists())
+        answers = json.loads(job_sources.answers_path(self.state, self.run_id).read_text(encoding="utf-8"))
+        (*_hashes, accepted, rejected), = answers.pop("results")
+        self.assertEqual((answers, accepted, rejected), ({"form": 1, "run_id": self.run_id}, [2], []))  # the check by hand alone
         self.assertFalse(window._vm.open_cards)
 
     def test_a_job_of_the_small_size_needs_no_word_on_its_result(self):
         window = self.approved()
         self.assertNotIn("trial_passed", self.folders)
         self.assertIsNone(self.click(window))
+        self.assertEqual(self.mark()["size"], "small")
         self.delivered_once(window)
+        self.assertEqual((self.accept_card(window), dict(window._vm.open_cards)), (None, {}))
         self.assertFalse(job_sources.answers_path(self.state, self.run_id).exists())
 
 

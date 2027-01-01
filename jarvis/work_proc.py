@@ -112,6 +112,7 @@ _PLACE = re.compile(rf'(?<![\w.-])({"|".join(_OURS)})\.py(?:", line |:)([0-9]{{1
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", re.ASCII)
 _BOOT = re.compile(r"[0-9a-f]{16}", re.ASCII)
 _ITEM_RUN = re.compile(r"item-([0-9a-f]{16})(?:-[0-9]+)?", re.ASCII)  # the run ids of the intake
+BRIEF_CHANGED = "brief_changed"  # the brief is not the one he approved, or the run has no hash to compare it with
 LIVE_USD = 5.0  # the claude budget of one writer session
 LIVE_SESSION_S = 1800.0  # the longest writer session
 LIVE_OUTPUT_CAP = 8 * 1024 * 1024
@@ -390,31 +391,39 @@ def _plan_facts(brief):
     return {**work_planner.brief_facts(brief, large_forced=False)[1], "existing_repo": False}
 
 
+def _approved_brief(state, run_id, bound):
+    """The brief of an intake run from ONE read, when it is the one he approved (LIVEBIND1). None for another brief,
+    an unreadable one and a run without a bound hash. The comparison is that of the finish (``work_finish``)."""
+    from jarvis import work_brief_store as store, work_intake
+    from jarvis.clarify import brief_hash
+
+    try:  # the looks of ``store.read_brief_state``, around the one read
+        folder = store._home(state) / store.DIR_NAME
+        path = folder / f"{_ITEM_RUN.fullmatch(run_id).group(1)}.json"
+        if not (store._plain(folder, stat.S_ISDIR) and store._plain(path, stat.S_ISREG)):
+            return None
+        brief = work_intake._read_brief(path)
+        brief = replace(brief, target_location=work_intake._real_target(brief.target_location))
+        return brief if brief_hash(brief) == bound["brief_hash"] else None
+    except Exception:  # noqa: BLE001 - any doubt is not the approved brief
+        return None
+
+
 def _size_and_brief(state, run_id, bound):
     """(size, ready) of a run from ONE read of its brief (PROJPAUSE1), so the two never speak of different files.
 
     The size is that of the approved plan as ``_Live._prepare`` reads it (PROJRESUME3). The size in the run's own
     record is not it: only a large run may wait for a card, so that one is always large. ``ready`` is False when the
-    brief of an intake run is not there whole: its live child refuses such a job (``_Live._load``), and the size of
-    its plan, and so its time, is not known; it then counts as large, as on the card. A run id that is none of an
-    intake has no brief."""
-    from jarvis import work_brief_store as store, work_intake
+    brief of an intake run is not there whole or is not the approved one: its live child refuses such a job
+    (``_Live._load``), and the size of its plan, and so its time, is not known; it then counts as large, as on the
+    card. A run id that is none of an intake has no brief."""
     from jarvis.work_plan import Plan, classify
 
-    item = _ITEM_RUN.fullmatch(run_id)
-    if item is None:
+    if _ITEM_RUN.fullmatch(run_id) is None:
         return "large", True
-    brief = None
-    try:  # the looks of ``store.read_brief_state``, around the one read
-        folder = store._home(state) / store.DIR_NAME
-        path = folder / f"{item.group(1)}.json"
-        if store._plain(folder, stat.S_ISDIR) and store._plain(path, stat.S_ISREG):
-            brief = work_intake._read_brief(path)
-    except Exception:  # noqa: BLE001 - any doubt is a brief that is not ready
-        brief = None
-    if not brief:
+    brief = _approved_brief(state, run_id, bound)
+    if brief is None:
         return "large", False
-    brief = replace(brief, target_location=work_intake._real_target(brief.target_location))
     return classify(_plan_facts(brief), Plan.from_dict(bound["plan"]))[0], True
 
 
@@ -619,11 +628,11 @@ def _resume(core, pairs, notes):
         # The size of the trial mark is not read here: the live child is the one gate for it (``_Live._prepare``).
         bound = _latest(core, run_id, "plan")
         size, ready = _size_and_brief(pairs["--state"], run_id, bound)
+        if not ready:  # before the time: without the approved brief the size, and so the time, is not known
+            notes["reason"] = BRIEF_CHANGED
+            return "failed", []
         if _time_is_up(memory, run_id, size, bound, now):
             notes["reason"] = "the time of the job ran out"
-            return "failed", []
-        if not ready:
-            notes["reason"] = "the brief is not ready"
             return "failed", []
         try:
             for step in steps:
@@ -1025,10 +1034,10 @@ def _why_not_again(core, pairs, run):
         return no(f"approval refused: {refusal}")
     bound = _latest(core, run_id, "plan")
     size, ready = _size_and_brief(pairs["--state"], run_id, bound)
+    if not ready:  # before the time, as in ``_resume``; the word is the one the host has a text for
+        return no("the brief is not ready")
     if _time_is_up(memory, run_id, size, bound, now):
         return no("the time of the job ran out")
-    if not ready:
-        return no("the brief is not ready")
     caps, used = Plan.from_dict(bound["plan"]).budgets, run_usage(pairs["--db"], run_id)
     sessions = caps.worker_sessions if size == "large" \
         else min(caps.worker_sessions, budget_for(size, model_calls=0).sessions)
@@ -1337,6 +1346,10 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
         if end is not None:
             snapshot = None  # it writes nothing at all
             return end, []
+        if live is not None and live.on and live.other_brief(run_id):
+            snapshot = None  # it writes nothing at all
+            notes["reason"] = f"live: {BRIEF_CHANGED}"
+            return "failed", []
         resumed()
         end = stopped()  # also before the first step: an empty steps list never ends "done" unchecked
         if end not in (None, WAITS):
@@ -1688,20 +1701,30 @@ class _Live:
         return False
 
     def _load(self, run_id):
-        """(plan, brief, project folder) of the run. Raises when the brief is not there whole."""
-        from jarvis import work_brief_store, work_intake
+        """(plan, brief, project folder) of the run. Raises when the brief is not the one he approved."""
         from jarvis.work_plan import Plan
 
         if self._job is None:
-            state, item = Path(self._pairs["--state"]), _ITEM_RUN.fullmatch(run_id).group(1)
-            if work_brief_store.read_brief_state(state, item) != "ready":
-                raise ValueError("the brief is not ready")
-            brief = work_intake._read_brief(state / work_brief_store.DIR_NAME / f"{item}.json")
-            brief = replace(brief, target_location=work_intake._real_target(brief.target_location))
-            bound = _latest(SimpleNamespace(memory=self._store()), run_id, "plan")
+            try:
+                bound = _latest(SimpleNamespace(memory=self._store()), run_id, "plan")
+            except StopIteration:  # a run without a plan has no bound hash
+                bound = {}
+            brief = _approved_brief(Path(self._pairs["--state"]), run_id, bound)
+            if brief is None:
+                self._say(BRIEF_CHANGED)
+                raise ValueError("the brief is not the approved one")
             self._job = Plan.from_dict(bound["plan"]), brief, Path(bound["project_root"])
             self._pinned = bound["plan_hash"]
         return self._job
+
+    def other_brief(self, run_id):
+        """True when the brief is not the one he approved, asked before anything is written or called (LIVEBIND1).
+        Another fault of the reading is not its matter: the start of the run meets it again and names it."""
+        try:
+            self._load(run_id)
+        except Exception:  # noqa: BLE001 - only the word below is asked here
+            return self._reason == f"live: {BRIEF_CHANGED}"
+        return False
 
     def answer(self):
         """What he said on the accept cards of exactly this result, read from the store; None before a tap."""
@@ -1943,14 +1966,26 @@ class _Live:
             pass
 
     def _budget_word(self):
-        """Why a run stopped at its budget: the plain sentence when its model calls are used up, else paused."""
+        """Why a run stopped at its budget: its model calls, its sessions or its time, as the ledger counts them
+        (LIVEBIND1); "paused" when none of them is known to be used up, as for the quota."""
         try:
+            from jarvis.work_live_ports import _moment
+            from jarvis.work_plan import classify
             from jarvis.work_ports import CALLS_USED_UP, model_calls
 
             run_id = self._pairs["--run"]
             used = model_calls(self._store(), run_id)
             if used is None or used >= self._load(run_id)[0].budgets.model_calls:
                 return CALLS_USED_UP
+            plan, brief, _ = self._load(run_id)
+            facts = _plan_facts(brief)
+            size = classify(facts, plan)[0]
+            usage, limit = run_usage(self._pairs["--db"], run_id), live_budget(plan, facts, size)
+            if usage is not None and usage.sessions >= limit.sessions:
+                return "sessions_used_up"
+            start = _moment(_first_click(self._store().work_events(run_id)))
+            if start is not None and (_utc_now() - start).total_seconds() >= limit.wall_seconds:
+                return "time_used_up"
         except Exception:  # noqa: BLE001 - the reason is unknown, the run stays stopped either way
             pass
         return "paused"
