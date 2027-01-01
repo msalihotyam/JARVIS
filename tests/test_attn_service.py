@@ -1,10 +1,13 @@
 """E3LOOP1: the loop around the attention pass, with a TEMP ledger, an injected clock and a condition the test ends.
 
 No test sleeps: Gate hands each wait of the loop to the test, which moves the clock and ends the wait itself."""
+import http.client
+import io
 import queue
 import threading
 import urllib.parse
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from jarvis import attn_ledger, attn_plan, attn_run, attn_service, attn_tg, push_ring
@@ -1461,6 +1464,188 @@ class RingLimitTest(RingWorld):
                 ringer = attn_service.ringer(self.secrets.get, wire)
                 self.assertEqual(self.ringing(ringer=ringer)._pass(NOW)[1], ["pushover:invalid_transport"])
                 self.assertEqual(ringer.book.state, ())
+
+
+class RingClockTest(RingWorld):
+    """PK6ATTN1: a ring that ended only by the count of a wrong clock is stopped all the same."""
+
+    def setUp(self):
+        super().setUp()
+        self.real = 1000.0  # the time that no clock change moves
+        patch = mock.patch.object(attn_service, "time", SimpleNamespace(monotonic=lambda: self.real))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def jumped(self, *passes):
+        """A ring of A that these passes ended by their clock while the phone still rings."""
+        service = self.rung()
+        for at in passes:
+            self.assertEqual(service._pass(at)[1], [])
+        self.assertEqual((self.sender.urls(), service._ringing), ([MESSAGES_URL], None))
+        return service
+
+    def test_neg_a_late_ring_of_an_open_alert_is_not_stopped(self):
+        service = self.jumped(NOW - 3600, NOW + 5)
+        self.assertEqual((service._pass(NOW + 6)[1], self.sender.urls()), ([], [MESSAGES_URL]))
+
+    def test_neg_a_ring_that_ended_by_a_right_clock_is_never_stopped(self):
+        service = self.jumped(NOW + push_ring.EXPIRE_S)
+        self.assertIs(service.seen(A), True)
+        for later in (0, 1, 60):
+            self.assertEqual(service._pass(NOW + push_ring.EXPIRE_S + later)[1], [])
+        self.assertEqual(self.sender.urls(), [MESSAGES_URL])
+
+    def test_neg_a_late_ring_is_over_after_its_real_time(self):
+        for more, urls in ((push_ring.EXPIRE_S - 1, [MESSAGES_URL, CANCEL_URL]), (push_ring.EXPIRE_S, [MESSAGES_URL])):
+            with self.subTest(more=more):
+                self.setUp()
+                service = self.jumped(NOW - 3600, NOW + 5)
+                self.assertIs(service.seen(A), True)
+                self.real += more
+                service._pass(NOW + 6)
+                self.assertEqual((self.sender.urls(), service._late, service._stop_owed), (urls, {}, False))
+
+    def test_neg_a_failed_late_stop_is_owed_and_tried_again(self):
+        for down, problem in ((OSError("down"), "pushover:stop_failed"),
+                              (http_error(429), "pushover:stop_client_error")):
+            with self.subTest(problem=problem):
+                self.setUp()
+                service = self.jumped(NOW - 3600, NOW + 5)
+                self.assertIs(service.seen(A), True)
+                self.sender.stop = down
+                self.assertEqual((service._pass(NOW + 6)[1], service._stop_owed), ([problem], True))
+                self.sender.stop = None
+                self.assertEqual((service._pass(NOW + 7)[1], service._stop_owed), ([], False))
+                self.assertEqual((service._pass(NOW + 8)[1], self.sender.urls()),
+                                 ([], [MESSAGES_URL, CANCEL_URL, CANCEL_URL]))
+
+    def test_neg_a_late_stop_refused_for_good_is_named_once_and_dropped(self):
+        service = self.jumped(NOW - 3600, NOW + 5)
+        self.assertIs(service.seen(A), True)
+        self.sender.stop = http_error(404)
+        self.assertEqual((service._pass(NOW + 6)[1], service._stop_owed), (["pushover:stop_client_error"], False))
+        self.assertEqual((service._pass(NOW + 7)[1], self.sender.urls()), ([], [MESSAGES_URL, CANCEL_URL]))
+
+    def test_clock_back_then_forward_still_sends_the_stop(self):
+        for back in (push_ring.EXPIRE_S, 3600, 10 * push_ring.DAY_S):
+            with self.subTest(back=back):
+                self.setUp()
+                service = self.jumped(NOW - back, NOW + 5)
+                self.assertIs(service.seen(A), True)
+                for later in (6, 7):  # once, and not again
+                    self.assertEqual(service._pass(NOW + later)[1], [])
+                    self.assertEqual(self.sender.urls(), [MESSAGES_URL, CANCEL_URL])
+
+    def test_seen_before_the_clock_goes_forward_again_sends_the_stop(self):
+        service = self.rung()
+        service._pass(NOW - 3600)
+        self.assertIs(service.seen(A), True)
+        self.assertEqual((service._pass(NOW + 5)[1], service._ringing), ([], None))  # the pass that ends the count
+        self.assertEqual(self.sender.urls(), [MESSAGES_URL, CANCEL_URL])
+
+    def test_clock_forward_then_back_sends_the_stop(self):
+        service = self.jumped(NOW + push_ring.DAY_S)
+        self.assertIs(service.seen(A), True)
+        for later in (5, 6):
+            self.assertEqual(service._pass(NOW + later)[1], [])
+        self.assertEqual(self.sender.urls(), [MESSAGES_URL, CANCEL_URL])
+
+    def test_a_clock_known_to_be_wrong_stays_known(self):
+        service = self.jumped(NOW + push_ring.DAY_S, NOW + 5, NOW + 2 * push_ring.DAY_S)  # seen only after all of it
+        self.assertIs(service.seen(A), True)
+        self.assertEqual(service._pass(NOW + 2 * push_ring.DAY_S + 1)[1], [])
+        self.assertEqual(self.sender.urls(), [MESSAGES_URL, CANCEL_URL])
+
+
+class RingAnswerTest(RingWorld):
+    """PK6ATTN1: what counts as an answer of the service, and from when its time counts."""
+
+    class Wire:
+        """A socket that holds one whole answer."""
+
+        def __init__(self, raw):
+            self.raw = raw
+
+        def makefile(self, _mode):
+            return io.BytesIO(self.raw)
+
+    def http(self, body, length):
+        """The answer as http.client reads it from the net."""
+        head = f"HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n"
+        response = http.client.HTTPResponse(self.Wire(head.encode("ascii") + body))
+        response.begin()
+        return response
+
+    def stopped_by(self, answer):
+        """Problems of the pass that has to stop the ring and gets this answer, and is the stop still owed."""
+        service = self.rung()
+        self.assertIs(service.seen(A), True)
+        object.__setattr__(self.ringer, "transport", lambda request, timeout: answer())
+        problems = service._pass(NOW + 5)[1]
+        owed = service._ringing is not None
+        object.__setattr__(self.ringer, "transport", self.sender)
+        self.assertEqual((service._pass(NOW + 6)[1], service._ringing), ([], None))
+        self.assertEqual(self.sender.urls(), [MESSAGES_URL] + [CANCEL_URL] * owed)
+        return problems, owed
+
+    def test_neg_a_short_body_is_refused(self):
+        body = Answer().body
+        for short in (b"", body[:-1], body):  # the last is whole json, and still not all that was promised
+            with self.subTest(short=short):
+                self.setUp()
+                with self.assertRaisesRegex(ConnectionError, "short body"):
+                    attn_service._in_time(lambda *_: self.http(short, len(body) + 1))(object(), 10)
+                self.assertEqual(self.stopped_by(lambda: self.http(short, len(body) + 1)),
+                                 (["pushover:stop_failed"], True))
+
+    def test_neg_a_whole_or_too_long_body_is_handed_on(self):
+        body, cap = Answer().body, push_ring.MAX_ANSWER_BYTES
+        self.assertEqual(attn_service._in_time(lambda *_: self.http(body, len(body)))(object(), 10).read(cap), body)
+        self.assertEqual(self.stopped_by(lambda: self.http(body, len(body))), ([], False))
+        long = b"x" * (cap + 9)  # cut by our own cap, not by the net: push_ring calls it too large
+        got = attn_service._in_time(lambda *_: self.http(long, len(long)))(object(), 10)
+        self.assertEqual(len(got.read(cap + 1)), cap + 1)
+
+    def test_neg_an_answer_without_a_known_length_is_handed_on(self):
+        for length in (None, True, "5", 0, -1, 2.5):
+            with self.subTest(length=length):
+                answer = Answer()
+                answer.length = length
+                self.assertEqual(attn_service._in_time(lambda *_: answer)(object(), 10).read(999), answer.body)
+
+    def test_neg_an_http_error_from_the_read_is_a_transport_failure(self):
+        for status in (400, 404, 429):
+            with self.subTest(status=status):
+                self.setUp()
+                broken = Answer()
+                broken.read = mock.Mock(side_effect=http_error(status))
+                with self.assertRaises(ConnectionError):
+                    attn_service._in_time(lambda *_: broken)(object(), 10)
+                self.assertEqual(self.stopped_by(lambda: broken), (["pushover:stop_failed"], True))
+
+    def test_slow_start_counts_in_the_total_limit(self):
+        limit = attn_service.RING_CALL_S
+        for slow, left in ((0, limit), (limit / 4, limit * 3 / 4), (limit, 0), (limit + 9, 0)):
+            with self.subTest(slow=slow):
+                clock, waits = [50.0], []
+
+                class Slow:  # its start takes that long, then the worker is done at once
+                    def __init__(self, target, **_):
+                        self.target = target
+
+                    def start(self):
+                        clock[0] += slow
+                        self.target()
+
+                class Done(threading.Event):
+                    def wait(self, timeout=None):
+                        waits.append(timeout)
+                        return super().wait(timeout)
+
+                with mock.patch.object(attn_service, "time", SimpleNamespace(monotonic=lambda: clock[0])), \
+                        mock.patch.object(attn_service, "threading", SimpleNamespace(Thread=Slow, Event=Done)):
+                    self.assertEqual(attn_service._in_time(lambda *_: Answer())(object(), 10).status, 200)
+                self.assertEqual(waits, [left])
 
 
 class RingRaceTest(RingWorld):

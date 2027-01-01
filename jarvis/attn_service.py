@@ -25,8 +25,10 @@ running is waited for.
   A ring whose alert is no longer open (seen, answered, over) is stopped by its receipt; a stop that is
   refused for now only (keys that cannot be read, 429) is tried again by the next pass. An answer on the phone is not
   known here: such a ring counts as running until EXPIRE_S. A clock set back is no end of a ring: its receipt is kept
-  and it counts EXPIRE_S from the new time. A ring or a stop takes at most RING_CALL_S, from the connect to the last
-  byte, then it failed. Nothing of this can change the pass: a ring that is refused or
+  and it counts EXPIRE_S from the new time. When the clock was set back and a ring ends by that count, the phone is
+  free for the next one, but its receipt is kept until EXPIRE_S of real time went by, and it is stopped like any other.
+  A ring or a stop takes at most RING_CALL_S, from before its worker starts to the last byte, then it failed; an
+  answer that breaks off or ends early failed too. Nothing of this can change the pass: a ring that is refused or
   fails is a problem "pushover:..." of that pass and nothing more. What rang and what waits is in memory only: after
   a restart an open, unseen alert younger than RING_LIMIT_S may ring once more (one ring too many, never too few).
 
@@ -37,6 +39,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
+import time
 import urllib.error
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -135,6 +138,18 @@ class _Answer:
         """The worker closed the real one."""
 
 
+def _body(response: object) -> bytes:
+    """The body, to one byte over the cap of push_ring. What goes wrong here is the net, never the word of the service."""
+    try:
+        raw = cast(Any, response).read(push_ring.MAX_ANSWER_BYTES + 1)
+    except urllib.error.HTTPError:  # push_ring would take it for the answer and give the stop up
+        raise ConnectionError("body") from None
+    left = getattr(response, "length", None)  # http.client: what Content-Length said and did not come
+    if type(left) is int and left > 0 and len(raw) <= push_ring.MAX_ANSWER_BYTES:
+        raise ConnectionError("short body")
+    return raw
+
+
 def _in_time(transport: object) -> object:
     """The transport with one limit for the whole call: a worker connects, reads and closes; after RING_CALL_S the
     caller gets a TimeoutError and what the worker still brings is dropped."""
@@ -142,6 +157,7 @@ def _in_time(transport: object) -> object:
         return transport  # push_ring refuses it before it takes a ring of the day
 
     def call(request: object, timeout: float) -> object:
+        began = time.monotonic()  # a worker that starts slowly uses up the limit too
         done = threading.Event()
         box: list[_Answer | BaseException] = []
 
@@ -153,7 +169,7 @@ def _in_time(transport: object) -> object:
                     response = cast(Any, err)
                 try:
                     status = getattr(response, "status", None)
-                    raw = response.read(push_ring.MAX_ANSWER_BYTES + 1) if status == 200 else b""
+                    raw = _body(response) if status == 200 else b""
                     box.append(_Answer(status, raw))
                 finally:
                     with contextlib.suppress(Exception):
@@ -164,7 +180,7 @@ def _in_time(transport: object) -> object:
                 done.set()
 
         threading.Thread(target=work, name="attn-push", daemon=True).start()
-        if not done.wait(RING_CALL_S):
+        if not done.wait(max(0.0, RING_CALL_S - (time.monotonic() - began))):
             raise TimeoutError
         if isinstance(box[0], BaseException):
             raise box[0]
@@ -188,7 +204,11 @@ class AttnService:
         self._last: attn_run.Result | None = None
         self._ringer = ringer if isinstance(ringer, Ringer) else None
         self._ringing: tuple[str, str, int] | None = None  # (alert id, receipt, begun at) of the ring that runs
-        self._stop_owed = False  # the ring that runs has to be stopped and was not yet; the loop thread only
+        self._rang: tuple[float, bool] = (0.0, False)  # of that ring: its real begin, was the clock set back since
+        # rings that ended by the count of a clock that may be wrong: alert id -> (receipt, ended at, real begin, was the
+        # clock set back); the loop thread only
+        self._late: dict[str, tuple[str, int, float, bool]] = {}
+        self._stop_owed = False  # a ring has to be stopped and was not yet; the loop thread only
         self._waiting: set[str] = set()  # the open tier A alerts that still wait for their ring; the loop thread only
         self._ended: set[str] = set()  # those that wait no more though still open (see _end); the loop thread only
         # when the tries of the last push_ring.DAY_S failed, oldest first, since the last accepted ring; loop thread only
@@ -328,6 +348,18 @@ class AttnService:
         except Exception:  # the ledger or a stop that raised; a ring that raises gives its alert back by itself
             return ["pushover:internal"]
 
+    def _stop(self, ringer: Ringer, receipt: str, problems: list[str]) -> bool:
+        """Stop one ring. False = not stopped and owed: the next pass tries again."""
+        self._stop_owed = True  # also when the stop raises
+        answer = push_ring.stop(cast(Any, ringer.keys()), receipt, cast(Any, _in_time(ringer.transport)))
+        if isinstance(answer, push_ring.Failed):
+            problems.append("pushover:stop_failed")
+            return False
+        if isinstance(answer, push_ring.Refused):
+            problems.append(f"pushover:stop_{answer.reason}")
+            return not _stop_again(answer)
+        return True
+
     def _rings(self, ringer: Ringer, now: int, got: attn_run.Result | None) -> list[str]:
         """Stop the ring that is no longer needed, then try the oldest alert that waits.
 
@@ -339,26 +371,35 @@ class AttnService:
         if isinstance(alerts, attn_ledger.Refused):
             return ["pushover:ledger"]
         problems: list[str] = []
+        owed = False
         if self._ringing is not None:
             alert_id, receipt, began = self._ringing
             alert = alerts.get(alert_id)
             if now < began:  # the clock was set back, the ring still runs: it counts from the new time
                 began = now
                 self._ringing = (alert_id, receipt, began)
+                self._rang = (self._rang[0], True)
             if now - began >= push_ring.EXPIRE_S:
-                self._ringing = None  # it ended by itself
+                self._ringing = None  # it ended by itself, if the clock is right
+                self._late[alert_id] = (receipt, now, *self._rang)
             elif alert is None or alert.state != "open":
-                self._stop_owed = True  # also when the stop raises
-                answer = push_ring.stop(cast(Any, ringer.keys()), receipt, cast(Any, _in_time(ringer.transport)))
-                if isinstance(answer, push_ring.Failed):
-                    problems.append("pushover:stop_failed")  # tried again by the next pass
-                elif isinstance(answer, push_ring.Refused):
-                    problems.append(f"pushover:stop_{answer.reason}")
-                    if not _stop_again(answer):
-                        self._ringing = None
-                else:
+                if self._stop(ringer, receipt, problems):
                     self._ringing = None
-        self._stop_owed = self._stop_owed and self._ringing is not None
+                else:
+                    owed = True
+        for alert_id, (receipt, ended, real, back) in list(self._late.items()):
+            if time.monotonic() - real >= push_ring.EXPIRE_S:
+                del self._late[alert_id]  # it is over on the phone too
+                continue
+            back = back or now < ended
+            self._late[alert_id] = (receipt, ended, real, back)
+            alert = alerts.get(alert_id)
+            if back and (alert is None or alert.state != "open"):
+                if self._stop(ringer, receipt, problems):
+                    del self._late[alert_id]
+                else:
+                    owed = True
+        self._stop_owed = owed
         if got is None or got.mode != "live":
             return problems  # shadow: the ledger alone says that it would ring
         # the ledger decides who waits, not the steps of the pass: seen and over leave by their state
@@ -403,6 +444,7 @@ class AttnService:
             if isinstance(answer, push_ring.Ringing):
                 self._end(alert.key)
                 self._ringing = (alert.key, answer.receipt, now)
+                self._rang = (time.monotonic(), False)
                 self._failed = ()
                 continue
             ringer.book.release(alert.key)  # it waits on: _pausing or push_ring's own gap holds the next try
