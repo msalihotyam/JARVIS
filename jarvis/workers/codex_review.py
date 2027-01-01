@@ -19,7 +19,6 @@ import stat
 import tempfile
 import threading
 import time
-import unicodedata
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,10 +55,9 @@ DRIVE_FORM = re.compile(r"[A-Za-z]:[\\/][^:]*")
 MOUNT_POINT = 0xA0000003  # reparse tag of a junction; the name in ``stat`` exists on Windows only
 # Events that carry neither an answer nor a failure: only these are skipped with a key twice.
 NOISE_EVENTS = frozenset({"thread.started", "turn.started", "turn.completed", "item.started", "item.updated"})
-# Terminal sequences: CSI, OSC, two-character. None of them takes a brace or a quote, so none hides an event.
-ANSI = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ !#-&(-/]*[@-z|}~]|\x1b\][^\x07\x1b{\"']*(?:\x07|\x1b\\)"
-                  r"|\x1b[ !#-&(-/]*[0-Z\\^-z|}~]")
-OBJECT_START = re.compile(r"\{\\*[\"']")  # a brace and a quoted key, also inside an escaped string
+# A line that is no JSON must hold none of these to count as plain text. Nothing looks further into it. The
+# last one is what the runner puts where it could not decode a byte.
+NOT_PLAIN = ("{", "\\u", "\\x", "\ufffd")
 STOP_POLLS, STOP_POLL_S = 50, 0.1 # how long stop() waits for a killed program to end
 
 
@@ -176,33 +174,26 @@ def _noise(line: str) -> bool:
     return len(kinds) == 1 and type(kinds[0]) is str and kinds[0] in NOISE_EVENTS
 
 
-def _event_line(line: str) -> bool:
-    """Whether ``line`` is meant as an event or holds one: its visible text starts with a brace, or has an
-    object with a quoted key anywhere. Terminal sequences, blanks, control and format characters (a BOM too)
-    and U+FFFD are not visible; a letter of any script is."""
-    visible = "".join(c for c in ANSI.sub("", line) if c != "\ufffd" and unicodedata.category(c)[0] not in "CZ")
-    return visible.startswith("{") or OBJECT_START.search(visible) is not None
-
-
 def _has_event(output: str) -> bool:
     """Whether the program got as far as an event line, a cut or odd one too. It refuses its arguments before.
 
-    A readable list or string is no event line here, whatever it holds.
+    A readable list, string or number is no event line here, whatever it holds.
     """
-    for line in filter(_event_line, output.split("\n")):
+    for line in output.split("\n"):
         try:
-            if type(json.loads(line)) is not dict:
-                continue
+            if type(json.loads(line)) is dict:
+                return True
         except (ValueError, RecursionError):
-            pass
-        return True
+            if "{" in line:
+                return True
     return False
 
 
 def _answer(output: str) -> tuple[str, bool]:
-    """Last agent message, whole, and whether a failure event or a line that may hide one was seen.
+    """Last agent message, whole, and whether a failure event or a line nobody can vouch for was seen.
 
-    Such a line has a repeated key (not in a known noise event), is too deep, or is an event that cannot be read.
+    A line is blank, a JSON object (an event) or something else. Something else is skipped only as plain text:
+    no JSON value and nothing of ``NOT_PLAIN`` in it. An event with a repeated key fails too, if it is no noise.
     """
     answer, failed = "", False
     for line in output.split("\n"):  # not splitlines: U+2028 may stand raw inside a JSON string
@@ -214,11 +205,14 @@ def _answer(output: str) -> tuple[str, bool]:
         except RecursionError:  # nobody can say what it holds, a failure event too
             failed = True
             continue
-        except ValueError:  # other text is skipped
-            failed = failed or _event_line(line)
+        except json.JSONDecodeError:  # no JSON: blank, plain text or a failure
+            failed = failed or any(mark in line for mark in NOT_PLAIN)
             continue
-        if type(event) is not dict:  # a list or a string can hold an event too
-            failed = failed or _event_line(line)
+        except ValueError:  # a number too long to read, so nobody can say whether it is JSON
+            failed = True
+            continue
+        if type(event) is not dict:
+            failed = True
             continue
         if event.get("type") in ("turn.failed", "error"):
             failed = True

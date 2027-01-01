@@ -722,17 +722,61 @@ class CodexReviewWorkerTests(unittest.TestCase):
                 with self.subTest(line=line, end=output[-10:]):
                     self.assertEqual(self.finish(output).status, "failed")
 
-    def test_odd_output_lines_are_skipped(self):
-        odd = ["", "not json", "\ufeffnot json {", "\ufeff", "[1]", "null", "\u8b66\u544a {",
-               "\x1b[33m\u8b66\u544a\x1b[0m {", "\u0443\u0432\u0430\u0433\u0430 {", "\xe7\u0131kt\u0131 {x}", "warning: {", "\x1b[0m", "\x1b[0mtext",
-               'set {name} to "x"', '"text"', '{"type":"item.completed","item":3}',
-               '{"type":"item.completed","item":{"type":"agent_message","text":5}}',
-               '{"type":"item.completed","item":{"type":"reasoning","text":"no"}}',
-               '{"type":"item.started","item":{"type":"agent_message","text":"no"}}']
-        for line in odd:
+    def never_a_pass(self, lines):
+        for name, line in lines.items():
+            for output in (line + "\n" + message(REVIEW), message(REVIEW) + "\r\n" + line):
+                with self.subTest(name=name, start=output[:30]):
+                    self.assertEqual(self.finish(output).status, "failed")
+                    self.assertEqual(self.gate(self.worker()).outcome, "review_failed")
+
+    def test_neg_no_line_of_the_review_rounds_is_ever_a_pass(self):
+        event, hidden = '{"type":"turn.failed"}', r'"\u007b\u0022type\u0022:\u0022error\u0022}"'
+        self.never_a_pass({
+            "1 long number": '{"type":"turn.failed","n":' + "9" * 5000 + "}", "1 cut": '{"type":"turn.failed","error":{"mess',
+            "1 BOM": "\ufeff" + event, "2 colour": "\x1b[0m" + event, "2 text": "warning: " + event, "2 script": "\u8b66\u544a {",
+            "F1 U+034F": 'warning: {\u034f"type":"turn.failed"}', "F1 U+FE0F": 'warning: {\ufe0f"type":"turn.failed"}',
+            "F2 quote in CSI": 'warning: {\x1b[1"q"type":"error"}', "F2 lone escape": 'x {\x1b["type":"turn.failed"}',
+            "F3 broken first": 'warning: {broken:1,"type":"turn.failed"}',
+            "F4 string": hidden, "F4 list": f"[1, [{hidden}]]", "F4 text": "warning: " + hidden, "F5 glyph": "\ue0b0 {"})
+
+    def test_neg_a_text_line_with_a_brace_fails(self):
+        self.never_a_pass({line: line for line in (
+            "warning: {", "{", "a } b {", 'set {name} to "x"', "\xe7\u0131kt\u0131 {x}", "\ufeffnot json {", "\x1b[33m\u8b66\u544a\x1b[0m {",
+            "\u0443\u0432\u0430\u0433\u0430 {")})
+
+    def test_neg_a_text_line_with_an_escape_or_undecodable_text_fails(self):
+        self.never_a_pass({line: line for line in (
+            r"warning: \u007b", r"\x7b", r"a \u", r"a \x", "warning \ufffd", "\ufffd", b"caf\xe9".decode("utf-8", "replace"))})
+
+    def test_neg_json_that_is_no_object_fails(self):
+        self.never_a_pass({line[:20]: line for line in (
+            "[]", "[1]", '"text"', '""', "7", "-1.5e3", "true", "false", "null", " null ", "NaN", "9" * 5000, "[" + "9" * 5000 + "]")})
+
+    def test_a_plain_text_line_without_a_brace_is_skipped(self):
+        for line in ("", " \t ", "\r", "\xa0", "not json", "Reading prompt from stdin...", "\u8b66\u544a", "a } b", "[1, 2", "null and more",
+                     r"C:\temp\new", "\ufeff", "\x1b[0m", "\x1b[0mtext", "\ue0b0 prompt"):
+            for output in (line + "\n" + message(REVIEW), message(REVIEW) + "\n" + line):
+                with self.subTest(line=line, start=output[:30]):
+                    result = self.finish(output)
+                    self.assertEqual((result.status, result.summary), ("completed", REVIEW))
+
+    def test_odd_events_are_skipped(self):
+        for line in ("{}", '{"type":"item.completed","item":3}', '{"type":"item.completed","item":{"type":"agent_message","text":5}}',
+                     '{"type":"item.completed","item":{"type":"reasoning","text":"no"}}',
+                     '{"type":"item.started","item":{"type":"agent_message","text":"no"}}'):
             with self.subTest(line=line[:40]):
                 result = self.finish(message(REVIEW) + "\n" + line)
                 self.assertEqual((result.status, result.summary), ("completed", REVIEW))
+
+    def test_a_good_review_still_passes(self):
+        text = REVIEW + " \ufffd { \\u007b \\x7b \x1b[0m"  # inside an event these are only text
+        for answer in (REVIEW, text):
+            events = ['{"type":"thread.started","thread_id":"t"}', '{"type":"turn.started"}', message(answer),
+                      '{"type":"turn.completed","usage":{"input_tokens":1}}', ""]
+            for end in ("\n", "\r\n"):
+                with self.subTest(answer=answer[-10:], end=end):
+                    result = self.finish(end.join(events))
+                    self.assertEqual((result.status, result.summary), ("completed", answer))
 
     def test_last_answer_wins_also_with_a_unicode_line_separator(self):
         last = "b\u2028c\x85d"
