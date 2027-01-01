@@ -7,10 +7,11 @@ import dataclasses
 import itertools
 import json
 import re
+import threading
 import unittest
 from unittest import mock
 
-from jarvis import attn_ledger, brain_port, job_sources, talk_tg_wire, work_inbox
+from jarvis import attn_ledger, brain_port, conv_job_source, job_sources, talk_tg_wire, work_inbox
 from jarvis.face import md_blocks, port, service_host, tg_render, wire
 from jarvis.face.port import Command
 from tests import test_face_host_parity as parity
@@ -92,6 +93,7 @@ class DayCase(unittest.TestCase):
         no_socket(self)
         known_usage(self)
         self.root = make_root(self, remaining=REMAINING)
+        self.addCleanup(self.phone_sends_are_over)  # cleanups run backwards: the host stops, this waits, the folder goes
         deny_list(self, self.root)
         put_brief(self.root)
         self.out = self.root / "out"
@@ -119,6 +121,13 @@ class DayCase(unittest.TestCase):
 
     def stop_service(self):
         self.assertEqual("stopped", self.run.host.stop(5.0))
+
+    def phone_sends_are_over(self, limit_s=30.0):
+        """FLAKE10: host.stop leaves the one-shot "face-phone-send" thread, and after the send it redraws the view: it
+        reads build/pano/conveyor_board.json, and Windows removes no folder while a file in it is open."""
+        for sender in [t for t in threading.enumerate() if t.name == "face-phone-send"]:
+            sender.join(limit_s)
+            self.assertFalse(sender.is_alive(), "a phone send still reads the board in the temp folder")
 
     def here(self, name, **fields):
         """A command from this PC's own window."""
@@ -394,6 +403,45 @@ class DayTests(DayCase):
         self.next_morning({"Genel", "Tatil"}, "Tatil")
         self.wait(lambda: "Kopyayı düzenledim." in self.texts(), "yesterday's talk is gone")
         self.his_file_is_there()
+
+    def test_neg_the_folder_waits_for_the_phone_send_that_still_reads_the_board(self):
+        """FLAKE10: the phone has the file and the host has stopped, but the send's thread still holds the board open."""
+        held, go, read = [], threading.Event(), conv_job_source._read
+
+        def slow_read(path):
+            if threading.current_thread().name != "face-phone-send":
+                return read(path)
+            with open(path, "rb") as stream:
+                held.append(path)
+                go.wait(60.0)
+                return stream.read()
+
+        self.start_service()
+        self.addCleanup(go.set)
+        self.edited_copy()
+        with mock.patch.object(conv_job_source, "_read", slow_read):
+            self.his_file_is_there()
+            self.assertTrue(until(lambda: held), "the send's thread does not read the board")
+            with self.assertRaisesRegex(AssertionError, "still reads the board"):
+                self.phone_sends_are_over(0.05)
+            go.set()
+            self.phone_sends_are_over()
+        self.assertEqual(self.root / "build" / "pano" / "conveyor_board.json", held[0])
+        held[0].unlink()  # nobody has it open any more
+
+    def test_the_wait_for_the_phone_sends_comes_while_the_folder_is_still_there(self):
+        seen = []
+
+        class Day(DayCase):
+            def runTest(self):
+                pass
+
+            def phone_sends_are_over(self, limit_s=30.0):
+                seen.append(self.root.is_dir())
+
+        result = unittest.TestResult()
+        Day().run(result)
+        self.assertEqual(([], [], [True]), (result.errors, result.failures, seen))
 
     def test_the_whole_day_in_one_service(self):
         ladder_live(self)

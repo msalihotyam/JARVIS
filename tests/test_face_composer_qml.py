@@ -50,6 +50,7 @@ SHOTS = ROOT / "build" / "face_shots" / "FACEBAR1"
 _SEEN: list[str] = []
 _RECORD = [False]
 _MESSAGES: list[str] = []
+OPEN_LIMIT_MS = 30_000  # FLAKE10: one outer limit for a host window to be exposed and active, a slow CI runner included
 
 
 def _audit(event: str, args: tuple) -> None:
@@ -294,18 +295,40 @@ def _wait_until(signal, ready, description: str) -> None:
 def close_hosts(opened: list) -> None:
     """Take (face, engine, window) hosts down in one order: every window, then its engine, then its face.
 
-    FLAKE6: a face that goes first leaves a live engine whose bindings all read null."""
+    FLAKE6: a face that goes first leaves a live engine whose bindings all read null.
+    FLAKE10: so a step that raises does not stop the later ones; the first error is raised after the last step."""
+    def flush() -> None:
+        _APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    steps = []
     for _face, _engine, win in opened:
         if win is not None:
-            win.close()
-            win.deleteLater()
-    _APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-    for _face, engine, _win in opened:
-        engine.deleteLater()
-    _APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-    for face, _engine, _win in opened:
-        face.deleteLater()
-    _APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            steps += [lambda win=win: win.close(), lambda win=win: win.deleteLater()]
+    steps += [flush, *(engine.deleteLater for _face, engine, _win in opened),
+              flush, *(face.deleteLater for face, _engine, _win in opened), flush]
+    errors = []
+    for step in steps:
+        try:
+            step()
+        except Exception as err:
+            errors.append(err)
+    if errors:
+        raise errors[0]
+
+
+def _wait_for_window(win, wait, state: str, limit: QDeadlineTimer) -> None:
+    """Wait for one window state within the shared limit; the error says what the window was like.
+
+    FLAKE10: a wait that raises is reported as an AssertionError with its cause, the line a saved CI log keeps."""
+    try:
+        if wait(win, limit.remainingTime()):
+            return
+        size, screen = win.size(), win.screen()
+        seen = f"visible={win.isVisible()}, size={size.width()}x{size.height()}, screen=" + (
+            f"{screen.name()!r} {screen.size().width()}x{screen.size().height()}" if screen else "none")
+    except Exception as err:
+        raise AssertionError(f"Composer window: the wait for {state} broke on a {type(win).__name__}: {err!r}") from err
+    raise AssertionError(f"Composer window did not become {state} within {OPEN_LIMIT_MS // 1000} s: {seen}")
 
 
 def open_host(key: str = "window", reduced: bool = False, **values):
@@ -324,14 +347,16 @@ def open_host(key: str = "window", reduced: bool = False, **values):
         win = comp.create()
         if win is None:
             raise AssertionError(comp.errorString())
-        if not QTest.qWaitForWindowExposed(win, 5000):
-            raise AssertionError("Composer window was not exposed")
+        limit = QDeadlineTimer(OPEN_LIMIT_MS)
+        _wait_for_window(win, QTest.qWaitForWindowExposed, "exposed", limit)
         win.requestActivate()
-        if not QTest.qWaitForWindowActive(win, 5000):
-            raise AssertionError("Composer window did not become active")
+        _wait_for_window(win, QTest.qWaitForWindowActive, "active", limit)
         _next_frame(win)
-    except BaseException:
-        close_hosts([(face, engine, win)])
+    except BaseException as err:
+        try:
+            close_hosts([(face, engine, win)])
+        except Exception as second:
+            err.add_note(f"closing the host failed too: {second!r}")    # it must not stand in front of the real error
         raise
     return face, engine, win
 
@@ -968,6 +993,61 @@ class HostOwners(Rig):
         with mock.patch.object(sys.modules[__name__], "HOST", "Broken {"):
             with self.assertRaisesRegex(AssertionError, "FacebarHost.qml"):
                 self.open_bar()
+
+    def test_a_window_python_holds_wrongly_keeps_the_first_error_and_gives_no_null_warnings(self) -> None:
+        """FLAKE10: close() raised on the window, engine and face were skipped, and the live window read a null face."""
+        gone: list = []
+        real: list = []
+
+        class WrongWindow(QQmlComponent):
+            def create(self):
+                real.append(super().create())
+                test.watch(real[0], gone)
+                return QObject()
+
+        def close_the_real_window() -> None:
+            for win in _APP.topLevelWindows():              # with its engine the first wrapper went, not the window
+                if win not in before:
+                    win.close()
+                    win.deleteLater()
+            _APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+        test, before = self, _APP.topLevelWindows()
+        self.addCleanup(close_the_real_window)
+        with mock.patch.object(sys.modules[__name__], "QQmlComponent", WrongWindow):
+            with self.assertRaisesRegex(AssertionError, "the wait for exposed broke on a QObject: TypeError") as caught:
+                self.open_bar(reduced=True)
+        gc.collect()
+        self.assertEqual(_MESSAGES, [], "bindings of a live engine read a face that is gone")
+        self.assertEqual(gone, ["engine", "face"])
+        self.assertRegex(caught.exception.__notes__[0], "closing the host failed too: AttributeError.*close")
+        close_the_real_window()
+        self.assertEqual(gone, ["engine", "face", "window"])
+
+    def test_every_step_of_the_takedown_runs_and_the_first_error_is_raised(self) -> None:
+        deck = mock.Mock()
+        deck.win.close.side_effect = ValueError("first")
+        deck.engine.deleteLater.side_effect = ValueError("second")
+        with mock.patch.object(sys.modules[__name__], "_APP", deck.app):
+            with self.assertRaisesRegex(ValueError, "first"):
+                close_hosts([(deck.face, deck.engine, deck.win)])
+        self.assertEqual([name for name, _args, _more in deck.mock_calls],
+                         ["win.close", "win.deleteLater", "app.sendPostedEvents", "engine.deleteLater",
+                          "app.sendPostedEvents", "face.deleteLater", "app.sendPostedEvents"])
+
+    def test_exposed_and_active_share_one_limit_and_the_error_says_what_the_window_was_like(self) -> None:
+        for state, answers, waited in (("exposed", (False, True), [30_000]), ("active", (True, False), [30_000, 12_000])):
+            with self.subTest(state=state):
+                limit = mock.Mock(return_value=mock.Mock(remainingTime=mock.Mock(side_effect=[30_000, 12_000])))
+                wait = mock.Mock(side_effect=answers)
+                with mock.patch.object(sys.modules[__name__], "QDeadlineTimer", limit), \
+                        mock.patch.object(QTest, "qWaitForWindowExposed", wait), \
+                        mock.patch.object(QTest, "qWaitForWindowActive", wait):
+                    with self.assertRaisesRegex(AssertionError, rf"did not become {state} within 30 s: "
+                                                r"visible=True, size=\d+x420, screen='.*' \d+x\d+"):
+                        self.open_bar()
+                limit.assert_called_once_with(30_000)
+                self.assertEqual([call.args[1] for call in wait.call_args_list], waited)
 
     def test_close_all_takes_window_engine_and_face_down_in_order(self) -> None:
         gone: list = []
