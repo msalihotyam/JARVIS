@@ -1616,7 +1616,7 @@ class LocalService:
                 done = self._conveyor_control(Command("conveyor_control", action="resume"), key, self._voice_shown(key))
                 return self._voice_say(command, _VOICE_FAILED if type(done) is Refusal else _VOICE_RESUMED)
             if kind == "start":
-                return self._voice_say(command, _START_LISTED if self._list_work(pending[1]) else _VOICE_FAILED)
+                return self._voice_say(command, self._start_said(pending, key))
             if kind == "fix" and getattr(self._feed, "state_dir", None) is None:
                 return self._voice_say(command, _VOICE_FAILED)  # nowhere to write it: the job is not stopped either
             pane = self._voice_jobs()
@@ -1716,13 +1716,34 @@ class LocalService:
         return text if type(text) is str and text.strip() else _VOICE_FAILED
 
     def _start_ask(self, command, key):
-        """VOICEWIRE1: show the new work as it would be written; only the confirm writes it."""
+        """VOICEWIRE1: show the new work as it would be written; only the confirm writes it. VOICESTART1: where the
+        start button works, the question says that the same yes presses it, and the question remembers that it said so."""
         got = voice_job.start(_clean_text(command.text))  # as the pane shows it: one form for all
         if type(got) is not voice_job.Proposal:
             return self._voice_say(command, _VOICE_BAD_TEXT)
         if not self._screened(got.text):  # a turn's rule holds here too
             return self._voice_say(command, DORA_NOTE)
-        return self._voice_say(command, _START_ASK.format(got.text), ("start", got.text), key)
+        starts = self._voice_starts(key)
+        return self._voice_say(command, (_START_ASK_GO if starts else _START_ASK).format(got.text),
+                               ("start", got.text, True) if starts else ("start", got.text), key)
+
+    def _voice_starts(self, key):
+        """VOICESTART1: may a yes of this window start work? The rule of the start button: this PC's own window only."""
+        return self.can_start is True and self._is_own(key)
+
+    def _start_said(self, pending, key):
+        """VOICESTART1, under _voice_lock: write the job of this one yes, then press its start button; the receipt.
+
+        The press is _start_or_tap, the very entry of the window's button: what it refuses it says in its own words,
+        and the job stays in Kalanlar. A question that did not speak of a start is never answered with one.
+        """
+        if not self._list_work(pending[1]):
+            return _VOICE_FAILED
+        if pending[2:] != (True,) or not self._voice_starts(key):
+            return _START_LISTED
+        item_id = face_proposals.item_id(face_proposals.row_for(pending[1]))
+        got = self._start_or_tap(Command("remaining_start", item_id=item_id))
+        return _START_LISTED if type(got) is Refusal else _START_BEGUN
 
     def _fix_ask(self, command, job, text, key):
         """VOICEWIRE1: show the job and its correction; only the confirm stops and writes."""
@@ -2924,7 +2945,9 @@ _VOICE_NO_TOPIC = "Listede bu adla bir konu yok; konu değişmedi. Yeni bir konu
 _VOICE_NOT_OPENED = "Bu adla konu açılamadı; konu değişmedi."
 _VOICE_BAD_TEXT = f"Metin boş, okunamıyor ya da {voice_job.MAX_TEXT} karakterlik satıra sığmıyor; hiçbir şey yapılmadı."
 _START_ASK = "Yeni iş olarak anladığım: {}. Kalanlar'a yazayım mı? Onay için: evet yaz"
+_START_ASK_GO = "Yeni iş olarak anladığım: {}. Kalanlar'a yazıp hazırlığını başlatayım mı? Onay için: evet yaz"
 _START_LISTED = "Yeni iş Kalanlar'a yazıldı; başlatılmadı."
+_START_BEGUN = "Yeni iş Kalanlar'a yazıldı, hazırlığı başladı; plan kartını onaylamadan çalışmaz."
 _FIX_PREFIX = "düzelt: "  # correction_target's own opening: a spoken correction gets the typed rule and limit
 _FIX_CONFIRM = "{} durdurulacak ve Kalanlar'a şu yazılacak: {}. Onay için: evet düzelt"
 _FIX_NO_JOB = "Düzeltilecek çalışan bir iş yok; hiçbir şey yapılmadı."
@@ -2944,8 +2967,9 @@ _FIX_NO_MATCH = "Düzeltmenin hangi iş için olduğu anlaşılmadı; hiçbir ş
 # and neither is _FIX_SENDING: it is no result, and after a restart nothing is being sent.
 _KEPT_LINES = frozenset((
     _VOICE_NO_PENDING, _VOICE_GONE, _VOICE_STOPPED, _VOICE_PAUSED, _VOICE_RESUMED, _VOICE_TOPIC, _VOICE_FAILED,
-    _VOICE_NO_TOPIC, _VOICE_NOT_OPENED, _VOICE_BAD_TEXT, _START_LISTED, _FIX_NO_JOB, _FIX_LOST, _FIX_NOT_STOPPED, _FIX_LISTED,
-    _FIX_NOT_LISTED, _FIX_STORED, _FIX_GONE, _FIX_FULL, _FIX_UNSURE, _FIX_NO_MATCH, _ANSWER_TAKEN, _ANSWER_WAIT,
+    _VOICE_NO_TOPIC, _VOICE_NOT_OPENED, _VOICE_BAD_TEXT, _START_LISTED, _START_BEGUN, _FIX_NO_JOB, _FIX_LOST,
+    _FIX_NOT_STOPPED, _FIX_LISTED, _FIX_NOT_LISTED, _FIX_STORED, _FIX_GONE, _FIX_FULL, _FIX_UNSURE, _FIX_NO_MATCH,
+    _ANSWER_TAKEN, _ANSWER_WAIT,
     *_START_TEXTS.values(), _PHONE_OFF_AGAIN, _HELD_SENT, _HELD_NOT_SENT, _HELD_CLOSED,
     _HELD_FILES_LOST, DORA_NOTE))
 _WHICH = ("fix_which", "correct")  # the pending kinds of _FIX_ASK

@@ -324,7 +324,7 @@ class TrayWireTests(unittest.TestCase):
         face = window(self, Service())
         shell.wire_alert(face, self.icon, tray, store)
         self.assertEqual((0, 0), (store.asked, self.message.call_count))
-        self.assertEqual(("shadow",), tray.MODES)
+        self.assertEqual(("shadow", "live"), tray.MODES)
 
     def test_neg_an_alert_is_notified_once(self):
         self.live()
@@ -1332,7 +1332,8 @@ class MainTests(unittest.TestCase):
             code, win, icon, _err = self.running(lambda _win, icon: icon.hide.assert_not_called())
         self.assertEqual(0, code)
         wired.assert_called_once()
-        face, given, module, store = wired.call_args.args  # no fifth: the mode stays the default
+        face, given, module, store, mode = wired.call_args.args
+        self.assertEqual("live", mode)  # VYTOAST1: the service is the one switch, a silent one shows the window no alert
         self.assertIs(shown, face, "the face that build made, not None and not another one")
         self.assertEqual((icon, tray), (given, module))
         self.assertEqual({}, wired.call_args.kwargs)

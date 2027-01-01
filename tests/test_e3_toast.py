@@ -144,11 +144,11 @@ class ToastTests(unittest.TestCase):
         self.message.assert_not_called()
 
     def test_neg_shadow_is_the_default_and_shows_nothing(self):
-        self.assertEqual(("shadow",), tray.MODES)
+        self.assertEqual(("shadow", "live"), tray.MODES)
         store = Store()
         self.assertEqual("shadow", tray.notify(self.icon, "budget:1", TEXT, store).state)
         self.assertEqual((0, 0), (store.asked, self.message.call_count))
-        for mode in ("live", "SHADOW", "", None, True, ["shadow"], mock.ANY):    # ANY equals every string
+        for mode in ("LIVE", "live ", "SHADOW", "", None, True, ["shadow"], ["live"], mock.ANY):    # ANY equals every string
             with self.subTest(mode=mode):
                 self.assert_refused(self.notify(store, mode=mode), "bad_mode", store)
 

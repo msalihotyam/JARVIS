@@ -135,7 +135,7 @@ class ConfirmFormTests(_Voice):
         for bare in ls._BARE_YES:
             self.chat(svc, bare)  # nothing waits: plain words
         self.assertEqual(self.say(svc, "yeni iş başlat"), vc.ASK_START.text)
-        self.assertEqual(self.say(svc, "tamam"), ls._START_ASK.format("tamam"))  # a text question takes it as its text
+        self.assertEqual(self.say(svc, "tamam"), ls._START_ASK_GO.format("tamam"))  # a text question takes it as its text
         self.assertEqual(jobs.stops, [])
 
     def test_evet_yaz_with_marks_lists_the_start(self):  # F3, the map's own case
@@ -185,7 +185,7 @@ class BothWaitTests(_Voice):
         svc, _jobs = self.voice(RUNNING, starts=fake)
         self.assertEqual(self.say(svc, "yeni iş başlat"), vc.ASK_START.text)
         fake._talk, fake.open = Talk(None), True
-        self.assertEqual(self.say(svc, "evet"), ls._START_ASK.format("evet"))
+        self.assertEqual(self.say(svc, "evet"), ls._START_ASK_GO.format("evet"))
         self.assertEqual(fake.calls, [])
 
     def test_evet_with_a_text_question_and_a_shown_dialog_names_both(self):  # FIX F6: every kind
@@ -196,7 +196,7 @@ class BothWaitTests(_Voice):
             fake._talk, fake.open = Talk(stage), True
             self.assertEqual(self.say(svc, "Evet."), ls._VOICE_BOTH_ASK.format(vc.ASK_START.text), stage)
             self.assertEqual((jobs.stops, fake.calls, self.brain.asked, self.pending(svc)), ([], [], [], ("start_text",)))
-            self.assertEqual(self.say(svc, "raporu yaz"), ls._START_ASK.format("raporu yaz"))  # the question was kept
+            self.assertEqual(self.say(svc, "raporu yaz"), ls._START_ASK_GO.format("raporu yaz"))  # the question was kept
 
     def test_the_both_sentence_knows_every_pending_kind(self):  # FIX F6
         asked = (("a", "j1"), ("b", "j2"))
@@ -391,13 +391,15 @@ class BuiltTests(unittest.TestCase):
     chat, chat_remote, chat_local = (net.VoiceCmdRemoteTests.chat, net.VoiceCmdRemoteTests.chat_remote,
                                      net.VoiceCmdRemoteTests.chat_local)
     setUp, rows, added = net.VoiceWireBuiltTests.setUp, net.VoiceWireBuiltTests.rows, net.VoiceWireBuiltTests.added
+    start_over, confirmed = net.VoiceWireBuiltTests.start_over, net.VoiceWireBuiltTests.confirmed
 
     def test_a_sentence_around_the_confirm_lists_nothing_on_any_side(self):
         for side, chat in (("phone", lambda w: self.chat_remote(self.run_, self.h, self.phone, w)),
                            ("nitro", lambda w: self.chat_remote(self.run_, self.h, self.nitro, w)),
                            ("local", lambda w: self.chat_local(self.run_, w))):
             self.sides[side]("yeni iş başlat")
-            self.assertEqual(self.sides[side](side + " işi"), ls._START_ASK.format(side + " işi"))
+            ask = {"phone": ls._START_ASK, "nitro": ls._START_ASK, "local": ls._START_ASK_GO}[side]  # VOICESTART1
+            self.assertEqual(self.sides[side](side + " işi"), ask.format(side + " işi"))
             chat("Evet, yaz lütfen.")
             chat("Evet, yaz.")  # the sentence cleared the question
         self.assertEqual(self.added(), [])
@@ -408,7 +410,7 @@ class BuiltTests(unittest.TestCase):
             self.sides[side](side + " işi")
             self.assertEqual(self.sides[side](bare), ls._VOICE_EXACT.format(ls._voice_words(bare), "evet yaz"), side)
             self.assertEqual(self.added(), [n + " işi" for n in ("phone", "nitro", "local")[:("phone", "nitro", "local").index(side)]])
-            self.assertEqual(self.sides[side]("evet yaz"), ls._START_LISTED, side)  # the question was kept
+            self.confirmed(side, "evet yaz")  # the question was kept
         self.assertEqual(self.added(), ["phone işi", "nitro işi", "local işi"])
 
     def test_an_ordinary_sentence_during_a_reading_is_a_message_on_every_side(self):  # FIX2 decision 2, built host
@@ -419,7 +421,7 @@ class BuiltTests(unittest.TestCase):
             self.sides[side](side + " işi")
             with mock.patch.dict(self.run_.svc._speech, {"phone": "s1"}):  # a reading runs
                 chat("Bunu sonra konuşalım.")  # an entry, never the "again" row; it ends the reading
-            self.assertEqual(self.sides[side]("evet yaz"), ls._START_LISTED, side)  # the question was kept, it runs once
+            self.confirmed(side, "evet yaz")  # the question was kept, it runs once
             chat("evet yaz")
         self.assertEqual(self.added(), ["phone işi", "nitro işi", "local işi"])
 
@@ -427,7 +429,7 @@ class BuiltTests(unittest.TestCase):
         for side, words in (("phone", "Evet, yaz."), ("nitro", "EVET YAZ!"), ("local", " evet ,yaz. ")):
             self.sides[side]("yeni iş başlat")
             self.sides[side](side + " işi")
-            self.assertEqual(self.sides[side](words), ls._START_LISTED, side)
+            self.confirmed(side, words)
         self.assertEqual(self.added(), ["phone işi", "nitro işi", "local işi"])
 
 

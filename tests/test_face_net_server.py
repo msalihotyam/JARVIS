@@ -1225,6 +1225,28 @@ class VoiceWireBuiltTests(unittest.TestCase):
     def added(self):
         return self.rows()[self.first:]
 
+    def start_over(self):
+        """True once no job's preparation runs on the host (the stand-in brain ends it by itself)."""
+        starts = self.run_.svc._starts
+        for _ in range(3000):
+            if starts._talk is None and not starts._busy | starts._dialogs:
+                return True
+            time.sleep(0.01)
+        return False
+
+    def confirmed(self, side, words):
+        """VOICESTART1: the yes of a start gives exactly its receipt: listed, and on this PC also begun. There the
+        begun start may already have said its own end below the receipt, so that side counts its rows."""
+        if side != "local":
+            return self.assertEqual(self.sides[side](words), self.ls._START_LISTED, side)
+        def said():
+            texts = [r.text for r in self.run_.local_view().rows if r.entry_id.startswith("voice:")]
+            return texts.count(self.ls._START_BEGUN), texts.count(self.ls._START_LISTED)
+        begun, listed = said()
+        self.sides[side](words)
+        self.assertEqual(said(), (begun + 1, listed), side)
+        self.assertTrue(self.start_over(), side)
+
     def job(self, job_id):
         view = self.run_.svc._voice_jobs()
         return [row["state"] for row in view["running"] + view["done"] if row["id"] == job_id]
@@ -1255,7 +1277,7 @@ class VoiceWireBuiltTests(unittest.TestCase):
         for side, say in self.sides.items():
             say("yeni iş başlat")
             say(side + " işi")
-            self.assertEqual(say("evet yaz"), self.ls._START_LISTED, side)
+            self.confirmed(side, "evet yaz")
         self.assertEqual(self.added(), [side + " işi" for side in self.sides])
         shown = lambda: [row["work"] for row in self.run_.local_view().remaining["rows"]]  # noqa: E731
         self.assertTrue(until(lambda: shown() == self.rows()))  # and the window shows the same rows

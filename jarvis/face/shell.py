@@ -1011,7 +1011,8 @@ class _OnceStore:
 
 def wire_alert(face, icon, tray, store, mode="shadow"):
     """E3VIEW1: the alert the view shows at step "toast" goes to tray.notify, once per alert (the store's claim).
-    shadow shows nothing, and tray.MODES has no other mode yet. No sound and no voice here (Salih, 23 Dec 12:40).
+    shadow shows nothing. main passes "live" (VYTOAST1): a silent service shows the window no alert, so it is the one
+    switch. No sound and no voice here (Salih, 23 Dec 12:40).
     Only a refusal's code is printed, never the alert. Returns the listener, None without a view."""
     changed = getattr(face, "alertChanged", None)
     if changed is None:
@@ -1219,7 +1220,7 @@ def main(argv=None) -> int:
                 _show()
         icon.on_tick = look
         icon.show()
-        wire_alert(_face, icon, tray, _OnceStore())
+        wire_alert(_face, icon, tray, _OnceStore(), "live")
     win.show()
     if instance is not None:
         tick = icon.startTimer(NOTE_TICK_MS)

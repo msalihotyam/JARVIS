@@ -49,9 +49,9 @@ def make(app, icon, on_show, on_restart, on_quit, on_settings=None) -> QSystemTr
     return tray
 
 
-# E3TOAST1: the tray step of the attention ladder. Showing is opened only after Salih answers S1-S4 of
-# build/reports/V2GAPE3.md. Not wired yet.
-MODES = ("shadow",)
+# E3TOAST1: the tray step of the attention ladder. VYTOAST1: the window passes "live" (shell.main). The one
+# switch is the mode of the service: while it is silent the view shows no alert at all, so nothing comes here.
+MODES = ("shadow", "live")
 CHANNEL = "toast"
 ID_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-")
 ID_MAX = 128

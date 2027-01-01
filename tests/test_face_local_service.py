@@ -2950,6 +2950,117 @@ class VoiceWireTests(Case):
             self.nothing_done(svc)
 
 
+class ShownFeed(ListFeed):
+    """A ListFeed whose pane shows its own remaining.json, as the real feed does: a written job can be pressed."""
+
+    def snapshot(self):
+        got = ls.face_proposals.talk_remaining.read_rows(self.state_dir)
+        rows = list(got[1]) if type(got) is tuple else []
+        pane = {"v": 1, "title": "Kalanlar", "updated": VOICE_NOW, "rows": rows,
+                "ids": [ls.face_proposals.item_id(row) for row in rows]}
+        return {**super().snapshot(), "remaining": pane if rows else None}
+
+
+class VoiceStartUnitTests(Case):
+    """VOICESTART1: one yes to exactly the sentence read back presses the start button once; nothing else does."""
+
+    say, chat, wired = VoiceCmdTests.say, VoiceCmdTests.chat, VoiceWireTests.wired
+    OWN = "b" * 16
+
+    def started(self, answer=None, **kw):
+        self.fake = StartFake(answer=answer, **kw)
+        return self.wired(ONE, starts=self.fake, feed=ShownFeed(self.tmp()), own_device=self.OWN)
+
+    def ask(self, svc, words="raporu yaz", device=None, text_=None):
+        self.assertEqual(self.say(svc, "yeni iş başlat", device=device), vc.ASK_START.text)
+        self.assertEqual(self.say(svc, words, device=device), (text_ or ls._START_ASK_GO).format(words))
+
+    def press(self, words="raporu yaz"):
+        return ("start", ls.face_proposals.item_id(ls.face_proposals.row_for(words)), words)
+
+    def test_neg_no_yes_starts_nothing(self):
+        svc = self.started()
+        self.chat(svc, "evet yaz")  # no question waits
+        self.ask(svc)
+        for bare in ls._BARE_YES:  # not the confirm words: the question stays and is named
+            self.assertEqual(self.say(svc, bare), ls._VOICE_EXACT.format(bare, "evet yaz"), bare)
+        for other in ("evet durdur", "evet devam", "evet düzelt"):  # the yes of another question
+            self.assertEqual(self.say(svc, other), ls._VOICE_NO_PENDING, other)
+            self.ask(svc)
+        for words in ("Evet, yaz lütfen.", "evet yaz mı?", "vazgeç", "raporu yaz"):  # a doubt or another sentence drops it
+            svc.send(text(words))
+            svc.send(text("evet yaz"))
+            self.assertEqual((self.fake.calls, self.feed.listed()), ([], []), words)
+            self.ask(svc)
+        self.assertEqual((self.fake.calls, self.feed.listed()), ([], []))
+
+    def test_neg_a_changed_text_starts_only_the_sentence_read_back_last(self):
+        svc = self.started()
+        self.ask(svc, "raporu yaz")
+        self.ask(svc, "sunumu yaz")
+        self.assertEqual(self.say(svc, "evet yaz"), ls._START_BEGUN)
+        self.chat(svc, "evet yaz")  # and the older one has no yes left
+        self.assertEqual((self.fake.calls, self.feed.listed()), ([self.press("sunumu yaz")], ["sunumu yaz"]))
+
+    def test_neg_another_device_lists_and_presses_nothing(self):
+        svc = self.started()
+        self.ask(svc, device=VOICE_REMOTE, text_=ls._START_ASK)
+        self.assertEqual(self.say(svc, "evet yaz", device=VOICE_REMOTE), ls._START_LISTED)
+        self.assertEqual((self.fake.calls, self.feed.listed()), ([], ["raporu yaz"]))
+
+    def test_neg_a_yes_of_one_window_answers_no_question_of_another(self):
+        svc = self.started()
+        self.ask(svc, device=self.OWN)
+        self.chat(svc, "evet yaz", device=VOICE_REMOTE)
+        self.chat(svc, "evet yaz")
+        self.assertEqual((self.fake.calls, self.feed.listed()), ([], []))
+
+    def test_neg_a_question_that_named_no_start_is_never_answered_with_one(self):
+        svc = self.started()
+        svc.can_start = False  # the button is off while it asks, and back before the yes
+        self.ask(svc, text_=ls._START_ASK)
+        svc.can_start = True
+        self.assertEqual(self.say(svc, "evet yaz"), ls._START_LISTED)
+        self.assertEqual((self.fake.calls, self.feed.listed()), ([], ["raporu yaz"]))
+
+    def test_neg_a_button_gone_before_the_yes_lists_and_presses_nothing(self):
+        for gone in (False, None, 1, "yes"):
+            svc = self.started()
+            self.ask(svc)
+            svc.can_start = gone
+            self.assertEqual(self.say(svc, "evet yaz"), ls._START_LISTED, gone)
+            self.assertEqual((self.fake.calls, self.feed.listed()), ([], ["raporu yaz"]), gone)
+
+    def test_neg_a_job_that_was_not_written_is_not_pressed(self):
+        svc = self.started()
+        self.ask(svc)
+        with mock.patch.object(ls.face_proposals, "add", return_value=ls.face_proposals.Refused("full")):
+            self.assertEqual(self.say(svc, "evet yaz"), ls._VOICE_FAILED)
+        self.assertEqual((self.fake.calls, self.feed.listed()), ([], []))
+
+    def test_neg_a_refused_press_says_its_own_words_and_keeps_the_row(self):
+        for answer, reason in ((Refusal("dialog"), "dialog"), (RuntimeError("no"), "not_available")):
+            svc = self.started(answer=answer)
+            self.ask(svc)
+            self.assertEqual(self.say(svc, "evet yaz"), ls._START_LISTED)
+            self.assertIn(ls._START_TEXTS[reason], [r.text for r in svc.view(LOCAL_DEVICE).rows])
+            self.assertEqual((self.fake.calls, self.feed.listed()), ([self.press()], ["raporu yaz"]))
+
+    def test_it_uses_the_entry_of_the_start_button(self):
+        for device in (None, self.OWN):  # both forms of this PC's own window
+            svc = self.started()
+            self.ask(svc, device=device)
+            with mock.patch.object(svc, "_start_or_tap", wraps=svc._start_or_tap) as entry:
+                self.assertEqual(self.say(svc, "evet yaz", device=device), ls._START_BEGUN)
+                spoken = entry.call_args.args[0]
+                self.assertIsInstance(svc.send({"name": "remaining_start", "item_id": self.press()[1]}), Command)
+            self.assertEqual(entry.call_count, 2)
+            self.assertEqual((spoken.name, spoken.item_id), ("remaining_start", self.press()[1]))
+            self.assertEqual(entry.call_args.args[0].item_id, spoken.item_id)
+            self.assertEqual(self.fake.calls, [self.press()] * 2)  # the same call as the button's own
+            self.assertEqual((self.feed.listed(), self.jobs.stops), (["raporu yaz"], []))
+
+
 class VoiceMeetTests(Case):
     """VOICEPICK1RL: the spoken yes, the plan card and the brain pick live in one service and never answer for each other."""
 

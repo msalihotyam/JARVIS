@@ -189,7 +189,8 @@ class WindowCase(test_live_mark.LiveCase):
 
     # ---- the walk
 
-    def write_row(self, window):
+    def say_yes(self, window):
+        """"yeni iş başlat", the job, its echo and the one "evet yaz": the row is in Kalanlar."""
         self.type(window, "yeni iş başlat")
         self.need(window, lambda: self.reads(window, "Yeni iş ne olsun"), "the question")
         self.type(window, JOB)
@@ -197,6 +198,15 @@ class WindowCase(test_live_mark.LiveCase):
         self.type(window, "evet yaz")
         self.item_id = self.need(window, lambda: window._vm.remaining_ids, "the row in Kalanlar")[0]
         self.run_id = "item-" + self.item_id
+
+    def write_row(self, window):
+        """Only the row: the preparation that the same yes opens (VOICESTART1) is given up, the row stays."""
+        self.say_yes(window)
+        self.need(window, lambda: self.stage == "ask", "the dialog of the yes")
+        self.answer(window, "vazgeç", None)
+        self.need(window, lambda: self.starts._talk is None and self.item_id not in
+                  self.starts._busy | self.starts._dialogs, "the end of the given-up dialog")  # until then a press is refused
+        self.assertEqual(tuple(window._vm.remaining_ids), (self.item_id,))
 
     def press_start(self, window):
         self.assertIs(window.startAvailable, True)
@@ -331,6 +341,125 @@ class OwnWindowTests(WindowCase):
         self.settle(window)
         self.assertEqual((self.work.asked, len(self.runs())), ([("resume", run), ("again", run)], 2))
         self.assertNotIn(card, window._vm.open_cards)
+
+
+class VoiceStartTests(WindowCase):
+    """VOICESTART1 over the real wiring: the yes to "yeni iş" presses the start button of this PC's own window."""
+
+    def presses(self, answer=None):
+        """Every press that reaches the one entry of the start button, in order; an answer stands in for it."""
+        real, got = self.starts.start, []
+
+        def start(item_id, title):
+            got.append(item_id)
+            return real(item_id, title) if answer is None else answer
+        self.patch(self.starts, "start", start)
+        return got
+
+    def test_small_job_starts_after_one_yes(self):
+        self.serve()
+        presses, window = self.presses(), self.own
+        self.say_yes(window)
+        self.need(window, lambda: self.stage == "ask", "the dialog, with no click on the button")
+        self.need(window, lambda: self.reads(window, "hazırlığı başladı"), "the receipt")
+        self.assertEqual(presses, [self.item_id])
+        self.assertEqual(self.to_the_real_button(window, started=True), QUESTION)
+        self.assertEqual((presses, self.runs(), self.mark()), ([self.item_id], [], None))
+
+    def test_neg_large_job_waits_for_its_card(self):
+        self.serve()
+        (self.temp / "projeler" / "kelime-sayaci").mkdir()  # the folder is there: the plan is not a small one
+        window = self.own
+        self.say_yes(window)
+        self.need(window, lambda: self.stage == "ask", "the dialog")
+        self.need(window, lambda: self.reads(window, "plan kartını onaylamadan çalışmaz"), "the one short sentence")
+        self.answer(window, "evet", "questions")
+        self.answer(window, FACTS, "questions")
+        self.need(window, lambda: self.reads(window, "definition_of_done"), "the second round")
+        self.answer(window, REST, "readback")
+        self.type(window, "evet")
+        self.need(window, lambda: window._vm.open_cards, "the plan card")
+        self.type(window, "evet yaz")  # the spoken yes is not an answer to the card
+        self.settle(window)
+        self.assertEqual(len(window._vm.open_cards), 1)
+        self.assertIsNone(self.shown(window, self.run_id).get("go"))
+        self.assertEqual((self.runs(), self.mark()), ([], None))
+
+    def test_neg_quota_stop_keeps_it_in_kalanlar(self):
+        self.serve()
+        window = self.own
+
+        def stopped(rest, **_more):
+            raise OSError("the quota gate did not open")
+        self.say_yes(window)
+        self.need(window, lambda: self.stage == "ask", "the dialog")
+        self.answer(window, "evet", "questions")
+        self.answer(window, FACTS, "questions")
+        self.need(window, lambda: self.reads(window, "definition_of_done"), "the second round")
+        self.answer(window, REST, "readback")
+        self.patch(work_intake, "main", stopped)
+        self.type(window, "evet")
+        self.need(window, lambda: self.reads(window, "başlatılamadı"), "the reason")
+        self.assertEqual(tuple(window._vm.remaining_ids), (self.item_id,))
+        self.assertEqual((tuple(window._vm.open_cards), self.runs(), self.mark()), ((), [], None))
+
+    def test_neg_second_yes_starts_nothing(self):
+        self.serve()
+        presses, window = self.presses(), self.own
+        self.write_row(window)
+        self.type(window, "evet yaz")
+        self.settle(window)
+        self.assertEqual((presses, self.stage), ([self.item_id], None))
+
+    def test_neg_yes_after_restart_starts_nothing(self):
+        self.serve()
+        presses, window = self.presses(), self.own
+        self.type(window, "yeni iş başlat")
+        self.need(window, lambda: self.reads(window, "Yeni iş ne olsun"), "the question")
+        self.type(window, JOB)
+        self.need(window, lambda: self.reads(window, "Kalanlar'a yazıp hazırlığını başlatayım mı"), "the echo")
+        local = self.host._service
+        while not hasattr(local, "_voice_pending"):
+            local = local._inner
+        local._voice_pending.clear()  # the questions live in memory only: this is what a restart leaves
+        self.type(window, "evet yaz")
+        self.settle(window)
+        self.assertEqual((presses, self.stage, tuple(window._vm.remaining_ids)), ([], None, ()))
+
+    def test_neg_remote_device_follows_the_button_rule(self):
+        self.serve()
+        presses = self.presses()
+        window, paired = self.nitro()
+        self.say_yes(window)
+        self.settle(window)
+        self.assertTrue(self.reads(window, "Yeni iş Kalanlar'a yazıldı"))
+        self.assertFalse(self.reads(window, "hazırlığı"))  # neither asked nor told
+        self.assertEqual((presses, self.stage), ([], None))
+        press = {"name": "remaining_start", "item_id": self.item_id}
+        self.assertEqual(window._service.submit(press), port.Refusal("local_only"))  # the button's own rule
+
+    def test_neg_two_windows_say_yes_at_once_and_one_job_starts(self):
+        self.serve()
+        presses, window = self.presses(), self.own
+        self.type(window, "yeni iş başlat")
+        self.need(window, lambda: self.reads(window, "Yeni iş ne olsun"), "the question")
+        self.type(window, JOB)
+        self.need(window, lambda: self.reads(window, "Yeni iş olarak anladığım"), "the echo")
+        self.quiet()
+        gate = threading.Barrier(2)
+        says = (self.own._service.submit, lambda command: self.host._service.send(command, port.LOCAL_DEVICE))
+
+        def say(send):
+            gate.wait(10)
+            send({"name": "send_text", "text": "evet yaz"})
+        threads = [threading.Thread(target=say, args=(send,)) for send in says]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.need(window, lambda: self.stage == "ask", "the one dialog")
+        self.settle(window)
+        self.assertEqual(len(presses), 1)  # the other window was asked nothing, so its yes answers nothing
 
 
 class OtherWindowTests(WindowCase):
