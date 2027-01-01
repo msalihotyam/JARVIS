@@ -2757,9 +2757,16 @@ def report_text(path):
 
 def write_new(tmp, text, sync=False):
     """CONVSTOP2FIX: `tmp` as a new file with `text`: a leftover or a link at its name is removed, never
-    written through. FileExistsError: somebody put one there since the unlink."""
-    tmp.unlink(missing_ok=True)
-    with open(tmp, "x", encoding="utf-8") as f:
+    written through; when nothing stands there, nothing is removed. FileExistsError: somebody put one there
+    since the unlink."""
+    if os.path.islink(tmp) or os.path.isjunction(tmp):  # Windows: "x" makes the absent target of a link
+        tmp.unlink(missing_ok=True)
+    try:
+        f = open(tmp, "x", encoding="utf-8")
+    except FileExistsError:
+        tmp.unlink(missing_ok=True)
+        f = open(tmp, "x", encoding="utf-8")
+    with f:
         f.write(text)
         if sync:
             f.flush()
@@ -11201,7 +11208,9 @@ class Conveyor:
 
     def ci_failed_log(self, name, ci, url, any_lane=False):
         """H32: the failed log of a train's red run, asked once per attempt -> at most CI_LOG_IDS test ids;
-        the lines that matter go to ci/<lane>-a<attempt>.txt. Reads only, decides nothing, never raises.
+        the lines that matter go to ci/<lane>-a<attempt>.txt; when an older attempt has that name
+        (CONVSTOP2FIX2: also one whose lanes.json was not saved) to <lane>-a<attempt>-<run>-<attempt of gh>.txt
+        beside it. Reads only, decides nothing, never raises.
         `any_lane`: an integration lane that is no train too; only N6's side of R17R18 asks for that."""
         m = CI_RUN_RE.fullmatch(str(url))
         key = "failed_a3" if ci.get("third") else "failed_a2" if ci.get("rerun") else "failed_a1"
@@ -11214,8 +11223,10 @@ class Conveyor:
         ci.pop("failed_all", None)
         ci.pop("log_read", None)
         try:
-            sfx = f"-{m.group(1)}-{of[1] if type(of[1]) is int else 'x'}" if seen else ""
-            f = self.base / "ci" / f"{name}-{key[-2:]}{sfx}.txt"
+            f = self.base / "ci" / f"{name}-{key[-2:]}.txt"
+            at = of[1] if type(of[1]) is int else "x"
+            if seen or at != "x" and at > int(key[-1]) and os.path.lexists(f):  # the file is an older attempt's
+                f = f.with_name(f"{f.stem}-{m.group(1)}-{at}.txt")
             f.parent.mkdir(exist_ok=True)
             with open(f, "xb") as fh:  # "x" is the once-claim: it stays when gh raises
                 try:
