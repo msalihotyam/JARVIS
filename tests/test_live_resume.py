@@ -2,6 +2,7 @@
 
 Everything runs on service_host.build over a temporary root. The children are fakes: no Claude, no Codex, no network."""
 import json
+import re
 import threading
 import unittest
 from datetime import datetime, timezone
@@ -9,7 +10,8 @@ from pathlib import Path
 from unittest import mock
 
 from jarvis import job_sources
-from jarvis.face import net_server, port, service_host
+from jarvis.brain_port import BrainPort
+from jarvis.face import local_service, net_server, port, service_host
 from tests import test_face_service_host as tsh
 from tests import test_live_mark
 from tests.test_face_net_server import TAIL
@@ -434,6 +436,201 @@ class TakenFolderTest(ResumeCase):
         for word in ("not_paused", "stop_failed", "lease_held", "once", "stuck_twice", "ledger_refused", "unknown_run",
                      "resume_failed", "cut_failed", "no_reviewer", *job_sources.PAUSED_WHY):
             self.assertNotIn("beklenmeyen", service_host._row_why(word), word)
+
+
+class GuardTest(ResumeCase):
+    """VZGUARD1: one test per guard line of VZPACK1 that could be removed without a red test."""
+
+    AT = datetime.fromtimestamp(START_NOW, timezone.utc)
+    DENY = (1, [re.compile("zzqqxx")], [])  # made up, so that the real list of the screen is never read
+
+    def waits_at_a_stuck_step(self, *runs):
+        """Cut runs whose resume child says that they stand at a stuck step: their questions, in this order."""
+        self.cut_boot(*runs)
+        self.work.told["resume"] = {"end": "failed", "reason": "it waits at a stuck slice"}
+        known = []
+        for run in runs:
+            self.click(run)
+            known.append(self.question(known=known))
+        return known
+
+    def holding(self, secret):
+        """The files under the temporary root that hold this text."""
+        found = []
+        for path in self.temp.rglob("*"):
+            try:
+                if path.is_file() and secret.encode("utf-8") in path.read_bytes():
+                    found.append(path.name)
+            except FileNotFoundError:  # the service replaced it meanwhile
+                continue
+        return found
+
+    def test_neg_a_secret_in_the_typed_sentence_goes_nowhere(self):
+        asked = []  # what the brain's child was started with: a real port, its runner a fake
+        brain = BrainPort(lambda *a: (asked.append(a), (1, b"", "", False))[1], lambda *_: ("brain",), object(), {},
+                          lambda: 0.0, 30.0, 1000)
+        brain._deny = self.DENY
+        run, card = self.stuck(brain=lambda: brain)
+        kept = self.patch(job_sources.work_inbox, "append", wraps=job_sources.work_inbox.append)
+        for name, secret in (("key", "sk-" + "ant-" + "x1" * 10), ("password", "pass" + "word" + "=" + "q7" * 20)):
+            with self.subTest(name):
+                before = self.texts().count(local_service.DORA_NOTE)
+                self.press("send_text", text=f"bir daha dene: önce şunu kullan {secret}")
+                self.assertTrue(until(lambda: self.texts().count(local_service.DORA_NOTE) == before + 1),
+                                [text[:80] for text in self.texts()[-3:]])
+                self.assertEqual((self.cards(), self.starts._said_more, kept.call_count), ((card,), {}, 0))
+                self.quiet(run, 1, [])
+                self.assertFalse([call for call in self.work.calls if secret in " ".join(map(str, call))])
+                self.assertFalse(any(secret in text for text in self.texts()), name)
+                self.assertEqual((self.holding(secret), asked), ([], []))
+        self.press("send_text", text="bir daha dene: önce tarih alanını düzelt")  # a clean one still goes
+        self.assertTrue(until(lambda: self.modes() == ["again"]), self.texts()[-2:])
+
+    def test_neg_a_typed_answer_is_not_taken_during_a_talk(self):
+        _run, card = self.stuck()
+        with mock.patch.object(self.starts, "_talk", service_host._Talk()):
+            self.assertIsNone(self.starts.answer_stuck("durdur", lambda _text: True))
+        self.assertEqual((self.cards(), self.starts._tapping, self.modes()), ((card,), set(), []))
+
+    def test_neg_a_typed_answer_needs_exactly_one_stuck_card(self):
+        cards = self.waits_at_a_stuck_step(*RUNS[:2])
+        for words in ("durdur", "bir daha dene"):
+            self.assertIsNone(self.starts.answer_stuck(words, lambda _text: True), words)
+        self.assertEqual((set(self.cards()), self.starts._tapping), (set(cards), set()))
+        self.assertEqual(self.modes(), ["resume", "resume"])
+        self.host.stop(5.0)
+        self.cut_boot()
+        self.assertIsNone(self.starts.answer_stuck("durdur", lambda _text: True))
+
+    def test_neg_an_answer_whose_card_another_answer_took_is_not_taken(self):
+        _run, card = self.stuck()
+        real = self.starts._reserve
+
+        def late(card_id, choice):
+            self.assertIs(type(real(card_id, "reject")), int)  # a tap came between the look and the claim
+            return real(card_id, choice)
+        self.patch(self.starts, "_reserve", side_effect=late)
+        self.assertIsNone(self.starts.answer_stuck("bir daha dene: önce tarih", lambda _text: True))
+        self.assertEqual((self.starts._tapping, self.starts._said_more, self.modes()), ({card}, {}, []))
+
+    def test_neg_an_answer_whose_thread_cannot_start_gives_the_card_back(self):
+        _run, card = self.stuck()
+        with mock.patch.object(self.starts, "_spawn", return_value=job_sources.Refused("not_available")):
+            self.assertIsNone(self.starts.answer_stuck("bir daha dene: önce tarih", lambda _text: True))
+        self.assertEqual((self.starts._tapping, self.starts._said_more, self.cards()), (set(), {}, (card,)))
+
+    def test_neg_another_sentence_is_no_answer_to_a_stuck_card(self):
+        _run, card = self.stuck()
+        for words in ("merhaba", "bir daha", "durdur: şimdi"):
+            self.assertIsNone(self.starts.answer_stuck(words, lambda _text: True), words)
+        self.assertEqual((self.cards(), self.starts._tapping, self.modes()), ((card,), set(), []))
+
+    def test_neg_a_plan_whose_brief_names_no_folder_has_no_button_and_says_why(self):
+        self.boot(work=Children())
+        self.patch(job_sources, "brief_folder", return_value=None)
+        run = self.approve()
+        self.noted(run, "Planın bilgileri okunamadı; işi Kalanlar'a başka sözlerle yeniden ekle")
+        self.assertNotIn("go", self.row(run))
+        self.refused(run, "not_offered")
+        self.nothing_runs()
+
+    def test_neg_a_cut_run_that_waits_or_began_is_not_listed_twice(self):
+        self.cut_boot(RUN)
+        listed = self.starts._runs.cut_runs()
+        self.assertEqual([one["run"] for one in listed], [RUN])
+        self.work.told["resume"] = {"end": "busy"}
+        before = self.row(RUN)["title"]
+        self.click(RUN)
+        self.assertTrue(until(lambda: self.row(RUN).get("go") and self.row(RUN)["title"] != before), self.row(RUN))
+        row = self.row(RUN)
+        self.starts._cuts_read()
+        self.assertEqual(self.row(RUN), row)  # its sentence stays
+        self.work.told.clear()
+        self.click(RUN)
+        self.assertTrue(until(self.jobs), self.texts())
+        self.assertTrue(until(lambda: not self.row(RUN)))
+        with mock.patch.object(self.starts._runs, "cut_runs", return_value=listed):  # the child read it before the click
+            self.starts._cuts_read()
+        self.assertEqual((self.row(RUN), self.starts._waits), ({}, {}))  # a job now, and no row that waits behind it
+
+    def test_neg_a_stuck_run_is_asked_once_and_not_by_a_closed_service(self):
+        run, card = self.stuck()
+        made = self.patch(self.starts._flow, "create", wraps=self.starts._flow.create)
+        self.starts._ask_stuck(run)
+        self.assertEqual((made.call_count, self.cards()), (0, (card,)))
+        self.host.stop(5.0)
+        self.cut_boot(RUN)
+        made = self.patch(self.starts._flow, "create", wraps=self.starts._flow.create)
+        with mock.patch.object(self.starts, "_closed", True):
+            self.starts._ask_stuck(RUN)
+        self.assertEqual((made.call_count, self.starts._halted, self.cards()), (0, {}, ()))
+
+    def test_neg_a_question_that_cannot_be_opened_is_said(self):
+        self.cut_boot(RUN)
+        self.patch(self.starts._flow, "create", return_value=mock.Mock(verdict="refused", reason="io"))
+        self.starts._ask_stuck(RUN)
+        self.hears("takıldı ama sorusu açılamadı")
+
+    def test_the_reason_stays_on_the_row_only_while_it_waits(self):
+        second = {"end": "failed", "reason": "it is stuck for the second time"}
+        run, _card = self.stuck()
+        self.work.told["again"] = second
+        self.starts._stuck_answer(run, True, None)  # on this thread: it is over when it comes back
+        self.assertEqual(self.modes(), ["again"])
+        self.assertNotIn(run, self.starts._clicked)
+        self.host.stop(5.0)
+        self.waits_at_a_stuck_step(RUN)
+        self.work.told["again"] = second
+        self.starts._stuck_answer(RUN, True, None)
+        self.assertIn("İkinci kez takıldı, iş durdu", self.row(RUN)["title"])
+
+    def test_neg_a_stop_child_that_cannot_start_is_a_typed_refusal(self):
+        run, _card = self.stuck()
+        self.work.told["stop"] = OSError("x")
+        self.assertEqual(self.starts._runs.stop_paused(run), job_sources.Refused("spawn_failed"))
+        self.assertIsNone(self.starts._runs._resuming)
+
+    def test_neg_a_service_that_closes_before_the_lock_gives_no_round(self):
+        run, _card = self.stuck()
+        runs, facts = self.starts._runs, self.starts._facts[run]
+        kept = self.patch(job_sources.work_inbox, "append", wraps=job_sources.work_inbox.append)
+        looked = self.patch(job_sources, "reviewer_present", return_value=True)
+        mark = self.mark()
+        with mock.patch.object(runs, "_closed", True):
+            got = runs.again_paused(run, facts["plan_hash"], facts["size"], self.AT, "önce tarih")
+        self.assertEqual(got, job_sources.Refused("closed"))
+        self.assertEqual((kept.call_count, looked.call_count, self.mark() == mark), (0, 0, True))
+        self.quiet(run, 1, [])
+
+    def test_durdur_says_one_thing(self):
+        ask = "Hangi işi durdurayım?"
+        run, _card = self.stuck()
+        self.press("send_text", text="durdur")
+        self.hears("Yanıtın alındı.")
+        self.hears(f"“{TITLE}” durduruldu.")
+        self.assertFalse(any(ask in text for text in self.texts()), self.texts()[-3:])
+        self.press("send_text", text="durdur")  # no stuck card any more and no job
+        self.hears(ask)
+        self.quiet(run, 1, ["stop"])
+
+    def test_neg_durdur_leaves_the_stuck_card_while_a_job_runs_that_cannot_be_stopped(self):
+        self.cut_boot(*RUNS[:2])
+        self.work.told["resume"] = {"end": "failed", "reason": "it waits at a stuck slice"}
+        self.click(RUNS[0])
+        card = self.question()
+        self.work.told.clear()
+        self.click(RUNS[1])
+        self.assertTrue(until(lambda: self.view().jobs["running"]), self.texts())
+        real = local_service.LocalService._voice_jobs
+
+        def held(service):
+            pane = real(service)
+            return dict(pane, running=[dict(one, stoppable=False) for one in pane["running"]])
+
+        with mock.patch.object(local_service.LocalService, "_voice_jobs", held):
+            self.press("send_text", text="durdur")
+            self.hears("Hangi işi durdurayım?")
+        self.assertEqual((self.cards(), self.modes()), ((card,), ["resume", "resume"]))
 
 
 if __name__ == "__main__":
