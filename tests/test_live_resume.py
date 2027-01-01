@@ -25,6 +25,7 @@ CUT_ASK = ("Claude bu işe kaldığı yerden devam edecek ve testlerini bu bilgi
 NAME = "tarif saklamak"  # the goal of the brief: what the row of a cut run is called
 TITLE = "Tarif defteri"  # the line of the list that a run started in this service came from
 STUCK = [1, 1, "review"]
+SECOND = "İkinci kez takıldı, iş durdu"
 
 
 def report(argv):
@@ -33,6 +34,8 @@ def report(argv):
 
 class Children(tsh.WorkLaunch):
     """The work children. cut: the runs a restart cut; told[mode]: what resume, again and stop answer; hold: their gate."""
+
+    SIZE = "small"  # of every cut run
 
     def __init__(self, cut=()):
         super().__init__()
@@ -44,7 +47,7 @@ class Children(tsh.WorkLaunch):
             return super().__call__(argv, *a, **k)
         self.calls.append(argv)
         if mode == "cut":
-            told = {"end": "done", "cut": [{"run": run, "plan_hash": HASH, "size": "small"} for run in self.cut]}
+            told = {"end": "done", "cut": [{"run": run, "plan_hash": HASH, "size": self.SIZE} for run in self.cut]}
         else:
             run = argv[argv.index("--run") + 1]
             self.asked.append((mode, run))
@@ -306,8 +309,9 @@ class StuckTest(ResumeCase):
         run, card = self.stuck()
         self.tap(card, "approve")
         self.assertTrue(until(lambda: len(self.jobs(run)) == 2))
-        self.end(runs=[run], reason="live: stuck_twice")  # the child ended the run
+        self.end(runs=[run], reason="live: stuck_twice", stuck=STUCK)  # the child ended the run, and says both
         self.assertTrue(until(lambda: not self.starts._runs.lives(run)))
+        self.hears(SECOND)
         self.work.told["again"] = {"end": "failed", "reason": "it was tried again already"}  # the ledger's rule
         facts = self.starts._facts[run]
         got = self.starts._runs.again_paused(run, facts["plan_hash"], facts["size"], datetime.fromtimestamp(START_NOW, timezone.utc))
@@ -315,6 +319,30 @@ class StuckTest(ResumeCase):
         self.tap(card, "approve")
         self.assertEqual(self.cards(), ())
         self.quiet(run, 2, ["again", "again"])  # the second one is the call of this test, not of the card
+
+    def test_neg_a_run_stuck_twice_opens_no_card_and_says_so(self):
+        """CLREV F1: the report of the real child holds the reason and the step."""
+        run, card = self.stuck()
+        self.tap(card, "approve")
+        self.assertTrue(until(lambda: len(self.jobs(run)) == 2))
+        self.end(runs=[run], reason="live: stuck_twice", stuck=STUCK)
+        self.hears(SECOND)
+        self.assertEqual((self.cards(), self.starts._stuck, self.starts._halted), ((), {}, {}))
+        self.assertEqual(sum(SECOND in text for text in self.texts()), 1)
+        self.tap(card, "approve")
+        self.assertIsNone(self.starts.answer_stuck("bir daha dene", lambda _text: True))
+        self.quiet(run, 2, ["again"])
+
+    def test_every_other_end_at_a_stuck_step_may_ask(self):
+        """The run is paused there: what stopped this child does not end it."""
+        for why in ("live: paused", "live: time_used", "live: sessions_used", "live: brief_changed", "live: no_reviewer"):
+            with self.subTest(why):
+                run, card = self.stuck()
+                self.tap(card, "approve")
+                self.assertTrue(until(lambda: len(self.jobs(run)) == 2))
+                self.end(runs=[run], reason=why, stuck=STUCK)
+                self.question(known=(card,))
+                self.host.stop(5.0)
 
     def test_neg_stuck_a_second_time_has_no_question_and_says_so(self):
         run, card = self.stuck()
@@ -510,8 +538,66 @@ class GuardTest(ResumeCase):
             self.assertIs(type(real(card_id, "reject")), int)  # a tap came between the look and the claim
             return real(card_id, choice)
         self.patch(self.starts, "_reserve", side_effect=late)
-        self.assertIsNone(self.starts.answer_stuck("bir daha dene: önce tarih", lambda _text: True))
+        self.assertEqual(self.starts.answer_stuck("bir daha dene: önce tarih", lambda _text: True), "wait")
         self.assertEqual((self.starts._tapping, self.starts._said_more, self.modes()), ({card}, {}, []))
+
+    def test_neg_two_answers_to_one_stuck_card_start_one_round(self):
+        """F17, F12: the tap of a window, then the row, the other button and the keyboard, while its child still works."""
+        run, card = self.stuck()
+        self.work.hold = threading.Event()
+        self.addCleanup(self.work.hold.set)
+        real, seen = self.starts._stuck_answer, []
+
+        def between(*a):  # the card is closed and its answer has not begun
+            with self.starts._lock:
+                seen.append((card in self.starts._stuck, run in self.starts._answering, run in self.starts._halted))
+            seen.append(self.starts.start(run[5:21], "iş"))
+            seen.extend(self.starts.answer_stuck(words, lambda _text: True) for words in ("durdur", "bir daha dene"))
+            return real(*a)
+        self.patch(self.starts, "_stuck_answer", side_effect=between)
+        self.tap(card, "approve")
+        self.assertTrue(until(lambda: self.modes() == ["again"]))
+        self.assertEqual(seen, [(False, True, False), job_sources.Refused("busy"), "wait", "wait"])
+        self.tap(card, "reject")
+        for words in ("durdur", "bir daha dene: önce tarih"):
+            self.assertEqual(self.starts.answer_stuck(words, lambda _text: True), "wait")
+        self.assertEqual(self.starts.start(run[5:21], "iş"), job_sources.Refused("busy"))
+        self.starts._stuck_again(run[5:21], run)  # a press from before the answer, whose thread comes only now
+        self.assertEqual(self.cards(), ())
+        self.work.hold.set()
+        self.assertTrue(until(lambda: len(self.jobs(run)) == 2))
+        self.assertTrue(until(lambda: not self.starts._answering))
+        self.assertEqual((self.cards(), self.starts._halted), ((), {}))  # it went on: it stands nowhere
+        self.quiet(run, 2, ["again"])
+
+    def test_neg_another_card_is_not_answered_by_a_word_while_one_is_at_work(self):
+        one, _two = self.waits_at_a_stuck_step(*RUNS[:2])
+        self.work.told["again"] = {"end": "done", "runs": [RUNS[0]]}
+        self.work.hold = threading.Event()
+        self.addCleanup(self.work.hold.set)
+        self.tap(one, "approve")
+        self.assertTrue(until(lambda: self.modes()[-1] == "again"))
+        self.assertEqual(self.starts.answer_stuck("durdur", lambda _text: True), "wait")
+        self.assertEqual(self.modes(), ["resume", "resume", "again"])
+        self.work.hold.set()
+
+    def test_neg_a_round_that_can_be_tried_again_leaves_the_run_at_its_step(self):
+        run, card = self.stuck()
+        self.work.told["again"] = {"end": "busy", "runs": []}
+        ask, stood = self.starts._ask_stuck, []
+        self.patch(self.starts, "_ask_stuck", side_effect=lambda *a: (stood.append(run in self.starts._halted), ask(*a)))
+        self.tap(card, "approve")
+        self.question(known=(card,))
+        self.assertEqual(stood, [True])  # also before its new card is made: a press in between makes no new plan
+        self.assertEqual((set(self.starts._halted), self.starts._answering), ({run}, {}))
+
+    def test_neg_a_large_plan_shows_the_fixed_word(self):
+        """F14: for a large plan the child does not say that the brief is the approved one."""
+        for size, title in (("large", "İş"), ("small", NAME)):
+            with self.subTest(size), mock.patch.object(Children, "SIZE", size):
+                self.cut_boot(RUN)
+                self.assertEqual(self.starts._titles[RUN], title)
+                self.host.stop(5.0)
 
     def test_neg_an_answer_whose_thread_cannot_start_gives_the_card_back(self):
         _run, card = self.stuck()

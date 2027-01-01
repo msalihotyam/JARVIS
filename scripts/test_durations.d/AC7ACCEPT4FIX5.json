@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_job_sources.PausedStepTest": 1.2,
+    "tests.test_live_resume.StuckTest": 12.0,
+    "tests.test_live_resume.GuardTest": 20.5,
+    "tests.test_start_chain.ResultTest": 7.8
+  }
+}

@@ -480,6 +480,8 @@ class WorkStarts:
         self._said_more = {}  # stuck card id -> the sentence he wrote with "bir daha dene"
         self._halted = {}  # run that stands at a stuck step -> the words of its question
         self._ask_lock = threading.Lock()  # one question per run: look and create are one step
+        self._answering = {}  # run -> the words of its stuck question, from the step that closes the card until the run was told
+        self._unread = None  # a mark while the last scan of the waiting results failed; None: the facts are those of the ledger
         self._resumed, self._later = {}, set()  # run -> how often its end was started again; runs that wait for another run's end
         store, card_api, check_tap = cards
         self._store = store  # asked to take a decision back when its ledger write did not happen
@@ -545,7 +547,7 @@ class WorkStarts:
                 return job_sources.Refused("waiting")
             if ask and self._talk is not None:
                 return job_sources.Refused("dialog")  # two open questions: nobody could say which one "evet" answers
-            if item_id in self._busy or self._still_asked(f"item-{item_id}"):
+            if item_id in self._busy or any(run[5:21] == item_id for run in self._answering) or self._still_asked(f"item-{item_id}"):
                 return job_sources.Refused("busy")
             held = None if halted is not None else next(
                 (run for run in self._waits if run[5:21] == item_id), None)  # VXMARK1: approved, its own row has the button
@@ -1025,7 +1027,7 @@ class WorkStarts:
                 with self._lock:
                     if switch in self._stopped:
                         return "phone_ended"  # ended by this process: only the ledger knows whether it had written
-            return got or "no_report"
+            return "no_report" if got is None else got  # a good report may be empty: nothing waits
         except Exception:  # noqa: BLE001
             return "no_report"
         finally:
@@ -1078,7 +1080,7 @@ class WorkStarts:
     def _tap(self, card_id, choice, seq, source="pc"):
         self._press.undone = self._press.unsaved = False  # this thread's press: stopped by the switch / not in the ledger
         result = self._answers.get(card_id)  # AC7ACCEPT2: (run, hash, until) of an accept card
-        stuck, said, refused = self._stuck.get(card_id), None, False
+        stuck, said, refused, got = self._stuck.get(card_id), None, False, None
         try:
             got = self._flow.tap({"card_id": card_id, "choice": choice, "source": source, "sequence": seq})
             if got.verdict == "refused":
@@ -1108,6 +1110,8 @@ class WorkStarts:
                     self._asked.pop(card_id, None)
                     self._answers.pop(card_id, None)
                     self._stuck.pop(card_id, None)
+                if stuck is not None and got is not None and got.verdict in ("approved", "rejected"):
+                    self._answering[stuck[0]] = self._halted.pop(stuck[0], "")  # with the card: no press comes in between
         if result is not None and got.verdict == "approved":
             self._next(result[0])
         elif refused:
@@ -1185,13 +1189,18 @@ class WorkStarts:
 
     def _after_run(self, run, got):
         read = type(got) is not dict  # a child without a report asks for no scan
+        with self._lock:
+            owed = self._unread  # a scan that failed before this end
         try:
             if not read:
                 read = self._ended(run, got) is not False
         finally:
             with self._lock:
-                later = sorted(self._later) if read else []  # after a scan that failed they wait for the next one
+                again = read and owed is not None and self._unread is owed
+                later = sorted(self._later) if read and self._unread is None else []  # old facts start nothing
                 self._later.difference_update(later)
+            if again:
+                self._results_read()  # a good one goes on with those of _later itself
             for other in later:
                 self._next(other)
 
@@ -1206,6 +1215,8 @@ class WorkStarts:
                 self._tell(0, f"“{self._name(run)}” bitti; gösterilecek bir teslim özeti yok.")
         elif why.startswith(job_sources.LIVE + "needs_input: rejected"):
             return  # his no: the row of the job names the example
+        elif why.startswith(job_sources.LIVE + "stuck_twice"):  # the run is over: nothing is left to ask, also with a "stuck"
+            self._tell(0, f"“{self._name(run)}”: {job_sources.LIVE_WHY['stuck_twice']}.")
         elif "waiting" in got:
             return self._results_read(run, got["waiting"])
         elif why.startswith(job_sources.LIVE + "not_delivered"):
@@ -1214,20 +1225,42 @@ class WorkStarts:
             self._ask_stuck(run, job_sources.stuck_words(got["stuck"]))
 
     def _results_read(self, only=None, numbers=()):
-        """Ask the ledger, with a child, which results wait, and go on with each (only: with this one). False: unread."""
+        """Ask the ledger, with a child, which results wait, and go on with each (only: with this one). False: unread.
+
+        The first good scan after a failed one also goes on with what the failed one left: the runs that were put
+        off and those nobody was told of. One it does not name waits no more, unless the report is full."""
+        with self._lock:
+            owed, tried = self._unread, dict(self._resumed)
         got = self._report("waiting", job_sources.read_waiting_report, job_sources.WORK_CODE, *self._runs.waiting_args())
-        found = got if type(got) is dict else {}
+        read = type(got) is dict
+        found, left = dict(got) if read else {}, {}
+        with self._lock:
+            if not read:
+                self._unread = object()
+            elif owed is not None and self._unread is owed:  # no newer scan failed meanwhile
+                self._unread = None
+                known = self._results if len(found) == job_sources.WAITING_CAP else {}
+                left = {run: found.get(run, known.get(run))
+                        for run in sorted(self._later | found.keys() - self._results.keys()) if run != only}
+                self._later.clear()
         if only is not None:
             facts = found.get(only)
+            found = left if facts is None else {only: facts, **left}
             if facts is None or not set(numbers) <= set(facts["numbers"]):
+                found = left
                 self._tell(0, f"“{self._name(only)}” sonucu sorulamadı: {_why(got if type(got) is str else 'no_report')}.")
-                return type(got) is dict
-            found = {only: facts}
+        elif owed is not None:
+            found = left
         for run, facts in found.items():
             with self._lock:
-                self._results[run] = facts
+                if self._runs.lives(run) or self._resumed.get(run, 0) > tried.get(run, 0):
+                    continue  # its child began after the question: these facts are old, and its end tells the new ones
+                if facts is None:  # it waits no more
+                    self._results.pop(run, None)
+                else:
+                    self._results[run] = facts
             self._next(run)
-        return type(got) is dict
+        return read
 
     def _next(self, run):
         """Show the next card of this result, or, when nothing is missing, let its child go on."""
@@ -1509,7 +1542,8 @@ class WorkStarts:
                     continue
                 self._facts[run] = {"plan_hash": one["plan_hash"], "size": one["size"]}
                 self._since[run] = int(self._wall())
-                self._titles.setdefault(run, goal or "İş")
+                # the child names "small" and "medium" only for the brief he approved; "large" also for another one
+                self._titles.setdefault(run, goal if goal and one["size"] in ("small", "medium") else "İş")
                 self._cut.add(run)
                 self._waits[run] = ""
                 if goal is None:  # the child could not go on without its brief
@@ -1568,16 +1602,16 @@ class WorkStarts:
     def _stuck_again(self, item_id, run):
         """The "Başlat" of a row whose run stands at a stuck step: its question again."""
         try:
-            self._ask_stuck(run, self._halted.get(run, ""))
+            self._ask_stuck(run, self._halted.get(run, ""), again=True)
         finally:
             with self._lock:
                 self._busy.discard(item_id)
 
-    def _ask_stuck(self, run, words=""):
-        """One open question per run; "Onayla" is one more round, "Reddet" ends the run."""
+    def _ask_stuck(self, run, words="", again=False):
+        """One open question per run; "Onayla" is one more round, "Reddet" ends the run. again: only while it still stands."""
         with self._ask_lock:
             with self._lock:
-                if self._closed or self._stuck_asked(run):
+                if self._closed or self._stuck_asked(run) or again and run not in self._halted:
                     return
                 self._halted[run] = words
                 plan_hash = self._facts.get(run, {}).get("plan_hash", "")
@@ -1593,7 +1627,8 @@ class WorkStarts:
         return run in self._halted and self._facts.get(run, {}).get("plan_hash") == plan_hash
 
     def answer_stuck(self, text, screen):
-        """A typed answer to the one open stuck question: "taken" or "screened"; None = it is not for it."""
+        """A typed answer to the one open stuck question: "taken", "screened" or "wait" (an answer is at work);
+        None = it is not for it."""
         flat = " ".join(text.split())
         low = flat.replace("İ", "i").casefold().strip(" .!")
         head, _colon, more = flat.partition(":")
@@ -1606,14 +1641,19 @@ class WorkStarts:
             now = self._wall()
             cards = [card for card, (_run, _hash, until) in self._stuck.items()
                      if card in self._open and card not in self._tapping and now < until]
-            if self._talk is not None or len(cards) != 1:
+            if self._talk is not None:
+                return None
+            if self._stuck_busy():
+                return "wait"
+            if len(cards) != 1:
                 return None
         if long and screen(more) is not True:
             return "screened"
         card, choice = cards[0], "approve" if again else "reject"
         seq = self._reserve(card, choice)
         if type(seq) is not int:
-            return None
+            with self._lock:
+                return "wait" if self._stuck_busy() else None  # another answer took the card in between
         if long:
             with self._lock:
                 self._said_more[card] = more
@@ -1624,11 +1664,15 @@ class WorkStarts:
             return None
         return "taken"
 
+    def _stuck_busy(self):
+        """Under _lock: one stuck question is being answered."""
+        return bool(self._answering) or any(card in self._tapping for card in self._stuck)
+
     def _stuck_answer(self, run, again, said):
         """After the tap, on its thread: "durdur" ends the run, "bir daha dene" is one more round."""
-        name, item, word = self._name(run), run[5:21], None
+        name, item, word, over = self._name(run), run[5:21], None, False
         with self._lock:
-            words = self._halted.pop(run, "")
+            words = self._answering.setdefault(run, self._halted.pop(run, ""))
             self._busy.add(item)  # no new plan for this row meanwhile
         try:
             note = self._not_ready() if again else None
@@ -1644,6 +1688,7 @@ class WorkStarts:
                         if again:
                             self._began[run] = got
                         self._leave(run)
+                        over = self._answering.pop(run, None) is not None
                     self._refresh()
                     self._tell(0, f"“{name}” bir kez daha deneniyor." if again else f"“{name}” durduruldu.")
                     return self._tell(2)
@@ -1654,6 +1699,9 @@ class WorkStarts:
         finally:
             with self._lock:
                 self._busy.discard(item)
+                self._answering.pop(run, None)
+                if not over and (word is None or word in _STUCK_AGAIN):
+                    self._halted[run] = words  # it still stands: a press now asks again and makes no new plan
         self._tell(0, f"“{name}”: {note.rstrip('.')}.")
         if word is None or word in _STUCK_AGAIN:
             return self._ask_stuck(run, words)

@@ -1901,6 +1901,88 @@ class PausedStepTest(Base):
         self.assertEqual(runs.stop_paused(self.RUN), src.Refused("busy"))
         self.assertEqual(self.modes, [])
 
+    def test_the_slot_tells_once_after_every_use(self):
+        """AC7ACCEPT4FIX5: a run, the finish door, a stop, one more round, a resume; each also after an error."""
+        ready, told, free = [True], [], []
+        runs = self.click_runs(available=lambda: ready[0])
+        self.reports["resume"] = self.DONE
+
+        def heard(run, report):
+            told.append((run, report))
+            free.append(runs._resuming is None)  # whoever is told finds the place free
+            if len(told) == 1:
+                raise RuntimeError("the host is ill")  # its trouble keeps no slot
+        runs.on_end(heard)
+        uses = {"run": lambda: runs.resume_trial(self.RUN), "again": lambda: self.again(runs),
+                "stop": lambda: runs.stop_paused(self.RUN), "resume": lambda: runs.resume(self.RUN),
+                "finish": lambda: runs.finish(self.RUN)}
+
+        def once(name, how):
+            with self.subTest(f"{name}: {how}"):
+                self.assertEqual((told, free), ([(self.RUN, None)], [True]))
+                self.assertFalse(runs.lives(self.RUN))
+            told.clear()
+            free.clear()
+        for name in ("run", "again", "stop", "resume"):
+            with mock.patch.object(runs, "_ask", side_effect=RuntimeError("after the act")):
+                with self.assertRaises(RuntimeError) if name == "resume" else contextlib.nullcontext():
+                    self.assertIs(type(uses[name]()), src.Refused)
+            once(name, "error")
+            runs._resumed.clear()  # "once" after an unknown outcome is not the matter here
+            runs._again.clear()
+        for name in ("stop", "resume"):
+            self.assertEqual(uses[name](), self.RUN)
+            once(name, "good")
+        for name in ("run", "again"):  # its child said yes, and then no job began
+            mode = "resume" if name == "run" else "again"
+            self.hooks[mode] = lambda: ready.__setitem__(0, False)
+            self.assertIs(type(uses[name]()), src.Refused)
+            once(name, "no job")
+            ready[0] = True
+        runs._resumed.clear()  # once per service is a rule of its own
+        runs._again.clear()
+        for name in ("run", "again", "finish"):  # a job began: its own end is the one word
+            self.assertIs(type(got := uses[name]()), str, (name, got))
+            self.assertEqual((told, runs.lives(self.RUN), runs._resuming), ([], True, None), name)
+            self.children[-1].live = False
+            join_watchers()
+            once(name, "the job ended")
+
+    def test_the_slot_tells_when_its_job_ended_before_it_was_given_back(self):
+        runs, told = self.click_runs(), []
+        runs.on_end(lambda run, report: told.append((report is None, runs._resuming is None)))
+        for name, use in (("run", lambda: runs.resume_trial(self.RUN)), ("again", lambda: self.again(runs))):
+            with self.subTest(name):
+                told.clear()
+                real = runs._start
+
+                def quick(*a, **k):
+                    job = real(*a, **k)
+                    self.children[-1].live = False
+                    join_watchers()
+                    return job
+                with mock.patch.object(runs, "_start", quick):
+                    self.assertIs(type(use()), str)
+                self.assertEqual(told[-1], (True, True))  # a run put off by the slot hears of it
+                self.assertEqual(len(told), 2)
+
+    def test_a_dropped_mark_tells_once_and_never_for_a_run_at_work(self):
+        runs, told = self.click_runs(), []
+        runs.on_end(lambda *a: told.append(a))
+        self.assertIsNone(runs.open_trial(self.RUN, self.HASH, "medium"))
+        with mock.patch.object(src, "end_trial", return_value=False):
+            self.assertFalse(runs.drop_trial(self.RUN))
+        self.assertEqual(told, [])  # the mark is still there
+        self.assertTrue(runs.drop_trial(self.RUN))
+        self.assertEqual(told, [(self.RUN, None)])
+        told.clear()
+        self.assertIs(type(runs.finish(self.RUN)), str)
+        self.assertTrue(runs.drop_trial(self.RUN))
+        self.assertEqual(told, [])
+        self.children[-1].live = False
+        join_watchers()
+        self.assertEqual(told, [(self.RUN, None)])
+
     def test_neg_a_stop_says_it_ended_only_when_its_child_did(self):
         runs = self.click_runs()
         cases = [(None, "stop_failed"), ({"end": "done", "runs": []}, "stop_failed"),
