@@ -1383,6 +1383,8 @@ class UiYieldTests(unittest.TestCase):
         self.patch("worker_env", lambda index, bases: {})
         self.patch("run_unit", self.run_unit)
         self.patch("monotonic", lambda: self.now, tp.time)
+        # UILOCKBEAT1: the wall clock stands still, so a waiter that asks once in a test never counts as silent
+        self.patch("_now", lambda: datetime(2026, 12, 31, 0, 1, 40, tzinfo=timezone.utc))
 
     def patch(self, name, value, target=tp):
         patch = mock.patch.object(target, name, value)
@@ -1698,7 +1700,7 @@ class UiYieldTests(unittest.TestCase):
 
         def in_unit(name):
             self.now += seconds
-            if name == "u1":
+            if name == "u1" or waiter.asked is not None:  # UILOCKBEAT1: as long as it waits, it asks
                 self.assertFalse(waiter.try_acquire())
         self.in_unit = in_unit
         self.assertEqual(["u1", "u2", "u3", "u4"], self.execute(lock, self.units(["u1", "u2", "u3", "u4"])))
@@ -1724,6 +1726,7 @@ class UiYieldTests(unittest.TestCase):
                 self.suite("THIRD")
                 self.assertFalse(waiter.try_acquire())
                 self.now += 700.0
+                self.assertFalse(waiter.try_acquire())  # UILOCKBEAT1: it still asks
                 self.assertFalse(lock.due())
                 suite_run = self.lock("FULL", session="THIRD")
                 self.assertFalse(suite_run.try_acquire())
@@ -1824,7 +1827,7 @@ class UiYieldTests(unittest.TestCase):
 
                 def in_unit(name):
                     self.now += 1000.0
-                    if name == "u1":
+                    if name == "u1" or lane.asked is not None:  # UILOCKBEAT1: as long as it waits, it asks
                         self.assertFalse(lane.try_acquire())
                     if name == "u2" and emptied:
                         (self.dir / "suite.json").write_text("", encoding="utf-8")
@@ -1833,6 +1836,347 @@ class UiYieldTests(unittest.TestCase):
                 self.assertEqual(names, self.execute(lock, self.units(names)))
                 names.insert(2 if emptied else 3, "LANE")  # 3000 s without a heartbeat are more than 45 minutes
                 self.assertEqual(names, self.started())
+
+
+class UiBeatTests(unittest.TestCase):
+    """UILOCKBEAT1: a run that hangs, as waiter or as holder, blocks nobody although its process lives. Both clocks are
+    one number that only the test moves; every run is of this process, so each one counts as alive."""
+
+    ARGS, FIRST = argparse.Namespace(write_durations="", report="", durations=0, python=sys.executable), 100.0
+    DAY = datetime(2026, 12, 31, tzinfo=timezone.utc)
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="jarvis-uibeat-"))
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.now, self.said, self.started = self.FIRST, [], []
+        self.in_unit = lambda name: None
+        self.patch("pid_alive", lambda pid: pid == os.getpid())
+        self.patch("is_train", lambda folder: False)
+        self.patch("_say", self.said.append)
+        self.patch("worker_env", lambda index, bases: {})
+        self.patch("run_unit", self.run_unit)
+        self.patch("monotonic", lambda: self.now, tp.time)
+        self.patch("_now", self.wall)
+
+    def patch(self, name, value, target=tp):
+        patch = mock.patch.object(target, name, value)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def wall(self, ago=0.0):
+        return self.DAY + timedelta(seconds=self.now - ago)
+
+    def run_unit(self, python, unit, env, durations):
+        self.started.append(unit.module)
+        self.in_unit(unit.module)
+        return tp.Result(unit, [], 0, "", 0.0)
+
+    def execute(self, lock, names, plain=(), **workers):
+        units = [tp.Unit(name, [""], [f"tests.{name}.T.test"], 1.0, name not in plain) for name in [*names, *plain]]
+        tp.execute(self.ARGS, units, **{"ui_workers": 1, "workers": 1, **workers}, ui_lock=lock)
+
+    def lock(self, lane, prio=1):
+        with mock.patch.dict(os.environ, {"CONV_LANE": lane, "CLAUDE_CODE_SESSION_ID": lane}):
+            lock = tp.UiLock(self.dir, "test")
+        lock.entry["prio"] = prio
+        return lock
+
+    def holder(self):
+        return (self.dir / "ui.json").read_text(encoding="utf-8")
+
+    def line(self):
+        return [e["lane"] for e in json.loads((self.dir / "ui-queue.json").read_text(encoding="utf-8"))]
+
+    def passed(self):
+        return [line for line in self.said if line.startswith("passed over")]
+
+    def rewrite(self, name, **fields):
+        """The one record of that file with other fields (None = the field is taken out)."""
+        path = self.dir / name
+        data = json.loads(path.read_text(encoding="utf-8"))
+        rec = data[0] if isinstance(data, list) else data
+        rec.update(fields)
+        for key in [key for key, value in rec.items() if value is None]:
+            del rec[key]
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def waiting(self, *locks):
+        """A holder took the lock, these runs came after it and it let go: the first one of them is first in line."""
+        holder = self.lock("HOLDER")
+        self.assertTrue(holder.try_acquire())
+        for lock in locks:
+            self.assertFalse(lock.try_acquire())
+        holder.release()
+        self.said.clear()
+
+    def test_neg_a_waiter_that_stopped_asking_does_not_block_the_line(self):
+        """1 January: the first in line lives and never asks again. Whoever drops it says so, and only that one."""
+        for prio in (1, -1):
+            with self.subTest(prio=prio):
+                hung, second, third = self.lock("HUNG", prio=prio), self.lock("L2"), self.lock("L3")
+                self.waiting(hung, second, third)
+                for _ in range(6):
+                    self.now += 10.0
+                    self.assertFalse(second.try_acquire())
+                    self.assertFalse(third.try_acquire())
+                self.assertEqual([], self.passed())
+                self.now += 1.0
+                self.assertFalse(third.try_acquire())  # it drops the hung one, and L2 is still before it
+                self.assertEqual(["L2", "L3"], self.line())
+                self.assertTrue(second.try_acquire())
+                self.assertFalse(third.try_acquire())
+                self.assertEqual([f"passed over HUNG/{os.getpid()} in the line for the UI test lock: it has not asked for 61 s"],
+                                 self.passed())
+                second.release()
+                third.release()
+
+    def test_neg_a_slow_poll_under_the_limit_keeps_its_place(self):
+        """Each poll comes 60 s after the last one: that is slow, not silent."""
+        self.assertEqual(60.0, tp.UI_WAITER_S)
+        slow, second = self.lock("SLOW"), self.lock("L2")
+        self.waiting(slow, second)
+        holder = self.lock("TRAIN", prio=-1)
+        self.assertTrue(holder.try_acquire())
+        for _ in range(5):
+            self.now += 60.0
+            self.assertFalse(second.try_acquire())
+            self.assertFalse(slow.try_acquire())
+        holder.release()
+        self.assertFalse(second.try_acquire())
+        self.assertEqual((["SLOW", "L2"], []), (self.line(), self.passed()))
+        self.assertTrue(slow.try_acquire())
+        slow.release()
+        second.release()
+
+    def test_neg_a_living_holder_with_a_long_unit_keeps_the_lock(self):
+        """Four units of 50 min, 200 min in all: each start and each end is a sign of life, so the waiter never gets in."""
+        self.assertEqual((3000.0, 2700.0), (tp.UI_HOLDER_S, tp.hard_cap(tp.HARD_CAP_S)))
+        lock, lane, beats = self.lock("LONG"), self.lock("LANE"), []
+        lock.due = lambda: False  # it gives nothing back, so only the heartbeat speaks for it
+
+        def in_unit(name):
+            start = self.now
+            beats.append(json.loads(self.holder())["heartbeat"] == self.wall().isoformat(timespec="seconds"))
+            for step in (1.0, 1499.0, 1500.0):
+                self.now = self.now + step
+                self.assertFalse(lane.try_acquire())
+            self.assertEqual(3000.0, self.now - start)
+        self.in_unit = in_unit
+        self.execute(lock, ["u1", "u2", "u3", "u4"])
+        self.assertEqual(([True] * 4, [], ""), (beats, self.passed(), self.holder()))
+        self.assertTrue(lane.try_acquire())
+        lane.release()
+
+    def test_neg_the_end_of_a_unit_is_a_sign_of_life_too(self):
+        """Two UI processes: u1 ends while u2 runs on, and no unit starts after it."""
+        lock, lane, seen = self.lock("LONG"), self.lock("LANE"), []
+        both, ended = threading.Barrier(2), threading.Event()
+        beat = lock.beat
+
+        def spy():
+            beat()
+            if self.now > self.FIRST:
+                ended.set()
+        lock.beat = spy
+
+        def in_unit(name):
+            both.wait(10)
+            if name == "u1":
+                self.now += 2000.0
+                return
+            self.assertTrue(ended.wait(10))
+            self.now += 2000.0
+            seen.append(lane.try_acquire())
+        self.in_unit = in_unit
+        self.execute(lock, ["u1", "u2"], ui_workers=2, workers=0)
+        self.assertEqual(([False], []), (seen, self.passed()))
+        lane.release()
+
+    def test_neg_the_start_of_a_unit_is_a_sign_of_life_too(self):
+        """The time between two units does not count against the one that starts after it."""
+        lock, lane, seen = self.lock("LONG"), self.lock("LANE"), []
+
+        def due():
+            self.now += 2000.0
+            return False
+        lock.due = due
+
+        def in_unit(name):
+            if name == "u2":
+                self.now += 2000.0
+                seen.append(lane.try_acquire())
+        self.in_unit = in_unit
+        self.execute(lock, ["u1", "u2"], workers=0)
+        self.assertEqual(([False], []), (seen, self.passed()))
+        lane.release()
+
+    def test_neg_an_entry_of_older_code_is_judged_as_before(self):
+        """No time, or none that can be read: its process alone is asked. So is a holder whose heartbeat, as in older
+        code, was written once and is never renewed."""
+        for polled in (None, 7, True, float("nan"), float("inf"), -1, [], {}, "", "soon", "NaN", "2026-13-01T00:00:00+00:00"):
+            with self.subTest(polled=polled):
+                old, lane = self.lock("OLD"), self.lock("LANE")
+                self.waiting(old)
+                self.rewrite("ui-queue.json", polled=polled)
+                self.now += 9000.0
+                self.assertFalse(lane.try_acquire())
+                self.assertEqual(["OLD", "LANE"], self.line())
+                self.rewrite("ui-queue.json", pid=999991)
+                self.assertTrue(lane.try_acquire())
+                lane.release()
+        for fields in ({"beats": None}, {"beats": 1}, {"beats": "yes"}, {"heartbeat": None}, {"heartbeat": 7},
+                       {"heartbeat": float("nan")}, {"heartbeat": ["x"]}, {"heartbeat": "soon"}):
+            with self.subTest(fields=fields):
+                old, lane = self.lock("OLD"), self.lock("LANE")
+                self.assertTrue(old.try_acquire())
+                self.rewrite("ui.json", **fields)
+                self.now += 9000.0
+                self.assertFalse(lane.try_acquire())
+                self.rewrite("ui.json", pid=999991)
+                self.assertTrue(lane.try_acquire())
+                lane.release()
+        self.assertEqual([], self.passed())
+
+    def test_neg_a_time_of_a_clock_that_was_set_back_blocks_nobody(self):
+        """A time a little ahead is a clock that differs; one far ahead would count as fresh for ever. Without a zone it is UTC."""
+        for ahead, waits in ((60.0, True), (61.0, False), (-60.0, True), (-61.0, False)):
+            for zone in (timezone.utc, None):
+                with self.subTest(ahead=ahead, zone=zone):
+                    hung, lane = self.lock("HUNG"), self.lock("LANE")
+                    self.waiting(hung)
+                    self.rewrite("ui-queue.json", polled=self.wall(-ahead).replace(tzinfo=zone).isoformat())
+                    self.assertEqual(not waits, lane.try_acquire())
+                    hung.release()
+                    lane.release()
+
+    def test_neg_a_holder_does_not_give_way_to_a_waiter_that_hangs(self):
+        lock, hung = self.lock("LONG"), self.lock("HUNG", prio=-1)
+        self.assertTrue(lock.try_acquire())
+        self.assertFalse(hung.try_acquire())
+        self.now += 60.0
+        self.assertTrue(lock.due())
+        self.now += 1.0
+        self.assertFalse(lock.due())
+        lock.release()
+
+    def test_neg_a_run_that_waits_beside_its_own_long_unit_keeps_its_place(self):
+        """WHAT 2: its plain unit runs for 30 min in the other process. The idle UI process asks all the time, so the lane
+        that came later stays behind it."""
+        first, lane, other = self.lock("FIRST"), self.lock("LANE"), self.lock("OTHER")
+        self.assertTrue(other.try_acquire())
+        taken, done = threading.Event(), threading.Event()
+
+        def wait():  # between two polls of FIRST, while p1 runs: 30 s by the clock
+            if done.is_set():
+                return
+            self.now += 30.0
+            self.assertFalse(lane.try_acquire())
+            self.assertEqual(["FIRST", "LANE"], self.line())
+            if self.now >= self.FIRST + 1800.0:
+                other.release()
+                done.set()
+        first.wait = wait
+
+        def in_unit(name):
+            if name == "p1":
+                taken.set()
+                self.assertTrue(done.wait(30))
+        self.in_unit = in_unit
+        # the UI process starts once the other one has p1, else it might take p1 itself and ask for nothing
+        self.patch("worker_env", lambda index, bases: {"late": taken.wait(10)} if index == 1 else {})
+        self.execute(first, ["u1"], plain=["p1"])
+        self.assertEqual(({"p1", "u1"}, []), (set(self.started), self.passed()))
+        self.assertTrue(lane.try_acquire())
+        lane.release()
+
+    def test_neg_a_run_that_was_passed_over_asks_again_before_its_next_unit(self):
+        """It hung in u1, LANE took the lock, and then it goes on: u2 waits for LANE, whose record stays as it is."""
+        lock, lane, records = self.lock("HUNG"), self.lock("LANE"), []
+
+        def in_unit(name):
+            if name == "u1":
+                self.now += 3001.0
+                self.assertTrue(lane.try_acquire())
+            records.append((name, lock.held, lane.held))
+
+        def wait():
+            records.append(("wait", lock.held, self.holder() == lane.record))
+            lane.release()
+        self.in_unit, lock.wait = in_unit, wait
+        self.execute(lock, ["u1", "u2"])
+        self.assertEqual([("u1", True, True), ("wait", False, True), ("u2", True, False)], records)
+        self.assertEqual(("", False), (self.holder(), lock.held))
+
+    def test_neg_a_renewed_heartbeat_never_shows_the_lock_as_free(self):
+        """Who reads ui.json without the byte lock (the board) must not find it empty between two units."""
+        lock, seen, write = self.lock("LONG"), [], os.write
+        self.assertTrue(lock.try_acquire())
+        self.now += 5.0
+        with mock.patch.object(os, "write", lambda fd, data: (seen.append(os.fstat(fd).st_size), write(fd, data))[1]):
+            lock.beat()
+        self.assertEqual(([len(lock.record)], lock.record), (seen, self.holder()))
+        self.assertEqual(self.wall().isoformat(timespec="seconds"), json.loads(lock.record)["heartbeat"])
+        lock.release()
+        self.assertEqual("", self.holder())
+
+    def test_neg_a_beat_without_the_lock_writes_nothing(self):
+        lock, lane = self.lock("A"), self.lock("B")
+        lock.beat()
+        self.assertEqual([], list(self.dir.iterdir()))
+        self.assertTrue(lane.try_acquire())
+        lock.beat()
+        self.assertEqual((lane.record, False, 0.0), (self.holder(), lock.held, lock.held_for))
+        self.now += 3001.0
+        self.assertTrue(lock.try_acquire())
+        lane.beat()  # it held the lock and was passed over: the record is another's now
+        self.assertEqual((lock.record, False), (self.holder(), lane.held))
+        lock.release()
+
+    def test_a_waiter_that_comes_back_joins_at_the_end(self):
+        """At the end of its class: behind the lanes, before a run of a lower one. Dropped by another, or still in the line."""
+        for dropped in (True, False):
+            with self.subTest(dropped=dropped):
+                back, second, last = self.lock("BACK"), self.lock("L2"), self.lock("LAST", prio=2)
+                self.waiting(back, second, last)
+                self.now += 61.0
+                self.rewrite_all_but("BACK")
+                if dropped:
+                    self.assertFalse(last.try_acquire())
+                    self.assertEqual(["L2", "LAST"], self.line())
+                self.assertFalse(back.try_acquire())
+                self.assertEqual(["L2", "LAST", "BACK"], self.line())
+                self.assertTrue(second.try_acquire())
+                second.release()
+                self.assertFalse(last.try_acquire())
+                self.assertTrue(back.try_acquire())
+                back.release()
+                last.release()
+
+    def rewrite_all_but(self, lane):
+        """The others asked just now."""
+        path = self.dir / "ui-queue.json"
+        line = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps([e if e["lane"] == lane else {**e, "polled": self.wall().isoformat()} for e in line]),
+                        encoding="utf-8")
+
+    def test_a_holder_that_hangs_loses_the_lock_after_the_cap(self):
+        """50 min after its last sign of life, and not a second before. Its process is not touched."""
+        hung, lane, other = self.lock("HUNG"), self.lock("LANE"), self.lock("OTHER")
+        self.assertTrue(hung.try_acquire())
+        for _ in range(50):
+            self.now += 60.0
+            self.assertFalse(lane.try_acquire())
+        self.assertEqual([], self.passed())
+        self.now += 1.0
+        with mock.patch.object(os, "kill", side_effect=AssertionError("killed")):
+            self.assertTrue(lane.try_acquire())
+        self.assertFalse(other.try_acquire())
+        self.assertEqual([f"passed over HUNG/{os.getpid()}, which holds the UI test lock: no UI unit of it started or ended for 3001 s"],
+                         self.passed())
+        hung.release()  # it wakes up and ends: the lock of LANE stays
+        self.assertEqual(lane.record, self.holder())
+        lane.release()
+        other.release()
 
 
 class HiddenProgramsTest(unittest.TestCase):

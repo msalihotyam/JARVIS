@@ -70,6 +70,10 @@ The serial run stays the reference when a result is disputed.
   when it has held it for ``UI_SHARE_S`` and anyone waits. It keeps its results and its processes and goes on with
   the units that are left. ``waits.jsonl`` sums the pieces and counts the yields (``ui_yields``).
   UILOCKYIELD1FIX: only a waiter that may take it counts: a live ``suite.json`` refuses every run of another session.
+* UILOCKBEAT1: a run that hangs blocks nobody, although its process lives. Each poll renews a waiter's time in the
+  line, and a waiter silent for ``UI_WAITER_S`` is dropped (it joins at the end when it asks again). The holder's
+  heartbeat is renewed when a UI unit starts and ends; after ``UI_HOLDER_S`` without one it holds no more. Nothing
+  is killed. Records of older code carry neither sign and are judged by their process alone.
 * CIPROG1: a unit does not see codex or claude: every PATH directory that holds one of them is taken out of its
   environment, because CI has neither and a test that needs one is to be red here too. A directory that also holds
   python, git or node stays. One line of the output names them. ``--with-programs`` keeps all (a manual run only).
@@ -756,11 +760,14 @@ def _cas(path: Path, change):
                 time.sleep(0.05)
         try:
             os.lseek(fd, 0, os.SEEK_SET)
-            result, new = change(os.read(fd, 1 << 16).decode("utf-8", "replace"))
+            old = os.read(fd, 1 << 16)
+            result, new = change(old.decode("utf-8", "replace"))
             if new is not None:
-                os.ftruncate(fd, 0)
+                data = new.encode("utf-8")
+                if len(data) != len(old):  # UILOCKBEAT1: a renewed heartbeat never leaves the file empty for a reader
+                    os.ftruncate(fd, 0)
                 os.lseek(fd, 0, os.SEEK_SET)
-                os.write(fd, new.encode("utf-8"))
+                os.write(fd, data)
             return result
         finally:
             os.lseek(fd, _CAS_OFFSET, os.SEEK_SET)
@@ -992,6 +999,26 @@ def _held_for(started_at: object) -> str:
 
 #: UILOCKYIELD1: a run that held the UI lock this long lets the others in before its next UI unit.
 UI_SHARE_S = 600.0
+#: TESTLIMIT1: the top of ``hard_cap``, the longest whole run of a unit.
+HARD_CAP_S = 45 * 60.0
+#: UILOCKBEAT1: a waiter that did not poll for this long (a poll comes every 2 s) is passed over, and so is a holder
+#: whose last UI unit started or ended longer ago than a unit may take, plus 5 min.
+UI_WAITER_S = 60.0
+UI_HOLDER_S = HARD_CAP_S + 5 * 60.0
+
+
+def _silent_for(stamp: object, limit: float) -> int | None:
+    """UILOCKBEAT1: the seconds since ``stamp`` (naive = UTC) when they are more than ``limit``, else None. A time as
+    far in the future is of a clock that was set back, and no sign of life either. An unreadable or missing one is
+    of older code: None, so its process alone is asked."""
+    try:
+        at = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        age = (_now() - at).total_seconds()
+    except (AttributeError, ValueError):
+        return None
+    return int(age) if abs(age) > limit else None
 
 
 class UiLock:
@@ -1012,7 +1039,8 @@ class UiLock:
         self.entry = {"id": f"{pid}-{id(self)}", "prio": prio,
                       "pid": pid, "created": created, "lane": lane, "session": self.session}
         self.record = json.dumps({"lane": lane, "session": self.session, "pid": pid, "created": created,
-                                  "id": self.entry["id"], "started_at": stamp, "command": command[:200], "heartbeat": stamp})
+                                  "id": self.entry["id"], "started_at": stamp, "command": command[:200], "heartbeat": stamp,
+                                  "beats": True})  # UILOCKBEAT1: older code writes a heartbeat too, but never renews it
         self.held = False
         self.told = None
         # UILOCKLOG1: since when it is asked for or held (None = it is not), and the seconds it was waited for and
@@ -1048,6 +1076,8 @@ class UiLock:
         return f"{_plain(rec['lane'])} (full suite) since {_plain(rec['started_at'])}{_held_for(rec['started_at'])}"
 
     def _take(self, text: str):
+        """Takes a free lock; (who holds it or None, who was passed over as in ``_enqueue``)."""
+        passed: list[str] = []
         if text.strip() and text != self.record:
             try:
                 rec = json.loads(text)
@@ -1055,13 +1085,31 @@ class UiLock:
             except (ValueError, KeyError, TypeError):
                 pid = 0  # garbage: stale
             if pid > 0 and _same_process(pid, rec.get("created")):  # pid reuse: another process is no holder
-                return f"{_plain(rec.get('lane'))}/{pid} since {_plain(rec.get('started_at'))}{_held_for(rec.get('started_at'))}", None
-        return None, self.record
+                who = f"{_plain(rec.get('lane'))}/{pid}"
+                silent = _silent_for(rec.get("heartbeat"), UI_HOLDER_S) if rec.get("beats") is True else None
+                if silent is None:
+                    return (f"{who} since {_plain(rec.get('started_at'))}{_held_for(rec.get('started_at'))}", passed), None
+                passed.append(f"passed over {who}, which holds the UI test lock: no UI unit of it started or ended for {silent} s")
+        return (None, passed), self.record
 
     def _enqueue(self, text: str):
-        """Joins the line (dropping waiters whose process is gone); who is first in line ahead of us, or None."""
+        """Joins the line (dropping waiters whose process is gone); who is first in line ahead of us, or None.
+        UILOCKBEAT1: a waiter that stopped asking is dropped too, we as well (then we join at the end). The second
+        result says who: only the run that drops an entry has it, so it is said once."""
+        self.entry["polled"] = _now().isoformat(timespec="seconds")
+        passed: list[str] = []
         try:
-            line = [e for e in json.loads(text) if e["id"] == self.entry["id"] or _same_process(int(e["pid"]), e.get("created"))]
+            line = []
+            for e in json.loads(text):
+                own = e["id"] == self.entry["id"]
+                if not own and not _same_process(int(e["pid"]), e.get("created")):
+                    continue
+                silent = _silent_for(e.get("polled"), UI_WAITER_S)
+                if silent is None:
+                    line.append(self.entry if own else e)
+                elif not own:
+                    passed.append(f"passed over {_plain(e.get('lane'))}/{_plain(e.get('pid'))} in the line for the"
+                                  f" UI test lock: it has not asked for {silent} s")
             if not any(e["id"] == self.entry["id"] for e in line):
                 line.append(self.entry)
             head = min(range(len(line)), key=lambda i: (int(line[i]["prio"]), i))
@@ -1069,7 +1117,7 @@ class UiLock:
             line, head = [self.entry], 0  # empty or garbage: a fresh line
         first = line[head]
         ahead = None if first["id"] == self.entry["id"] else f"{_plain(first.get('lane'))}/{_plain(first.get('pid'))}"
-        return ahead, json.dumps(line)
+        return (ahead, passed), json.dumps(line)
 
     def _dequeue(self, text: str):
         try:
@@ -1084,10 +1132,15 @@ class UiLock:
             stamp = _now().isoformat(timespec="seconds")
             self.record = json.dumps({**json.loads(self.record), "started_at": stamp, "heartbeat": stamp})
         suite = self._suite_holder()
-        ahead = _cas(self.queue, self._enqueue)
+        ahead, passed = _cas(self.queue, self._enqueue)
         if ahead and (live := self._live_suite()) and self._ours(live):
             ahead = None  # UILOCKYIELD1FIX: our suite refuses those ahead of us, so to wait for them is to wait for ever
-        holder = suite or (None if ahead else _cas(self.path, self._take))
+        holder = suite
+        if not suite and not ahead:
+            holder, hung = _cas(self.path, self._take)
+            passed += hung
+        for line in passed:
+            _say(line)
         if holder is None and ahead is None:
             _cas(self.queue, self._dequeue)
             self.held = True
@@ -1114,6 +1167,7 @@ class UiLock:
         try:
             others = [int(e["prio"]) for e in json.loads(text)
                       if e["id"] != self.entry["id"] and _same_process(int(e["pid"]), e.get("created"))
+                      and _silent_for(e.get("polled"), UI_WAITER_S) is None
                       and (suite is None or e.get("session", suite["session"]) == suite["session"] != "")]
             return min(others, default=None), None
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
@@ -1133,12 +1187,25 @@ class UiLock:
     def give_way(self) -> None:
         """UILOCKYIELD1: back to the end of the line, then the lock goes free (a run that dies in between is a
         dead waiter and a dead holder, which the others pass over). ``try_acquire`` takes it again."""
-        _cas(self.queue, self._enqueue)
+        _, passed = _cas(self.queue, self._enqueue)
         self._free()
         self.yields += 1
         self.asked = time.monotonic()
         self.told = None
+        for line in passed:
+            _say(line)
         _say("gave the UI test lock back between two UI units: other runs wait")
+
+    def beat(self) -> None:
+        """UILOCKBEAT1: a UI unit starts or ended: the holder's record says so. A record that is no longer ours (we
+        were silent too long, as over a sleep of the PC) is left alone, and then we hold nothing: ask again."""
+        if not self.held:
+            return
+        fresh = json.dumps({**json.loads(self.record), "heartbeat": _now().isoformat(timespec="seconds")})
+        if _cas(self.path, lambda text: (text == self.record, fresh if text == self.record else None)):
+            self.record = fresh
+        else:
+            self._free()
 
     def _free(self) -> None:
         self.held = False
@@ -1317,7 +1384,7 @@ def unit_timeout(unit: Unit) -> float:
 def hard_cap(limit: float) -> float:
     """TESTLIMIT1: the longest whole run of a unit with this silence limit, however much it goes on:
     6x the limit, at most 45 min, never under the limit itself."""
-    return max(limit, min(45 * 60.0, 6 * limit))
+    return max(limit, min(HARD_CAP_S, 6 * limit))
 
 
 #: The end of a finished test's line under ``unittest -v``. After a test's own output, or a docstring, it stands
@@ -1565,6 +1632,8 @@ def execute(args, units: list[Unit], ui_workers: int, workers: int,
                     if busy:  # a unit that runs is never cut, and none starts meanwhile
                         return None
                     ui_lock.give_way()
+                with lock:  # UILOCKBEAT1: as at the end of a unit, so two processes never renew it at once
+                    ui_lock.beat()
                 if not ui_lock.held and not ui_lock.try_acquire():
                     return None
             with lock:
@@ -1600,6 +1669,8 @@ def execute(args, units: list[Unit], ui_workers: int, workers: int,
                 if unit.ui:  # also when it raised: the other workers wait for this count
                     with lock:
                         ui_running -= 1
+                        if ui_lock is not None:
+                            ui_lock.beat()
             with lock:
                 results.append(result)
                 if unit.ui:

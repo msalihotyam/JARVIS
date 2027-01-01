@@ -263,7 +263,9 @@ class LockScopeTests(Temp):
         self.locks, self.seen, self.guard, self.plain_done = {}, [], threading.Lock(), threading.Event()
         # TESTLOCKFIX m7: no sleeps; a refused UI worker signals `refused` and waits for a release, not for time to pass.
         self.refused, self.released = threading.Event(), threading.Event()
-        for patch in (mock.patch.object(tp, "run_unit", self.fake), mock.patch.object(tp, "worker_env", lambda i, bases: {})):
+        # UILOCKBEAT1: the wall clock stands still, so the renewed heartbeat leaves the holder's record as it was
+        for patch in (mock.patch.object(tp, "run_unit", self.fake), mock.patch.object(tp, "worker_env", lambda i, bases: {}),
+                      mock.patch.object(tp, "_now", lambda: datetime(2026, 12, 31, tzinfo=timezone.utc))):
             patch.start()
             self.addCleanup(patch.stop)
 
