@@ -431,6 +431,7 @@ CI_ERROR_GAP_S = 3600  # gh unreadable during a CI wait: one error line per hour
 CI_PAGE_S = 7200  # a CI wait unresolved this long pages once
 CI_QUEUE_S = 2400  # CIQUEUE1: a run no job of which started for this long is cancelled and run again, once per sha
 CI_QUEUE_GAP_S = 600  # a queued run's jobs are asked for at most this often
+CI_LATE_S = 600  # CONVSTOP2FIX: a rerun whose answer a stop lost: gh may show the old attempt this long after the ask
 CI_QUEUED = ("queued", "waiting", "pending", "requested")  # gh's status words of a run or a job not started
 CI_VIEW_MAX = 1_000_000  # a longer `gh run view --json` answer is not read
 CI_STACK_S = 86400  # ponytail: stacking checks look at pending/success handoff lanes this young only (failed: until acked)
@@ -2754,6 +2755,17 @@ def report_text(path):
     return text, hashlib.sha256(raw).hexdigest()
 
 
+def write_new(tmp, text, sync=False):
+    """CONVSTOP2FIX: `tmp` as a new file with `text`: a leftover or a link at its name is removed, never
+    written through. FileExistsError: somebody put one there since the unlink."""
+    tmp.unlink(missing_ok=True)
+    with open(tmp, "x", encoding="utf-8") as f:
+        f.write(text)
+        if sync:
+            f.flush()
+            os.fsync(f.fileno())
+
+
 class Conveyor:
     def __init__(self, root=ROOT, runner=real_runner, now=time.time, send=ntfy_send,
                  post=anthropic_post, key=reader_key, cmd=real_cmd, disk=shutil.disk_usage,
@@ -2954,9 +2966,9 @@ class Conveyor:
         text = json.dumps({"pid": self.pid, "heartbeat": beat})
         tmp = self.lock.with_name(self.lock.name + ".tmp")
         try:
-            tmp.write_text(text)
+            write_new(tmp, text)
             os.replace(tmp, self.lock)
-        except PermissionError:
+        except (PermissionError, FileExistsError):
             self.lock.write_text(text)
 
     def beat(self):
@@ -3042,19 +3054,17 @@ class Conveyor:
         Windows: retried REPLACE_TRIES times, then one error event and False - never raises
         for that, so the pass goes on (the next pass writes again). STATEBAK1: fsync before the
         replace (a power cut left NUL-filled state); a STATE_FILES file then also becomes <name>.bak,
-        only after the new file is whole."""
+        only after the new file is whole. CONVSTOP2FIX: the tmp is made new, so a link at its name is removed
+        and never written through."""
         targets = [path, path.with_name(path.name + ".bak")] if path.name in STATE_FILES else [path]
         for target in targets:
             tmp = target.with_name(target.name + ".tmp")
             for i in range(REPLACE_TRIES):
                 try:  # the tmp too: a sync mount may hold the leftover of a failed try
-                    with open(tmp, "w", encoding="utf-8") as f:
-                        f.write(text)
-                        f.flush()
-                        os.fsync(f.fileno())
+                    write_new(tmp, text, sync=True)
                     os.replace(tmp, target)
                     break
-                except PermissionError as e:
+                except (PermissionError, FileExistsError) as e:  # exists: put there since the unlink
                     if i == REPLACE_TRIES - 1:
                         self.error(f"write {target.name}: {e!r} after {REPLACE_TRIES} tries")
                         return False
@@ -7168,8 +7178,7 @@ class Conveyor:
         """N6-WIRE2FIX2: the conveyor's one answer to N6's claim, for N6's ledger."""
         n6 = self.root / "build" / "n6"
         tmp = n6 / "claim_result.json.tmp"
-        tmp.write_text(json.dumps({"epoch": epoch, "slice_id": sid, "state": state,
-                                   "reason": reason}), encoding="utf-8")
+        write_new(tmp, json.dumps({"epoch": epoch, "slice_id": sid, "state": state, "reason": reason}))
         os.replace(tmp, n6 / "claim_result.json")
         self.event("n6_claim", lane=sid, state=state, reason=reason)
 
@@ -9082,6 +9091,12 @@ class Conveyor:
         except OSError as e:  # e.g. a sharing violation: the next pass re-reads the old state
             saved = False
             self.error(f"autopilot.json: {e}")
+        if not saved:  # CONVSTOP2FIX: the lane's marks go with its lost row, or the rerun is never asked for again
+            lost = [p["id"] for p in pending if p.get("step") == "INT-RERUN"]
+            for ln in lanes.values():
+                if ln.get("rerun") in lost:
+                    del ln["rerun"]
+                    ln.pop("ap", None)
         if saved:  # a failed write replays the step next pass, so its one event comes then
             try:
                 for p in pending:
@@ -10772,11 +10787,13 @@ class Conveyor:
             dest = self.root / new["prompt"]
             h, why = check_header(text, main)
             why = why or validate_slice(new) or (None if h and h["lane"] == nid else "rerun header rendered wrong")
-            if not why and dest.exists():
+            if not why:
                 rows, errs = self.load_backlog()
                 known = {str(x.get("id")).upper() for x in rows + slices} | {str(x).upper() for x in lanes or ()}
-                if lanes is None or errs or nid.upper() in known:  # an id nobody can rule out is known
+                if dest.exists() and (lanes is None or errs or nid.upper() in known):  # an id nobody can rule out
                     why = f"{new['prompt']} already exists"
+                elif nid.upper() in known:  # CONVSTOP2FIX: its prompt is gone, its row or lane is not
+                    why = f"{nid} is already a slice or a lane"
             if not why:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 done = self.write_prompt(dest, text)
@@ -10818,11 +10835,16 @@ class Conveyor:
                 if third:
                     if done is None or "third" in done or "open" in done:
                         return False
-                    claim = {**done, "third": claim}
+                    claim = {**done, "third": {**claim, "attempt": self.ci_attempt, "run": url}}
                 elif done is not None:
                     return False
                 else:
                     claim.update(open=True, attempt=self.ci_attempt, run=url)
+                    # CONVSTOP2FIX: the restart of this attempt has no answer, so this is already the second ask
+                    q = q.get(sha) if isinstance(q := ap.get("ci_queue"), dict) else None
+                    if isinstance(q, dict) and (q.get("url"), q.get("attempt")) == (url, self.ci_attempt) and (
+                            isinstance(q.get("again"), dict) and "rc" not in q["again"]):
+                        claim["again"] = True
                 # ponytail: ci_rerun is never pruned (one small dict per CI'd sha); prune by ts if it grows
                 ap.setdefault("ci_rerun", {})[sha] = claim
                 if not third:
@@ -10835,7 +10857,9 @@ class Conveyor:
     def ci_rerun_again(self, name, sha, url):
         """CONVSTOP2: True once when the claim of `sha` was saved by a process that stopped before gh answered:
         it is this lane's, still open, has no answer, names this very run, and gh still shows the attempt it
-        was made for. "again" is saved before gh runs, so a second stop asks no more. In doubt False."""
+        was made for. "again" is saved before gh runs, so a second stop asks no more. In doubt False.
+        CONVSTOP2FIX: only once the claim is CI_LATE_S old (ci_rerun_late waits until then): gh may have taken
+        the first ask. "ts" is then the time of this ask."""
         if sha in self.ci_claimed:
             return False  # this process asked; what gh said to it stands
         try:
@@ -10850,7 +10874,10 @@ class Conveyor:
                     return False
                 if not type(rec.get("attempt")) is type(self.ci_attempt) is int or rec["attempt"] != self.ci_attempt:
                     return False
-                rec["again"] = True
+                now_ts, ts = self.now(), rec.get("ts")
+                if type(ts) not in (int, float) or not ts <= now_ts - CI_LATE_S:  # nan: not old enough
+                    return False
+                rec.update(again=True, ts=now_ts)
                 return self.ci_claim_save(ap)
         except OSError as e:
             self.error(f"ci rerun claim {sha[:7]}: {e}")
@@ -10863,6 +10890,44 @@ class Conveyor:
         if isinstance(rec, dict):
             rec["rc"] = rc
             self.ci_claim_save(ap)
+
+    def ci_step_answer(self, key, sha, step, rc):
+        """CONVSTOP2FIX: what gh said to run 3 (ci_rerun "third") or to the queue restart (ci_queue "again")."""
+        ap = self.auto_state()
+        rec = (ap.get(key, {}).get(sha) or {}).get(step) if ap else None
+        if isinstance(rec, dict):
+            rec["rc"] = rc
+            self.ci_claim_save(ap)
+
+    def ci_rerun_late(self, ci, url):
+        """CONVSTOP2FIX: why the shown red or cancelled attempt is no result yet, or None: autopilot.json holds an
+        ask to re-run this very attempt (or a later one) of this run. Accepted: until gh shows the next attempt,
+        like ci["asked"], which a stop may have lost. No answer recorded (a stop), or the second ask refused (the
+        first one may run): CI_LATE_S from that ask, or from now when the clock was set back behind it.
+        Refused at the first ask, or a doubtful record: None."""
+        ap, n, run = self.auto_state() or {}, self.ci_attempt, CI_RUN_RE.search(str(url))
+        recs = [x.get(ci["sha"]) if isinstance(x := ap.get(k), dict) else None for k in ("ci_rerun", "ci_queue")]
+        rec, q = (x if isinstance(x, dict) else {} for x in recs)
+        asks = [(rec, 0 if "open" not in rec else None if "again" in rec else rec.get("rc"))]
+        asks += [(x, x.get("rc")) for x in (rec.get("third"), q.get("again")) if isinstance(x, dict)]
+        for ask, rc in asks:
+            of = q if ask is q.get("again") else ask  # the restart's run and attempt stand in the queue record
+            was, asked = CI_RUN_RE.search(str(of.get("run", of.get("url")))), of.get("attempt")
+            ts, now = ask.get("ts"), self.now()
+            if not run or not was or run.group(1) != was.group(1):
+                continue
+            if not type(asked) is type(n) is int or n > asked:
+                continue
+            if type(rc) is int and rc == 0:
+                self.ci_asked(ci, url)
+                return f"gh still shows attempt {n}, from before the accepted rerun"
+            # compared, not subtracted: a ts of any size is no error; nan and inf are doubtful
+            if rc is None and type(ts) in (int, float) and now - CI_LATE_S < ts < float("inf"):
+                if ts > now:  # the clock was set back: the wait starts anew, so it still ends
+                    ask["ts"] = now
+                    self.ci_claim_save(ap)
+                return f"gh may show attempt {n} late: its rerun was asked for, the answer is not recorded"
+        return None
 
     def ci_claim_save(self, ap):
         """True = the claim just put into `ap` is recorded in autopilot.json."""
@@ -11184,13 +11249,14 @@ class Conveyor:
         if not ids or not ci.get("failed_all") or ci.get("third"):  # third: this lane had its run 3
             return False
         listed = self.flaky_main()
-        if not all(t in listed for t in ids) or not self.ci_rerun_claim(name, ci["sha"], third=True):
+        if not all(t in listed for t in ids) or not self.ci_rerun_claim(name, ci["sha"], third=True, url=url):
             return False
         try:
             rc, _ = self.cmd(["gh", "run", "rerun", CI_RUN_RE.search(url).group(1), "--failed"])
         except Exception as e:
             rc = type(e).__name__
         ci["third"] = True  # this lane's copy of the claim
+        self.ci_step_answer("ci_rerun", ci["sha"], "third", rc)
         if rc == 0:
             self.ci_asked(ci, url)
         self.event("ci_flaky_rerun", lane=name, sha=ci["sha"], url=url, rc=rc, listed={t: listed[t] for t in ids})
@@ -11255,6 +11321,7 @@ class Conveyor:
             rc, _ = self.cmd(["gh", "run", "rerun", url.rsplit("/", 1)[1]])
         except Exception as e:
             rc = type(e).__name__
+        self.ci_step_answer("ci_queue", ci["sha"], "again", rc)
         self.event("ci_queue_rerun", lane=name, sha=ci["sha"], url=url, rc=rc)
         if rc == 0:
             self.ci_asked(ci, url)
@@ -11304,6 +11371,9 @@ class Conveyor:
                 continue
             if asked[0] == url and type(n) is type(asked[1]) is int and n <= asked[1]:
                 return self.ci_slow(name, ln, f"gh still shows attempt {n}, from before the accepted rerun")
+        late = self.ci_rerun_late(ci, url) if state != "success" else None  # before any claim: it asks for nothing
+        if late:
+            return self.ci_slow(name, ln, late)
         again = self.ci_queue_restart(name, ci, url) if state == "cancelled" else None
         if again:
             return self.ci_slow(name, ln, again)
@@ -11313,8 +11383,8 @@ class Conveyor:
         # a record that cannot be read or written is a result (TRAINRERUN1: a red by listed tests only gets run 3)
         ids = self.ci_failed_log(name, ci, url) if state == "failure" else []
         red = {"failed_tests": ids} if ids else {}
-        if state in ("cancelled", "failure") and not ln["ci"].get("rerun") and (
-                self.ci_rerun_claim(name, ci["sha"], url=url) or self.ci_rerun_again(name, ci["sha"], url)):
+        may = state in ("cancelled", "failure") and not ln["ci"].get("rerun")
+        if may and (self.ci_rerun_claim(name, ci["sha"], url=url) or self.ci_rerun_again(name, ci["sha"], url)):
             m = CI_RUN_RE.search(url or "")
             try:
                 rc, _ = (self.cmd(["gh", "run", "rerun", m.group(1)] + ["--failed"] * (state == "failure"))
@@ -11330,6 +11400,9 @@ class Conveyor:
                 return self.ci_slow(name, ln, f"the {'failed' if state == 'failure' else 'cancelled'} run was "
                                               "re-run once")
             self.ci_rerun_refused(ci["sha"], rc)
+            late = self.ci_rerun_late(ci, url)
+            if late:  # CONVSTOP2FIX: a refused second ask may only say that the first one runs
+                return self.ci_slow(name, ln, late)
         elif self.flaky_rerun(name, ci, url, ids):  # ids: a failure only
             return self.ci_slow(name, ln, "red only by tests listed in flaky_main.json: run 3 asked for")
         line = f"CI: {url} {state}"

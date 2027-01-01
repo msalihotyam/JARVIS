@@ -1,5 +1,8 @@
 {"version": 1, "classes": {
-  "tests.test_conveyor_stop.TestCIRerunStop": 17.4,
-  "tests.test_conveyor_stop.TestIntRerunStop": 6.3,
-  "tests.test_conveyor_stop.TestPromptRowStop": 1.1
+  "tests.test_conveyor_stop.TestCIRerunStop": 31.6,
+  "tests.test_conveyor_stop.TestIntRerunStop": 8.8,
+  "tests.test_conveyor_stop.TestPromptRowStop": 1.1,
+  "tests.test_conveyor_stop.TestQueueRestartStop": 4.9,
+  "tests.test_conveyor_stop.TestThirdRunStop": 2.9,
+  "tests.test_conveyor_stop.TestTmpLink": 0.1
 }}
