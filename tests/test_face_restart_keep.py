@@ -4,7 +4,8 @@ import threading
 from types import SimpleNamespace
 from unittest import mock
 
-from jarvis import job_sources
+from jarvis import job_sources, talk_attach_index, talk_topics
+from jarvis.face import file_blobs
 from jarvis.face import local_service as ls
 from jarvis.face import port, service_host, wire
 from jarvis.face.port import Command
@@ -20,6 +21,8 @@ from tests.test_face_service_host import ITEM, until
 ON, OFF, BACK = "phone_approve_on", "phone_approve_off", ls._PHONE_OFF_AGAIN
 FIXED = sorted(ls._KEPT_LINES - {BACK})
 PRIVATE = "Kira borcum 4200 lira"
+PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 32
+OWN, PHONE = "b" * 16, "c" * 16
 
 
 class RecordCase(local.Case):
@@ -569,11 +572,12 @@ class HeldChatTests(RecordCase):
         self.assertEqual((1, 0, 0), (texts.count(ls._HELD_NOT_SENT), texts.count(ls._HELD_SENT), texts.count(PRIVATE)))
         self.assertEqual([], self.brain.asked)
 
-    def full(self):
-        """(svc, gate): one turn is asked, QUEUE_DEPTH turns wait behind it and his "hayır" has freed PRIVATE."""
+    def full(self, before=lambda svc, fake: None, freed=(PRIVATE,), **kw):
+        """(svc, gate): one turn is asked, QUEUE_DEPTH turns wait behind it and his "hayır" has freed PRIVATE; before() runs
+        just ahead of that "hayır"."""
         fake = local.StartFake()
         fake.answer, fake.released = (lambda text, word, screen: None), (lambda: None)
-        svc, _jobs = self.voice(feed=local.FakeFeed(local.START_PANE), starts=fake, log=ls.KeyedFile(self.path), clock=self.clock)
+        svc, _jobs = self.voice(feed=local.FakeFeed(local.START_PANE), starts=fake, log=ls.KeyedFile(self.path), clock=self.clock, **kw)
         gate = self.brain.gate = threading.Event()
         self.unblock(gate)
         svc.send(local.text("soru 0"))
@@ -581,7 +585,8 @@ class HeldChatTests(RecordCase):
         for n in range(1, ls.QUEUE_DEPTH + 1):
             self.assertIsInstance(svc.send(local.text(f"soru {n}")), Command)
         self.assertEqual("busy", svc.send(local.text("fazla")).reason)
-        left = [PRIVATE]
+        before(svc, fake)
+        left = list(freed)
         fake.answer = lambda text, word, screen: "taken"
         fake.released = lambda: left.pop(0) if left else None
         got = svc.send(local.text("hayır"))
@@ -648,6 +653,262 @@ class HeldChatTests(RecordCase):
         gate.set()
 
 
+class HeldFilesTests(RecordCase):
+    """V2RESTARTKEEP3FIX: the files, the topic and the window of a held text are settled before it waits; its lines stand in order."""
+    voice, full, said = HeldChatTests.voice, HeldChatTests.full, HeldChatTests.said
+
+    def setUp(self):
+        super().setUp()
+        root = self.tmp()
+        (root / "store").mkdir()
+        self.index = talk_attach_index.AttachIndex(root / "store", root / "attachments.jsonl", lambda: 1_700_000_000.0)
+        self.topics = talk_topics.open_store(root.resolve() / "topics.json")
+        self.files = file_blobs.FileBlobs()
+        self.parts = {"attachments": self.index, "files": self.files, "focus": self.topics, "own_device": OWN}
+
+    def add(self, svc, name, device=port.LOCAL_DEVICE):
+        blob, reason = self.files.put(device, name, PNG)
+        self.assertEqual("", reason)
+        self.assertIsInstance(svc.send({"name": "attach_blob", "blob_id": blob}, device=device), Command)
+
+    def waiting(self, device=port.LOCAL_DEVICE):
+        return [record.name for record in self.index.pending(device)]
+
+    def watch(self, svc):
+        """The entry of every text that goes into the inbox from now on, by its text."""
+        put, seen = svc._inbox.put, {}
+
+        def keep(item):
+            seen.setdefault(item.get("text"), []).append("in:pc:" + item["id"])
+            return put(item)
+        patch = mock.patch.object(svc._inbox, "put", keep)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return seen
+
+    def hold(self, svc, fake, text=PRIVATE, device=port.LOCAL_DEVICE):
+        fake.answer = lambda text, word, screen: "held"
+        self.assertIsNone(svc.send(local.text(text), device=device).entry_id)
+
+    def open_queue(self, svc, gate, turns=1):
+        gate.set()
+        self.assertTrue(until(lambda: len(self.brain.asked) == ls.QUEUE_DEPTH + 1 + turns and not svc._waiting()))
+
+    def names(self, entry):
+        return [record.name for record in self.index.for_entry(entry)]
+
+    def order(self, svc):
+        held = (ls._HELD_WAITS, ls._HELD_SENT, ls._HELD_NOT_SENT, ls._HELD_CLOSED, ls._HELD_FILES_LOST)
+        return [text for text in self.texts(svc) if text in held]
+
+    def test_neg_a_file_added_while_a_text_waits_stays_for_the_next_message(self):
+        svc, gate = self.full(lambda svc, fake: self.add(svc, "kira.png"), **self.parts)
+        seen = self.watch(svc)
+        self.assertEqual([], self.waiting())  # settled by the "hayır", not by the put
+        self.add(svc, "sonra.png")
+        self.open_queue(svc, gate)
+        self.assertEqual(["kira.png"], self.names(seen[PRIVATE][0]))
+        self.assertEqual(["sonra.png"], self.waiting())
+        self.assertEqual(1, len(svc.view(port.LOCAL_DEVICE).draft_chips))
+        svc._starts.answer = lambda text, word, screen: None  # the dialog is over
+        svc.send(local.text("sonraki"))
+        self.assertEqual((["sonra.png"], []), (self.names(seen["sonraki"][0]), self.waiting()))
+
+    def test_neg_a_text_that_had_no_file_takes_none_that_came_later(self):
+        svc, gate = self.full(**self.parts)
+        seen = self.watch(svc)
+        self.add(svc, "sonra.png")
+        self.open_queue(svc, gate)
+        self.assertEqual(([], ["sonra.png"]), (self.names(seen[PRIVATE][0]), self.waiting()))
+
+    def test_neg_the_waiting_line_never_stands_last(self):
+        """A second sender finds room just as the line "it waits" is about to be said."""
+        done, locked = [], []
+
+        def before(svc, fake):
+            say = svc._say_row
+
+            def late(text, *args, **kw):
+                if text == ls._HELD_WAITS and not done:
+                    locked.append(svc._owed_lock.locked())
+                    with mock.patch.object(ls, "QUEUE_DEPTH", 99):
+                        other = threading.Thread(target=svc._send_owed)
+                        done.append(other)
+                        other.start()
+                        other.join(0.5)  # said outside the step, "sent" would stand here now
+                        return say(text, *args, **kw)
+                return say(text, *args, **kw)
+            patch = mock.patch.object(svc, "_say_row", late)
+            patch.start()
+            self.addCleanup(patch.stop)
+        svc, gate = self.full(before, **self.parts)
+        done[0].join(30)
+        self.open_queue(svc, gate)
+        self.assertEqual([True], locked)
+        self.assertTrue(until(lambda: len(self.order(svc)) == 2))
+        self.assertEqual([ls._HELD_WAITS, ls._HELD_SENT], self.order(svc))
+
+    def test_neg_a_close_never_puts_the_waiting_line_after_the_lost_line(self):
+        svc, gate = self.full(**self.parts)
+        svc._stop.set()
+        svc._send_owed()
+        self.assertEqual([ls._HELD_WAITS, ls._HELD_CLOSED], self.order(svc))
+        gate.set()
+
+    def test_neg_each_waiting_text_says_it_once(self):
+        svc, gate = self.full(freed=(PRIVATE, "ikinci"), **self.parts)
+        svc.send(local.text("hayır"))
+        for _again in range(3):
+            svc._send_owed()
+        self.assertEqual([ls._HELD_WAITS] * 2, self.order(svc))
+        self.open_queue(svc, gate, turns=2)
+        self.assertEqual([PRIVATE, "ikinci"], self.brain.asked[-2:])
+        self.assertTrue(until(lambda: len(self.order(svc)) == 4))
+        self.assertEqual([ls._HELD_WAITS] * 2 + [ls._HELD_SENT] * 2, self.order(svc))
+
+    def test_neg_a_lost_text_names_its_file_and_keeps_the_later_one(self):
+        svc, gate = self.full(lambda svc, fake: self.add(svc, "kira.png"), **self.parts)
+        self.add(svc, "sonra.png")
+        svc._stop.set()
+        svc._send_owed()
+        gate.set()
+        svc.stop()
+        lost = [ls._HELD_CLOSED, ls._HELD_FILES_LOST]
+        self.assertEqual([ls._HELD_WAITS] + lost, self.order(svc))
+        self.assertEqual(["sonra.png"], self.waiting())
+        self.assertEqual(lost, self.order(self.again()))
+        self.assertNotIn(PRIVATE, self.brain.asked)
+
+    def test_neg_no_file_line_for_a_lost_text_without_a_file(self):
+        svc, gate = self.full(**self.parts)
+        svc._stop.set()
+        svc._send_owed()
+        gate.set()
+        self.assertEqual([ls._HELD_WAITS, ls._HELD_CLOSED], self.order(svc))
+
+    def test_neg_a_no_after_the_stop_takes_no_file(self):
+        def before(svc, fake):
+            self.add(svc, "kira.png")
+            freed = svc._freed
+            patch = mock.patch.object(svc, "_freed", lambda: (freed(), svc._stop.set())[0])  # the stop lands in between
+            patch.start()
+            self.addCleanup(patch.stop)
+        svc, gate = self.full(before, **self.parts)
+        gate.set()
+        self.assertEqual(([ls._HELD_CLOSED], ["kira.png"]), (self.order(svc), self.waiting()))
+
+    def test_neg_a_bind_that_fails_drops_no_text_and_is_tried_once(self):
+        for name, how in (("raises", {"side_effect": OSError("x")}), ("refuses", {"return_value": port.Refusal("x")}),
+                          ("list", {"return_value": []})):
+            with self.subTest(name):
+                self.setUp()
+                binds = []
+
+                def before(svc, fake):
+                    patch = mock.patch.object(self.index, "bind", **how)
+                    binds.append(patch.start())
+                    self.addCleanup(patch.stop)
+                svc, gate = self.full(before, **self.parts)
+                seen, flagged = self.watch(svc), []
+                add = svc._no_local.add
+                with mock.patch.object(svc, "_no_local", SimpleNamespace(add=lambda one: (flagged.append(one), add(one)),
+                                                                         discard=svc._no_local.discard,
+                                                                         __contains__=svc._no_local.__contains__)):
+                    with mock.patch.object(ls, "QUEUE_DEPTH", 99):
+                        svc._send_owed()
+                self.assertEqual(1, binds[0].call_count)
+                self.assertEqual(seen[PRIVATE], ["in:pc:" + one for one in flagged])  # never answered without the brain
+                self.open_queue(svc, gate)
+                self.assertEqual(PRIVATE, self.brain.asked[-1])
+
+    def test_neg_the_topic_and_the_window_are_those_of_the_typing(self):
+        def before(svc, fake):
+            self.topics.open("Kira")
+            self.hold(svc, fake, device=OWN)
+            self.topics.open("Araba")
+            self.add(svc, "yerel.png")
+            self.add(svc, "kendi.png", OWN)
+        svc, gate = self.full(before, **self.parts)  # the "hayır" comes from the other window
+        seen = self.watch(svc)
+        self.topics.open("Bahçe")
+        self.open_queue(svc, gate)
+        entry = seen[PRIVATE][0]
+        self.assertEqual(("Kira", ["kendi.png"]), (self.topics.topic_of(entry), self.names(entry)))
+        self.assertEqual((["yerel.png"], []), (self.waiting(), self.waiting(OWN)))
+
+    def test_neg_an_equal_text_of_an_ended_question_is_not_taken_for_it(self):
+        first, second = ("".join(["Kira ", "borcum"]) for _n in range(2))
+        self.assertIsNot(first, second)
+
+        def before(svc, fake):
+            self.topics.open("Eski")
+            self.hold(svc, fake, first)  # its dialog ends without a "hayır"
+            self.topics.open("Yeni")
+            self.hold(svc, fake, second)
+        svc, gate = self.full(before, freed=(second,), **self.parts)
+        seen = self.watch(svc)
+        self.open_queue(svc, gate)
+        self.assertEqual("Yeni", self.topics.topic_of(seen[second][0]))
+        self.assertEqual([], svc._typed)  # the older one is gone with it
+
+    def test_neg_a_text_nobody_remembers_takes_the_window_of_the_no(self):
+        def before(svc, fake):
+            self.topics.open("Kira")
+            for n in range(ls._TYPED_MAX + 1):
+                self.hold(svc, fake, PRIVATE if n == 0 else f"metin {n}", OWN)
+            self.assertEqual(ls._TYPED_MAX, len(svc._typed))  # the oldest fell out
+            self.topics.open("Araba")
+        svc, gate = self.full(before, **self.parts)
+        seen = self.watch(svc)
+        self.open_queue(svc, gate)
+        self.assertEqual("Araba", self.topics.topic_of(seen[PRIVATE][0]))
+
+    def test_neg_the_file_of_another_device_stays_its_own(self):
+        svc, gate = self.full(lambda svc, fake: self.add(svc, "telefon.png", PHONE), **self.parts)
+        seen = self.watch(svc)
+        self.add(svc, "telefon2.png", PHONE)
+        self.open_queue(svc, gate)
+        self.assertEqual(([], ["telefon.png", "telefon2.png"]), (self.names(seen[PRIVATE][0]), self.waiting(PHONE)))
+
+    def test_neg_a_text_from_no_known_device_asks_for_no_files(self):
+        svc, _jobs = self.voice(**self.parts)
+        seen = self.watch(svc)
+        self.add(svc, "kira.png")
+        with mock.patch.object(self.index, "bind", wraps=self.index.bind) as bind:
+            for n, device in enumerate(("telefon", "0123456789ABCDEF", "0" * 17)):
+                with self.subTest(device):
+                    self.assertIsInstance(svc.send(local.text(f"soru {n}"), device=device), Command)
+                    self.assertTrue(until(lambda: not svc._waiting()))
+            self.assertEqual((0, 3), (bind.call_count, len(seen)))
+        self.assertEqual(["kira.png"], self.waiting())
+
+    def test_neg_two_senders_bind_and_put_it_once(self):
+        svc, gate = self.full(lambda svc, fake: self.add(svc, "kira.png"), **self.parts)
+        seen = self.watch(svc)
+        self.add(svc, "sonra.png")
+        with mock.patch.object(ls, "QUEUE_DEPTH", 99), mock.patch.object(self.index, "bind", wraps=self.index.bind) as bind:
+            pair = [threading.Thread(target=svc._send_owed) for _ in range(2)]
+            for one in pair:
+                one.start()
+            for one in pair:
+                one.join(30)
+        self.assertEqual((0, 1), (bind.call_count, len(seen[PRIVATE])))
+        self.open_queue(svc, gate)
+        self.assertEqual((["kira.png"], ["sonra.png"]), (self.names(seen[PRIVATE][0]), self.waiting()))
+
+    def test_the_files_of_the_held_text_go_with_it(self):
+        def before(svc, fake):
+            self.add(svc, "once.png")
+            self.hold(svc, fake)
+            self.add(svc, "soruda.png")  # added while the question is open: before his "hayır"
+        svc, gate = self.full(before, **self.parts)
+        seen = self.watch(svc)
+        self.open_queue(svc, gate)
+        self.assertEqual(["once.png", "soruda.png"], sorted(self.names(seen[PRIVATE][0])))
+        self.assertEqual([], self.waiting())
+        self.assertEqual([], [one for one in self.order(svc) if one == ls._HELD_FILES_LOST])
+
+
 class WindowRestartTests(chain.ChainCase):
     """CK13: the service that service_host.build makes, seen from this computer (LOCAL_DEVICE) and from another (Harness)."""
     to_question, phone, open_card = (dialog.WindowTest.to_question, dialog.WindowTest.phone, host.StartHostTest.open_card)
@@ -695,6 +956,46 @@ class WindowRestartTests(chain.ChainCase):
         self.shown(ls._HELD_SENT)
         self.assertEqual((2, 1), (len(self.kids.turns), self.texts().count(dialog.MAYBE)))
         self.assertEqual("questions", self.host._starts._talk.stage)
+
+    def test_neg_a_held_text_takes_its_own_files_on_the_built_service(self):
+        """F1 on service_host.build: this window over LOCAL_DEVICE, a second window (Nitro) over the Harness."""
+        svc, index = self.host._service._inner, self.host._attach
+        harness = Harness(self, service=self.host._service)
+        nitro, key = harness.pair("Nitro")
+
+        def add(name, device=port.LOCAL_DEVICE):
+            blob, reason = svc._files.put(device, name, PNG)
+            self.assertEqual("", reason)
+            if device == port.LOCAL_DEVICE:
+                return self.assertIsInstance(self.press("attach_blob", blob_id=blob), Command)
+            body = wire.encode_command(Command("attach_blob", blob_id=blob))
+            got = wire.decode_command_response(harness.ask(req("POST", "/command", body, key=key))[1])[0]
+            self.assertIsNone(got)  # accepted
+
+        def waiting(device):
+            return [record.name for record in index.pending(device)]
+        self.to_question()
+        add("kira.png")
+        add("nitro.png", nitro)
+        self.say(dialog.MAYBE)
+        self.shown(dialog.DOUBT)
+        with mock.patch.object(ls, "QUEUE_DEPTH", 0):  # no room
+            self.say("hayır")
+            self.shown(ls._HELD_WAITS)
+            self.assertEqual([], waiting(port.LOCAL_DEVICE))
+            add("sonra.png")
+            add("nitro2.png", nitro)
+        svc._send_owed()
+        self.shown("pong")
+        self.shown(ls._HELD_SENT)
+        sent = [entry for entry in {record.entry_id for record in index._records.values()} if entry]
+        self.assertEqual([["kira.png"]], [[record.name for record in index.for_entry(entry)] for entry in sent])
+        self.assertEqual((["sonra.png"], ["nitro.png", "nitro2.png"]), (waiting(port.LOCAL_DEVICE), waiting(nitro)))
+        view = wire.decode_view(harness.ask(req("GET", "/view?since=0", key=key))[1])[2]
+        for rows in (self.view().rows, view.rows):
+            self.assertEqual([ls._HELD_WAITS, ls._HELD_SENT],
+                             [row.text for row in rows if row.text in (ls._HELD_WAITS, ls._HELD_SENT)])
+        self.assertEqual(1, self.texts().count(dialog.MAYBE))
 
     def test_neg_a_held_text_reaches_only_the_dialog_after_a_yes(self):
         self.to_question()
@@ -962,3 +1263,26 @@ class OwnWindowHeldTests(own_window.WindowCase):
         self.need(self.own, lambda: self.reads(self.own, ls._HELD_SENT), "the released text")
         self.settle(self.own)
         self.assertEqual((1, 1, "questions"), (rows(dialog.MAYBE), rows(ls._HELD_SENT), self.stage))
+
+    def test_neg_a_file_the_own_window_adds_while_its_text_waits_is_for_the_next_one(self):
+        self.serve()
+        self.write_row(self.own)
+        self.press_start(self.own)
+        self.answer(self.own, "evet", "questions")
+        svc, index = self.host._service._inner, self.host._attach
+        device = svc._own
+
+        def add(name):
+            blob, reason = svc._files.put(device, name, PNG)
+            self.assertEqual("", reason)
+            self.assertIsInstance(svc.send({"name": "attach_blob", "blob_id": blob}, device), Command)
+        self.type(self.own, dialog.MAYBE)
+        self.need(self.own, lambda: self.reads(self.own, dialog.DOUBT), "the question about the text")
+        add("kira.png")
+        with mock.patch.object(ls, "QUEUE_DEPTH", 0):
+            self.type(self.own, "hayır")
+            self.need(self.own, lambda: self.reads(self.own, ls._HELD_WAITS), "the waiting line")
+            add("sonra.png")
+        svc._send_owed()
+        self.need(self.own, lambda: self.reads(self.own, ls._HELD_SENT), "the released text")
+        self.assertEqual(["sonra.png"], [record.name for record in index.pending(device)])

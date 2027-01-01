@@ -685,6 +685,7 @@ class LocalService:
         self._running = None  # TURNLANE1: (in key, "typed" | "phone" | "recovered") of the turn being asked
         self._queued = set()  # TURNQUEUE1R: typed ids sent and not yet acked
         self._owed, self._owed_lock = [], threading.Lock()  # V2RESTARTKEEP3: freed texts the inbox has not accepted yet
+        self._typed = []  # V2RESTARTKEEP3FIX: texts a question holds, oldest first (_reserve); used under _voice_lock only
         self._tz = tz  # E1LOCALWIRE1: wall time -> local offset in minutes; None: no turn is answered locally
         self._day_text = day_text  # AC9ASK1: wall -> the host's screened day summary; None: the question stays chat
         self._brain_choice = brain_choice  # BRAINPICK3A: (family, effort) -> tuple saved, or a Refused; None: no catalog
@@ -710,7 +711,7 @@ class LocalService:
         if owed:  # the approval itself is off, as at every start; only this one line says so, and it closes the debt
             self._voice_rows = _trimmed(self._voice_rows + [self._voice_row(_PHONE_OFF_AGAIN, last)])
         # lock order: _voice_lock first, then _send_lock -> _speak_lock, or _vlock; never the other way round
-        # V2RESTARTKEEP3: _owed_lock stands between _voice_lock and _send_lock
+        # V2RESTARTKEEP3: _owed_lock stands between _voice_lock and _send_lock; a line said under it takes _vlock
         self._voice_lock = threading.Lock()  # VOICECMD3RBFIX: one voice command at a time; it also guards _voice_pending
         # AC3WIRE1: runs is the host's work-run source (detail(), correct()); None: no detail, and a correction is plain text
         self._runs, self._detail, self._fixer = _run_source(runs), (), None
@@ -1842,6 +1843,7 @@ class LocalService:
         if got == "held":  # V2RESTARTKEEP1: its question is on the screen; until that is answered no chat turn runs from it
             with self._send_lock:
                 self._barge()
+            self._typed = [*self._typed, self._reserve(command.text, key)][-_TYPED_MAX:]
             return Command(**{**{s: getattr(command, s) for s in Command.__slots__}, "entry_id": None})
         freed = self._freed() if got == "taken" else None
         if freed is not None:
@@ -1856,18 +1858,32 @@ class LocalService:
             return None
         return text if type(text) is str else None
 
+    def _reserve(self, text, key):
+        """V2RESTARTKEEP3FIX: a turn id for a text that goes to the chat later, with the window and the topic of this moment."""
+        with self._send_lock:
+            self._n += 1
+            held = {"id": f"{self._boot}-{self._n:09d}", "text": text, "device": key, "command": None, "entry_id": None,
+                    "no_local": False, "files": False, "told": False}
+            self._bind_topic("in:pc:" + held["id"])
+        return held
+
     def _send_freed(self, command, key, text):
         """Send the held text to the chat; the receipt names its turn, so the window waits for that answer. While the inbox is
-        full the text stays held (_send_owed) and the receipt names no turn."""
+        full the text stays held (_send_owed) and the receipt names no turn. Its files are settled here, once: a file he adds
+        while it waits belongs to his next message."""
         fields = {s: getattr(command, s) for s in Command.__slots__}
-        held = {"command": Command(**{**fields, "text": text}), "device": key, "entry_id": None}
+        # the very object he typed, so an equal text of an ended dialog is never taken for it; what is older is gone
+        at = next((n for n, one in enumerate(self._typed) if one["text"] is text), None)
+        held = self._reserve(text, key) if at is None else self._typed[at]
+        self._typed = self._typed if at is None else self._typed[at + 1:]
+        held["command"] = Command(**{**fields, "text": text})
+        with self._send_lock:
+            if not self._stop.is_set():  # after a stop the text is lost: its files stay for his next message
+                bound = self._bind_files(held["device"], "in:pc:" + held["id"])
+                held["no_local"], held["files"] = bound is None, bool(bound)
         with self._owed_lock:
             self._owed.append(held)
         self._send_owed()
-        with self._owed_lock:
-            waits = any(one is held for one in self._owed)
-        if waits:
-            self._say_row(_HELD_WAITS)
         if held["entry_id"] is None:
             with self._send_lock:
                 self._barge()
@@ -1875,26 +1891,30 @@ class LocalService:
 
     def _send_owed(self):
         """V2RESTARTKEEP3: give the inbox every freed text in order, each at most once, and say what became of it. Only a full
-        inbox leaves a text held. The lock is held over the attempt, so a sender, the worker and stop() never take the same one."""
-        lines = []
+        inbox leaves a text held. The lock is held over the attempt, so a sender, the worker and stop() never take the same one,
+        and over the line that names its result, so "it waits" never stands after "sent" or "lost"."""
         with self._owed_lock:
             while self._owed:
                 held = self._owed.pop(0)
                 try:
-                    got = self._put(held["command"], held["device"], False)
+                    got = self._put(held["command"], held["device"], False, held)
                 except Exception as exc:  # noqa: BLE001 - nobody knows whether it went in: never sent a second time
                     self._count("errors", exc)
                     got = None
                 if type(got) is Command:
                     held["entry_id"] = got.entry_id
-                    lines.append(_HELD_SENT)
+                    self._say_row(_HELD_SENT)
                 elif type(got) is Refusal and got.reason == "busy":
                     self._owed.insert(0, held)
+                    for one in self._owed:
+                        if not one["told"]:
+                            one["told"] = True
+                            self._say_row(_HELD_WAITS)
                     break
                 else:
-                    lines.append(_HELD_CLOSED if self._stop.is_set() else _HELD_NOT_SENT)
-        for line in lines:
-            self._say_row(line)
+                    self._say_row(_HELD_CLOSED if self._stop.is_set() else _HELD_NOT_SENT)
+                    if held["files"]:
+                        self._say_row(_HELD_FILES_LOST)
 
     def _send_once(self, command, device):
         """NITROONCE1: _send_text at most once per device and send id; a send without an id is handled as before.
@@ -1946,27 +1966,24 @@ class LocalService:
             return handled
         return self._put(command, device, waited)
 
-    def _put(self, command, device, waited):
-        """One text into the inbox: the receipt with its turn, or a Refusal."""
+    def _put(self, command, device, waited, held=None):
+        """One text into the inbox: the receipt with its turn, or a Refusal. A held text has its id, files and topic already."""
         with self._send_lock:  # stop() sets its flag under this lock: never between the check and the put
             if self._stop.is_set():
                 return self._refuse(Refusal("stopped"))
             if self._waiting() >= QUEUE_DEPTH:  # TURNQUEUE1R: QUEUE_DEPTH typed waiters; no id consumed
                 return self._refuse(Refusal("busy"))
-            self._n += 1
-            item = {"id": f"{self._boot}-{self._n:09d}", "kind": "text", "text": command.text}
+            if held is None:
+                self._n += 1
+            item = {"id": f"{self._boot}-{self._n:09d}" if held is None else held["id"], "kind": "text", "text": command.text}
             self._queued.add(item["id"])  # TURNLANE1 F2: before the put, so an ack the put races with frees it
-            if waited:
+            if waited or held is not None and held["no_local"]:
                 self._no_local.add(item["id"])
-            if self._attach is not None and is_device(device):
+            if held is None:
                 # ATTBRAIN1FIX F1: bound before the put, so the worker never takes the turn ahead of its chips
-                try:
-                    bound = self._attach.bind(device, "in:pc:" + item["id"])
-                except Exception:  # noqa: BLE001 - a raising bind never drops the turn; it asks without images
-                    bound = None
-                if type(bound) is not tuple:  # E1LOCALWIRE1: refused or raised, so there may be attachments
+                if self._bind_files(device, "in:pc:" + item["id"]) is None:
                     self._no_local.add(item["id"])
-            self._bind_topic("in:pc:" + item["id"])  # TOPICWIRE1: before the put, so the turn never runs unbound
+                self._bind_topic("in:pc:" + item["id"])  # TOPICWIRE1: before the put, so the turn never runs unbound
             try:
                 self._inbox.put(item)
             except Exception:
@@ -1982,6 +1999,17 @@ class LocalService:
         self._wake.set()
         # FACECILA4D K74: the receipt names the turn this send made, so a window waits for that answer only
         return Command(**{**{s: getattr(command, s) for s in Command.__slots__}, "entry_id": "in:pc:" + item["id"]})
+
+    def _bind_files(self, device, entry):
+        """The files this entry takes from the window's pending ones, () for none; None: refused or raised, so there may be
+        attachments (E1LOCALWIRE1) and the turn is never answered locally."""
+        if self._attach is None or not is_device(device):
+            return ()
+        try:
+            bound = self._attach.bind(device, entry)
+        except Exception:  # noqa: BLE001 - a raising bind never drops the turn; it asks without images
+            return None
+        return bound if type(bound) is tuple else None
 
     def _bind_topic(self, entry):
         """TOPICWIRE1: an accepted text keeps the topic that is current now. A store that refuses or raises never
@@ -2564,6 +2592,8 @@ _HELD_SENT = "Tamam, mesajını sohbete gönderdim; iş sorusu açık duruyor."
 _HELD_NOT_SENT = "Beklettiğim mesajı sohbete gönderemedim; onu yeniden yaz. İş sorusu açık duruyor."
 _HELD_WAITS = "Mesajın bekliyor: sohbet sırası dolu, yer açılınca gönderirim. İş sorusu açık duruyor."  # no result: not kept
 _HELD_CLOSED = "Beklettiğim mesaj sohbete gitmedi, çünkü JARVIS kapandı. İstersen yeniden yaz."
+_HELD_FILES_LOST = "Ona eklediğin dosya da gitmedi; onu yeniden ekle."  # V2RESTARTKEEP3FIX: after either line of a lost text
+_TYPED_MAX = 16  # V2RESTARTKEEP3FIX: texts held by a question whose window and topic are remembered
 _VOICE_ASK_STOP = "Çalışan işi durdurayım mı? Onay için: evet durdur"
 _VOICE_ASK_RESUME = "Konveyöre devam edeyim mi? Onay için: evet devam"
 _VOICE_NO_PENDING = "Bekleyen bir onay yok; hiçbir şey yapılmadı."
@@ -2599,7 +2629,8 @@ _KEPT_LINES = frozenset((
     _VOICE_NO_PENDING, _VOICE_GONE, _VOICE_STOPPED, _VOICE_PAUSED, _VOICE_RESUMED, _VOICE_TOPIC, _VOICE_FAILED,
     _VOICE_NO_TOPIC, _VOICE_NOT_OPENED, _VOICE_BAD_TEXT, _START_LISTED, _FIX_NO_JOB, _FIX_LOST, _FIX_NOT_STOPPED, _FIX_LISTED,
     _FIX_NOT_LISTED, _FIX_STORED, _FIX_GONE, _FIX_FULL, _FIX_UNSURE, _FIX_NO_MATCH, _ANSWER_TAKEN, _ANSWER_WAIT,
-    *_START_TEXTS.values(), _PHONE_OFF_AGAIN, _HELD_SENT, _HELD_NOT_SENT, _HELD_CLOSED, DORA_NOTE))
+    *_START_TEXTS.values(), _PHONE_OFF_AGAIN, _HELD_SENT, _HELD_NOT_SENT, _HELD_CLOSED,
+    _HELD_FILES_LOST, DORA_NOTE))
 _WHICH = ("fix_which", "correct")  # the pending kinds of _FIX_ASK
 _WHICH_REPEATS = 2
 _ORDER = ("ilki", "ikincisi")  # shortcut: two jobs of one name; a third one has no word and cannot be named
