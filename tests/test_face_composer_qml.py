@@ -31,8 +31,9 @@ from PySide6.QtCore import (Property, Q_ARG, QDeadlineTimer, QEvent, QMetaObject
 from PySide6.QtGui import (QColor, QGuiApplication, QImage, QInputMethodEvent, QKeyEvent,  # noqa: E402
                            QPainter)
 from PySide6.QtQml import QQmlComponent, QQmlEngine, QQmlProperty, qmlEngine  # noqa: E402
-from PySide6.QtQuick import QQuickItem  # noqa: E402,F401 - items come back as QQuickItem
+from PySide6.QtQuick import QQuickItem, QQuickWindow  # noqa: E402,F401 - items come back as QQuickItem
 from PySide6.QtTest import QSignalSpy, QTest  # noqa: E402
+from shiboken6 import getAllValidWrappers  # noqa: E402
 
 from jarvis.face import speak_player, view  # noqa: E402,F401 - ASTRA1BRFIX: registers the JarvisFace Theme singleton
 from jarvis.face.tokens import as_qml_dict  # noqa: E402
@@ -347,6 +348,8 @@ def open_host(key: str = "window", reduced: bool = False, **values):
         win = comp.create()
         if win is None:
             raise AssertionError(comp.errorString())
+        if not isinstance(win, QQuickWindow):           # FLAKE10FIX: a stale wrapper at the new window's address
+            raise AssertionError(f"Composer window: create() gave a {type(win).__name__}, not a QQuickWindow")
         limit = QDeadlineTimer(OPEN_LIMIT_MS)
         _wait_for_window(win, QTest.qWaitForWindowExposed, "exposed", limit)
         win.requestActivate()
@@ -359,6 +362,21 @@ def open_host(key: str = "window", reduced: bool = False, **values):
             err.add_note(f"closing the host failed too: {second!r}")    # it must not stand in front of the real error
         raise
     return face, engine, win
+
+
+def loose_metaobjects() -> list[str]:
+    """Class names of the live QMetaObject wrappers that no Python type owns.
+
+    FLAKE10FIX: a type's own staticMetaObject lives as long as the process; any other one can outlive the QML type
+    it describes, and then a new window at that address may come back as a QMetaObject."""
+    types, todo = set(), [object]
+    while todo:
+        kind = todo.pop()
+        if kind not in types:
+            types.add(kind)
+            todo.extend(type.__subclasses__(kind))
+    owned = {id(vars(kind).get("staticMetaObject")) for kind in types}
+    return [w.className() for w in getAllValidWrappers() if isinstance(w, QMetaObject) and id(w) not in owned]
 
 
 def find(win, name: str):
@@ -999,12 +1017,6 @@ class HostOwners(Rig):
         gone: list = []
         real: list = []
 
-        class WrongWindow(QQmlComponent):
-            def create(self):
-                real.append(super().create())
-                test.watch(real[0], gone)
-                return QObject()
-
         def close_the_real_window() -> None:
             for win in _APP.topLevelWindows():              # with its engine the first wrapper went, not the window
                 if win not in before:
@@ -1014,15 +1026,32 @@ class HostOwners(Rig):
 
         test, before = self, _APP.topLevelWindows()
         self.addCleanup(close_the_real_window)
-        with mock.patch.object(sys.modules[__name__], "QQmlComponent", WrongWindow):
-            with self.assertRaisesRegex(AssertionError, "the wait for exposed broke on a QObject: TypeError") as caught:
-                self.open_bar(reduced=True)
-        gc.collect()
-        self.assertEqual(_MESSAGES, [], "bindings of a live engine read a face that is gone")
-        self.assertEqual(gone, ["engine", "face"])
-        self.assertRegex(caught.exception.__notes__[0], "closing the host failed too: AttributeError.*close")
-        close_the_real_window()
-        self.assertEqual(gone, ["engine", "face", "window"])
+        for wrong in (QObject(), QObject.staticMetaObject):    # FLAKE10FIX: the second is what the red run got
+            class WrongWindow(QQmlComponent):
+                def create(self, wrong=wrong):
+                    real.append(super().create())
+                    test.watch(real[-1], gone)
+                    return wrong
+
+            kind = type(wrong).__name__
+            with self.subTest(kind=kind):
+                gone.clear()
+                with mock.patch.object(sys.modules[__name__], "QQmlComponent", WrongWindow):
+                    with self.assertRaisesRegex(AssertionError, rf"create\(\) gave a {kind}, not a QQuickWindow") as caught:
+                        self.open_bar(reduced=True)
+                gc.collect()
+                self.assertEqual(_MESSAGES, [], "bindings of a live engine read a face that is gone")
+                self.assertEqual(gone, ["engine", "face"])
+                self.assertRegex(caught.exception.__notes__[0], "closing the host failed too: AttributeError.*close")
+                close_the_real_window()
+                self.assertEqual(gone, ["engine", "face", "window"])
+
+    def test_a_wait_that_raises_names_the_state_and_the_window_type(self) -> None:
+        for state in ("exposed", "active"):
+            with self.subTest(state=state), \
+                    mock.patch.object(QTest, f"qWaitForWindow{state.title()}", side_effect=TypeError("forced")):
+                with self.assertRaisesRegex(AssertionError, rf"the wait for {state} broke on a QQuick\w+: TypeError"):
+                    self.open_bar()
 
     def test_every_step_of_the_takedown_runs_and_the_first_error_is_raised(self) -> None:
         deck = mock.Mock()
@@ -1112,6 +1141,17 @@ def shots() -> None:
 class EscWithAnOpenCard(unittest.TestCase):
     """KEYHUSH1FIX F4: the real window and FaceView; one owner of Esc in every state, and an open drawer comes first."""
 
+    def setUp(self) -> None:
+        gc.collect()
+        gc.disable()                                        # a collection on the way would hide what a test leaves
+        self.addCleanup(gc.enable)
+        self.loose = len(loose_metaobjects())
+
+    def tearDown(self) -> None:
+        """FLAKE10FIX: 141 wrappers stayed after the shortcut search, and the next classes opened windows over them."""
+        loose = loose_metaobjects()
+        self.assertLessEqual(len(loose), self.loose, f"QMetaObject wrappers left behind: {sorted(set(loose))[:5]}")
+
     def open_window(self) -> tuple:
         from tests import test_face_astra1c_qml as astra                    # module alias: no TestCase rerun
         rig = astra.AstraShellTests("test_columns_header_and_reading_axis")  # its window helpers only
@@ -1132,7 +1172,7 @@ class EscWithAnOpenCard(unittest.TestCase):
         """The ring's dock holds a second Composer in the same window; two enabled Esc shortcuts would fire neither."""
         _rig, win, face = self.open_window()
         keys = lambda: [o for o in win.findChildren(QObject)  # noqa: E731
-                        if o.metaObject().className().startswith("QQuickShortcut") and o.property("enabled")]
+                        if o.inherits("QQuickShortcut") and o.property("enabled")]    # no metaObject(): see tearDown
         for shell in ("full", "reader", "ring"):
             win.setProperty("shellState", shell)
             for draft, step, word in (("", "idle", "empty"), ("", "recording", "listening"),
