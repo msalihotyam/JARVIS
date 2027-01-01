@@ -243,6 +243,7 @@ class TgInbox:
         # before (a refetch under a held offset, a restart) keeps its old caption and drops this one.
         kept = getattr(getattr(self._got, "descriptor", None), "caption", None)
         if kind == _KINDS[type(rec)] and type(kept) is str and kept == text:
+            self._seen.pop(file, None)  # settled: an older unanswered text may bring both again after the wait
             return "caption", None
         self._alone.add(uid)
         return "text", text  # refused for good, or queued without these words: they still get their turn

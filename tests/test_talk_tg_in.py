@@ -1,6 +1,7 @@
 """TALKTG1: Telegram text in over fake client, store and clock (no network, no real talk dir)."""
 
 import ast
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -594,3 +595,49 @@ class LateTextTest(CaptionBox):
         self.assertEqual(self.at(box, 100), [("tg.2", "soru")])
         self.assertEqual(self.at(box, 1), [("tg.2", "soru")])  # the same id: the core's log keeps it once
         self.assertEqual(self.captions(), [(1, None), (1, None)])
+
+    def test_a_used_caption_is_never_a_turn_while_an_older_text_is_unanswered(self):
+        """PK6TGIN1FIX F1: the offset stays at text 1, so every poll brings the photo and its words again."""
+        scan = self.own(2, "document", {"file_id": "d", "file_name": "a.pdf", "mime_type": "application/pdf"})
+        older = [("tg.1", "eski")]
+        for name, file in (("photo", self.photo(2)), ("document", scan)):
+            for after in (tti.CAPTION_WAIT, tti.CAPTION_WAIT + 100, -5):  # -5: the clock went back
+                with self.subTest(name=name, after=after):
+                    both = batch(text(1, "eski"), file, text(3, "soru"))
+                    box = self.late(batch(text(1, "eski"), file), both, both, both)
+                    self.assertEqual(self.at(box, 0), older)
+                    self.assertEqual(self.at(box, 1), older)  # inside the wait: the words are the caption
+                    self.assertEqual(self.at(box, after), older)
+                    self.assertEqual(self.at(box, after + 100), older)
+                    self.assertEqual(self.captions(), [(2, "soru")] * 3)
+                    self.assertTrue(box.ack(1))
+                    self.assertEqual(self.store.offset, 4)  # all three are done
+
+    def test_a_caption_written_late_is_never_a_turn_while_an_older_text_is_unanswered(self):
+        both = batch(text(1, "eski"), self.photo(2), text(3, "soru"))
+        box = self.late(batch(text(1, "eski"), self.photo(2)), both, both, both)
+        self.put.answers = [self.tmi.mq.Refused("write_failed")]
+        for seconds in (0, 1, 100, 200):  # joined at 1, written at 100
+            self.assertEqual(self.at(box, seconds), [("tg.1", "eski")])
+        self.assertEqual(self.captions(), [(2, "soru")] * 3)
+
+    def test_the_worker_gets_a_used_caption_only_with_its_photo(self):
+        """The same through the intake thread's round and the real queue, one round every half second."""
+        from jarvis import talk_tg_media_queue as mq
+        from jarvis import talk_tg_wire as ttw
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        queue = mq.MediaQueue(Path(tmp.name) / mq.QUEUE_NAME)
+        self.addCleanup(queue.close)  # LIFO: closed before tmp.cleanup
+        both = batch(text(1, "eski"), self.photo(2), text(3, "soru"))
+        box = self.late(batch(text(1, "eski"), self.photo(2)), *[both] * 31, put=queue.put)  # one per round
+        intake = ttw.Background(box, self.store)
+        for half in range(31):
+            box._clock.at = self.T0 + half / 2
+            intake._round()
+            self.assertEqual(sorted(intake._admitted), [1], "second %s" % (half / 2))
+        self.assertEqual(intake.rounds, 31)
+        self.assertEqual(queue.get(2).descriptor.caption, "soru")
+        self.assertTrue(intake.ack(1))
+        intake._round()  # acks text 1 to the inbox: the offset passes the photo and its words
+        self.assertEqual((self.store.offset, intake._admitted), (4, {}))
