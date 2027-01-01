@@ -13,6 +13,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+try:
+    import _winapi
+except ImportError:  # no junctions there
+    _winapi = None
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tests import test_conveyor as tc  # noqa: E402
@@ -20,6 +25,16 @@ from tests import test_conveyor_rebasegate as rg  # noqa: E402
 
 conveyor, SHA_A, SHA_B = tc.conveyor, tc.SHA_A, tc.SHA_B
 RUN_URL = "https://github.com/x/y/actions/runs/10"
+
+HEARD = []  # the lists that take the paths of os.remove while a test listens
+
+
+def _hook(event, args):  # an audit hook cannot be removed: it does nothing while HEARD is empty
+    if HEARD and event == "os.remove":
+        HEARD[-1].append(str(args[0]))
+
+
+sys.addaudithook(_hook)
 
 
 def only_own_tests(cls):
@@ -827,6 +842,60 @@ class TestThirdRunStop(Stops, tc.TestTrainRerun):
                     self.assert_result(len(self.reruns()) + 1)
                 self.git.fail.pop(("gh", "run", "rerun"), None)
 
+    def first_rerun_forgotten(self, log=None):
+        """Attempt 1's log is kept and gh took the first rerun, but lanes.json is as it was before that pass."""
+        self.again()
+        self.flaky(until=self.t + 86400)
+        self.board()
+        before = (self.base / "lanes.json").read_bytes()
+        self.red(1, log)
+        self.assertNotIn("open", self.auto()["ci_rerun"][SHA_A])
+        (self.base / "lanes.json").write_bytes(before)
+        self.restart()
+        self.assertNotIn("rerun", self.lanes()[self.TRAIN].get("ci") or {})
+        self.git.ci(SHA_A, "failure", attempt=2)
+
+    def logs(self):
+        return sorted(f.name[len(self.TRAIN):] for f in (self.base / "ci").iterdir())
+
+    def views(self):
+        return len([c for c in self.git.calls if c[:3] == ["gh", "run", "view"]])
+
+    def test_a_forgotten_first_rerun_still_gives_run_2_its_own_log(self):
+        """CONVSTOP2FIX2 (F1): attempt 1's log holds the a1 name; attempt 2 is read beside it, so run 3 comes."""
+        self.first_rerun_forgotten()
+        first = (self.base / "ci" / f"{self.TRAIN}-a1.txt").read_bytes()
+        self.c.pass_once()
+        self.assert_waits(3)
+        self.assertEqual(self.logs(), ["-a1-10-2.txt", "-a1.txt"])
+        self.assertEqual((self.base / "ci" / f"{self.TRAIN}-a1.txt").read_bytes(), first)
+        self.assertEqual((len(self.ev("ci_flaky_rerun")), self.ev("ci_log_fail")), (1, []))
+        self.restart()
+        self.c.pass_once()
+        self.assertEqual(len(self.reruns()), 2)  # run 3 is asked for once
+        self.git.ci(SHA_A, "success", attempt=3)
+        self.c.pass_once()
+        self.assertEqual(self.lanes()[self.TRAIN]["status"], "GREEN")
+
+    def test_neg_the_ids_are_those_of_run_2_not_of_the_kept_log(self):
+        """A failure nobody listed stays a red, whatever attempt 1's log says."""
+        self.first_rerun_forgotten()
+        self.git.fail[("gh", "run", "view")] = (0, self.log(self.OTHER))
+        self.c.pass_once()
+        self.assertEqual(self.logs(), ["-a1-10-2.txt", "-a1.txt"])
+        self.assertEqual(self.lanes()[self.TRAIN]["ci"]["failed_a1"], [self.OTHER])
+        self.assert_result(2)
+
+    def test_neg_a_log_taken_for_this_run_and_attempt_is_not_asked_for_again(self):
+        """The suffixed name is the once-claim as the plain one was: gh is not asked and no id is made up."""
+        self.first_rerun_forgotten()
+        (self.base / "ci" / f"{self.TRAIN}-a1-10-2.txt").write_bytes(b"taken")
+        asked = self.views()
+        self.c.pass_once()
+        self.assertEqual((self.views(), len(self.ev("ci_log_fail"))), (asked, 1))
+        self.assertEqual((self.base / "ci" / f"{self.TRAIN}-a1-10-2.txt").read_bytes(), b"taken")
+        self.assert_result(2)
+
 
 @only_own_tests
 class TestQueueRestartStop(Stops, tc.TestCIQueue):
@@ -965,6 +1034,7 @@ class TestTmpLink(Stops, tc.TestChain):
     def test_neg_a_link_put_back_after_the_unlink_is_an_error_not_a_write(self):
         target, tmp = self.root / "elsewhere.txt", self.base / "x.json.tmp"
         target.write_text("by hand", encoding="utf-8")
+        tmp.write_text("left over", encoding="utf-8")
         real = Path.unlink
 
         def unlink(p, *a, **kw):
@@ -974,6 +1044,44 @@ class TestTmpLink(Stops, tc.TestChain):
         with mock.patch.object(conveyor.Path, "unlink", unlink), mock.patch.object(conveyor.time, "sleep"):
             self.assertIs(self.c.write_atomic(self.base / "x.json", "{}"), False)
         self.assertEqual((target.read_text(encoding="utf-8"), (self.base / "x.json").exists()), ("by hand", False))
+
+    def test_neg_a_normal_write_removes_nothing(self):
+        """CONVSTOP2FIX2: nothing stands at the tmp name, so nothing is removed, not even tried."""
+        gone = []
+        HEARD.append(gone)
+        self.addCleanup(HEARD.clear)
+        for tmp, write in self.each_tmp():
+            with self.subTest(tmp.name):
+                self.t += 3600
+                write()
+                self.assertTrue(tmp.with_name(tmp.name[:-4]).exists())
+        self.assertEqual(gone, [])
+        tmp.write_text("left over", encoding="utf-8")
+        write()
+        self.assertEqual(gone, [str(tmp)])  # the listener does hear a removal
+
+    def test_neg_a_link_to_nothing_makes_no_file_at_its_target(self):
+        """CONVSTOP2FIX2: on Windows "x" goes through a link whose target is absent, and fails at a junction."""
+        made, target = [], self.root / "elsewhere"
+        for how in (os.symlink, *([_winapi.CreateJunction] if _winapi else [])):
+            for tmp, write in self.each_tmp():
+                with self.subTest(how.__name__, tmp=tmp.name):
+                    target.mkdir()
+                    try:
+                        how(str(target), str(tmp))
+                    except OSError:
+                        continue  # no right to make a symlink here
+                    finally:
+                        target.rmdir()
+                    made.append(how)
+                    self.t += 3600
+                    out = tmp.with_name(tmp.name[:-4])
+                    out.unlink(missing_ok=True)
+                    write()
+                    self.assertEqual((os.path.lexists(target), os.path.lexists(tmp)), (False, False))
+                    self.assertTrue(out.is_file() and not out.is_symlink())
+        if _winapi:
+            self.assertEqual(made.count(_winapi.CreateJunction), 4)
 
 
 if __name__ == "__main__":
