@@ -1,0 +1,5 @@
+{"version": 1, "classes": {
+  "tests.test_conveyor_stop.TestCIRerunStop": 17.4,
+  "tests.test_conveyor_stop.TestIntRerunStop": 6.3,
+  "tests.test_conveyor_stop.TestPromptRowStop": 1.1
+}}
