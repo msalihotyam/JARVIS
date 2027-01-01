@@ -340,10 +340,12 @@ class ReadTests(unittest.TestCase):
                 ("posix", "/a/f (deleted)", "/a/f", False)):
             with self.subTest(opened=opened, text=text), mock.patch.object(co.os, "name", system), \
                     mock.patch.object(co, "_opened_path", return_value=opened), \
-                    mock.patch.object(co, "_kernel_text", return_value=long):
+                    mock.patch.object(co, "_kernel_text", return_value=long), \
+                    mock.patch.object(co, "_keeps_case", return_value=False):
                 self.assertIs(want, co._is_walked(3, text))
         # a real name with "~" in a folder that may not be listed: the long name cannot be asked, nor is it needed
-        with mock.patch.object(co.os, "name", "nt"), mock.patch.object(co, "_kernel_text", side_effect=OSError):
+        with mock.patch.object(co.os, "name", "nt"), mock.patch.object(co, "_kernel_text", side_effect=OSError), \
+                mock.patch.object(co, "_keeps_case", return_value=False):
             for opened, text in (("C:\\d\\back~.txt", "C:\\d\\back~.txt"), ("C:\\u~1\\A.txt", "c:\\U~1\\a.txt")):
                 with self.subTest(text=text), mock.patch.object(co, "_opened_path", return_value=opened):
                     self.assertTrue(co._is_walked(3, text))

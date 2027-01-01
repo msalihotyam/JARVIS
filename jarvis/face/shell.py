@@ -441,6 +441,10 @@ def _pick(path, root, home):
     if any(_bad(part) for part in Path(raw).parts[1:] + target.parts[1:]):
         return "bad_path"
     home = Path.home() if home is None else Path(home)
+    # This protects against a file or folder that the user picks and that is, or leads through a link that was there,
+    # to a protected place. A process of the same Windows user that swaps folders for junctions within the instant of
+    # a call is outside what it protects against (accepted limit): such a process can read and send the protected file
+    # itself, no boundary is crossed.
     for guard in (Path(root), Path(root) / "data", home / ".jarvis"):
         guard = guard.resolve()
         if target == guard or guard in target.parents:
