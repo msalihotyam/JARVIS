@@ -1078,7 +1078,7 @@ class WorkStarts:
     def _tap(self, card_id, choice, seq, source="pc"):
         self._press.undone = self._press.unsaved = False  # this thread's press: stopped by the switch / not in the ledger
         result = self._answers.get(card_id)  # AC7ACCEPT2: (run, hash, until) of an accept card
-        stuck, said = self._stuck.get(card_id), None
+        stuck, said, refused = self._stuck.get(card_id), None, False
         try:
             got = self._flow.tap({"card_id": card_id, "choice": choice, "source": source, "sequence": seq})
             if got.verdict == "refused":
@@ -1098,6 +1098,8 @@ class WorkStarts:
                     kept = "write_failed"
                 if kept is not None:  # the card store still holds the answer: said, never silent
                     self._tell(0, f"Kart işlenemedi: {_why(kept)}.")
+            if result is not None and got.verdict == "rejected":
+                refused = self._result_refused(*result[:2])  # on disk before the card gives its place up
         finally:
             with self._lock:
                 self._tapping.discard(card_id)
@@ -1108,8 +1110,8 @@ class WorkStarts:
                     self._stuck.pop(card_id, None)
         if result is not None and got.verdict == "approved":
             self._next(result[0])
-        elif result is not None and got.verdict == "rejected":
-            self._result_refused(*result[:2])
+        elif refused:
+            self._resume(result[0])  # the child ends the run with his no and delivers nothing
         elif stuck is not None and got.verdict in ("approved", "rejected"):
             self._stuck_answer(stuck[0], got.verdict == "approved", said)
         return got
@@ -1182,16 +1184,19 @@ class WorkStarts:
         self._spawn(self._after_run, run, got)
 
     def _after_run(self, run, got):
+        read = type(got) is not dict  # a child without a report asks for no scan
         try:
-            if type(got) is dict:
-                self._ended(run, got)
+            if not read:
+                read = self._ended(run, got) is not False
         finally:
             with self._lock:
-                later, self._later = sorted(self._later), set()
+                later = sorted(self._later) if read else []  # after a scan that failed they wait for the next one
+                self._later.difference_update(later)
             for other in later:
                 self._next(other)
 
     def _ended(self, run, got):
+        """Say how the child ended and ask for what it left open; False only when the results could not be read."""
         why = str(got.get("reason") or "")
         if got["end"] == "done":
             page = None if self._out_root is None else self._runs.delivered_page(run, got, self._out_root)
@@ -1202,26 +1207,27 @@ class WorkStarts:
         elif why.startswith(job_sources.LIVE + "needs_input: rejected"):
             return  # his no: the row of the job names the example
         elif "waiting" in got:
-            self._results_read(run, got["waiting"])
+            return self._results_read(run, got["waiting"])
         elif why.startswith(job_sources.LIVE + "not_delivered"):
-            self._results_read(run)
+            return self._results_read(run)
         elif "stuck" in got:
             self._ask_stuck(run, job_sources.stuck_words(got["stuck"]))
 
     def _results_read(self, only=None, numbers=()):
-        """Ask the ledger, with a child, which results wait, and go on with each (only: with this one)."""
+        """Ask the ledger, with a child, which results wait, and go on with each (only: with this one). False: unread."""
         got = self._report("waiting", job_sources.read_waiting_report, job_sources.WORK_CODE, *self._runs.waiting_args())
         found = got if type(got) is dict else {}
         if only is not None:
             facts = found.get(only)
             if facts is None or not set(numbers) <= set(facts["numbers"]):
                 self._tell(0, f"“{self._name(only)}” sonucu sorulamadı: {_why(got if type(got) is str else 'no_report')}.")
-                return
+                return type(got) is dict
             found = {only: facts}
         for run, facts in found.items():
             with self._lock:
                 self._results[run] = facts
             self._next(run)
+        return type(got) is dict
 
     def _next(self, run):
         """Show the next card of this result, or, when nothing is missing, let its child go on."""
@@ -1238,7 +1244,7 @@ class WorkStarts:
             self._tell(0, f"“{self._name(run)}” sonuç kartı gösterilemedi: {_why(made.reason)}. “Başlat” yeniden dener.")
 
     def _resume(self, run):
-        """Start the child of this run again for its end only: his answers are on disk, or only the delivery is open."""
+        """The one way on without his click: the child that only finishes. His answers are on disk, or the delivery is open."""
         with self._lock:
             facts, tried = self._results.get(run), self._resumed.get(run, 0)
             if facts is None:
@@ -1246,33 +1252,37 @@ class WorkStarts:
             if tried < RESULT_TRIES:
                 self._resumed[run] = tried + 1
                 self._results.pop(run)  # before the start: the end of this child may bring newer facts
+                self._later.add(run)  # and this too: a child that ends while this one is refused is not missed
         if tried >= RESULT_TRIES:
             self._tell(0, f"“{self._name(run)}” bitirilemedi; “Başlat” yeniden dener.")
             return
-        no = self._runs.open_trial(run, facts["plan_hash"], facts["plan_size"], datetime.fromtimestamp(self._wall(), timezone.utc))
-        if no is None:
-            no = self._runs.start(run, self._name(run), answered=facts["state"] == "accepting")
-            if type(no) is str:
-                self._tell(2)
-                return
-            self._runs.drop_trial(run)
-        word = _reason(no)
+        no = self._runs.finish(run, self._name(run), answered=facts["state"] == "accepting")
+        word = None if type(no) is str else _reason(no)
         with self._lock:
-            self._results.setdefault(run, facts)
+            missed = run not in self._later
             if word in ("busy", "trial_taken"):
                 self._resumed[run] = tried
-                self._later.add(run)
+            elif word is not None or run not in self._results:  # else this child ended already, and its end waits there
+                self._later.discard(run)
+            if word is not None:
+                self._results.setdefault(run, facts)
+        if word is None:
+            self._tell(2)
+            return
+        if missed and word in ("busy", "trial_taken"):
+            self._next(run)  # the child it had to wait for ended in between
+            return
         self._tell(0, f"“{self._name(run)}” başka bir işin bitmesini bekliyor." if word in ("busy", "trial_taken") else
                    f"“{self._name(run)}” bitirilemedi: {_why(word)}. “Başlat” yeniden dener.")
 
     def _result_refused(self, run, ref_hash):
-        """His no goes to the store first; then the child ends the run with it and delivers nothing."""
+        """His no goes to the store: True when it is there."""
         said = self._accepts.reject(run, ref_hash)
         if said is None:
             self._tell(0, f"“{self._name(run)}” için yanıtın kaydedilemedi; “Başlat” kartı yeniden açar.")
-            return
+            return False
         self._tell(0, f"“{self._name(run)}” teslim edilmeyecek. {said}.")
-        self._resume(run)
+        return True
 
     def _result_again(self, item_id, run):
         """The "Başlat" of a row whose result waits: its card again, or its end again."""

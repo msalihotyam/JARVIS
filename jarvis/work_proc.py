@@ -69,7 +69,8 @@ from typing import Any
 from jarvis import job_registry as jr
 from jarvis import n6_lease
 
-ENDS = ("done", "interrupted", "busy", "failed", "unknown_run", "no_db", "bad_args", "no_drive")
+ENDS = ("done", "interrupted", "busy", "failed", "unknown_run", "no_db", "bad_args", "no_drive",
+        "not_waiting", "stopped")  # the last two: only of the door (--finish-only), which then wrote nothing
 WAITS = "waits"  # internal, never an end word: a stop that only the finish step may settle
 DRIVER_TTL_S = 1800.0  # the work_ports driver lease TTL: one lease file, one driver per run
 ROW_LEASE_S = 900.0  # the ledger lease of a target: contracts.MAX_JOB_LEASE, a longer one is refused
@@ -122,8 +123,10 @@ _USAGE = frozenset(("--usage-status", "--usage-ledger"))  # optional: without th
 _LIVE = ("--stage-root", "--work-root", "--delivery-root")  # == job_sources.LIVE_FLAGS; one missing: live is off
 _ANSWERS = frozenset(("--answers",))  # only after a tap on an accept card: the file that keeps what he said
 _FIRST = frozenset(("--first",))  # optional: the runs a waiting report tells of before the others
+_DOOR = frozenset(("--finish-only",))  # the host's own going on, without his click: finish the run, take no slice
 _FLAGS = {"recover": frozenset(_COMMON), "waiting": frozenset(_COMMON) | _FIRST,
-          "run": frozenset(_COMMON + ("--run", "--job")) | _PARTS | _USAGE | frozenset(_LIVE) | _ANSWERS,
+          "run": frozenset(_COMMON + ("--run", "--job")) | _PARTS | _USAGE | frozenset(_LIVE) | _ANSWERS
+          | _DOOR,
           "resume": frozenset(_COMMON + ("--run",)), "cut": frozenset(_COMMON),
           "stop": frozenset(_COMMON + ("--run",)), "again": frozenset(_COMMON + ("--run",))}
 RESUMED_CUT = "resumed_cut"  # payload key of the marker a resumed slice leaves; run_usage counts it
@@ -145,7 +148,7 @@ def _pairs(argv):
         return None
     pairs = dict(zip(argv[0::2], argv[1::2]))
     flags = _FLAGS.get(pairs.get("--mode"))
-    free = _PARTS | _USAGE | set(_LIVE) | _ANSWERS | _FIRST
+    free = _PARTS | _USAGE | set(_LIVE) | _ANSWERS | _FIRST | _DOOR
     if flags is None or len(pairs) * 2 != len(argv) or set(pairs) | (flags & free) != flags:
         return None
     if any(not v or "\x00" in v for v in pairs.values()) or not pairs["--report"].endswith(".json"):
@@ -166,7 +169,8 @@ def _values_ok(pairs):
     if _RUN_ID.fullmatch(pairs["--run"]) is None:
         return False
     return pairs["--mode"] in ("resume", "stop", "again") or (
-        jr._id_ok(pairs["--job"]) and _parts_ok(pairs) and _answers_ok(pairs))
+        jr._id_ok(pairs["--job"]) and _parts_ok(pairs) and _answers_ok(pairs)
+        and pairs.get("--finish-only", "1") == "1")
 
 
 def _first(pairs):
@@ -317,6 +321,8 @@ def main(argv, *, drive=None, steps=None, inbox=None, snapshot=None, redact=None
     the receipt is looked up first; without ``finish`` it ends "failed" and writes nothing.
     A child that finds the run ACCEPTING or INTEGRATING takes no slice: only ``finish`` is left. When
     ``finish`` is None, such a run stays as it is and the child ends "failed" with the reason "no_finish".
+    With ``--finish-only`` (the service going on without his click) every other run ends "not_waiting", and a
+    run of which any job was stopped, or whose stop marks cannot be read, ends "stopped"; nothing is written.
 
     ``answer()`` gives the operator's answer from the accept card, or None while there is none. It is asked,
     and passed to ``finish`` as ``answer=``, only while the run is ACCEPTING.
@@ -1183,6 +1189,15 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
         # Once is enough: a renewal keeps the epoch, and the lease file has the newest expiry.
         held.update(lease_dir=path.parent, held_lease=lease)
     stops = jr.FileStopMarkStore(Path(pairs["--state"]))
+    only = "--finish-only" in pairs
+
+    def door():
+        """The end word of a run that the host may not go on with by itself, else None. Read fresh, under the lease:
+        what the host believed when it started this child counts for nothing."""
+        marks, run = stops.load(), core.memory.latest_work_run(run_id)
+        if not _not_stopped(run_id, marks):
+            return "stopped"  # any job of this run has his stop, or the marks cannot be read
+        return None if run.state.value in _LAST or _swept(core.memory, run, marks) else "not_waiting"
 
     def claimed(events):
         """True while a delivery is claimed and nothing says that it did not happen."""
@@ -1198,9 +1213,12 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
         marks = stops.load()
         if type(marks) is not set:
             return "failed"  # an unreadable stop file: fail closed, never step blind
-        events = core.memory.work_events(run_id) if job_id in marks else []  # before the run: never newer than it
+        hit = job_id in marks or only and not _not_stopped(run_id, marks)
+        events = core.memory.work_events(run_id) if hit else []  # before the run: never newer than it
         run = core.memory.latest_work_run(run_id)
-        if job_id in marks:
+        if run is None or run.state is RunState.INTERRUPTED:
+            return "interrupted"  # a newer boot's recovery took the run: stop driving it
+        if hit:
             if run.state is RunState.INTEGRATING and (not asked or claimed(events)):
                 if finish is not None:
                     return WAITS
@@ -1215,8 +1233,6 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
             except WorkLedgerError:  # a newer version: someone else moved the run, the next child reads the mark
                 wrote = False
             return "interrupted" if wrote else "busy"
-        if run is None or run.state is RunState.INTERRUPTED:
-            return "interrupted"  # a newer boot's recovery took the run: stop driving it
         return None
 
     def before(step):
@@ -1317,11 +1333,15 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
             run_id, run.resume_state, boot_id=boot, at=_now_after(run)))
 
     try:
+        end = door() if only else None
+        if end is not None:
+            snapshot = None  # it writes nothing at all
+            return end, []
         resumed()
         end = stopped()  # also before the first step: an empty steps list never ends "done" unchecked
         if end not in (None, WAITS):
             return end, []
-        if any(s.state.value not in ("pending", "accepted") for s in core.memory.work_steps(run_id)) and any(
+        if not only and any(s.state.value not in ("pending", "accepted") for s in core.memory.work_steps(run_id)) and any(
                 ONE_MORE in payload for _, payload in _payloads(core.memory.work_events(run_id))):
             events = core.memory.work_events(run_id)
             for slice_ in core.memory.work_steps(run_id):
@@ -1331,7 +1351,7 @@ def _work(pairs, drive, steps, inbox=None, snapshot=None, redact=None, git=None,
             drive = _with_round(core, drive, run_id)  # a begun slice has a marker; under the lease none is written now
         core.project_drive = drive if inbox is None else _with_corrections(drive, inbox, run_id)
         # Past the slices: core refuses each of them, also one whose child died before its task was saved.
-        slices = () if state() in (RunState.ACCEPTING, RunState.INTEGRATING) else steps(core, run_id)
+        slices = () if only or state() in (RunState.ACCEPTING, RunState.INTEGRATING) else steps(core, run_id)
         if type(slices) is jr.Refused:
             notes["reason"] = slices.reason
             return "failed", []
@@ -1650,10 +1670,17 @@ class _Live:
             return None
         return mark if self._pinned in (None, mark["plan_hash"]) else None
 
+    def _may_finish(self, run_id):
+        """``_mark`` for the finish step. The door has no click of his and so no mark: there the plan is enough."""
+        if "--finish-only" not in self._pairs:
+            return self._mark(run_id) is not None
+        bound = _latest(SimpleNamespace(memory=self._store()), run_id, "plan")
+        return self._pinned in (None, bound["plan_hash"])
+
     def _open(self, run_id):
-        """``_mark`` for a poll: False, with its word, also when the mark or the ledger cannot be read."""
+        """``_may_finish`` for a poll: False, with its word, also when the mark or the ledger cannot be read."""
         try:
-            if self._mark(run_id) is not None:
+            if self._may_finish(run_id):
                 return True
         except Exception:  # noqa: BLE001 - not known to be open is closed
             pass
@@ -1830,7 +1857,7 @@ class _Live:
         from jarvis.work_plan import Refusal
 
         self._reason = None  # the finish is asked twice when it is busy: the last word counts
-        if self._mark(run_id) is None:
+        if not self._may_finish(run_id):
             self._say("closed")
             return Refusal("closed", "no trial mark of this run")
         store = self._store()
@@ -2012,6 +2039,9 @@ def _waiting_facts(pairs, store, run):
     live._kept = store  # read only: this mode writes nothing to the ledger
     plan, brief, root = live._load(run.run_id)
     read = contract(brief)
+    stored = _latest(SimpleNamespace(memory=store), run.run_id, "plan")
+    if read.digest != stored.get("brief_hash"):  # as the finish step: no card shows another brief than the run's
+        raise ValueError("this is not the brief of the run")
     numbers = sorted(item.number for item in read.items if item.manual)
     state = run.state.value if run.state.value in _LAST else run.resume_state.value
     if state == "accepting" and not numbers:
@@ -2021,7 +2051,6 @@ def _waiting_facts(pairs, store, run):
     commit = _result_commit(root, run.run_id)
     if commit is None:
         raise ValueError("the run has no result")
-    stored = _latest(SimpleNamespace(memory=store), run.run_id, "plan")
     return {"run": run.run_id, "state": state, "plan_hash": plan.plan_hash, "brief_hash": read.digest,
             "commit": commit, "plan_size": work_intake._stored_size(stored, brief),
             "numbers": numbers}

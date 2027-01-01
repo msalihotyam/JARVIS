@@ -15,6 +15,7 @@ from jarvis import accept_card, accept_store, card_flow, clarify, contract_dialo
 from jarvis import work_brief_store, work_deliver, work_intake
 from jarvis.core import AgentCore
 from jarvis.face import net_server, port, wire
+from jarvis.job_registry import FileStopMarkStore
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.registry import ToolRegistry
 from tests import test_live_chain as chain  # the module, never its test class by name
@@ -466,14 +467,14 @@ class ResultIntake(live.LiveIntake):
 
     def __init__(self):
         super().__init__()
-        self.waits, self.reads = {}, 0
+        self.waits, self.reads, self.torn = {}, 0, False
 
     def __call__(self, argv, *a, **k):
         if argv[3] != job_sources.WORK_CODE:
             return super().__call__(argv, *a, **k)
         self.reads += 1
         Path(argv[argv.index("--report") + 1]).write_text(
-            json.dumps({"end": "done", "runs": list(self.waits.values())}), encoding="utf-8")
+            "{" if self.torn else json.dumps({"end": "done", "runs": list(self.waits.values())}), encoding="utf-8")
         return OwnedChild()
 
 
@@ -734,6 +735,61 @@ class ResultTest(live.LiveCase):
         self.quiet()
         self.assertEqual((len(got), self.answered()), (2, [False, True]))
 
+    def test_neg_only_resume_uses_the_finish_door(self):
+        self.work.unsettled = 1
+        self.begun("ekran okunaklı")  # his click
+        self.tap(self.card())
+        self.said_row("teslim edildi")
+        self.assertEqual(at_the_door(self.runs()), [False, True, True])
+        self.assertFalse(any(at_the_door(call for call in self.work.calls if "run" not in call)))
+
+    def test_neg_a_scan_that_failed_leaves_the_deferred_runs(self):
+        self.begun("ekran okunaklı")
+        self.card()
+        gone_on = []
+        self.patch(self.starts, "_next", gone_on.append)
+        ended = {"end": "failed", "runs": [], "reason": "live: needs_input", "waiting": [2]}
+        self.starts._later.add("deferred")
+        self.kids.torn = True
+        self.starts._after_run("another", ended)
+        self.assertEqual((self.starts._later, gone_on), ({"deferred"}, []))
+        self.kids.torn = False
+        self.starts._after_run("another", ended)
+        self.assertEqual((self.starts._later, gone_on), (set(), ["deferred"]))
+
+    def test_a_child_that_ends_while_the_door_is_busy_is_not_missed(self):
+        self.begun("ekran okunaklı")
+        card, finish, asked = self.card(), self.starts._runs.finish, []
+
+        def busy_once(run, *a, **k):
+            asked.append(run)
+            if len(asked) > 1:
+                return finish(run, *a, **k)
+            self.starts._after_run("another", None)  # the child it has to wait for ends just here
+            return job_sources.Refused("busy")
+        self.patch(self.starts._runs, "finish", busy_once)
+        self.tap(card)
+        self.said_row("teslim edildi")
+        self.assertEqual((len(asked), self.answered()), (2, [False, True]))
+
+    def test_neg_a_start_tap_while_his_no_is_saved_asks_for_no_second_card(self):
+        run = self.begun("ekran okunaklı")
+        card, save, seen = self.card(), self.starts._result_refused, []
+
+        def saving(*a):
+            self.starts._result_again(next(iter(self.view().remaining_ids)), run)
+            self.quiet()
+            seen.extend(c for c in self.starts._answers if c != card)
+            return save(*a)
+        self.patch(self.starts, "_result_refused", saving)
+        self.tap(card, "reject")
+        self.assertTrue(until(lambda: self.answered() == [False, True]))
+        self.assertEqual((seen, [c for c in self.starts._answers if c != card]), ([], []))
+
+
+def at_the_door(calls):
+    return ["--finish-only" in call for call in calls]
+
 
 class RealRun:
     """The runner's and the start chain's launch for the work module: its real code in a real process. Given are only
@@ -792,10 +848,13 @@ class RealIntake(live.LiveIntake):
 
     def __init__(self, test):
         super().__init__(test.planned)
-        self.test = test
+        self.test, self.lie = test, None  # lie: a waiting report that is not what the ledger says
 
     def __call__(self, argv, *a, **k):
         if argv[3] == job_sources.WORK_CODE:
+            if self.lie is not None:
+                Path(argv[argv.index("--report") + 1]).write_text(json.dumps(self.lie), encoding="utf-8")
+                return OwnedChild()
             return self.test.real(argv)
         return super().__call__(argv, *a, **k)
 
@@ -868,14 +927,59 @@ class RealChildTest(live.LiveCase):
         core.approve_project_plan(run, plan.plan_hash, approver="operator", boot_id=boot, at=NOW, expires_at=NOW + timedelta(days=1))
         core.create_project_slice_tasks(core.start_session(plan.goal).id, run, at=NOW)
 
-    def begun(self):
-        self.boot(intake=RealIntake(self), work=self.work, own=self.own, output_folder=self.out)
+    def begun(self, go=True):
+        self.kids = RealIntake(self)
+        self.boot(intake=self.kids, work=self.work, own=self.own, output_folder=self.out)
         self.assertTrue(until(lambda: self.view().remaining_ids))
         item = self.view().remaining_ids[0]
         work_brief_store.write_brief(self.state, item, self.brief, clarify.brief_hash(self.brief))
         run = self.offered()
-        self.assertNotIsInstance(self.press("work_go", job_id=run), port.Refusal)
+        if go:
+            self.assertNotIsInstance(self.press("work_go", job_id=run), port.Refusal)
         return run
+
+    def flag(self, name):
+        return Path(self.work.calls[0][self.work.calls[0].index(name) + 1])
+
+    def runs(self):
+        return [call for call in self.work.calls if "run" in call]
+
+    def ledger(self, run):
+        memory = SQLiteMemoryStore(self.flag("--db"))
+        return memory.latest_work_run(run), memory.work_events(run)
+
+    def test_neg_the_finish_door_takes_no_slice_of_a_building_run(self):
+        run = self.begun(go=False)
+        before = self.ledger(run)
+        self.assertEqual(before[0].state, chain.RunState.BUILDING)  # approved, and he has not pressed "Gerçekten çalıştır"
+        self.kids.lie = {"end": "done", "runs": [{
+            "run": run, "state": "integrating", "plan_hash": self.plan.plan_hash, "brief_hash": clarify.brief_hash(self.brief),
+            "commit": "a" * 40, "plan_size": "large", "numbers": []}]}
+        self.starts._results_read()
+        self.assertTrue(until(lambda: job_sources.LIVE_WHY["not_waiting"] in self.ended_as()), self.texts())
+        self.assertEqual((at_the_door(self.runs()), self.ledger(run)), ([True], before))
+        self.assertFalse((self.temp / "projects" / "adder").exists())
+        self.assertEqual(list(Path(self.folders["live_delivery_root"]).iterdir()), [])
+
+    def test_neg_a_stop_of_an_earlier_job_holds_at_the_finish_door(self):
+        run = self.begun()
+        card, before = self.card(), self.ledger(run)
+        FileStopMarkStore(self.flag("--state")).append(job_sources.run_job_prefix(run) + "0" * 16)
+        self.tap(card)
+        self.assertTrue(until(lambda: job_sources.LIVE_WHY["stopped"] in self.ended_as()), self.texts())
+        self.assertEqual((at_the_door(self.runs()), self.ledger(run)), ([False, True], before))
+        self.assertEqual(list(Path(self.folders["live_delivery_root"]).iterdir()), [])
+
+    def test_an_accepted_run_is_delivered_once_through_the_door_after_a_restart(self):
+        run = self.begun()
+        self.card()
+        self.host.stop(5.0)
+        self.boot(intake=self.kids, work=self.work, own=self.own, output_folder=self.out, root=self.root)
+        self.tap(self.card())
+        self.said_row("teslim edildi")
+        self.assertEqual((at_the_door(self.runs()), self.answered()), ([False, True], [False, True]))
+        self.assertEqual(self.ledger(run)[0].state, chain.RunState.DONE)
+        self.assertEqual(len(list(Path(self.folders["live_delivery_root"]).iterdir())), 1)
 
     def test_the_real_child_waits_takes_the_answers_and_delivers(self):
         run = self.begun()
