@@ -501,11 +501,10 @@ def _approve(core, pairs, clock, facts):
     left = plan.expires_at - int(at.timestamp())  # whole seconds, as the core judges it
     if left <= 0 or plan.plan_hash != stored["plan_hash"] \
             or _real_target(stored["project_root"]) != stored["project_root"]:
-        return "approval_refused"  # the core would find a changed plan too, but only after the session
+        return "approval_refused"  # the core would find a changed plan too, but only at its ledger write
     expires_at = at + timedelta(seconds=min(left, APPROVAL_TTL_S))
     if not _phone_on(pairs):
-        return "phone_off"  # before the session: nothing at all is written for a press the switch stopped
-    session = core.start_session(plan.goal)  # first: if this fails the run can still be approved
+        return "phone_off"  # nothing at all is written for a press the switch stopped
     try:
         if not _phone_on(pairs):  # read last: every wait of this child lies before it, only the ledger write follows
             return "phone_off"
@@ -516,6 +515,7 @@ def _approve(core, pairs, clock, facts):
         return "approval_refused"
     facts["run"] = run_id
     try:
+        session = core.start_session(plan.goal)  # after the saved yes: a stopped or refused press leaves no empty one
         core.create_project_slice_tasks(session.id, run_id, at=at)
         if core.memory.latest_work_run(run_id).state is not RunState.BUILDING:
             return "tasks_incomplete"  # another boot marked it interrupted meanwhile

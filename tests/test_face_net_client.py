@@ -1887,3 +1887,150 @@ class LatePollTests(_Base):  # NITROONCE1: an answer to a poll that went out wit
                 paired, late = self.late((status, {}, body))
                 self.assertEqual(late, paired)
                 self.assertEqual(late[:2], (KEY2, None))
+
+
+class BrainPollTests(_Base):
+    """PK6NET1: the brain chip's read beside a running poll; the waits are ended by events, never by a guess of time."""
+
+    SHOWN = face_port.ViewModel(rows=(), ring="idle", focus_label="", mode="sesli", window="ring", link="ok", sent_ids=())
+    OLD = {"family": "opus", "effort": "high", "menu": {"opus": ["low", "high"], "haiku": []}}
+    NEW = {**OLD, "family": "haiku", "effort": ""}
+
+    def setUp(self):
+        self.fake, self.hold, self.picks, self.during = _Fake(self), threading.Event(), [], None
+        self.addCleanup(self.hold.set)
+        self.pick, self.shown = self.OLD, self.SHOWN
+        self.fake.routes["/view"] = self.answer
+
+    def answer(self, seen):
+        """The first view at once, then a poll that stays open until hold; the pick on its own header."""
+        if wire.VIEW_BRAIN_HEADER.lower() in {name.lower() for name in seen["headers"]}:
+            self.picks.append(auth(seen))
+            body, (during, self.during) = wire.encode_brain(self.pick), (self.during, None)
+            if during is not None:
+                during()
+            return 200, {}, body
+        if wire.parse_view_query(seen["query"])[0] == 0:
+            return 200, {}, wire.encode_view("b1", 3, self.shown)
+        self.hold.wait(10)
+        return 204, {}, b""
+
+    def until(self, told):
+        deadline = time.monotonic() + 10
+        while not told():
+            self.assertLess(time.monotonic(), deadline, "nothing came")
+            time.sleep(0.005)
+
+    def started(self, follow=True):
+        """A window whose poll showed its view and now waits at the service."""
+        svc = self.service(self.fake)
+        if follow:
+            svc.follow_brain(True)
+        svc.view()
+        self.until(lambda: svc._version == 3 and len(self.fake.seen("/view")) == 2 + len(self.picks))
+        return svc
+
+    def aside(self, svc):
+        """brain_ahead() as the window asks it, on a thread of its own; its answer lands in the list."""
+        got, waits = [], threading.Event()
+        ready = svc._pick_ready
+        real = ready.wait
+
+        def wait(most):
+            waits.set()
+            return real(most)
+
+        def ask():
+            try:
+                got.append(svc.brain_ahead())
+            except Unavailable as exc:
+                got.append(exc.args)
+        patch = mock.patch.object(ready, "wait", wait)
+        patch.start()
+        self.addCleanup(patch.stop)
+        thread = threading.Thread(target=ask, daemon=True)
+        thread.start()
+        self.assertTrue(waits.wait(10))
+        return got, thread
+
+    def test_neg_a_pick_of_an_old_key_is_not_returned(self):
+        svc = self.service(self.fake)
+        svc._view = self.SHOWN
+        self.during = lambda: svc.take_key(KEY2)
+        with self.assertRaisesRegex(Unavailable, "no brain pick"):
+            svc.brain_pick()
+        self.assertIsNone(svc._pick)
+        svc._view = self.SHOWN
+        self.assertEqual(svc.brain_pick(), self.OLD)  # the new key's own ask
+
+    def test_a_late_read_tells_the_view(self):
+        begun, let = threading.Event(), threading.Event()
+        self.addCleanup(let.set)
+        self.during = lambda: (begun.set(), let.wait(10))
+        svc = self.service(self.fake)
+        svc.follow_brain(True)
+        svc.view()
+        self.assertTrue(begun.wait(10))
+        with mock.patch.object(net_client, "CONNECT_TIMEOUT", 0.01):  # of the window's wait; the read has its own 3 s
+            got, thread = self.aside(svc)
+            thread.join(0.1)
+            self.assertEqual(got, [])  # the read is still on its way, and the window still waits for it
+            let.set()
+            thread.join(10)
+        self.assertEqual(got, [self.OLD])
+        self.assertEqual(len(self.picks), 1)
+
+    def test_neg_no_second_get_beside_the_poll(self):
+        svc = self.started()
+        self.assertEqual(svc.brain_ahead(), self.OLD)
+        self.pick = self.NEW
+        svc.follow_brain(True)  # the window begins again while the poll waits at the service
+        got, thread = self.aside(svc)
+        thread.join(0.3)
+        self.assertEqual((got, len(self.picks)), ([], 1))  # it waits, and asked nothing beside the held poll
+        self.hold.set()  # the poll's wait ends: it reads the pick before its next one
+        thread.join(10)
+        self.assertEqual(got, [self.NEW])
+        self.assertEqual(len(self.picks), 2)
+
+    def test_neg_without_a_following_window_the_running_poll_still_gets_no_get_beside_it(self):
+        svc = self.started(follow=False)
+        with self.assertRaisesRegex(Unavailable, "no brain pick"):
+            svc.brain_ahead()
+        self.assertEqual(self.picks, [])
+
+    def test_race_a_window_that_begins_again_during_the_polls_read_waits_for_the_next_one(self):
+        """The Nitro window: the answer on its way was asked for the window before."""
+        begun, let = threading.Event(), threading.Event()
+        self.addCleanup(let.set)
+        self.during = lambda: (begun.set(), let.wait(10))
+        svc = self.service(self.fake)
+        svc.follow_brain(True)
+        svc.view()
+        self.assertTrue(begun.wait(10))
+        svc.follow_brain(True)
+        self.pick = self.NEW
+        got, thread = self.aside(svc)
+        let.set()
+        self.until(lambda: len(self.fake.seen("/view")) == 3)  # view, pick, and the poll waits again
+        self.assertEqual(got, [])
+        self.hold.set()
+        thread.join(10)
+        self.assertEqual(got, [self.NEW])
+
+    def test_neg_an_older_service_is_never_asked_for_a_window_that_begins_again(self):
+        self.shown = VIEW  # no sent_ids
+        svc = self.started()
+        svc.follow_brain(True)
+        self.assertFalse(svc._pick_due)
+        self.hold.set()
+        self.until(lambda: len(self.fake.seen("/view")) >= 4)
+        self.assertEqual(self.picks, [])
+
+    def test_closing_ends_the_wait_for_the_pick(self):
+        svc = self.started()
+        svc.follow_brain(True)
+        got, thread = self.aside(svc)
+        svc.close()
+        thread.join(5)  # the poll is still held at the service
+        self.assertEqual(got, [("no brain pick",)])

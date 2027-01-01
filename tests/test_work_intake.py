@@ -1314,6 +1314,25 @@ class IntakeCardAgainTests(IntakeBase):
         self.assertEqual(before, self.events())
         self.assertIs(RunState.AWAITING_APPROVAL, self.state())
 
+    def test_neg_a_switch_turned_off_between_the_reads_leaves_no_session(self):
+        """PK6NET1: no press the switch stopped leaves an empty session, whichever of the two reads saw it."""
+        plan_hash = self.intake()["plan_hash"]
+        sessions = len(self.memory.list_sessions(50))
+        for answers in ([False], [True, False]):
+            with self.subTest(reads=answers), mock.patch.object(work_intake, "_phone_on", side_effect=answers):
+                self.assertEqual({"end": "phone_off"}, self.approve(plan_hash, phone_switch=self.switch(b"on")))
+                self.assertEqual(sessions, len(self.memory.list_sessions(50)))
+        self.assertEqual("building", self.approve(plan_hash, phone_switch=self.switch(b"on"))["end"])
+        self.assertEqual(sessions + 1, len(self.memory.list_sessions(50)))
+
+    def test_neg_a_session_that_cannot_be_saved_never_reports_building(self):
+        """PK6NET1: the session follows the saved yes, so its failure is told as the missing tasks it leaves."""
+        plan_hash = self.intake()["plan_hash"]
+        with mock.patch.object(AgentCore, "start_session", side_effect=OSError("disk")):
+            report = self.approve(plan_hash, phone_switch=self.switch(b"on"))
+        self.assertEqual({"end": "tasks_incomplete", "run": RUN}, report)
+        self.assertIs(RunState.BUILDING, self.state())
+
     def test_neg_the_switch_flag_is_taken_only_for_a_decision_and_never_names_the_report(self):
         plan_hash = self.intake()["plan_hash"]
         for mode in ("intake", "show"):

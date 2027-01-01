@@ -19,6 +19,7 @@ import jarvis.face.wire as wire
 
 CONNECT_TIMEOUT = 3
 VIEW_TIMEOUT = 30  # long poll: the server holds GET /view for wire.VIEW_WAIT_SECONDS
+PICK_WAIT = VIEW_TIMEOUT + 3 * CONNECT_TIMEOUT  # one round of the poll, then connect, head and body of its pick read
 CALL_TIMEOUT = 10
 BACKOFF_MAX = 30
 # NITROWORD1FIX: the wait after a refused key. The server's lockout lasts net_server.LOCK_SECONDS (300 s) and five more
@@ -423,18 +424,23 @@ class RemoteService:
         with self._lock:
             self._follows = rows is True
             self._forget_pick()  # a window that begins again reads anew
+            if self._thread is not None and self._view is not None and self._view.sent_ids is not None:
+                self._pick_due = True  # the running poll reads it when its wait ends
+                self._pick_ready.clear()
 
     def brain_ahead(self):
         """The pick the poll read for the view now shown; for a read no person asked for (a pool thread asks).
 
-        What the poll was refused is not asked again beside it; before its first ask this is brain_pick()."""
+        Beside a running poll nothing is asked: this waits for the poll's own read, however late it ends, and what
+        the poll was refused is not asked again. Only with no poll running and nothing read is this brain_pick()."""
         with self._lock:
             idle = self._key is None or self._view is None or self._view.sent_ids is None  # brain_pick() says why
-        if not idle and not self._pick_ready.wait(CONNECT_TIMEOUT):
+            most = CONNECT_TIMEOUT if self._thread is None else PICK_WAIT
+        if not idle and not self._pick_ready.wait(most):
             raise ServiceUnavailable("no brain pick")
         with self._lock:
-            pick, read = self._pick, self._pick_read
-        if idle or not read:
+            pick, asks = self._pick, self._pick_read or self._thread is not None
+        if idle or not asks:
             return self.brain_pick()
         if pick is None:
             raise ServiceUnavailable("no brain pick")
@@ -468,7 +474,8 @@ class RemoteService:
         finally:
             with self._lock:  # an ask that began for an earlier window or key is not this one's
                 self._pick_read = self._pick_read or begun >= self._pick_from
-            self._pick_ready.set()
+                if not self._pick_due:  # a window that began again meanwhile waits for the next read
+                    self._pick_ready.set()
 
     def _read_pick(self, key):
         with self._lock:
@@ -485,7 +492,9 @@ class RemoteService:
         except wire.WireError:
             raise ServiceUnavailable("no brain pick") from None
         with self._lock:
-            if key == self._key and ask > self._pick_at:  # an ask begun before a save never replaces the newer answer
+            if key != self._key:  # the answer of an older pairing is nobody's pick now
+                raise ServiceUnavailable("no brain pick")
+            if ask > self._pick_at:  # an ask begun before a save never replaces the newer answer
                 self._pick, self._pick_at = pick, ask
         return pick
 
@@ -573,6 +582,7 @@ class RemoteService:
         """Stop the long poll; the thread ends after its current request."""
         self._stop.set()
         self._wake.set()  # after _stop: the poll clears _wake before it reads _stop
+        self._pick_ready.set()  # no read comes any more: whoever waits for it ends
 
     # -- long poll ---------------------------------------------------------------------------------
 
