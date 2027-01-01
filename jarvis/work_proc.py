@@ -1943,15 +1943,21 @@ def _result_commit(root, run_id):
     return work_finish._Call._branch_commit(asked)
 
 
+def _not_stopped(run_id, marks):
+    """No job of this run has a stop mark of his (``marks``). Marks that cannot be read count as a stop."""
+    from jarvis.job_sources import run_job_prefix
+
+    return type(marks) is set and not any(mark.startswith(run_job_prefix(run_id)) for mark in marks)
+
+
 def _swept(memory, run, marks):
     """Was this run waiting for his acceptance, or for its delivery, when a start of the service took it?
     Not when he had asked it to stop (``marks``, his stop marks) and the start came before the child saw it."""
-    from jarvis.job_sources import run_job_prefix
     from jarvis.work_ledger import RunState
 
     if run is None or run.state is not RunState.INTERRUPTED \
             or run.resume_state not in (RunState.ACCEPTING, RunState.INTEGRATING) \
-            or type(marks) is not set or any(mark.startswith(run_job_prefix(run.run_id)) for mark in marks):
+            or not _not_stopped(run.run_id, marks):
         return False
     for event in reversed(memory.work_events(run.run_id)):  # the notice of the sweep is written after the sweep
         payload = json.loads(event.payload_json)
@@ -1963,7 +1969,9 @@ def _swept(memory, run, marks):
 def _waiting(pairs):
     """The mode "waiting": what an accept card needs of each run that waits for one, or for its delivery.
     Everything is from the ledger, the kept brief and the run's branch; nothing is written but the report.
-    The runs of --first come first, so that the cap never leaves out the one the caller asks about."""
+    The runs of --first come first, so that the cap never leaves out the one the caller asks about.
+    The host goes on by itself with a run that needs no answer of his, in a new job that does not know the stop
+    of the job before: a run with a stop mark is left out here, so that nothing he stopped goes on without him."""
     from jarvis import work_intake
 
     first = _first(pairs)
@@ -1979,8 +1987,9 @@ def _waiting(pairs):
         if len(known) == WAITING_CAP:
             break  # the facts of a run are costly
         try:
-            facts = _waiting_facts(pairs, store, run) \
-                if run.state.value in _LAST or _swept(store, run, marks) else None
+            waits = run.state.value in _LAST and _not_stopped(run.run_id, marks) or _swept(store, run, marks) \
+                or run.state.value == "accepting" and type(marks) is not set  # only asked: its child reads them again
+            facts = _waiting_facts(pairs, store, run) if waits else None
         except Exception:  # noqa: BLE001 - one torn run hides no other
             continue
         if facts is not None:
