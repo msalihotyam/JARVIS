@@ -1,7 +1,10 @@
 """TALKDLV1: Telegram text out sends the phone copy of each reply at most once (fake ports only)."""
 
 import ast
+import random
+import re
 import threading
+import time
 import types
 import unicodedata
 import unittest
@@ -379,8 +382,10 @@ class NegativeTest(unittest.TestCase):
                 imported |= {alias.name for alias in node.names}
             elif isinstance(node, ast.ImportFrom):
                 imported.add(node.module)
-        self.assertEqual(imported, {"dataclasses", "re", "unicodedata", "jarvis", "jarvis.talk_mirror",
+        self.assertEqual(imported, {"dataclasses", "os.path", "re", "unicodedata", "jarvis", "jarvis.talk_mirror",
                                     "jarvis.telegram_out", "jarvis.tg_format"})
+        self.assertEqual([alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+                          and node.module == "os.path" for alias in node.names], ["normcase"])  # no file is looked at
         names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
         names |= {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
         self.assertFalse(names & {"print", "open", "logging", "logger", "log_text", "environ", "getenv", "socket"})
@@ -1092,6 +1097,22 @@ class DocumentTest(unittest.TestCase):
         self.go(docs, many[:5])
         self.assertEqual(docs.sent, [(name, 4242) for name in many[:5]])
 
+    def test_neg_two_files_of_different_names_are_both_sent(self):
+        """PK4TGOUT2: names that Windows keeps apart, though str.casefold makes them one, are two files."""
+        for pair in (("straße.xlsx", "strasse.xlsx"), ("Maße.xlsx", "MASSE.xlsx"), ("\u10d0.xlsx", "\u1c90.xlsx"),
+                     ("\u03c3.xlsx", "\u03c2.xlsx"), ("Iş.xlsx", "ış.xlsx"), ("rapor.xlsx", "rapor.xls")):
+            with self.subTest(pair=pair):
+                docs = Docs()
+                self.go(docs, pair)
+                self.assertEqual(docs.sent, [(name, 4242) for name in pair])
+
+    def test_same_file_in_other_case_is_sent_once(self):
+        docs = Docs()
+        got, texts, _ = self.go(docs, ("Rapor.xlsx", "rapor.xlsx", "ŞUBAT.xlsx", "RAPOR.XLSX", "şubat.xlsx"))
+        self.assertEqual(got.outcomes, (("reply:r1", "sent"),))
+        self.assertEqual(docs.sent, [("Rapor.xlsx", 4242), ("ŞUBAT.xlsx", 4242)])
+        self.assertEqual(texts, ["cevap\nDosya: Rapor[.]xlsx, rapor[.]xlsx, ŞUBAT[.]xlsx, RAPOR[.]XLSX, şubat[.]xlsx"])
+
     def test_neg_document_sent_at_most_once(self):
         def boom():
             raise OSError("x")
@@ -1249,6 +1270,70 @@ class DocumentTest(unittest.TestCase):
         got = out.step(lines, log, client, Clock(), dict(S, budget=8), redact=clean, names=lambda _key: FILES)
         self.assertEqual(([b["text"] for _m, b in client.calls], got.pending),
                          (["bir\nDosya: rapor[.]docx, tablo[.]xlsx", "iki\nDosya: rapor[.]docx, tablo[.]xlsx"], 0))
+
+
+def old_read_tables(text):
+    """out._read_tables as it was before PK4TGOUT2 (340a19ae), word for word: what main marked and held."""
+    def table_lines(text):
+        found, line, at, was = [], 0, 0, False
+        for start, (end, pre) in sorted(out._tables(text).items()):
+            gap = text[at:start]
+            first = line + gap.count("\n")
+            line = first + text.count("\n", start, end)
+            if found and (first < found[-1][1] or was and pre is None and (first == found[-1][1] or "```" in gap)):
+                found[-1] = (found[-1][0], line + 1)
+            else:
+                found.append((first, line + 1))
+            at, was = end, pre is None
+        return found
+    found = table_lines(text)
+    text = text.replace("\r\n", "\n")
+    for reading in {text.replace("\r", "\n"), out._flat(text)}:
+        at, owner = 0, []
+        for i, line in enumerate(text.split("\n")):
+            owner += [i] * (reading.count("\n", at, at + len(line)) + 1)
+            at += len(line) + 1
+        found += [(owner[first], owner[end - 1] + 1) for first, end in table_lines(reading)]
+    got = []
+    for first, end in sorted(found):
+        if got and first < got[-1][1]:
+            got[-1] = (got[-1][0], max(end, got[-1][1]))
+        else:
+            got.append((first, end))
+    return got
+
+
+ODD = "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+ONE, TWO = "| zqa | zqb |\n| - | - |\n| zq1 |", "| zqc | zqd |\n| - | - |\n| x.com |"  # refused as tables
+
+
+def made_up(rng):
+    """One reply of made-up lines, each with a word of its own (zq1, zq2, ...); a refused line holds x.com."""
+    words = iter(f"zq{n}" for n in range(1, 999))
+    def table():
+        rows = [f"| {next(words)} | {next(words)} |", rng.choice(("| - | - |", "| --- | :-: |", "| -\u200b | - |"))]
+        for _ in range(rng.randint(1, 2)):  # most tables have a row with too few cells: only those were joined
+            rows.append(rng.choice((f"| {next(words)} |", f"| {next(words)} |", f"| {next(words)} | {next(words)} |",
+                                    f"| x.com | {next(words)} |", f"| x.com {next(words)} |", f"{next(words)} | 1")))
+        return rows
+    def block():
+        fence = rng.choice(("```", "```", "```", "```py", "```| " + next(words), "`\u200b``", "```\u2060"))
+        body = [rng.choice((f"{next(words)} = 1", f"x.com {next(words)}", "", "", f"{next(words)} | 2"))]
+        if rng.random() < 0.05:
+            body.append(f"{out._CARD_LINE} {next(words)}")
+        return [fence, *body, rng.choice(("```", "```", "```", f"``` {next(words)}"))]
+    lines = []
+    for _ in range(rng.randint(1, 4)):
+        lines += rng.choice((lambda: table() + block() + table(), table, table, block, lambda: [""], lambda: [f"söz {next(words)}"],
+                             lambda: [f"bak https://x.com/{next(words)}"], lambda: CHART.split("\n")))()
+    odd = rng.random() < 0.4
+    text = lines[0]
+    for line in lines[1:]:
+        text += (rng.choice(ODD) if odd and rng.random() < 0.3 else rng.choice(("\n", "\n", "\n", "\r\n"))) + line
+    if rng.random() < 0.2:
+        at = rng.randint(0, len(text))
+        text = text[:at] + rng.choice("\u200b\u200d\ufeff\xad") + text[at:]
+    return text
 
 
 class LinkMarkTest(unittest.TestCase):
@@ -1456,6 +1541,102 @@ class LinkMarkTest(unittest.TestCase):
         self.assertIn(f"100. Adım 100: a100 (.py) okundu.\n{out.LINK_MARK}\n101. ", shown)
         for odd in ("[](" * 2600, "[a](b.co)" * 880, "a.co " * 1600, "(" * 3990 + "a.co" + ")" * 3990):
             self.assertNotIn("a.co", out._links(odd))
+
+    def test_neg_an_odd_line_end_with_a_refused_line_holds_the_reply(self):
+        """PK4TGOUT2: nothing of today's copy changes: a chart makes it GUARD_LINE, and no fence frees a table."""
+        block = "\n```\nzqkod\n```\n"
+        for end in ODD:
+            for text in (f"bak x.com{end}zq", f"{ONE}{end}{TWO}", f"{ONE}{block}{TWO}{end}zq"):
+                with self.subTest(text=text):
+                    self.assertEqual([body["text"] for body in self.sent(f"{text}\n{CHART}")], [out.GUARD_LINE])
+                    self.assertEqual([body["text"] for body in self.sent(text)], [out.LINK_MARK])
+            self.assertEqual(out._links(f"{ONE}{block}{TWO}\n\nson{end}zq"), f"{out.LINK_MARK}\n\nson{end}zq")
+            self.assertEqual(out._links(f"{ONE}{end}```\nzqkod\n```\n{TWO}"), out.LINK_MARK)
+        for fence in ("`\u200b``", "``\u2060`", "\u200b```", "```\u200b", "```p\xady"):  # no fence line is sure
+            for gap in (f"\n{fence}\nzqkod\n```\n", f"\n```\nzqkod\n{fence}\n"):
+                with self.subTest(gap=gap):
+                    self.assertEqual(out._links(f"{ONE}{gap}{TWO}"), out.LINK_MARK)
+
+    def test_neg_a_block_that_cuts_a_table_frees_no_row(self):
+        for text in ("| A | B |\n| - | - |\n| 1 | 2 |\n```| c\nk\n```\n| zq | x.com |",  # a cell on the fence line
+                     "| A | B |\n| - | - |\n| 1 | ```\nk\n``` |\n| zq | x.com |"):  # the block opens in a row
+            for form in (text, text.replace("\n", "\r\n")):
+                with self.subTest(text=form):
+                    self.assertEqual(out._links(form), out.LINK_MARK)
+
+    def test_neg_a_card_line_between_two_tables_withholds_the_reply(self):
+        text = f"{ONE}\n```\n{out._CARD_LINE} zq\n```\n{TWO}"
+        self.assertEqual([body["text"] for body in self.sent(text)], [out.GUARD_LINE])
+
+    def test_neg_the_new_copy_never_sends_what_the_old_one_held(self):
+        rng, fewer, more = random.Random(20270101), 0, 0
+        def words():
+            requests = out._requests(text, "reply:r1", 4242, clean)
+            return set(re.findall(r"zq\d+", "\n".join(request.body["text"] for request in requests)))
+        for n in range(5000):
+            text = made_up(rng)
+            new = words()
+            with mock.patch.object(out, "_read_tables", old_read_tables):
+                old = words()
+            fewer += bool(old - new)
+            if not new - old:
+                continue
+            more += 1  # row 72 only: a table of a plain reply with no refused cell of its own, or what is around it
+            lines = text.replace("\r\n", "\n").split("\n")
+            with self.subTest(n=n, text=ascii(text)[:400]):
+                self.assertFalse(set(text.replace("\r\n", "\n")) & set(ODD))
+                self.assertFalse([line for line in lines if "```" in out._visible(line) != line])
+                self.assertNotIn(out._CARD_LINE, text)
+                lines = [out._visible(line) for line in lines]  # as the phone shows them
+                for word in new - old:
+                    at, = [i for i, line in enumerate(lines) if re.search(rf"{word}(?!\d)", line)]
+                    rows = [at]
+                    if "|" in lines[at] and "```" not in lines[at]:  # the rows that touch it, up to a fence line
+                        for step in (-1, 1):
+                            i = at + step
+                            while 0 <= i < len(lines) and "|" in lines[i] and "```" not in lines[i]:
+                                rows.append(i)
+                                i += step
+                    self.assertNotIn("x.com", " ".join(lines[i] for i in rows))
+        self.assertGreater(fewer, 50)  # both changes of the text are in the made-up replies
+        self.assertGreater(more, 50)
+
+    def test_zero_width_delimiter_leaks_no_row(self):
+        for zw in ("\u200b", "\u200d", "\u2060", "\ufeff", "\xad", "\x7f"):
+            for rule in (f"| -{zw} | - |", f"| - | -{zw}- |", f"|{zw} - | - |"):
+                for end in ("\n", "\r\n"):
+                    text = f"bir\n| zqa | zqb |\n{rule}\n| x.com | zq |\n| zqT | zq |\n\nson".replace("\n", end)
+                    self.assertEqual([body["text"] for body in self.sent(text)], [f"bir\n{out.LINK_MARK}\n\nson"])
+        clean_table = "bir\n| zqa | zqb |\n| -\u200b | - |\n| zq1 | zq2 |\n\nson"
+        self.assertNotIn(out.LINK_MARK, self.sent(clean_table)[0]["text"])
+
+    def test_tables_around_a_fence_stay_apart(self):
+        for gap in ("\n\n```\nzqkod\n```\n\n", "\n```\nzqkod\n```\n", "\n```\nzq | kod\n```\n"):
+            for end in ("\n", "\r\n"):
+                for text, shown in ((f"{ONE}{gap}{TWO}", f"{ONE}{gap}{out.LINK_MARK}"),
+                                    (f"{TWO}{gap}{ONE}", f"{out.LINK_MARK}{gap}{ONE}")):
+                    with self.subTest(text=text, end=end):
+                        self.assertEqual(out._links(text.replace("\n", end)).replace("\r\n", "\n"), shown)
+                        body, = self.sent(text.replace("\n", end))
+                        self.assertEqual([body["text"].count(part) for part in ("zq1", "kod", "x.com", out.LINK_MARK)],
+                                         [1, 1, 0, 1])
+
+    def test_a_long_reply_is_read_in_one_pass(self):
+        """Six table scans at most, whatever the reply holds: the work grows as the text does."""
+        for part in (f"{ONE}\n```\nzqkod\n```\n{TWO}\n\n", "| a | b |\n| -\u200b | - |\n| x.com | c |\n", "```\n| a\n",
+                     "a\r| b |\x85| - |\n```\u200b\n", "| - | - |\n", "x.com \u200b"):
+            text = (part * 8000)[:8000]
+            with self.subTest(part=part):
+                with mock.patch.object(out, "_tables", side_effect=out._tables) as scan:
+                    out._links(text)
+                self.assertLessEqual(scan.call_count, 6)
+                self.assertLessEqual(sum(len(call.args[0]) for call in scan.call_args_list), 6 * len(text))
+                took = []
+                for _ in range(5):  # processor time, the best of five: the load of the machine is not in it
+                    start = time.process_time()
+                    out._links(text)
+                    took.append(time.process_time() - start)
+                self.assertLess(min(took), 0.2)
 
 
 MESSAGE = 4000  # the characters of one Telegram message (jarvis.talk_outbound.CAPS)

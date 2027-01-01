@@ -33,6 +33,7 @@ table or chart that the outbound guard still refuses becomes LINK_MARK whole. Th
 import re
 import unicodedata
 from dataclasses import dataclass, replace
+from os.path import normcase
 
 from jarvis import talk_boundary as tb
 from jarvis.talk_mirror import plan_mirror
@@ -265,14 +266,31 @@ def _stays(line):
     return bool(_card_lines(line) or _KEY_RE.search(folded))
 
 
-def _table_lines(text):
-    """[(first line, line after the last)] of each table in text; the parts of one cut by a code block are one."""
+def _plain(text):
+    """True when a code block in text may keep two tables apart: each line end is LF or CRLF, no fence line holds a
+    character that the guard does not see, and there is no card line, which holds the reply with the table it is in."""
+    text = text.replace("\r\n", "\n")
+    return _flat(text) == text and not _card_lines(text) and not any(
+        "```" in seen and seen != line for line, seen in zip(text.split("\n"), _visible(text).split("\n")))
+
+
+def _cut(gap):
+    """True when the code block in gap, the text between two tables, cut one table in two. A block that opens on a line
+    of its own, with no cell on it, comes after a table that ended: the two stay two tables (PK4TGOUT2)."""
+    rest = gap.removeprefix("\r")
+    return not rest.startswith("\n") or "|" in rest[1:].split("\n", 1)[0]
+
+
+def _table_lines(text, plain):
+    """[(first line, line after the last)] of each table in text; the parts of one cut by a code block are one. When the
+    reply is not _plain, a code block between two refused tables always makes them one."""
     out, line, at, was = [], 0, 0, False
     for start, (end, pre) in sorted(_tables(text).items()):
         gap = text[at:start]
         first = line + gap.count("\n")
         line = first + text.count("\n", start, end)
-        if out and (first < out[-1][1] or was and pre is None and (first == out[-1][1] or "```" in gap)):
+        if out and (first < out[-1][1] or was and pre is None and (
+                first == out[-1][1] or (_cut(gap) if plain else "```" in gap))):
             out[-1] = (out[-1][0], line + 1)
         else:
             out.append((first, line + 1))
@@ -282,15 +300,19 @@ def _table_lines(text):
 
 def _read_tables(text):
     """[(first, end)] of _table_lines in the lines of text as written, for each way a line end is read: as written (the
-    pictures), a lone CR as LF (the formatter) and each line end as LF (the phone). Tables that share a line are one."""
-    found = _table_lines(text)  # with its CRLF too: a "\r" left after a closing fence joins the block to its table
-    text = text.replace("\r\n", "\n")  # as many lines
-    for reading in {text.replace("\r", "\n"), _flat(text)}:
-        at, owner = 0, []  # owner[n]: the line of text that line n of this reading is a part of
-        for i, line in enumerate(text.split("\n")):
-            owner += [i] * (reading.count("\n", at, at + len(line)) + 1)
-            at += len(line) + 1
-        found += [(owner[first], owner[end - 1] + 1) for first, end in _table_lines(reading)]
+    pictures), a lone CR as LF (the formatter) and each line end as LF (the phone). Tables that share a line are one. The
+    tables of text without the characters that the guard does not see are added: a zero-width space hides a delimiter."""
+    plain, found = _plain(text), []
+    bare = "".join(c for c in text if c in "\n\t" or ord(c) in _BREAKS or not _invisible(c))  # as many lines
+    for text in dict.fromkeys((text, bare)):
+        found += _table_lines(text, plain)  # with its CRLF too: a "\r" left after a closing fence joins block and table
+        text = text.replace("\r\n", "\n")  # as many lines
+        for reading in {text.replace("\r", "\n"), _flat(text)}:
+            at, owner = 0, []  # owner[n]: the line of text that line n of this reading is a part of
+            for i, line in enumerate(text.split("\n")):
+                owner += [i] * (reading.count("\n", at, at + len(line)) + 1)
+                at += len(line) + 1
+            found += [(owner[first], owner[end - 1] + 1) for first, end in _table_lines(reading, plain)]
     out = []
     for first, end in sorted(found):
         if out and first < out[-1][1]:
@@ -709,7 +731,10 @@ def _documents(line, run, base, pictures):
         return ()  # the whole text as written, chart sources included, has passed the filter
     used = 2 + len(base) + len(pictures)
     # a file costs one unit like a message; what one whole step cannot pay for stays a name
-    files = tuple(dict.fromkeys(run.shown))[:max(0, run.budget - 1 - used)]
+    once = {}  # a file named in two letter cases is one file, as Windows compares names; its first spelling goes
+    for name in run.shown:
+        once.setdefault(normcase(name), name)
+    files = tuple(once.values())[:max(0, run.budget - 1 - used)]
     if files and run.left < used + len(files):
         raise _Stop  # the next step has the budget: nothing is recorded or sent now
     return files
