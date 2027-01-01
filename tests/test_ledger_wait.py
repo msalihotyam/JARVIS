@@ -1,0 +1,305 @@
+"""LEDGERWAIT1: a job child waits up to 60 s for the run ledger, every other process at most 15 s.
+
+The lock is a fake one: ``BEGIN IMMEDIATE`` on a real database is refused until
+a fake clock passes a moment. Nothing really waits and no real clock is read.
+"""
+
+import ast
+import sqlite3
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from jarvis import clarify, memory, start_dialog, work_intake, work_proc
+from jarvis.core import AgentCore
+from jarvis.memory import JOB_CHILD_BUSY, SQLiteMemoryStore
+from jarvis.registry import ToolRegistry
+from jarvis.ui.backend import Backend
+from jarvis.work_ledger import RunSize, RunState
+from jarvis.work_plan import Plan, PlanBudget, PlanCheck, PlanSlice
+
+JARVIS = Path(memory.__file__).resolve().parent
+T0 = datetime(2026, 10, 27, 9, 0, tzinfo=timezone.utc)
+ROOT = "C:/LEDGERWAIT1-project"
+FOREVER = float("inf")
+SHORT_S, LONG_S = 15.0, 60.0
+IDEA = "Bana bir yemek tarifi uygulaması yap"
+ROUND1 = [{"slot": "goal", "text": "Uygulamanın asıl amacı ne?"},
+          {"slot": "users", "text": "Kimler kullanacak?"},
+          {"slot": "platform", "text": "Hangi platformda çalışacak?"}]
+
+
+class Disk:
+    """A clock that only the waits move, and the moment until which the write lock is held."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.until = 0.0
+        self.tries = 0
+        self.sleeps = []
+        self.error = None  # raised instead of "busy"
+        self.raised = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def lock(self, seconds):
+        self.until = self.now + seconds
+        self.started, self.tries, self.sleeps, self.raised = self.now, 0, [], []
+
+    @property
+    def waited(self):
+        return self.now - self.started
+
+    def begin(self, wait_s):
+        self.tries += 1
+        if self.error is not None:
+            raise self.error
+        if self.until <= self.now:
+            return
+        if self.until - self.now <= wait_s:
+            self.now = self.until
+            return
+        self.now += wait_s
+        busy = sqlite3.OperationalError("database is locked")
+        busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        self.raised.append(busy)
+        raise busy
+
+
+def _plan():
+    return Plan(
+        goal="repair source", project_root=ROOT,
+        slices=(PlanSlice("s1", "repair a", ("src/a.py",), ("c1",)),),
+        targets=("src/a.py",), connector_classes=(), operation_classes=(),
+        checks=(PlanCheck("c1", ("python", "-m", "unittest", "tests.test_a"), 60, 4096, ()),),
+        budgets=PlanBudget(10, 5, 3, 7200, 50), child_count=1,
+        expires_at=4102444800, new_dependencies=(),
+    )
+
+
+def _core(store):
+    return AgentCore(ToolRegistry(), store)
+
+
+def _create(store, run_id="run-a"):
+    return _core(store).create_project_run(
+        run_id, _plan(), project_root=ROOT, jarvis_repo=False, size=RunSize.LARGE,
+        boot_id="boot-1", at=T0)
+
+
+class _Case(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.db = Path(temp.name) / "ledger.db"
+        self.disk = disk = Disk()
+
+        class Locked:
+            """The real connection, but its write lock is the fake disk's."""
+
+            wait_s = 5.0
+
+            def __init__(self, connection):
+                self._connection = connection
+
+            def __getattr__(self, name):
+                return getattr(self._connection, name)
+
+            def execute(self, sql, *args):
+                if sql.startswith("PRAGMA busy_timeout"):
+                    self.wait_s = int(sql.split("=")[1]) / 1000
+                if sql == "BEGIN IMMEDIATE":
+                    disk.begin(self.wait_s)
+                return self._connection.execute(sql, *args)
+
+        real = memory._begin_immediate
+        for patch in (
+            mock.patch.object(memory, "_begin_immediate",
+                              lambda connection, *limits: real(Locked(connection), *limits)),
+            mock.patch.object(memory, "time",
+                              SimpleNamespace(monotonic=disk.monotonic, sleep=disk.sleep)),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        SQLiteMemoryStore(self.db)  # the database file is there, as in every child
+
+    def counts(self):
+        """Every work table's row count, read past the store."""
+        connection = sqlite3.connect(self.db)
+        try:
+            names = [row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'work_%' ORDER BY name")]
+            self.assertIn("work_lease", names)
+            return {name: connection.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]  # nosec B608 - table names of the schema
+                    for name in names}
+        finally:
+            connection.close()
+
+    def refused(self, call, limit_s):
+        """``call`` under a lock that never ends: the last busy error comes out at the limit, no row."""
+        before = self.counts()
+        self.disk.lock(FOREVER)
+        with self.assertRaises(sqlite3.OperationalError) as caught:
+            call()
+        self.assertIs(caught.exception, self.disk.raised[-1])
+        self.assertAlmostEqual(self.disk.waited, limit_s, places=2)
+        self.assertLessEqual(self.disk.waited, limit_s + 0.001)
+        self.disk.lock(0)
+        self.assertEqual(self.counts(), before)
+
+    # -- the store that each child entry point really makes --------------------------------
+
+    def _captured(self, target, call):
+        class Made(Exception):
+            pass
+
+        seen = []
+
+        def core(_registry, store):
+            seen.append(store)
+            raise Made
+
+        with mock.patch(target, core), self.assertRaises(Made):
+            call()
+        return seen[0]
+
+    def child_stores(self):
+        proc = {"--db": str(self.db), "--mode": "recover", "--boot": "boot-1"}
+        intake = {"--db": str(self.db), "--mode": "show"}
+        return {
+            "work_proc._work": lambda: self._captured(
+                "jarvis.core.AgentCore", lambda: work_proc._work(proc, None, None)),
+            "work_proc._Live": lambda: work_proc._Live({"--db": str(self.db)}, {})._store(),
+            "work_intake._work": lambda: self._captured(
+                "jarvis.work_intake.AgentCore", lambda: work_intake._work(intake, None, None, {})),
+            "start_dialog.open_core": lambda: start_dialog.open_core(self.db).memory,
+        }
+
+
+class JobChildTest(_Case):
+    def test_a_job_child_keeps_its_row_after_a_40_s_lock(self):
+        for number, (name, make) in enumerate(self.child_stores().items()):
+            with self.subTest(name):
+                store = make()
+                self.disk.lock(40)
+                _create(store, f"run-{number}")
+                self.assertAlmostEqual(self.disk.waited, 40, places=2)
+                self.assertGreater(self.disk.tries, 3)
+                self.assertIsNotNone(SQLiteMemoryStore(self.db).latest_work_run(f"run-{number}"))
+
+    def test_neg_after_the_long_limit_the_original_error_and_no_row(self):
+        for name, make in self.child_stores().items():
+            with self.subTest(name):
+                store = make()
+                self.refused(lambda: _create(store), LONG_S)
+
+    def test_neg_the_long_limit_also_ends_after_12_attempts(self):
+        """A lock that refuses without a wait: the attempts end it, not the time."""
+        store = work_proc._child_store(self.db)
+        self.disk.lock(FOREVER)
+        with mock.patch.object(memory, "_BUSY_TIMEOUT_S", 0.0), \
+                mock.patch.object(self.disk, "begin", side_effect=self._refuse_at_once):
+            with self.assertRaises(sqlite3.OperationalError) as caught:
+                _create(store)
+        self.assertIs(caught.exception, self.disk.raised[-1])
+        self.assertEqual(len(self.disk.raised), 12)
+        self.assertEqual(len(self.disk.sleeps), 11)
+
+    def _refuse_at_once(self, _wait_s):
+        busy = sqlite3.OperationalError("database is locked")
+        busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        self.disk.raised.append(busy)
+        raise busy
+
+    def test_neg_another_error_is_raised_at_once(self):
+        full = sqlite3.OperationalError("disk I/O error")
+        full.sqlite_errorcode = sqlite3.SQLITE_IOERR
+        for name, make in {**self.child_stores(), "window": lambda: SQLiteMemoryStore(self.db)}.items():
+            with self.subTest(name):
+                store = make()
+                before = self.counts()
+                self.disk.lock(0)
+                self.disk.error = full
+                with self.assertRaises(sqlite3.OperationalError) as caught:
+                    _create(store)
+                self.disk.error = None
+                self.assertIs(caught.exception, full)
+                self.assertEqual((self.disk.tries, self.disk.sleeps, self.disk.waited), (1, [], 0))
+                self.assertEqual(self.counts(), before)
+
+    def test_neg_a_child_waits_longer_for_the_ledger_only(self):
+        store = work_proc._child_store(self.db)
+        self.refused(lambda: _core(store).start_session("chat"), SHORT_S)
+        self.refused(lambda: work_proc._child_store(self.db), SHORT_S)  # the open is no ledger write
+
+
+class ShortLimitTest(_Case):
+    def window(self):
+        return Backend._memory(SimpleNamespace(memory_database=self.db))
+
+    def test_neg_the_window_process_never_waits_past_15_s(self):
+        store = self.window()
+        _create(store)
+        core = _core(store)
+        self.refused(lambda: core.advance_project_run(
+            "run-a", RunState.AWAITING_APPROVAL, boot_id="boot-1", at=T0), SHORT_S)
+        self.assertIs(store.latest_work_run("run-a").state, RunState.PLANNING)
+        self.refused(self.window, SHORT_S)
+        # A child's store in the same process does not change the window's own.
+        work_proc._child_store(self.db)
+        self.refused(lambda: _create(store, "run-b"), SHORT_S)
+        self.refused(lambda: _create(self.window(), "run-b"), SHORT_S)
+
+    def test_neg_a_chat_turn_keeps_the_short_limit(self):
+        core = _core(self.window())
+
+        def say(text, turn):
+            return core.clarify_turn("conv-1", text, turn=turn, boot_id="boot-1",
+                                     at=T0 + timedelta(minutes=turn), propose=lambda kind, context: ROUND1)
+
+        self.assertEqual(say(IDEA, 1), clarify.CONFIRM_PROMPT)
+        self.refused(lambda: say("evet", 2), SHORT_S)
+        self.assertEqual(core.memory.work_runs_open(), [])
+
+    def test_the_defaults_are_the_limits_of_before(self):
+        self.assertEqual((memory._WRITE_BUSY_ATTEMPTS, memory._WRITE_BUSY_TOTAL_S), (3, SHORT_S))
+        self.assertEqual(JOB_CHILD_BUSY, (12, LONG_S))
+        self.assertEqual(memory.SCHEMA_VERSION, 10)
+        self.assertIsNone(SQLiteMemoryStore(self.db)._ledger_busy)
+
+    def test_neg_only_the_child_entry_points_ask_for_the_long_limit(self):
+        """A new user of the long limit, in the window's process or not, has to be added here by hand."""
+        found = set()
+        for path in sorted(JARVIS.rglob("*.py")):
+            text = path.read_text(encoding="utf-8")
+            if not any(word in text for word in ("_ledger_busy", "JOB_CHILD_BUSY", "for_job_child", "_child_store")):
+                continue
+            if path.name == "memory.py" and path.parent == JARVIS:
+                continue
+            self._users(ast.parse(text), path.relative_to(JARVIS).as_posix(), "", found)
+        self.assertEqual(found, {
+            ("work_proc.py", "_child_store"), ("work_proc.py", "_work"), ("work_proc.py", "_Live._store"),
+            ("work_intake.py", "_work"), ("start_dialog.py", "open_core"),
+        })
+
+    def _users(self, node, file, where, found):
+        for child in ast.iter_child_nodes(node):
+            inner = where
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                inner = f"{where}.{child.name}".lstrip(".")
+            elif getattr(child, "id", getattr(child, "attr", None)) in (
+                    "JOB_CHILD_BUSY", "for_job_child", "_child_store", "_ledger_busy"):
+                found.add((file, where))
+            self._users(child, file, inner, found)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1235,6 +1235,11 @@ _BUSY_TIMEOUT_S = 5.0
 _WRITE_BUSY_ATTEMPTS = 3
 _WRITE_BUSY_BACKOFF_S = (0.05, 0.2)
 _WRITE_BUSY_TOTAL_S = 15.0
+#: The longer limits (attempts, total seconds) of a job child process, which no
+#: one watches (LEDGERWAIT1). Only a child's own entry point gives them to its
+#: store, by ``for_job_child``; the window, a chat turn and the service never
+#: do, they would freeze.
+JOB_CHILD_BUSY = (12, 60.0)
 
 
 def _is_busy(error: sqlite3.OperationalError) -> bool:
@@ -1242,10 +1247,14 @@ def _is_busy(error: sqlite3.OperationalError) -> bool:
     return ((getattr(error, "sqlite_errorcode", None) or 0) & 0xFF) == sqlite3.SQLITE_BUSY
 
 
-def _begin_immediate(connection: sqlite3.Connection) -> None:
-    """``BEGIN IMMEDIATE`` with the bounded busy retry above."""
+def _begin_immediate(
+    connection: sqlite3.Connection, busy: tuple[int, float] | None = None
+) -> None:
+    """``BEGIN IMMEDIATE`` with the bounded busy retry above; ``busy`` is
+    (attempts, total seconds), None the two defaults as they are now."""
+    attempts, total_s = busy or (_WRITE_BUSY_ATTEMPTS, _WRITE_BUSY_TOTAL_S)
     started = time.monotonic()
-    for attempt in range(1, _WRITE_BUSY_ATTEMPTS + 1):
+    for attempt in range(1, attempts + 1):
         try:
             connection.execute("BEGIN IMMEDIATE")
         except sqlite3.OperationalError as error:
@@ -1254,9 +1263,9 @@ def _begin_immediate(connection: sqlite3.Connection) -> None:
             if connection.in_transaction:
                 connection.rollback()
             remaining = 0.0
-            if attempt < _WRITE_BUSY_ATTEMPTS:
+            if attempt < attempts:
                 pause = _WRITE_BUSY_BACKOFF_S[min(attempt, len(_WRITE_BUSY_BACKOFF_S)) - 1]
-                remaining = _WRITE_BUSY_TOTAL_S - (time.monotonic() - started) - pause
+                remaining = total_s - (time.monotonic() - started) - pause
             if remaining <= 0:
                 _log.warning(
                     "store write gave up after %d busy attempt(s) in %.2f s: %s",
@@ -1265,7 +1274,7 @@ def _begin_immediate(connection: sqlite3.Connection) -> None:
                 raise
             _log.warning(
                 "store write busy (attempt %d of %d): %s; whole transaction retried in %.2f s",
-                attempt, _WRITE_BUSY_ATTEMPTS, error, pause,
+                attempt, attempts, error, pause,
             )
             time.sleep(pause)
             wait_ms = int(min(_BUSY_TIMEOUT_S, remaining) * 1000)
@@ -1466,6 +1475,9 @@ def _work_run_from_row(row: sqlite3.Row) -> WorkRun:
 
 
 class SQLiteMemoryStore:
+    #: The busy limits of the work ledger's writers; None the defaults.
+    _ledger_busy: tuple[int, float] | None = None
+
     def __init__(self, database_path: str | Path) -> None:
         self.database_path = Path(database_path)
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
@@ -11801,7 +11813,7 @@ class SQLiteMemoryStore:
             # Must precede the transaction: SQLite refuses a safety-level
             # change inside one.
             connection.execute("PRAGMA synchronous = FULL")
-            _begin_immediate(connection)
+            _begin_immediate(connection, self._ledger_busy)
             yield connection
             connection.commit()
             try:
@@ -12284,3 +12296,9 @@ class SQLiteMemoryStore:
                 "SELECT * FROM notify_outbox WHERE outbox_id > ? ORDER BY outbox_id", (after_id,)
             ).fetchall()
         return [dict(row) for row in rows]
+
+
+def for_job_child(store: SQLiteMemoryStore) -> SQLiteMemoryStore:
+    """This one store's ledger writes wait as long as a job child may (``JOB_CHILD_BUSY``)."""
+    store._ledger_busy = JOB_CHILD_BUSY
+    return store
