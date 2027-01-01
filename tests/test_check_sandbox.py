@@ -137,6 +137,21 @@ class _Case(unittest.TestCase):
         """For a test about the command's own process: the start step before it is left out."""
         return mock.patch.object(fence, "_verify_desktop", _gives(None))
 
+    @contextlib.contextmanager
+    def seen_end(self):
+        """Runs without the start step; the list is filled once the program is seen to end."""
+        wait, late = fence._k32.WaitForSingleObject, []
+
+        def waited(handle, milliseconds):
+            state = wait(handle, milliseconds)
+            if state == 0 and milliseconds == 50:  # the program ended within this wait
+                late.append(1)
+            return state
+
+        with self.without_step(), \
+                mock.patch.object(fence._k32, "WaitForSingleObject", waited):
+            yield late
+
     def step(self, code):
         """The start step with other code; NAME in it is the name it would have to say."""
         def verify(*args):
@@ -1585,16 +1600,7 @@ class EndTest(_Case):
 
     def last_reading(self, value):
         """A run whose program has ended before the clock says ``value`` for the first time."""
-        wait, late = fence._k32.WaitForSingleObject, []
-
-        def waited(handle, milliseconds):
-            state = wait(handle, milliseconds)
-            if state == 0 and milliseconds == 50:  # the program ended within this wait
-                late.append(1)
-            return state
-
-        with self.without_step(), \
-                mock.patch.object(fence._k32, "WaitForSingleObject", waited):
+        with self.seen_end() as late:
             return self.go("", clock=lambda: value if late else 0.0)
 
     def test_neg_an_end_just_past_the_limit_counts_as_past_it(self):
@@ -1802,13 +1808,64 @@ class EndTest(_Case):
 class TrueEndTest(_Case):
     """A command always ends, and what is said of its end and its clean-up is true (PK5SAND1)."""
 
+    def test_neg_an_end_past_the_real_limit_is_no_pass(self):
+        """The program ends by itself with 0; the given clock saw none of the time."""
+        for name, clock in (("still", lambda: 5.0), ("back", itertools.count(0, -1).__next__)):
+            for passed, expected in ((_PATIENCE, (True, None, True)),
+                                     (_PATIENCE - 1, (False, 0, True))):
+                with self.subTest(clock=name, passed=passed), self.seen_end() as late, \
+                        mock.patch.object(fence.time, "monotonic",
+                                          lambda late=late, passed=passed: passed if late else 0.0):
+                    result = self.go("", clock=clock)
+                    self.assertEqual((result.timed_out, result.exit_code, result.cleaned),
+                                     expected)
+
+    def test_neg_what_is_no_clock_is_refused_before_anything_is_made(self):
+        for odd in (None, 5.0, "now"):
+            with self.subTest(odd=odd), mock.patch.object(
+                    fence, "_open_mark", side_effect=AssertionError("something was made")):
+                self.assertEqual(self.refused("clock", self.go, "", clock=odd), "not callable")
+
+    def test_neg_a_first_reading_that_is_no_usable_number_is_refused(self):
+        for odd in (None, 10**400, -10**400, "5", 5j, [5.0]):
+            with self.subTest(odd=type(odd)), self.without_step(), \
+                    mock.patch.object(fence._k32, "ResumeThread",
+                                      side_effect=AssertionError("it was started")):
+                self.refused("clock", self.go, "", clock=_gives(odd))
+                self.assertEqual(self.left(), [])
+
+    def test_neg_a_later_reading_that_is_no_usable_number_ends_the_run(self):
+        """The program has run by then, so this is no refusal: a result that is no pass."""
+        for odd in (None, 10**400, -10**400, "5"):
+            with self.subTest(odd=type(odd)):
+                then = itertools.chain([0.0], itertools.repeat(odd)).__next__
+                with self.without_step():
+                    during = self.go("time.sleep(20)", clock=then)
+                with self.seen_end() as late:
+                    after = self.go("", clock=lambda late=late, odd=odd: odd if late else 0.0)
+                for result in (during, after):
+                    self.assertEqual((result.timed_out, result.exit_code, result.cleaned),
+                                     (True, None, True))
+                self.assertEqual(self.left(), [])
+
     def test_standing_clock_still_ends_the_command(self):
+        real = time.monotonic
         for name, clock in (("still", _gives(5.0)), ("back", itertools.count(0, -1).__next__)):
-            with self.subTest(clock=name), self.without_step():
+            read = []
+
+            def reading(read=read):
+                read.append(real())
+                return read[-1]
+
+            with self.subTest(clock=name), self.without_step(), \
+                    mock.patch.object(fence.time, "monotonic", reading):
                 result = self.go("time.sleep(20)", clock=clock, timeout_s=0.5)
                 self.assertEqual((result.timed_out, result.exit_code, result.cleaned),
                                  (True, None, True))
                 self.assertEqual(self.left(), [])
+                # The upper bound, in readings and not in seconds, so a busy PC changes nothing:
+                # the first reading past the limit ends the wait, one more follows the loop.
+                self.assertEqual(sum(now - read[0] >= 0.5 for now in read), 2)
 
     def refusing(self, *paths):
         """``os.lstat`` that is refused for ``paths`` alone."""
@@ -1903,6 +1960,24 @@ class TrueEndTest(_Case):
                                lambda number: (closed.append(number), close(number))):
             _, number = self.unopened("open", 1)
         self.assertEqual(closed.count(number), 1)
+
+    def test_neg_a_pipe_closed_by_the_failed_open_keeps_the_first_failure(self):
+        closed = []
+
+        def opened(what, *args, **kwargs):
+            if type(what) is not int:
+                return open(what, *args, **kwargs)
+            os.close(what)  # so the close of the fence fails with a plain OSError
+            closed.append(what)
+            raise PermissionError(13, "refused")
+
+        with self.without_step(), mock.patch.object(fence, "open", opened, create=True), \
+                mock.patch.object(fence._k32, "ResumeThread",
+                                  side_effect=AssertionError("it was started")):
+            self.assertEqual(self.refused("sandbox_missing", self.go, ""),
+                             "open an output pipe (PermissionError)")
+        self.assertEqual(len(closed), 1)
+        self.assertEqual(self.left(), [])
 
     def test_neg_a_pipe_given_to_a_number_is_no_longer_ours(self):
         with fence._pipes() as (_child, ours):

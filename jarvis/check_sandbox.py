@@ -997,6 +997,15 @@ def _in_time(passed: float, limits: Limits) -> bool:
     return math.isfinite(passed) and passed < limits.timeout_s
 
 
+def _reading(clock: Callable[[], float]) -> float:
+    """What the clock says; what is no number of a usable size is no finite number."""
+    said: Any = clock()
+    try:
+        return float(said) if isinstance(said, (int, float)) else math.nan
+    except OverflowError:
+        return math.inf
+
+
 def _watch(token: Any, container: str, desktop: Any, command: tuple[str, ...], folder: Path,
            place: str, limits: Limits, clock: Callable[[], float]) -> tuple[FenceResult, str]:
     """Run ``command`` in the folder ``place`` of the call: the result, and what
@@ -1023,18 +1032,19 @@ def _watch(token: Any, container: str, desktop: Any, command: tuple[str, ...], f
                                           args=(stream, cap, sink, over))
                 readers.append((reader, stream))
                 reader.start()
-        began, started = time.monotonic(), clock()
+        began, started = time.monotonic(), _reading(clock)
         if not math.isfinite(started):
             raise FenceRefused("clock", "the clock gives no finite number")
         _need(_k32.ResumeThread(made.hThread) == 1, "let the process run")
         while (state := _k32.WaitForSingleObject(made.hProcess, 50)) == _WAIT_TIMEOUT:
             # The real time as well: the given clock can stand still or go back.
-            if not (_in_time(clock() - started, limits)
+            if not (_in_time(_reading(clock) - started, limits)
                     and _in_time(time.monotonic() - began, limits)):
                 break
         # Once more after the loop: the process can end past its limit within one wait.
-        duration = clock() - started
-        timed_out = state == _WAIT_TIMEOUT or not _in_time(duration, limits)
+        duration, real = _reading(clock) - started, time.monotonic() - began
+        timed_out = (state == _WAIT_TIMEOUT or not _in_time(duration, limits)
+                     or not _in_time(real, limits))
         code = _D()
         if (state == 0 and not timed_out
                 and _k32.GetExitCodeProcess(made.hProcess, ctypes.byref(code))):
@@ -1111,6 +1121,8 @@ def run(argv: Sequence[str], copy: Any, runtime: Any, limits: Limits, *,
     """
     checked = _checked_argv(argv)
     _check_limits(limits)
+    if not callable(clock):
+        raise FenceRefused("clock", "not callable")
     _need(_IS_WINDOWS, "only Windows has this fence")
     program, source = _folder(copy, "copy"), _folder(runtime, "runtime")
     root = _work_root(limits.work_root, (program, source))
