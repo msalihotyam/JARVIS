@@ -55,6 +55,7 @@ DRIVE_FORM = re.compile(r"[A-Za-z]:[\\/][^:]*")
 MOUNT_POINT = 0xA0000003  # reparse tag of a junction; the name in ``stat`` exists on Windows only
 # Events that carry neither an answer nor a failure: only these are skipped with a key twice.
 NOISE_EVENTS = frozenset({"thread.started", "turn.started", "turn.completed", "item.started", "item.updated"})
+KNOWN_EVENTS = NOISE_EVENTS | {"item.completed", "turn.failed", "error"}
 # A line that is no JSON must hold none of these to count as plain text. Nothing looks further into it. The
 # last one is what the runner puts where it could not decode a byte.
 NOT_PLAIN = ("{", "\\u", "\\x", "\ufffd")
@@ -174,6 +175,30 @@ def _noise(line: str) -> bool:
     return len(kinds) == 1 and type(kinds[0]) is str and kinds[0] in NOISE_EVENTS
 
 
+def _bad_name(line: str) -> bool:
+    """Whether an event line with U+FFFD (a byte the runner could not decode) has it in a name, or is no known event.
+
+    The names are every key, the event's type and the item's type. In the other texts a reviewer may quote it.
+    """
+    if "\ufffd" not in line:
+        return False
+    keys: list[str] = []
+
+    def pairs_of(pairs: list[tuple[str, Any]]) -> tuple[tuple[str, Any], ...]:
+        keys.extend(key for key, _ in pairs)
+        return tuple(pairs)  # an object becomes a tuple, so a key twice stays; a list stays one
+
+    try:
+        event = json.loads(line, object_pairs_hook=pairs_of)
+        kinds = [value for key, value in event if key == "type"]
+        items = [value for key, value in event if key == "item" and type(value) is tuple]
+        names = keys + [str(value) for item in items for key, value in item if key == "type"]
+    except (ValueError, RecursionError):
+        return True
+    return not kinds or any(type(kind) is not str or kind not in KNOWN_EVENTS for kind in kinds) \
+        or any("\ufffd" in name for name in names)
+
+
 def _has_event(output: str) -> bool:
     """Whether the program got as far as an event line, a cut or odd one too. It refuses its arguments before.
 
@@ -193,14 +218,15 @@ def _answer(output: str) -> tuple[str, bool]:
     """Last agent message, whole, and whether a failure event or a line nobody can vouch for was seen.
 
     A line is blank, a JSON object (an event) or something else. Something else is skipped only as plain text:
-    no JSON value and nothing of ``NOT_PLAIN`` in it. An event with a repeated key fails too, if it is no noise.
+    no JSON value and nothing of ``NOT_PLAIN`` in it. An event with a repeated key fails too, if it is no noise,
+    and one with a byte that could not be decoded, if ``_bad_name`` says so.
     """
     answer, failed = "", False
     for line in output.split("\n"):  # not splitlines: U+2028 may stand raw inside a JSON string
         try:
             event = json.loads(line, object_pairs_hook=_unique_keys)
         except _RepeatedKey:  # two readers could take two different answers from it
-            failed = failed or not _noise(line)
+            failed = failed or not _noise(line) or _bad_name(line)
             continue
         except RecursionError:  # nobody can say what it holds, a failure event too
             failed = True
@@ -214,7 +240,7 @@ def _answer(output: str) -> tuple[str, bool]:
         if type(event) is not dict:
             failed = True
             continue
-        if event.get("type") in ("turn.failed", "error"):
+        if event.get("type") in ("turn.failed", "error") or _bad_name(line):
             failed = True
         item = event.get("item")
         if event.get("type") == "item.completed" and type(item) is dict and item.get("type") == "agent_message" \

@@ -689,6 +689,14 @@ class CodexReviewWorkerTests(unittest.TestCase):
                 with self.subTest(bad=bad[:40], later=later[:30]):
                     self.assertEqual(self.finish(bad + "\n" + later).status, "failed")
 
+    def test_neg_a_failed_review_stays_failed_after_a_plain_or_blank_line(self):
+        for bad in ('{"type":"turn.failed"}', '{"type":"error"}', '{"type":"item.completed","a":1,"a":2}', "[" * 100_000,
+                    "9" * 5000, "[]", "warning: {", '{"type":"turn.failed\ufffd"}'):
+            for later in ("not json", "", " \t ", "\r"):
+                for output in (f"{bad}\n{later}\n{message(REVIEW)}", f"{message(REVIEW)}\n{bad}\n{later}"):
+                    with self.subTest(bad=bad[:40], later=later, start=output[:30]):
+                        self.assertEqual(self.finish(output).status, "failed")
+
     def test_neg_an_unreadable_event_line_is_a_failed_review(self):
         event = '{"type":"turn.failed"}'
         bad = {"long number": '{"type":"turn.failed","n":' + "9" * 5000 + "}", "cut": '{"type":"turn.failed","error":{"mess',
@@ -751,6 +759,54 @@ class CodexReviewWorkerTests(unittest.TestCase):
     def test_neg_json_that_is_no_object_fails(self):
         self.never_a_pass({line[:20]: line for line in (
             "[]", "[1]", '"text"', '""', "7", "-1.5e3", "true", "false", "null", " null ", "NaN", "9" * 5000, "[" + "9" * 5000 + "]")})
+
+    def undecodable(self, *lines):
+        """Each line as the runner hands it over, one bad byte or more in it; never a pass."""
+        decoded = {repr(line): line.decode("utf-8", "replace") for line in lines}
+        for line in decoded.values():
+            self.assertIn("\ufffd", line)
+            self.assertIs(type(json.loads(line)), dict)
+        self.never_a_pass(decoded)
+
+    def test_neg_a_bad_byte_in_the_type_value_fails(self):
+        self.undecodable(b'{"type":"turn.fail\xffed"}', b'{"type":"\xfferror"}', b'{"type":"error\xc3"}', b'{"type":"turn.started\xff"}',
+                         b'{"type":["turn.failed\xff"]}', b'{"type":"turn.started\xff","a":1,"a":2}')
+
+    def test_neg_a_bad_byte_in_a_key_fails(self):
+        self.undecodable(
+            b'{"ty\xffpe":"turn.failed"}', b'{"type\xff":"turn.failed","type":"turn.started"}',
+            b'{"type":"item.completed","it\xffem":{"type":"agent_message","text":"no"}}',
+            b'{"type":"item.completed","item":{"ty\xffpe":"agent_message","text":"no"}}',
+            b'{"type":"item.completed","item":{"type":"agent_message","te\xffxt":"no"}}',
+            b'{"type":"item.completed","item":{"type":"reasoning","a":[1,[{"b":{"\xff":1}}]]}}',
+            b'{"type":"turn.completed","usage":[{"\xff":1}]}',
+            b'{"ty\xffpe":"turn.failed","type":"turn.started","a":1,"a":2}', b'{"type":"turn.started","a":{"\xff":1},"a":2}')
+
+    def test_neg_a_bad_byte_in_the_item_type_fails(self):
+        self.undecodable(
+            b'{"type":"item.completed","item":{"type":"agent_mess\xffage","text":"no"}}', b'{"type":"item.started","item":{"type":"\xff"}}',
+            b'{"type":"item.completed","item":{"type":["err\xffor"]}}',
+            b'{"type":"item.started","item":{"type":"err\xffor"},"item":{"type":"reasoning"}}')
+
+    def test_neg_an_unknown_event_with_a_bad_byte_fails(self):
+        self.undecodable(b'{"type":"turn.aborted","message":"caf\xe9"}', b'{"message":"caf\xe9"}', b'{"type":null,"message":"caf\xe9"}',
+                         b'{"type":7,"message":"caf\xe9"}', b'{"type":{"type":"error"},"message":"caf\xe9"}',
+                         b'{"type":"Turn.started","message":"caf\xe9"}', b'{"type":"item.completed ","message":"caf\xe9"}')
+        self.assertTrue(cr._bad_name('{"type":"turn.started","text":"\ufffd"'))  # a line it cannot read is not trusted
+
+    def test_an_answer_that_quotes_the_replacement_character_passes(self):
+        answer = REVIEW + " \ufffd"
+        quoting = json.dumps({"type": "item.completed", "item": {"id": "\ufffd", "type": "agent_message", "text": answer}},
+                             ensure_ascii=False)
+        self.assertIn("\ufffd", quoting)
+        others = [json.dumps({"type": kind, "item": {"type": "reasoning", "text": "\ufffd", "list": ["\ufffd", {"type": "\ufffd"}]}},
+                             ensure_ascii=False) for kind in (*sorted(cr.NOISE_EVENTS), "item.completed")]
+        others += ['{"type":"turn.started","a":"\ufffd","a":2}', '{"type":"item.completed","item":"\ufffd"}',
+                   '{"type":"new.event","text":"a clean line"}']
+        for other in others:
+            with self.subTest(other=other):
+                result = self.finish(f"{other}\n{quoting}\n{other}")
+                self.assertEqual((result.status, result.summary), ("completed", answer))
 
     def test_a_plain_text_line_without_a_brace_is_skipped(self):
         for line in ("", " \t ", "\r", "\xa0", "not json", "Reading prompt from stdin...", "\u8b66\u544a", "a } b", "[1, 2", "null and more",
