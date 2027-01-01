@@ -57,6 +57,7 @@ MAX_TIME = 4_102_444_800.0  # 1 January 2100: every time below it can be shown a
 MAX_GIT_FILE = 4096  # bytes of a .git file that are read
 VERSION_LIMIT_S = 30.0
 POLL_S = 0.5
+LOCK_TRIES, LOCK_GAP_S = 40, 0.05  # another writer holds the record only for one short read and write
 PAID_KEYS = tuple(PROHIBITED_BILLING_ENV_VARS) + tuple(codex.CODEX_PROHIBITED_ENV_VARS)
 
 # --- the fixed trial text: the only thing that is ever sent -----------------
@@ -450,20 +451,52 @@ def _write_json(path: Path, value: object) -> None:
     os.replace(part, path)
 
 
+@contextlib.contextmanager
+def _locked(path: Path, sleep: Callable[[float], None]) -> Iterator[None]:
+    """One writer at a time for a read-change-write of this file; OSError when another one keeps it. The lock is
+    the system's own, on an open file beside it, so it ends with its holder."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = os.open(path.with_name(f"{path.name}.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        for left in reversed(range(LOCK_TRIES)):
+            try:
+                _os_lock(handle)
+                break
+            except OSError:
+                if not left:
+                    raise
+                sleep(LOCK_GAP_S)
+        yield
+    finally:
+        os.close(handle)
+
+
+def _os_lock(handle: int) -> None:
+    """Lock byte 0 without waiting; OSError when another handle holds it."""
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 # --- an answer without its own run and its own person ------------------------
 _TRIAL_MARK = re.compile(r"<trial:([0-9]{1,2})>")
 _TIME_MARK = re.compile(r"<now([+-][0-9]{1,20})>")
-_END = re.compile(r'(expires_at\\*"\s*:\s*)([0-9]{1,20})(?![0-9.eE])')
+_GAP = r"(?:\s|\\+(?:[nrt]|u00(?:09|0[aAdD]|20)))*"  # white space in JSON, also as an escape at any depth
+_END = re.compile(rf'(expires_at\\*"{_GAP}:{_GAP})([0-9]{{1,20}})(?![0-9.eE])')
 _CLEAN = (
     # any other spelling of a folder of a person (8.3 name, /c/, another person), and the "C--Users-x" form
     (re.compile(r"(?:[a-z]:|/(?:mnt/)?[a-z])[\\/]+Users[\\/]+[^\\/\"'\s<>:|*?]+", re.IGNORECASE), "<home>"),
     (re.compile(r"[a-z]--Users-[a-z0-9]+", re.IGNORECASE), "<home>"),
-    (re.compile(r'((?:session|thread|request|conversation)_?id\\*"\s*:\s*\\*")[^"\\]*', re.IGNORECASE), r"\1<id>"),
+    (re.compile(rf'((?:session|thread|request|conversation)_?id\\*"{_GAP}:{_GAP}\\*")[^"\\]*', re.IGNORECASE),
+     r"\1<id>"),
     (re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE), "<id>"),
     (re.compile(r"(?:msg|req|toolu|resp|sess)_[A-Za-z0-9]{16,}"), "<id>"),
-    # the first group keeps a JSON escape that stands before the address whole
-    (re.compile(r"(\\{1,16}(?:u[0-9a-fA-F]{4}|[bfnrt]))?[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"),
-     r"\1<mail>"),
+    # the first group keeps a JSON escape that stands before the address whole; the @ may be an escape too
+    (re.compile(r"(\\{1,16}(?:u[0-9a-fA-F]{4}|[bfnrt]))?[A-Za-z0-9._%+-]{1,64}(?:@|\\{1,16}u0040)"
+                r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"), r"\1<mail>"),
 )
 
 
@@ -474,7 +507,15 @@ def _folder_form(folder: Path) -> re.Pattern[str]:
                        for c in name)
     first, *rest = (part(name) for name in re.split(r"[\\/]+", str(folder).rstrip("\\/")))
     slashes = r"(?:\\+|/+)"
-    return re.compile(first + (rf"({slashes})" + slashes.join(rest) if rest else "()") + r"(?![\w-])", re.IGNORECASE)
+    # a form that begins with its slashes is tried once for each run of them: a long run stays linear
+    lead = slashes if first else r"(?:(?<!\\)\\+|(?<!/)/+)"
+    return re.compile(first + (rf"({lead})" + slashes.join(rest) if rest else "()") + r"(?![\w-])", re.IGNORECASE)
+
+
+def _spellings(folder: Path) -> list[Path]:
+    """This folder as Windows, WSL (/mnt/c/x) and Git Bash (/c/x) write it, the longer one first."""
+    drive, rest = folder.drive, str(folder)[2:]
+    return [folder, *(Path(f"{lead}{drive[0]}{rest}") for lead in ("/mnt/", "/") if len(drive) == 2)]
 
 
 def cleaned(raw: str, folder: Path | None, home: Path, now: float) -> str:
@@ -483,13 +524,13 @@ def cleaned(raw: str, folder: Path | None, home: Path, now: float) -> str:
     distance from now. ``replayed`` puts a folder and a time back. A second cleaning changes nothing."""
     text = raw
     for path in sorted({folder, Path(os.path.realpath(folder))}, key=str) if folder else ():
-        text = _folder_form(path).sub(lambda m: f"<trial:{min(m[1].count(chr(92)), 99)}>", text)
-    text = _folder_form(home).sub("<home>", text)
-    if len(home.drive) == 2:  # the spelling of Git Bash and WSL: /c/Users/x
-        text = _folder_form(Path(f"/{home.drive[0]}{str(home)[2:]}")).sub("<home>", text)
+        for form in _spellings(path):
+            text = _folder_form(form).sub(lambda m: f"<trial:{min(m[1].count(chr(92)), 99)}>", text)
+    for form in _spellings(home):
+        text = _folder_form(form).sub("<home>", text)
     text = re.sub(re.escape(re.sub(r"[^A-Za-z0-9]", "-", str(home))), "<home>", text, flags=re.IGNORECASE)
-    for form, mark in _CLEAN:
-        text = form.sub(mark, text)
+    for pattern, mark in _CLEAN:
+        text = pattern.sub(mark, text)
     return _END.sub(lambda m: f"{m[1]}<now{int(m[2]) - int(now):+d}>", text)
 
 
@@ -580,9 +621,9 @@ def _run(world: World, root: str, only: str | None) -> int:
         print(f"REFUSED: --root {refused}")
         return 2
     try:
-        rows = {name: row for name, row in read_rows(world.record).items() if row is not None}
+        read_rows(world.record)
     except (FileNotFoundError, ValueError):
-        rows = {}  # nothing there, or damaged: nothing old is believed
+        pass
     except OSError:
         print("REFUSED: the last record cannot be read")
         return 2
@@ -591,10 +632,22 @@ def _run(world: World, root: str, only: str | None) -> int:
         path = programs.get(program)
         versions[program] = world.version(program, path) if path else ""
 
-    def keep() -> None:
-        _write_json(world.record, {
-            "version": 1, "time": datetime.fromtimestamp(world.now(), timezone.utc).isoformat(timespec="seconds"),
-            "claude": versions["claude"], "codex": versions["codex"], "seams": rows})
+    def keep(name: str, row: dict[str, Any]) -> bool:
+        """Put this one row into the record as it is now: another run may have written its own since."""
+        try:
+            with _locked(world.record, world.sleep):
+                try:
+                    rows = {old: kept for old, kept in read_rows(world.record).items() if kept is not None}
+                except (FileNotFoundError, ValueError):
+                    rows = {}  # nothing there, or damaged: nothing old is believed
+                _write_json(world.record, {
+                    "version": 1,
+                    "time": datetime.fromtimestamp(world.now(), timezone.utc).isoformat(timespec="seconds"),
+                    "claude": versions["claude"], "codex": versions["codex"], "seams": {**rows, name: row}})
+        except OSError:
+            print("REFUSED: the record cannot be changed")
+            return False
+        return True
 
     folder = Path(os.path.realpath(tempfile.mkdtemp(prefix="real-tools-", dir=root)))
     print(f"trial folder: {folder}")
@@ -603,18 +656,19 @@ def _run(world: World, root: str, only: str | None) -> int:
         if only not in (None, seam.name):
             continue
         command = programs.get(seam.program)
-        rows[seam.name] = {"time": world.now(), "version": versions[seam.program],
-                           "hash": fingerprint(seam, command) or "", "result": "not_finished",
-                           "seconds": 0.0, "answer": "", "cut": False}
-        keep()  # the old good row is gone before the program starts
+        row = {"time": world.now(), "version": versions[seam.program], "hash": fingerprint(seam, command) or "",
+               "result": "not_finished", "seconds": 0.0, "answer": "", "cut": False}
+        if not keep(seam.name, row):  # the old good row is gone before the program starts
+            return 2
         began, own = world.clock(), folder / seam.name
         result, raw = run_seam(seam, command, own, world)
-        answer = cleaned(raw[:MAX_RAW], own, world.home, world.now())
-        rows[seam.name].update(result=result, seconds=round(world.clock() - began, 1), answer=answer[:MAX_RAW],
-                               cut=max(len(raw), len(answer)) > MAX_RAW)
-        keep()
+        answer = cleaned(raw, own, world.home, world.now())  # before the cut: half a secret is not found
+        row.update(result=result, seconds=round(world.clock() - began, 1), answer=answer[:MAX_RAW],
+                   cut=max(len(raw), len(answer)) > MAX_RAW)
+        if not keep(seam.name, row):
+            return 2
         bad += result != OK
-        print(f"{seam.name}: {result} ({rows[seam.name]['seconds']} s)")
+        print(f"{seam.name}: {result} ({row['seconds']} s)")
     return 1 if bad else 0
 
 

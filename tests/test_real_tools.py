@@ -681,6 +681,154 @@ class FixtureTests(Case):
         self.assertEqual(rt._recorded(path, seam), "only one the reader refuses (bad_value)")
 
 
+class HalfSecretTests(Case):
+    """PK6REAL1: no half of a secret, a mail or a folder name in the record, and no lost row."""
+
+    def test_neg_a_secret_across_the_cut_is_masked(self) -> None:
+        own = "C:\\Users\\some one\\x"
+        self.world.home = Path("C:\\Users\\some one")
+        for secret, parts in (("one.two@mail.example.org", ("one", "two", "mail.")), (own, ("Users", "some")),
+                              ("0b8f3c1e-1111-4222-8333-944455556666", ("0b8f", "1111")),
+                              ("msg_01AbCdEfGhIjKlMnOpQr", ("01Ab", "msg_"))):
+            for inside in (5, 9, len(secret) - 1):
+                with self.subTest(secret, inside=inside):
+                    raw = "-" * (rt.MAX_RAW - inside - 1) + " " + secret + " and more"
+                    self.program = Program(review=(0, raw))
+                    self.run_all("--only", "review")
+                    row = self.rows()["review"]
+                    for part in parts:
+                        self.assertNotIn(part, row["answer"][-60:])
+                    self.assertEqual((row["cut"], len(row["answer"]) <= rt.MAX_RAW), (True, True))
+
+    def test_neg_a_mail_with_an_escaped_at_sign_is_masked(self) -> None:
+        for depth in (1, 2, 4):
+            at = "\\" * depth + "u0040"
+            for before in ("", "\\" * depth + "n", "\\" * depth + "u00e7"):
+                text = f'"ask {before}one.two{at}mail.example.org now"'
+                with self.subTest(text):
+                    done = rt.cleaned(text, None, self.world.home, NOW)
+                    self.assertEqual(done, f'"ask {before}<mail> now"')
+                    self.assertEqual(rt.cleaned(done, None, self.world.home, NOW), done)
+
+    def test_neg_the_trial_folder_in_the_spellings_of_git_bash_and_wsl_is_masked(self) -> None:
+        folder = Path("D:\\Work\\real-tools-ab12\\plan")
+        for text, count in (("/d/Work/real-tools-ab12/plan", 0), ("/mnt/d/Work/real-tools-ab12/plan", 0),
+                            ("/D/work/REAL-tools-ab12/plan", 0), ("\\\\d\\\\Work\\\\real-tools-ab12\\\\plan", 2)):
+            with self.subTest(text):
+                done = rt.cleaned(f'"{text}/x"', folder, self.world.home, NOW)
+                self.assertEqual(done, f'"<trial:{count}>/x"')
+                self.assertEqual(rt.cleaned(done, folder, self.world.home, NOW), done)
+        self.assertEqual(rt.replayed("<trial:0>/x", folder, NOW), "D:/Work/real-tools-ab12/plan/x")
+        other = "/d/Work/real-tools-ab12/plan-two /mnt/e/Work/real-tools-ab12/plan"
+        self.assertEqual(rt.cleaned(other, folder, self.world.home, NOW), other)
+
+    def test_neg_a_plan_that_names_its_folder_the_git_bash_way_keeps_no_local_path(self) -> None:
+        def dress(text: str) -> str:
+            plan = json.loads(text)
+            folder = plan["project_root"].replace("\\", "/")
+            return json.dumps({**plan, "goal": f"yaz /{folder[0].lower()}{folder[2:]} ve /mnt/{folder[0].lower()}{folder[2:]}"})
+        self.program.dress = dress
+        self.run_all("--only", "plan")
+        row = self.rows()["plan"]
+        self.assertEqual((row["result"], row["answer"].count("<trial:0>")), ("ok", 2))
+        self.assertNotIn("real-tools-", row["answer"])
+
+    def test_neg_an_escaped_line_break_around_the_colon_hides_no_time_and_no_id(self) -> None:
+        end = int(NOW) + 60
+        for depth in (1, 2, 4):
+            lead = "\\" * depth
+            for space in (f"{lead}n", f"{lead}r{lead}n  {lead}t", f"{lead}u000a", f"{lead}u0020"):
+                for key_space, value_space in (("", space), (space, ""), (space, " " + space)):
+                    gap = f"{key_space}:{value_space}"
+                    with self.subTest(gap):
+                        text = f'{{\\"expires_at\\"{gap}{end}, \\"session_id\\"{gap}\\"s-77\\"}}'
+                        done = rt.cleaned(text, None, self.world.home, NOW)
+                        self.assertEqual(done, f'{{\\"expires_at\\"{gap}<now+60>, \\"session_id\\"{gap}\\"<id>\\"}}')
+                        self.assertEqual(rt.replayed(done, self.root, NOW), text.replace("s-77", "<id>"))
+
+    def test_a_clean_text_is_unchanged(self) -> None:
+        for text in ("", "say(metin) @ home, a@b and 3 \\u0040 4", '{"note": "a\\nb \\u0041 /c/other /mnt/d/x D:\\\\y"}',
+                     '{"expires_at":\\n null, "session": "x", "expires_at_all": 12}', "çğış \\\\ \\n\\n :\\n 1800000000"):
+            with self.subTest(text):
+                self.assertEqual(rt.cleaned(text, self.root / "plan", self.world.home, NOW), text)
+
+    def during(self, seam: str, act) -> None:
+        """``act`` happens while the program of this seam runs."""
+        answer = self.program._answer
+
+        def noted(argv, cwd, stdin):
+            name, text = answer(argv, cwd, stdin)
+            if name == seam:
+                act()
+            return name, text
+        self.program._answer = noted
+
+    def test_neg_two_writers_keep_both_rows(self) -> None:
+        self.during("writer", lambda: self.run_all("--only", "review"))
+        self.assertEqual(self.run_all("--only", "writer")[0], 0)
+        self.assertEqual({name: row["result"] for name, row in self.rows().items()}, {"review": "ok", "writer": "ok"})
+
+    def test_neg_a_long_run_does_not_put_back_its_older_row_of_another_seam(self) -> None:
+        def newer() -> None:
+            self.time += 50
+            self.assertEqual(self.run_all("--only", "plan")[0], 0)
+        self.during("review", newer)
+        self.assertEqual(self.run_all()[0], 0)
+        self.assertEqual(self.rows()["plan"]["time"], NOW + 50)
+
+    def test_neg_a_record_that_another_writer_holds_stops_the_run(self) -> None:
+        self.assertEqual(self.run_all("--only", "review")[0], 0)
+        before, self.program = self.world.record.read_bytes(), Program()
+        with rt._locked(self.world.record, self.world.sleep):
+            with self.assertRaises(OSError), rt._locked(self.world.record, self.world.sleep):
+                self.fail("two holders")
+            code, out = self.run_all("--only", "review")
+            self.assertEqual((code, "REFUSED: the record cannot be changed" in out), (2, True))
+        self.assertEqual((self.program.started, self.world.record.read_bytes()), ([], before))
+        self.assertEqual(self.run_all("--only", "review")[0], 0)  # free again
+
+    def test_a_writer_waits_for_the_other_one(self) -> None:
+        with contextlib.ExitStack() as held:
+            held.enter_context(rt._locked(self.world.record, self.world.sleep))
+            self.world.sleep = lambda _s: held.close()
+            self.assertEqual(self.run_all("--only", "review")[0], 0)
+
+    def test_neg_a_record_that_cannot_be_read_in_the_middle_is_not_written_over(self) -> None:
+        self.assertEqual(self.run_all()[0], 0)
+        before = self.world.record.read_bytes()
+        good = rt.read_rows(self.world.record)
+        with mock.patch.object(rt, "read_rows", side_effect=[good, PermissionError]):
+            code, out = self.run_all("--only", "review")
+        self.assertEqual((code, "REFUSED: the record cannot be changed" in out), (2, True))
+        self.assertEqual(self.world.record.read_bytes(), before)
+
+    def test_neg_a_run_whose_answer_cannot_be_kept_is_refused_and_leaves_no_good_row(self) -> None:
+        self.assertEqual(self.run_all("--only", "review")[0], 0)
+        with contextlib.ExitStack() as held:
+            self.during("review", lambda: held.enter_context(rt._locked(self.world.record, self.world.sleep)))
+            code, out = self.run_all("--only", "review")
+        self.assertEqual((code, "REFUSED: the record cannot be changed" in out), (2, True))
+        self.assertEqual(self.rows()["review"]["result"], "not_finished")
+
+    def test_neg_a_record_that_cannot_be_read_stops_the_run_before_any_folder_is_made(self) -> None:
+        with mock.patch.object(rt, "read_rows", side_effect=PermissionError):
+            code, out = self.run_all("--only", "review")
+        self.assertEqual((code, "REFUSED: the last record cannot be read" in out), (2, True))
+        self.assertNotIn("trial folder:", out)
+
+    def test_neg_a_damaged_row_of_another_seam_is_dropped_by_the_next_write(self) -> None:
+        self.assertEqual(self.run_all()[0], 0)
+        record = json.loads(self.world.record.read_bytes())
+        record["seams"]["plan"] = {"result": "ok"}
+        self.world.record.write_text(json.dumps(record), encoding="ascii")
+        self.assertEqual(self.run_all("--only", "review")[0], 0)
+        self.assertEqual(set(record["seams"]) - set(json.loads(self.world.record.read_bytes())["seams"]), {"plan"})
+
+    def test_a_folder_without_a_drive_letter_has_one_spelling(self) -> None:
+        folder = Path("/work/real-tools-ab12")
+        self.assertEqual(rt._spellings(folder), [folder])
+
+
 # --- every place that starts a program --------------------------------------
 _RUN = {"Popen", "run", "call", "check_call", "check_output", "getoutput", "getstatusoutput"}
 _ANY = {"CreateProcessW", "create_subprocess_exec", "create_subprocess_shell", "ShellExecuteW", "ShellExecuteExW",
