@@ -70,10 +70,13 @@ The serial run stays the reference when a result is disputed.
   when it has held it for ``UI_SHARE_S`` and anyone waits. It keeps its results and its processes and goes on with
   the units that are left. ``waits.jsonl`` sums the pieces and counts the yields (``ui_yields``).
   UILOCKYIELD1FIX: only a waiter that may take it counts: a live ``suite.json`` refuses every run of another session.
+* CIPROG1: a unit does not see codex or claude: every PATH directory that holds one of them is taken out of its
+  environment, because CI has neither and a test that needs one is to be red here too. A directory that also holds
+  python, git or node stays. One line of the output names them. ``--with-programs`` keeps all (a manual run only).
 
     python scripts/test_parallel.py [--workers N] [--ui-workers K] [--ui-split first|share] [--durations N] [--no-rerun]
                                     [--python PATH] [--shard I/N] [--report PATH] [--no-ui-lock]
-                                    [--require-durations] [--write-durations PATH] [modules ...]
+                                    [--require-durations] [--write-durations PATH] [--with-programs] [modules ...]
     python scripts/test_parallel.py --aggregate DIR --shards N [--durations N] [--write-durations PATH]
 """
 
@@ -1239,6 +1242,50 @@ def log_waits(pool: TestPool | None, ui_lock: UiLock | None, ui_units: int, code
         pass
 
 
+#: CIPROG1: programs CI does not have, and programs the tests do need
+HIDDEN_PROGRAMS = ("codex", "claude")
+NEEDED_PROGRAMS = ("python", "python3", "py", "git", "node")
+#: set by every main() call from --with-programs
+WITH_PROGRAMS = False
+
+
+def hide_programs(path: str, pathext: str) -> tuple[str, list[str], dict[str, list[str]]]:
+    """PATH without the directories that hold a hidden program; those directories; and the ones that had to
+    stay, with the needed files they hold. Only looks whether the files are there, starts nothing."""
+    endings = ["", *(e.strip().lower() for e in pathext.split(";") if e.strip())]
+
+    def held(entry: str, programs: tuple[str, ...]) -> list[str]:
+        folder = entry.strip().strip('"')
+        if not folder:
+            return []
+        return [name + end for name in programs for end in endings if os.path.isfile(os.path.join(folder, name + end))]
+
+    left: list[str] = []
+    out: list[str] = []
+    stay: dict[str, list[str]] = {}
+    for entry in path.split(os.pathsep):
+        if held(entry, HIDDEN_PROGRAMS):
+            needed = held(entry, NEEDED_PROGRAMS)
+            if not needed:
+                out.append(entry)
+                continue
+            stay[entry] = needed
+        left.append(entry)
+    return os.pathsep.join(left), list(dict.fromkeys(out)), stay
+
+
+def _hidden_here() -> tuple[str, list[str], dict[str, list[str]]]:
+    return hide_programs(os.environ.get("PATH", ""), os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD")
+
+
+def programs_line() -> str:
+    """The run's one line about the PATH directories with codex or claude ("" when there are none)."""
+    _path, out, stay = _hidden_here()
+    parts = ["taken out: " + ", ".join(out)] if out else []
+    parts += [f"stays, it also holds {', '.join(needed)}: {entry}" for entry, needed in stay.items()]
+    return "PATH directories with codex or claude: " + "; ".join(parts) if parts else ""
+
+
 def worker_env(index: int, bases: list[Path]) -> dict[str, str]:
     base = Path(tempfile.mkdtemp(prefix=f"jarvis-test-w{index}-"))
     bases.append(base)
@@ -1248,6 +1295,8 @@ def worker_env(index: int, bases: list[Path]) -> dict[str, str]:
     env["PYTHONUNBUFFERED"] = "1"
     # TUICRASH: a native crash (0xC0000005) prints the Python stack it hit, not just an exit code.
     env["PYTHONFAULTHANDLER"] = "1"
+    if not WITH_PROGRAMS and "PATH" in env:
+        env["PATH"] = _hidden_here()[0]
     return env
 
 
@@ -1593,12 +1642,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--aggregate", default="", help="check and combine the shard reports in this directory")
     parser.add_argument("--shards", type=int, default=0, help="with --aggregate: the number of shards")
     parser.add_argument("--no-ui-lock", action="store_true", help="do not wait for the machine-wide UI test lock (a deliberate manual run)")
+    parser.add_argument("--with-programs", action="store_true",
+                        help="leave codex and claude on the units' PATH (a deliberate manual run; CI has neither)")
     parser.add_argument("--require-durations", action="store_true",
                         help="fail the plan when a module has no duration record (always on under CI or --shard)")
     parser.add_argument("--_discover-child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--_serial", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--_no-serial", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    global WITH_PROGRAMS
+    WITH_PROGRAMS = args.with_programs
     # A test's output may hold any character; a console code page (cp1254) must never end the run.
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="replace")
@@ -1654,6 +1707,9 @@ def main(argv: list[str] | None = None) -> int:
           + (f"; shard {shard[0]}/{shard[1]}" if shard else ""), flush=True)
     print(f"{len(units)} units: {ui_count} UI over {ui_workers} processes, {len(units) - ui_count} other over {workers} workers;"
           f" {sum(dispatched.values())} tests dispatched", flush=True)
+    hidden = "" if WITH_PROGRAMS else programs_line()
+    if hidden:
+        print(hidden, flush=True)
 
     bases: list[Path] = []
     ui_lock: UiLock | None = None

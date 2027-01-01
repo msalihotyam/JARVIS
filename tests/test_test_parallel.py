@@ -10,6 +10,7 @@ import os
 import posixpath
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1832,6 +1833,148 @@ class UiYieldTests(unittest.TestCase):
                 self.assertEqual(names, self.execute(lock, self.units(names)))
                 names.insert(2 if emptied else 3, "LANE")  # 3000 s without a heartbeat are more than 45 minutes
                 self.assertEqual(names, self.started())
+
+
+class HiddenProgramsTest(unittest.TestCase):
+    """CIPROG1: a unit sees PATH as CI has it: without codex and claude."""
+
+    PATHEXT = ".COM;.EXE;.BAT;.CMD"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.bases = []
+        self.addCleanup(lambda: [shutil.rmtree(base, ignore_errors=True) for base in self.bases])
+        switch = mock.patch.object(tp, "WITH_PROGRAMS", False)
+        switch.start()
+        self.addCleanup(switch.stop)
+
+    def folder(self, name, *files):
+        folder = self.root / name
+        folder.mkdir()
+        for file in files:
+            (folder / file).write_text("exit 3\n", encoding="utf-8")
+            (folder / file).chmod(0o755)
+        return str(folder)
+
+    def on_path(self, *entries):
+        return mock.patch.dict(os.environ, {"PATH": os.pathsep.join(entries), "PATHEXT": self.PATHEXT})
+
+    def unit_path(self, *entries):
+        with self.on_path(*entries):
+            return tp.worker_env(0, self.bases)["PATH"].split(os.pathsep)
+
+    def run_main(self, *argv):
+        """main() up to the units: (what it printed, the PATH of two units and of the rule D rerun)."""
+        class Stop(Exception):
+            pass
+        paths, stream = [], io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+
+        def execute(*_args, **_kwargs):
+            paths.extend(tp.worker_env(index, self.bases)["PATH"].split(os.pathsep) for index in (0, 1, 99))
+            raise Stop
+        discovery = {"tests": {"test_g": ["tests.test_g.X.test_a"]}, "serial": [], "errors": []}
+        unit = mock.Mock(ids=["tests.test_g.X.test_a"], ui=False)
+        with (mock.patch.object(tp, "discover", lambda selected: ["test_g"]),
+              mock.patch.object(tp, "ui_modules", lambda found: set()),
+              mock.patch.object(tp, "discover_tests", lambda python, found, serial: discovery),
+              mock.patch.object(tp, "discovered_ids", lambda found: tp.collections.Counter(unit.ids)),
+              mock.patch.object(tp, "load_durations", lambda path=None, key="classes": {}),
+              mock.patch.object(tp, "build_units", lambda *a: [unit]),
+              mock.patch.object(tp, "missing_records_message", lambda units: ""),
+              mock.patch.object(tp, "pool_for", lambda *a: (None, 0, 1)),
+              mock.patch.object(tp, "ui_lock_for", lambda *a: None),
+              mock.patch.object(tp, "log_waits", lambda *a: None),
+              mock.patch.object(tp, "execute", execute),
+              contextlib.redirect_stdout(stream), self.assertRaises(Stop)):
+            tp.main([*argv, "test_g"])
+        stream.flush()
+        return stream.buffer.getvalue().decode("utf-8"), paths
+
+    def test_neg_a_unit_does_not_see_codex_or_claude(self):
+        for number, file in enumerate(("codex", "claude", "codex.cmd", "claude.exe", "codex.bat", "claude.com")):
+            if os.name != "nt" and "." in file:
+                continue  # an ending is part of the search on Windows only
+            with self.subTest(file):
+                folder, other = self.folder(f"p{number}", file), self.folder(f"o{number}", "tool")
+                with self.on_path(other, folder):
+                    env = tp.worker_env(0, self.bases)
+                found = subprocess.run(
+                    [sys.executable, "-c", "import shutil; print(shutil.which('codex'), shutil.which('claude'))"],
+                    env=env, capture_output=True, text=True, timeout=120)
+                self.assertEqual("None None", found.stdout.strip(), found.stderr)
+                self.assertEqual([other], env["PATH"].split(os.pathsep))
+
+    def test_neg_odd_path_entries(self):
+        """A quoted entry, a doubled one and one with a slash at its end go; empty, missing and look-alikes stay."""
+        folder = self.folder("with space", "claude")
+        like = self.folder("like", "codex.txt", "claude-notes", "mycodex")
+        (Path(self.folder("sub")) / "codex").mkdir()  # a folder of that name is no program
+        keep = ["", str(self.root / "missing"), like, str(self.root / "sub"), ""]
+        self.assertEqual(keep, self.unit_path(f'"{folder}"', *keep[:2], folder, folder + os.sep, *keep[2:], folder))
+
+    def test_neg_an_empty_entry_is_not_the_current_directory(self):
+        here = self.folder("here", "codex")
+        with contextlib.chdir(here):
+            self.assertEqual(["", ""], self.unit_path("", ""))
+
+    def test_neg_pathext_missing_or_with_empty_parts(self):
+        gone, both = self.folder("gone", "codex.cmd"), self.folder("both", "claude", "git")
+        with self.on_path(gone, both):
+            del os.environ["PATHEXT"]
+            self.assertEqual(both, tp.worker_env(0, self.bases)["PATH"])
+        self.assertEqual((both, [], {both: ["git"]}), tp.hide_programs(both, ";.EXE; ;"))
+
+    def test_neg_a_directory_that_also_holds_git_or_python_stays_and_is_named(self):
+        for needed in ("git", "python", "python3", "py", "node"):
+            with self.subTest(needed):
+                both = self.folder(f"both-{needed}", "codex", needed)
+                gone = self.folder(f"gone-{needed}", "claude")
+                with self.on_path(both, gone):
+                    text, paths = self.run_main()
+                self.assertEqual([[both]] * 3, paths)
+                lines = [line for line in text.splitlines() if "codex or claude" in line]
+                self.assertEqual([f"PATH directories with codex or claude: taken out: {gone}; "
+                                  f"stays, it also holds {needed}: {both}"], lines)
+
+    def test_neg_the_programs_are_never_started(self):
+        folder = self.folder("p", "codex", "claude", "codex.cmd")
+        refuse = mock.Mock(side_effect=AssertionError("a program was started"))
+        with (self.on_path(folder), mock.patch.object(subprocess, "Popen", refuse), mock.patch.object(os, "system", refuse),
+              mock.patch.object(os, "startfile", refuse, create=True)):
+            text, paths = self.run_main()
+        self.assertIn(folder, text)
+        self.assertEqual([[""]] * 3, paths)
+        refuse.assert_not_called()
+
+    def test_the_other_path_entries_keep_their_order(self):
+        z, a, m = (self.folder(name, "tool") for name in "zam")
+        gone = [self.folder("p1", "codex"), self.folder("p2", "claude")]
+        self.assertEqual([z, a, z, m], self.unit_path(z, gone[0], a, z, gone[1], m))
+        with self.on_path(z, gone[0], a, gone[1], gone[0]):
+            text, _paths = self.run_main()
+        self.assertEqual(1, text.count(gone[0]), text)
+        self.assertIn(f"taken out: {gone[0]}, {gone[1]}\n", text.replace("\r\n", "\n"))
+
+    def test_the_switch_keeps_them(self):
+        entries = [self.folder("p", "codex"), self.folder("o", "tool")]
+        with self.on_path(*entries):
+            text, paths = self.run_main("--with-programs")
+            self.assertEqual([entries] * 3, paths)
+            self.assertNotIn("codex", text)
+            _text, paths = self.run_main()  # the switch does not stay on for the next call
+        self.assertEqual([entries[1:]] * 3, paths)
+
+    def test_nothing_changes_without_the_programs(self):
+        entries = [self.folder("b", "git"), "", self.folder("a", "tool"), str(self.root / "missing"), '"quoted"']
+        with self.on_path(*entries):
+            text, paths = self.run_main()
+        self.assertEqual([entries] * 3, paths)
+        self.assertNotIn("PATH", text)
+        with self.on_path():
+            del os.environ["PATH"]
+            self.assertNotIn("PATH", tp.worker_env(0, self.bases))
 
 
 if __name__ == "__main__":
