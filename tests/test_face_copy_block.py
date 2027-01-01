@@ -1,5 +1,6 @@
 """COPYBLOCK1: the code block header's "Kopyala" copies that one block's shown text, on click only (K42)."""
 
+import ast
 import re
 import unittest
 
@@ -234,14 +235,62 @@ class CopyButtonQmlTests(unittest.TestCase):
         self.assertEqual(self.items("codeCopy"), [])
 
 
+IMAGE_PLACE = ("shell.py", "copy_still")                     # the one function that may set an image (ASIMGCOPY1)
+
+
+def refused_clipboard(sources):
+    """The clipboard uses of {path under jarvis/face: text} that are not allowed: all but clipboard().setText( and ONE
+    clipboard().setImage( in the function IMAGE_PLACE. A use is any .clipboard or clipboard( , called or not."""
+    bad, images = [], 0
+    for name, text in sources.items():
+        for use in re.finditer(r"\.\s*clipboard\b|\bclipboard\s*\(", text):
+            call = re.match(r"\.?clipboard\(\)\.(setText|setImage)\(", text[use.start():])
+            line = text.count("\n", 0, use.start()) + 1
+            if call and call[1] == "setImage" and name == IMAGE_PLACE[0]:
+                inside = any(f.lineno <= line <= f.end_lineno for f in ast.parse(text).body
+                             if isinstance(f, ast.FunctionDef) and f.name == IMAGE_PLACE[1])
+                images += inside
+                if inside and images == 1:
+                    continue
+            elif call and call[1] == "setText":
+                continue
+            bad.append(f"{name}:{line}")
+    return bad
+
+
 class CopyStaticTests(unittest.TestCase):
+    SET = "QApplication.clipboard().setImage(image)"
+    GOOD = f"def copy_still(image):\n    {SET}\n\n\ndef copy(text):\n    QApplication.clipboard().setText(text)\n"
+
+    def test_neg_a_second_place_that_sets_an_image_is_refused(self):
+        self.assertEqual(refused_clipboard({"shell.py": self.GOOD}), [])
+        for name, sources, bad in (
+                ("twice", {"shell.py": self.GOOD.replace(self.SET, f"{self.SET}\n    {self.SET}")}, ["shell.py:3"]),
+                ("other function", {"shell.py": self.GOOD + f"def other(image):\n    {self.SET}\n"}, ["shell.py:8"]),
+                ("only elsewhere", {"shell.py": self.GOOD.replace("copy_still", "other")}, ["shell.py:2"]),
+                ("module level", {"shell.py": self.SET}, ["shell.py:1"]),
+                ("other module", {"shell.py": self.GOOD, "view.py": self.GOOD}, ["view.py:2"]),
+                ("same name below", {"sub/shell.py": self.GOOD}, ["sub/shell.py:2"]),
+                ("qml", {"qml/A.qml": "Qt.application.clipboard().setImage(x)"}, ["qml/A.qml:1"])):
+            with self.subTest(name):
+                self.assertEqual(refused_clipboard(sources), bad)
+
+    def test_neg_the_clipboard_is_never_read(self):
+        for call in ("clipboard().text()", "clipboard().image()", "clipboard().pixmap()", "clipboard().mimeData()",
+                     "clipboard().setMimeData(m)", "clipboard().setPixmap(p)", "clipboard().clear()", "clipboard ().text()",
+                     "clipboard().dataChanged.connect(f)", "clipboard()", "clipboard"):
+            with self.subTest(call):
+                text = self.GOOD.replace(self.SET, f"{self.SET}\n    x = QApplication.{call}")
+                self.assertEqual(refused_clipboard({"shell.py": text}), ["shell.py:3"])
+
     def test_the_clipboard_is_only_written_and_no_timer(self):
         face = QML.parent
-        for path in [*face.rglob("*.py"), *face.rglob("*.qml")]:
-            text = path.read_text(encoding="utf-8")
-            with self.subTest(path.name):
-                self.assertEqual(len(re.findall(r"clipboard\s*\(", text)),
-                                 len(re.findall(r"clipboard\(\)\.setText\(", text)))
+        sources = {path.relative_to(face).as_posix(): path.read_text(encoding="utf-8")
+                   for path in [*face.rglob("*.py"), *face.rglob("*.qml")]}
+        self.assertEqual(refused_clipboard(sources), [])
+        self.assertEqual([n for n, text in sources.items() for _ in re.findall(r"\.setImage\(", text)], [IMAGE_PLACE[0]])
+        for name, text in sources.items():
+            with self.subTest(name):
                 self.assertIsNone(re.search(r"\.paste\s*\(|\bcanPaste\b", text))
         self.assertEqual([f for f in check_file(QML / "Blocks.qml") if f.rule == "TIMER"], [])
 

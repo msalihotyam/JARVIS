@@ -258,6 +258,19 @@ def look_for_dora():
     return dora_shot.look()
 
 
+def copy_still(face, entry_id, block_index):
+    """ASIMGCOPY1: put the picture of one block that stands in the chat as a picture on the clipboard; False = nothing
+    was copied. The one place that sets an image: it takes a key, never an image, so only what this window drew goes."""
+    key = (entry_id, block_index)
+    if not face.stillOf(*key)["url"]:                   # not drawn yet, live again, or its row is gone
+        return False
+    image = face._stills[key]["shot"].image()
+    if image.isNull() or max(image.width(), image.height()) > face.PICTURE_SIDE:
+        return False
+    QApplication.clipboard().setImage(image)
+    return True
+
+
 def build(engine, service, clock, store, work_areas=None, scale=None, sample=False, start=None, wall=None, first=None,
           outputs=None):
     """Load FaceWindow with ONE FaceView as the "face" context object; return (window, face)."""
@@ -377,6 +390,14 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
         QApplication.clipboard().setText(text)      # Kopyala: the turn text, only from a known entry
         win.setProperty("notice", COPY_NOTICE)
 
+    def block_menu():                                   # looked up each time: no wrapper of a QML object is kept
+        return next(c for item in win.children() for c in item.children() if c.objectName() == "blockMenu")
+
+    def copy_picture(entry_id, block_index):            # Kopyala of a table or chart that stands there as a picture
+        if copy_still(face, entry_id, block_index):
+            block_menu().setProperty("copied", True)
+            win.setProperty("notice", COPY_NOTICE)
+
     place()
     win.setProperty("sample", bool(sample))
     win.panelSettled.connect(panel_settled)
@@ -388,6 +409,7 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
     win.ringMoved.connect(ring_moved)
     face.linkRequested.connect(link)
     face.copyRequested.connect(copy)
+    block_menu().stillCopyAsked.connect(copy_picture)
     win._face, win._store, win._outputs = face, store, outputs   # keep Python owners alive with the window
     win._replace = replace                              # FACECILA13: the screen-change path, drivable from tests
     return win, face

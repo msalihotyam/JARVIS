@@ -19,7 +19,7 @@ os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 from PySide6.QtCore import (Q_ARG, QCoreApplication, QEvent, QMetaObject, QObject, QPoint, QPointF, Qt,
                             QUrl, qInstallMessageHandler)
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QWheelEvent
-from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtQml import QJSValue, QQmlApplicationEngine
 from PySide6.QtTest import QTest
 
 from jarvis.face import port, shell, speak_player
@@ -1203,17 +1203,87 @@ class StillTests(PictureCase):
                         self.assertTrue(entry.hasActiveFocus(), entry.objectName())
                     self.shut(self.menu)
 
-    def test_copy_of_a_pictured_table_is_still_its_text(self):
-        self.asked()
+    def copy_from_menu(self, which, change=None):
+        """Press "Kopyala" of one block (change runs while the menu is open): the clipboard calls and the label after."""
         board = mock.Mock()
+        self.win.setProperty("notice", "")
         with mock.patch.object(QGuiApplication, "clipboard", return_value=board):
-            self.open_menu(0)
-            self.click(self.at(self.shown("blockMenuCopy")[0]))
-        text, = self.copied
-        self.assertIn("elma armut", text)
+            self.open_menu(which)
+            if change:
+                change()
+            entry = self.shown("blockMenuCopy")[0]
+            self.click(self.at(entry))
+            label = entry.property("text")
+        return board.method_calls, label
+
+    def test_neg_a_still_that_is_not_drawn_copies_nothing(self):
+        self.asked()
+        stills = self.face._stills
+
+        def no_image():
+            stills[("2", 1)]["shot"] = mock.Mock(image=lambda: QImage())
+
+        def too_large():
+            stills[("2", 1)]["shot"] = mock.Mock(image=lambda: QImage(self.face.PICTURE_SIDE + 1, 1, QImage.Format.Format_RGB32))
+
+        def row_gone():                                                       # the window has not heard it yet
+            self.face._cache = {}
+
+        whole, cache = dict(stills[("2", 1)]), self.face._cache
+        for name, change in (("no image", no_image), ("too large", too_large), ("row gone", row_gone),
+                             ("never drawn", stills.clear)):
+            with self.subTest(name):
+                calls, label = self.copy_from_menu(0, change)
+                self.assertEqual((calls, label, self.copied), ([], "Kopyala", []))
+                self.assertEqual(self.win.property("notice"), "")
+                self.shut(self.menu)
+                self.face._cache, stills[("2", 1)] = cache, dict(whole)
+        with mock.patch.object(QGuiApplication, "clipboard") as board:        # asked without the menu
+            for key in (("2", 0), ("2", 9), ("1", 1), ("", -1)):
+                self.assertIs(shell.copy_still(self.face, *key), False, key)
+        board.assert_not_called()
+
+    def test_the_still_is_copied_as_a_picture(self):
+        self.asked()
+        for mode in ("local", "remote"):
+            self.face.setConnection(mode, "" if mode == "local" else "10.0.0.5")
+            for which, index in ((0, 1), (1, 3)):
+                with self.subTest(mode=mode, index=index):
+                    calls, label = self.copy_from_menu(which)
+                    self.assertEqual([c[0] for c in calls], ["setImage"])     # one picture; no text, nothing read
+                    image, = calls[0].args
+                    self.assertEqual(image, self.face._stills[("2", index)]["shot"].image())
+                    self.assertGreater(image.width(), 100)
+                    self.assertEqual((label, self.win.property("notice")), ("Kopyalandı", shell.COPY_NOTICE))
+                    self.click(self.at(self.shown("blockMenuCopy")[0]))       # the second press closes, as with text
+                    self.until(lambda: not self.menu.property("visible"), "the menu stays")
+        self.assertEqual((self.copied, self.ready, list(self.folder.iterdir())), ([], [], []))
+        self.assertEqual(len(self.stills()), 2)
+
+    def test_the_live_table_is_copied_as_text(self):
+        self.asked()
+        self.face.showLive("2", 1)
+        self.until(lambda: self.live("elma armut") == ["elma armut"], "not live")
+        self.settle()
+        calls, label = self.copy_from_menu(0)
+        self.assertEqual(calls, [mock.call.setText(TABLE_TSV)])
+        self.assertEqual((self.copied, label), ([TABLE_TSV], "Kopyalandı"))
         self.assertEqual(self.win.property("notice"), shell.COPY_NOTICE)
-        self.assertEqual([c[0] for c in board.method_calls], ["setText"])
-        self.assertEqual(board.setText.call_args.args, (text,))
+
+    def test_a_picture_that_is_gone_takes_no_height(self):
+        self.asked()
+        still = self.stills()[0]
+        self.assertGreater(still.height(), 0)
+        still.setProperty("source", "")
+        self.assertEqual(still.height(), 0)
+
+    def test_a_still_without_a_block_says_nothing(self):
+        self.asked()
+        for still in self.stills():
+            for nothing in (None, QJSValue(QJSValue.SpecialValue.NullValue)):   # undefined and null: a row that goes
+                self.assertTrue(still.parentItem().setProperty("block", nothing))
+        self.settle()
+        self.assertEqual([w for w in self.warnings if QML_WARNING.search(w)], [])
 
     def test_download_of_a_picture(self):
         self.asked()

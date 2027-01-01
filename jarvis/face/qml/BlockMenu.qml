@@ -21,6 +21,7 @@ Popup {
     property var block: ({})
     signal exportAsked(string entryId, int blockIndex)
     signal pictureAsked(string entryId, int blockIndex, string kind)
+    signal stillCopyAsked(string entryId, int blockIndex)   // ASIMGCOPY1: the shell sets copied when the picture is there
 
     function show(entry, index, from, x, y, focused) {
         const found = face.shownBlock(entry, index)
@@ -47,6 +48,8 @@ Popup {
     function pickCopy() {                               // the second press on "Kopyalandı" closes
         if (copied)
             close()
+        else if (still)
+            stillCopyAsked(entryId, blockIndex)
         else
             copied = face.copyTable(entryId, blockIndex)
     }
@@ -221,7 +224,7 @@ Popup {
                     face.showLive(shown.entryId, shown.blockIndex)
             }
             Accessible.role: Accessible.Graphic
-            Accessible.name: shown.block !== null && shown.block.t === "chart" ? qsTr("Grafik") : qsTr("Tablo")
+            Accessible.name: shown.block?.t === "chart" ? qsTr("Grafik") : qsTr("Tablo")
         }
         Item {                                          // the same easel as a download's, at the width of the reading column
             clip: true
