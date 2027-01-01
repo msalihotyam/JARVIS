@@ -4,6 +4,7 @@ Nothing here has a voice: attn_plan (E3NIGHT1) has no voice step in the room, so
 an alert never asks for speech. Live is not reachable in the product; the cases that need it open it by a patch.
 """
 import contextlib
+import gc
 import inspect
 import io
 import re
@@ -16,8 +17,9 @@ from unittest import mock
 from tests import test_wintray2 as T                                         # first: it sets the Qt platform
 from PySide6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, QPoint, QPointF, QRectF, Qt, QThread, QUrl
 from PySide6.QtGui import QImage, QKeyEvent
-from PySide6.QtQml import QQmlComponent, QQmlProperty
+from PySide6.QtQml import QQmlComponent, QQmlEngine, QQmlProperty
 from PySide6.QtTest import QTest
+from shiboken6 import isValid
 
 from jarvis import attn_ledger, attn_plan
 from jarvis.dora_shot import Ask
@@ -26,6 +28,7 @@ from tests import test_e3_service as S
 from tests import test_e3_toast as toast_mod
 from tests import test_face_host_parity as parity_mod
 from tests import test_face_shell2 as shell2
+from tests.loose_wrappers import class_name, has_property, loose_metaobjects
 
 TEXT = "Acil: veri kaybı riski var."
 FIRST = {"id": S.ID, "tier": "A", "text": TEXT, "step": "toast"}
@@ -405,10 +408,75 @@ class TrayWireTests(unittest.TestCase):
 
 
 @T.needs_widgets
+class LooseWrapperTests(unittest.TestCase):
+    """FLAKE12: tests/loose_wrappers.py over a small QML object."""
+    QML = b"import QtQuick\nItem { property var opener: null; property int count: 3; signal told }"
+
+    def setUp(self):
+        gc.collect()
+        gc.disable()
+        self.addCleanup(gc.enable)
+        self.addCleanup(gc.collect)  # what a test here leaves on purpose is gone before the next one
+        self.engine = QQmlEngine()
+        self.component = QQmlComponent(self.engine)
+        self.component.setData(self.QML, QUrl())
+        self.obj = self.component.create()
+        self.assertIsNotNone(self.obj, self.component.errorString())
+        self.before = loose_metaobjects()
+
+    def test_neg_the_helper_leaves_no_loose_wrapper(self):
+        for name in ("opener", "count", "absent"):
+            has_property(self.obj, name)
+            self.assertEqual(self.before, loose_metaobjects(), name)
+        class_name(self.obj)
+        self.assertEqual(self.before, loose_metaobjects(), "class_name")
+
+    def test_neg_a_loose_wrapper_is_seen(self):
+        self.obj.metaObject().className()
+        self.assertEqual(len(self.before) + 1, len(loose_metaobjects()))
+
+    def test_neg_a_window_test_that_leaves_a_wrapper_is_red(self):
+        case = WindowTests("tearDown")
+        with mock.patch.object(WindowTests, "loose", len(self.before), create=True), \
+                mock.patch.object(shell2.ShellTests, "tearDown") as closed:
+            case.tearDown()  # nothing left: green
+            self.obj.metaObject().className()
+            self.assertRaisesRegex(AssertionError, "wrappers left behind", case.tearDown)
+        self.assertEqual(2, closed.call_count)  # the window is closed in both cases
+
+    def test_neg_the_metaobject_of_a_python_type_stays_valid(self):
+        self.assertEqual("QObject", class_name(QObject()))
+        self.assertTrue(isValid(QObject.staticMetaObject))
+
+    def test_the_helper_finds_a_qml_property_and_a_class(self):
+        for name, there in (("opener", True), ("count", True), ("width", True), ("absent", False), ("told", False)):
+            self.assertIs(there, has_property(self.obj, name), name)
+            self.assertEqual(there, self.obj.metaObject().indexOfProperty(name) >= 0, name)  # as it was asked before
+        self.assertRegex(class_name(self.obj), r"^QQuickItem_QML_\d+$")
+
+
+@T.needs_widgets
 class WindowTests(unittest.TestCase):
     """The real FaceWindow.qml over one view."""
     item, go, at, click = (shell2.ShellTests.item, shell2.ShellTests.go, shell2.ShellTests.at, shell2.ShellTests.click)
-    _message, _close, tearDown = shell2.ShellTests._message, shell2.ShellTests._close, shell2.ShellTests.tearDown
+    _message, _close = shell2.ShellTests._message, shell2.ShellTests._close
+
+    @classmethod
+    def setUpClass(cls):
+        """FLAKE12: no collector during a test, so tearDown sees every wrapper the test left. It is not in setUp:
+        test_face_settings_qml borrows that one."""
+        gc.collect()
+        gc.disable()
+        cls.addClassCleanup(gc.enable)
+        cls.loose = len(loose_metaobjects())
+
+    def tearDown(self):
+        loose = loose_metaobjects()
+        try:
+            shell2.ShellTests.tearDown(self)
+        finally:
+            gc.collect()
+        self.assertLessEqual(len(loose), self.loose, f"QMetaObject wrappers left behind: {sorted(set(loose))[:5]}")
 
     def setUp(self):
         shell2.ShellTests.setUp(self)
@@ -715,7 +783,7 @@ class WindowTests(unittest.TestCase):
 
     def layer(self, prop, act):
         """Open or close the popup that has this property: the drawer (opener) or the menu of a table (wantX)."""
-        found = [o for o in self.win.findChildren(QObject) if o.metaObject().indexOfProperty(prop) >= 0]
+        found = [o for o in self.win.findChildren(QObject) if has_property(o, prop)]
         self.assertEqual(1, len(found))
         self.assertTrue(QMetaObject.invokeMethod(found[0], act))
         self.assertEqual(act == "open", found[0].property("visible"))
@@ -826,7 +894,7 @@ class WindowTests(unittest.TestCase):
     def popup(self, prop):
         """The one popup with this object name, or else with this property."""
         found = [o for o in self.win.findChildren(QObject) if o.inherits("QQuickPopup")
-                 and (o.objectName() == prop or o.metaObject().indexOfProperty(prop) >= 0)]
+                 and (o.objectName() == prop or has_property(o, prop))]
         self.assertEqual(1, len(found), prop)
         return found[0]
 

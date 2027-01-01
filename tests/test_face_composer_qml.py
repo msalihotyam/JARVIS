@@ -33,11 +33,11 @@ from PySide6.QtGui import (QColor, QGuiApplication, QImage, QInputMethodEvent, Q
 from PySide6.QtQml import QQmlComponent, QQmlEngine, QQmlProperty, qmlEngine  # noqa: E402
 from PySide6.QtQuick import QQuickItem, QQuickWindow  # noqa: E402,F401 - items come back as QQuickItem
 from PySide6.QtTest import QSignalSpy, QTest  # noqa: E402
-from shiboken6 import getAllValidWrappers  # noqa: E402
 
 from jarvis.face import speak_player, view  # noqa: E402,F401 - ASTRA1BRFIX: registers the JarvisFace Theme singleton
 from jarvis.face.tokens import as_qml_dict  # noqa: E402
 from tests.adversarial import HOSTILE_TEXT  # noqa: E402
+from tests.loose_wrappers import loose_metaobjects  # noqa: E402
 
 _APP = QGuiApplication.instance() or QGuiApplication([])
 
@@ -362,21 +362,6 @@ def open_host(key: str = "window", reduced: bool = False, **values):
             err.add_note(f"closing the host failed too: {second!r}")    # it must not stand in front of the real error
         raise
     return face, engine, win
-
-
-def loose_metaobjects() -> list[str]:
-    """Class names of the live QMetaObject wrappers that no Python type owns.
-
-    FLAKE10FIX: a type's own staticMetaObject lives as long as the process; any other one can outlive the QML type
-    it describes, and then a new window at that address may come back as a QMetaObject."""
-    types, todo = set(), [object]
-    while todo:
-        kind = todo.pop()
-        if kind not in types:
-            types.add(kind)
-            todo.extend(type.__subclasses__(kind))
-    owned = {id(vars(kind).get("staticMetaObject")) for kind in types}
-    return [w.className() for w in getAllValidWrappers() if isinstance(w, QMetaObject) and id(w) not in owned]
 
 
 def find(win, name: str):
