@@ -80,6 +80,7 @@ class JobCase(own_window.WindowCase):
 
     def setUp(self):
         super().setUp()
+        self.patch(job_sources, "reviewer_present", return_value=True)  # a PC without codex runs these tests too
         self.out, self.fakes = self.temp / "outputs", self.temp / "fakes"
         self.delivered = Path(self.folders["live_delivery_root"])
         for name in ("outputs", "jarvis", "scratch", "fakes"):

@@ -89,9 +89,16 @@ NUMBERS = range(1, COUNT + 1)
 FILES = {number: files(number) for number in NUMBERS}
 
 
-class TenSlicesCase(own_window.WindowCase, start.RealChildTest):
-    test_the_real_child_waits_takes_the_answers_and_delivers = None  # the parent's own test, which runs in its module
+def without_inherited_tests(case):
+    """Takes out of a harness, and so of each class on it, every test of its parents: those run in their own module."""
+    for test in unittest.defaultTestLoader.getTestCaseNames(case):
+        if test not in vars(case):
+            setattr(case, test, None)
+    return case
 
+
+@without_inherited_tests
+class TenSlicesCase(own_window.WindowCase, start.RealChildTest):
     def setUp(self):
         super().setUp()
         self.patch(job_sources, "reviewer_present", return_value=True)
@@ -246,6 +253,27 @@ class LogTest(unittest.TestCase):
     def test_neg_a_line_still_being_written_is_not_read(self):
         self.assertEqual(entries('{"slice": "01"}\n{"slice": "0'), [{"slice": "01"}])
         self.assertEqual(entries('{"slice": "01"}\n{"slice": "02"}\n'), [{"slice": "01"}, {"slice": "02"}])
+
+
+class InheritedTest(unittest.TestCase):
+    def test_neg_no_inherited_test_runs_here(self):
+        names = unittest.defaultTestLoader.getTestCaseNames
+        for case in (SessionLimitTest, DeliveryTest, RestartTest):
+            with self.subTest(case.__name__):
+                self.assertEqual(names(case), [test for test in vars(case) if test.startswith("test")])
+        self.assertEqual(names(TenSlicesCase), [])
+        self.assertTrue(names(start.RealChildTest))  # the parent keeps its own
+
+        class Parent(unittest.TestCase):
+            def test_added_later(self):
+                """The next test somebody writes there."""
+
+        @without_inherited_tests
+        class Harness(Parent):
+            def test_own(self):
+                """A test of the class itself stays."""
+
+        self.assertEqual((names(Harness), names(Parent)), (["test_own"], ["test_added_later"]))
 
 
 class SessionLimitTest(TenSlicesCase):  # one class for each test: the runner shares out classes
