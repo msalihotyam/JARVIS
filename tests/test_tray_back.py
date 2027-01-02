@@ -263,6 +263,16 @@ class SetupTests(_Tray):
         self.stow(wired=False)                                  # main wires ctl only for this machine's service
         self.assertFalse(self.entry().isEnabled())
 
+    def test_neg_the_entry_is_grey_in_a_pack_without_app_switch(self):
+        self.stow()                                             # wired: only the missing module can make it grey
+        self.assertTrue(self.entry().isEnabled())
+        with mock.patch.dict(sys.modules, {"jarvis.app_switch": None}):
+            entry = self.entry()
+            self.assertFalse(entry.isEnabled())
+            entry.trigger()
+        self.assertFalse(self.popup())
+        self.assertEqual([], self.runs)
+
     def test_neg_a_caller_that_names_no_version_gets_no_entry(self):
         none = lambda *_a: None  # noqa: E731
         for more in ((), (none, none), (none, none, None), (none, None, none)):

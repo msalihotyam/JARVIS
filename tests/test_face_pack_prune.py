@@ -309,6 +309,7 @@ REPO = Path(__file__).resolve().parents[1]
 # What the window asks for and the package leaves out on purpose. Each stands behind an "except ImportError" in the window.
 LEFT_OUT = {
     "jarvis.app_home": "a stored copy's marker; the package of the second device is never a copy",
+    "jarvis.app_switch": "which stored copy is active; the package of the second device is never a copy",
     "jarvis.dora_shot": "reads this machine's screens through the service side; without it a screenshot always asks",
     "jarvis.face.launch": "starts the service, which is on the other machine",
     "jarvis.face.local_service": "the service inside this process",
