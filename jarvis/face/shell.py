@@ -942,8 +942,32 @@ def lock_or_show(root, now, sleep):
 ICON = Path(__file__).resolve().parents[1] / "ui" / "qml" / "assets" / "app.ico"  # the desktop shortcut's picture
 
 
+def version_before(home):
+    """VXBACK1: what the question calls the version "geri" goes back to (date and time its copy was made, short commit);
+    None when there is none. Read fresh from the switch file of ``home`` on every call; it never raises."""
+    try:
+        import jarvis.app_switch as app_switch  # lazy: the client-only face pack ships without it
+    except ImportError:
+        return None
+    if home is None:
+        return None
+    app = Path(home) / "build" / "app"                  # the same two places as STORE and SWITCH of jarvis_ctl
+    state = app_switch.read(app / "switch.json")
+    if type(state) is not app_switch.State or state.previous is None:
+        return None
+    copy = app / "store" / state.previous
+    if _gone(copy.lstat):                               # the folder was removed: nothing to go back to
+        return None
+    try:                                                # the manifest is written once, when the copy is made
+        made = time.strftime("%d.%m.%Y %H:%M", time.localtime((copy / "manifest.json").stat().st_mtime))
+    except (OSError, ValueError, OverflowError):
+        made = "tarihi okunamadı"
+    return f"{made} ({state.previous[:7]})"
+
+
 def wire_ctl(app, win, launch, recorded):
-    """WINCTL1: Evet starts jarvis_ctl hidden, like the shortcuts do; the window quits only once that process runs."""
+    """WINCTL1: Evet starts jarvis_ctl hidden, like the shortcuts do; the window quits only once that process runs.
+    VXBACK1: "geri" starts only while the version before is still the one the question named."""
     done = False
 
     def confirmed(cmd):
@@ -952,7 +976,8 @@ def wire_ctl(app, win, launch, recorded):
             return
         proc, own = None, data_root()                   # ctl runs from the main checkout, also for a marked copy
         script = own and own / "scripts" / "jarvis_ctl.py"
-        if recorded and script and script.is_file():    # without our own record ctl could not tell which window to wait for
+        named = cmd != "geri" or version_before(own) == win.property("ctlVersion")
+        if named and recorded and script and script.is_file():   # without our own record ctl could not tell which window to wait for
             if win.quietMic() is not True:              # WINTRAY2D: a stop that fails keeps the window; Evet can be asked again
                 return
             python = Path(sys.executable).with_name("pythonw.exe")
@@ -980,10 +1005,11 @@ def network_door(launch, path):
     return (address, port) if address else ("", 0)
 
 
-def stow(app, win, tray):
+def stow(app, win, tray, before=None):
     """WINTRAY2: close hides into the tray; Aç (or a second start) shows. SETTINGS1: Ayarlar shows the settings page,
     a second one the talk again. WINCTL1: the other two ask in the window; one whose service is elsewhere (no
-    ctlReady) has nothing to restart, and Kapat quits it like the ring menu."""
+    ctlReady) has nothing to restart, and Kapat quits it like the ring menu. VXBACK1: ``before`` names the version
+    before or gives None; without one, or with the service elsewhere, its entry is grey."""
     def show():
         win.stay()  # a close fade that still runs would hide it again: an active window gets no activation change
         win.show()
@@ -1007,12 +1033,23 @@ def stow(app, win, tray):
             win.setProperty("ctlAsk", "stop")
         else:
             win.setProperty("quitNow", True)
+
+    def older():
+        return before() if win.property("ctlReady") is True else None
+
+    def back():
+        name = older()                    # again: the menu can stand open while the switch file changes
+        if name is None:
+            return
+        show()
+        win.setProperty("ctlVersion", name)
+        win.setProperty("ctlAsk", "geri")
     icon, own = tray.picture(app, ICON)
     if not own:
         print(f"tray: {ICON.name} missing or unreadable, standard icon used", file=sys.stderr)
     app.setWindowIcon(icon)
     win.setIcon(icon)
-    made = tray.make(app, icon, show, restart, close, settings)
+    made = tray.make(app, icon, show, restart, close, settings, back, before and older)
     if made.isSystemTrayAvailable():  # else nothing could bring a hidden window back
         app.setQuitOnLastWindowClosed(False)
         win.setProperty("stowable", True)
@@ -1239,7 +1276,7 @@ def main(argv=None) -> int:
         here = choice.mode in ("local", "service_off") or choice.mode == "remote" and choice.address == view.LOCAL_ADDRESS
         if here and launch is not None and run_registry is not None:   # WINCTL1: only where the service is this machine's
             wire_ctl(app, win, launch, recorded)
-        _show, icon = stow(app, win, tray)
+        _show, icon = stow(app, win, tray, lambda: version_before(data_root()))
 
         def look():
             if win.property("quitting") is not True and take_note(root):   # a window on its way out answers nobody

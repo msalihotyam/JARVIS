@@ -77,7 +77,8 @@ Window {
     readonly property bool moves: !reducedMotion && windowMs > 0 && !held
     onMovesChanged: if (!moves && animating) settle()
     property bool ctlReady: false                          // WINCTL1: set once by Python; the tray asks only then
-    property string ctlAsk: ""                             // the tray's way to ask: "stop" or "restart"
+    property string ctlAsk: ""                             // the tray's way to ask: "stop", "restart" or "geri"
+    property string ctlVersion: ""                         // VXBACK1: the version the "geri" question names, set before ctlAsk
     onCtlAskChanged: if (ctlAsk !== "") { const cmd = ctlAsk; ctlAsk = ""; askCtl(cmd) }
     // SETTINGS1: the tray's "Ayarlar" puts the settings page in the place of the talk, a second one takes it away.
     // The reader is only hidden meanwhile and the bar below stays: the talk comes back where it was, with the draft.
@@ -615,6 +616,8 @@ Window {
                     objectName: "ctlQuestion"
                     width: parent.width
                     text: ctlPopup.cmd === "restart" ? "Yeniden başlatılsın mı?"
+                        : ctlPopup.cmd === "geri" ? "Önceki sürüme dönülsün mü? Gelecek sürüm: " + win.ctlVersion
+                                                    + ". Konuşma olduğu gibi kalır."
                         : "JARVIS kapansın mı? Servis ve pencere birlikte kapanır."
                     textFormat: Text.PlainText
                     wrapMode: Text.Wrap

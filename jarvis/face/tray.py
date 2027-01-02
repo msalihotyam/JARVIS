@@ -2,6 +2,7 @@
 
 The caller shows the icon; this module only builds it. WINCTL1: "Yeniden Başlat" and "JARVIS'i Kapat" are the caller's.
 SETTINGS1: so is "Ayarlar", the settings page in the window; a caller without one gets no such item.
+VXBACK1: so is "Önceki Sürüme Dön", grey while the caller names no version before; asked each time the menu opens.
 """
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
@@ -9,6 +10,7 @@ from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 OPEN = "Aç"
 SETTINGS = "Ayarlar"
 RESTART = "Yeniden Başlat"
+BACK = "Önceki Sürüme Dön"
 QUIT = "JARVIS'i Kapat"
 
 
@@ -30,7 +32,7 @@ class _Icon(QSystemTrayIcon):
         self.on_tick()
 
 
-def make(app, icon, on_show, on_restart, on_quit, on_settings=None) -> QSystemTrayIcon:
+def make(app, icon, on_show, on_restart, on_quit, on_settings=None, on_back=None, before=None) -> QSystemTrayIcon:
     tray = _Icon(icon, app)
     tray.setToolTip("JARVIS")
     menu = QMenu()
@@ -38,6 +40,11 @@ def make(app, icon, on_show, on_restart, on_quit, on_settings=None) -> QSystemTr
     if on_settings is not None:
         menu.addAction(SETTINGS).triggered.connect(on_settings)
     menu.addAction(RESTART).triggered.connect(on_restart)
+    if on_back is not None and before is not None:
+        back = menu.addAction(BACK)
+        back.triggered.connect(on_back)
+        back.setEnabled(False)                         # until the menu opens and the caller names a version
+        menu.aboutToShow.connect(lambda: back.setEnabled(before() is not None))
     menu.addAction(QUIT).triggered.connect(on_quit)
     tray.setContextMenu(menu)
 
