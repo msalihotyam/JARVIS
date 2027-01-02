@@ -458,7 +458,7 @@ class Sources:
         last = {}
         for job_id, (name, state, started, ended) in rows.items():  # in the order of their last lines
             kind = next((k for k in jr.KINDS if k not in TALK_KINDS and job_id.startswith(k + "-")), None)
-            if kind is None or state not in jr.ENDED_STATES or ended is None:
+            if kind is None or state not in jr.ENDED_STATES:  # an ended row always has its end (job_day)
                 continue
             name, ended = title(name, "İş"), max(started, ended)
             job = (jr.make_unknown_outcome(job_id, kind, name, started, ended) if state == jr.UNKNOWN_OUTCOME

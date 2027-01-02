@@ -7,6 +7,7 @@ The next start is built over the copy. Fakes only at the edge: brain, Telegram t
 from __future__ import annotations
 
 import itertools
+import json
 import os
 import shutil
 import tempfile
@@ -16,9 +17,10 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from jarvis import (app_version, brain_port, day_summary, job_sources, run_registry, talk_tg_wire, talk_topics,
+from jarvis import (app_version, brain_port, day_summary, job_sources, owned_process, run_registry, talk_tg_wire, talk_topics,
                     telegram_client)
 from jarvis.face import keystore, port, service_config, service_host
+from tests import test_live_resume, test_work_proc
 from tests.test_ac8_acceptance import Wire
 from tests.test_face_host_feed import make_root
 from tests.test_face_local_service import until
@@ -446,6 +448,78 @@ class Sweep(WorkLaunch):
             Path(argv[argv.index("--report") + 1]).write_text(
                 '{"end": "done", "runs": ["%s"]}' % self.run, encoding="utf-8")
         return got
+
+
+class RealSweep(test_live_resume.Children):
+    """The children of the start itself are the real programs over the temp ledger; a run or a question stays a fake."""
+
+    def __call__(self, argv, *more, **fields):
+        if argv[argv.index("--mode") + 1] not in ("recover", "cut"):
+            return super().__call__(argv, *more, **fields)
+        self.calls.append(argv)
+        return owned_process.launch_owned(argv)
+
+
+def cut_ledger(root, run):
+    """What a power cut in a run leaves: its brief and a real ledger (of this temp root) that still calls it open."""
+    put_brief(root, run[len("item-"):])
+    test_work_proc.seed(Path(root).joinpath(*job_sources.WORK_DB), run)
+
+
+class RealSweepTests(test_live_resume.ResumeCase):
+    """HOSTPACK6FIX: the words for a cut job, with the real sweep child over a real ledger."""
+
+    RUN = test_live_resume.RUN
+    LIVE, PLAIN = "çalışan iş yarım kaldı", "onayladığın iş yarım kaldı"
+
+    def setUp(self):
+        super().setUp()
+        self.patch(job_sources.make, "__defaults__", (lambda: self.now, *job_sources.make.__defaults__[1:]))
+
+    def start(self, root=None):
+        if root is None:
+            root = self.temp / f"cut{len(list(self.temp.glob('cut*')))}"
+            (root / "talk" / "state").mkdir(parents=True)
+            (root / "talk" / "state" / "remaining.json").write_text(json.dumps(
+                {"v": 1, "title": "Kalanlar", "updated": test_live_resume.START_NOW, "rows": []}), encoding="utf-8")
+            cut_ledger(root, self.RUN)
+        self.boot(root=root, work=RealSweep())
+        return root
+
+    def about(self, words):
+        return [text for text in self.texts() if words in text]
+
+    def job(self):
+        return next(iter(self.view().jobs["done"]), {})
+
+    def swept(self):
+        """The mode of every child of this start: none of them drives a run."""
+        return [argv[argv.index("--mode") + 1] for argv in self.work.calls]
+
+    def test_neg_a_second_restart_says_no_cut_line(self):
+        root = self.start()
+        self.hears(self.LIVE)
+        self.assertEqual("stopped", self.host.stop(5.0))
+        self.start(root)
+        row = self.job()  # the day journal keeps the job: only the line is said once
+        self.assertEqual(("work_run", "Sonuç bilinmiyor"), (row.get("kind"), row.get("state")), self.view().jobs)
+        for _ in range(3):
+            self.starts._pump()
+        self.assertEqual([], self.about("yarım kaldı"), self.texts())
+        self.assertEqual("recover", self.swept()[0])
+        self.assertLessEqual(set(self.swept()), {"recover", "cut"})
+        self.assertEqual((), self.cards())
+
+    def test_the_live_service_says_the_live_words(self):
+        self.start()
+        self.hears(self.LIVE)
+        self.assertEqual((1, []), (len(self.about(self.LIVE)), self.about(self.PLAIN)))
+        self.assertEqual("recover", self.swept()[0])
+        self.folders = {}  # the same PC without the folders of a real run
+        self.start()
+        self.hears(self.PLAIN)
+        self.assertEqual((1, []), (len(self.about(self.PLAIN)), self.about(self.LIVE)))
+        self.assertLessEqual(set(self.swept()), {"recover", "cut"})
 
 
 if __name__ == "__main__":

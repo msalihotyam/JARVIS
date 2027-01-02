@@ -19,6 +19,7 @@ from PySide6.QtGui import QGuiApplication  # noqa: E402
 from jarvis import job_sources, start_dialog, work_intake, work_live_ports  # noqa: E402
 from jarvis.face import keystore, net_client, net_server, port, service_config, view, wire  # noqa: E402
 from tests import test_face_service_host as tsh  # noqa: E402
+from tests import test_first_use_crash, test_first_use_day  # noqa: E402
 from tests import test_live_mark  # noqa: E402
 from tests import test_live_resume as tlr  # noqa: E402
 from tests.test_face_net_server import TAIL  # noqa: E402
@@ -353,6 +354,86 @@ class OwnWindowTests(WindowCase):
         self.settle(window)
         self.assertEqual((self.work.asked, len(self.runs())), ([("resume", run), ("again", run)], 2))
         self.assertNotIn(card, window._vm.open_cards)
+
+
+class RestartWindowTests(WindowCase):
+    """HOSTPACK6FIX: what stood in this PC's own window before a restart stands there after it, over loopback."""
+
+    YESTERDAY, EDIT, EDITED = "dünkü liste", "bunu düzenle", "Kopyayı düzenledim."
+    CUT = "yarım kaldı"
+
+    def setUp(self):
+        super().setUp()
+        self.patch(job_sources.make, "__defaults__", (lambda: self.now, *job_sources.make.__defaults__[1:]))
+        self.out = self.temp / "out"
+        self.out.mkdir()
+        self.brain = test_first_use_day.DayBrain(self.out)
+
+    def start(self, root):
+        self.serve(root=root, work=test_first_use_crash.RealSweep(), brain=lambda: self.brain,
+                   out_root=lambda *_a: str(self.out), output_folder=str(self.out))
+        return self.own
+
+    def stop(self):
+        self.quiet()
+        self.own._service.close()  # his window is shut first: a poll that lands while the server stops is not this walk
+        self.assertEqual("stopped", self.host.stop(5.0))
+
+    def ask(self, window, text, answer):
+        self.type(window, text)
+        self.need(window, lambda: self.reads(window, answer), answer)
+        self.need(window, lambda: self.listed(window, text), f"{text}: the finished job")
+
+    @staticmethod
+    def listed(window, title):
+        return [(row["state"], row["kind"]) for row in window._jobs.get("done", ()) if row["title"] == title]
+
+    def chips(self, window):
+        return [(row.text, [chip.name for chip in row.chips]) for row in window._vm.rows if row.chips]
+
+    def cut_lines(self, window):
+        return [row.text for row in window._vm.rows if self.CUT in row.text]
+
+    def nothing_ran(self, window):
+        """The restart drove no run, asked no card and no model."""
+        self.assertLessEqual({argv[argv.index("--mode") + 1] for argv in self.work.calls}, {"recover", "cut"})
+        self.assertEqual(([], [], ()), (self.runs(), self.work.asked, tuple(window._vm.open_cards)))
+        self.assertEqual(2, len(self.brain.asked))
+
+    def test_a_restart_over_the_remote_window_shows_file_job_and_cut_line(self):
+        root = self.temp / "pc"
+        (root / "talk" / "state").mkdir(parents=True)
+        (root / "talk" / "state" / "remaining.json").write_text(
+            json.dumps({"v": 1, "title": "Kalanlar", "updated": tsh.START_NOW, "rows": []}), encoding="utf-8")
+        self.now = tsh.START_NOW - 86_400
+        self.ask(self.start(root), self.YESTERDAY, "cevap")
+        self.stop()
+        self.now = tsh.START_NOW
+        window = self.start(root)
+        self.ask(window, self.EDIT, self.EDITED)
+        chips = [(self.EDITED, [test_first_use_day.COPY])]
+        self.assertEqual((chips, []), (self.chips(window), self.cut_lines(window)))
+        job, edit = self.listed(window, self.YESTERDAY), self.listed(window, self.EDIT)
+        self.assertEqual((1, 1), (len(job), len(edit)))
+        self.stop()
+        test_first_use_crash.cut_ledger(root, tlr.RUN)  # the power goes while this run works
+
+        window = self.start(root)
+        self.need(window, lambda: self.cut_lines(window), "the line of the cut job")
+        self.need(window, lambda: self.live(window, "done"), "the cut job in the list")
+        for lines in (1, 0):
+            with self.subTest(cut_lines=lines):
+                self.settle(window)
+                self.assertEqual(lines, len(self.cut_lines(window)), self.cut_lines(window))
+                self.assertEqual(chips, self.chips(window))
+                self.assertEqual((job, edit), (self.listed(window, self.YESTERDAY), self.listed(window, self.EDIT)))
+                self.assertEqual("Sonuç bilinmiyor", self.live(window, "done").get("state"))
+                self.assertEqual(1, sum(row["kind"] == "work_run" for row in window._jobs["done"]))
+                self.nothing_ran(window)
+            if lines:
+                self.stop()
+                window = self.start(root)
+                self.starts._pump()  # a whole round of the service before the window is read
 
 
 class VoiceStartTests(WindowCase):

@@ -1125,6 +1125,23 @@ class WorkDetailTest(Base):
                 self.assertEqual((2, len(words)), (len(jobs), len(runs.attention()[2])))
                 self.assertLessEqual(runs.attention()[2], set(jobs))
 
+    def test_neg_a_run_that_waited_for_him_is_not_called_cut(self):
+        """HOSTPACK6FIX: the recovery closes both runs, but one only waited for his decision: nothing of it was cut."""
+        waited, cut, unread = ("item-" + n * 16 for n in "123")
+
+        def launch(argv):
+            pathlib.Path(argv[argv.index("--report") + 1]).write_text(json.dumps(
+                {"end": "done", "runs": [waited, cut, unread],
+                 "waits": [[waited, "decision", 5], [unread, "unknown", 0]]}), encoding="utf-8")
+            child = Child()
+            child.live = False
+            return child
+        runs = self.make(launch=launch)
+        runs._db = self.dir / "ledger-of-the-test"
+        runs._db.touch()
+        self.assertEqual([waited, cut, unread], runs.recover())
+        self.assertEqual((cut, unread), tuple(runs.cut))  # a wait that nobody could read hides no cut job
+
     def test_live_count_is_the_number_of_owned_runs(self):
         self.assertEqual(self.runs.live_count(), 0)
         for n, run_id in enumerate(("item-" + "1" * 16, "item-" + "2" * 16), 1):
@@ -2347,6 +2364,47 @@ class DayJournalTest(unittest.TestCase):
         got = job_day.load(self.dir, wall(17, 21, 30))
         self.assertIsInstance(got, list)
         return [(title, state) for title, state, _started, _ended in got]
+
+    def restarted(self, at=None):
+        """A new service over the same day files, as a restart makes it."""
+        sources = self.make()
+        self.assertIsNone(sources.read_before(at or wall(17, 21, 30)))
+        return sources
+
+    def test_neg_a_running_record_of_yesterday_is_no_finished_job(self):  # HOSTPACK6FIX
+        self.now = wall(16, 9, 0)
+        done = self.job("rapor")
+        start = int(wall(16, 9, 0) * 1000)
+        row = {"kind": "work_run", "title": "yarıda", "state": "running", "started": start, "ended": None}
+        file = next(self.dir.glob("job_day-*.jsonl"))
+        with open(file, "a", encoding="utf-8", newline="") as day:
+            for n, state in enumerate(("running", "queued")):
+                day.write(json.dumps({"id": "work_run-" + str(n) * 16, **row, "state": state}) + "\n")
+        self.now = wall(17, 9, 0)
+        rows = src._stored(self.dir, wall(17, 21, 30))
+        self.assertEqual(3, len(rows))  # the journal is readable and holds the two rows that never ended
+        self.assertEqual([done], [job.id for job in self.restarted().finished_before()])
+
+    def test_neg_a_held_job_is_listed_once(self):  # HOSTPACK6FIX
+        job_id, other = "brain_turn-1", self.job("rapor")
+        sources = self.make()
+        sources.recovered({"in:pc:abc": job_id})
+        self.assertIsNone(sources.read_before(wall(17, 21, 30)))
+        self.assertIn(job_id, [job.id for job in sources.jobs()])  # this run has the row, and the day has it too
+        self.assertEqual([other], [job.id for job in sources.finished_before()])
+        self.assertEqual({other, job_id}, {job.id for job in self.restarted().finished_before()})  # the next run has none
+
+    def test_neg_a_doubled_record_is_listed_once(self):  # HOSTPACK6FIX
+        run, other = "item-" + "1" * 16, "item-" + "2" * 16
+        self.sources.recovered_work([run, other])
+        sources = self.restarted()
+        old = {job.title: job.id for job in sources.finished_before()}
+        self.assertEqual({run, other}, set(old))
+        sources.recovered_work([run])  # a later job of the same run: a new id
+        self.assertNotIn(old[run], [job.id for job in sources.jobs()])
+        self.assertEqual([old[other]], [job.id for job in sources.finished_before()])
+        sources.own_row = lambda key: key == old[other][:26]  # the other run has its own row in the window
+        self.assertEqual([], sources.finished_before())
 
     def test_neg_dictation_and_speech_are_no_line_of_the_day(self):
         self.job("rapor")
