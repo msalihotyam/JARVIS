@@ -914,6 +914,156 @@ class WindowTests(RuleCase):
         self.assertEqual(self.w.spawns, [])
 
 
+class AskedCommitTests(RuleCase):
+    """VXBACK1FIX2: geri from the question in the window, which named one version by its full commit."""
+    OTHER = "şimdi başka bir önceki sürüm var, bir şey değişmedi; istersen yeniden sor"
+
+    def setUp(self):
+        super().setUp()
+        self.sign, self.waits = self.root / C.SIGN, []
+
+    def ask(self, commit, **kw):
+        """Evet: the window waits for the sign, reads it while ctl waits for the window, and closes then."""
+        def wait(handle, ms):
+            if ms == C.WINDOW_WAIT_MS:  # a wait of 0 ms only asks whether it lives
+                self.waits.append(self.sign.read_bytes() if self.sign.is_file() else None)
+                self.w.procs[self.window][1] = False
+            return self.w.wait(handle, ms)
+        self.window += 1
+        self.w.procs[self.window] = [self.window * 10, True]
+        rec(self.root, "shell", self.window, self.window * 10)
+        return self.run_cmd("geri", "--from-window", str(self.window), "--commit", commit,
+                            parent=self.window, **{"wait": wait} | kw)
+
+    def refused(self, commit, code, line, **kw):
+        """Nothing ended, nothing opened, the same switch file, the window never told to close, one line in one box."""
+        before = self.switch.read_bytes()
+        alive = [p for p, (_ct, live) in self.w.procs.items() if live]
+        self.w.spawns.clear()
+        self.assertEqual(self.ask(commit, **kw), code, self.w.lines)
+        self.assertEqual((self.w.lines, self.w.alerts), ([line], [line]))
+        self.assertEqual((self.waits, self.w.spawns, self.sign.exists()), ([], [], False))
+        self.assertEqual([p for p, (_ct, live) in self.w.procs.items() if live], [*alive, self.window])
+        self.assertEqual(self.switch.read_bytes(), before)
+
+    def test_neg_another_previous_version_at_the_yes_ends_nothing(self):
+        self.starts(0, 1, 2)  # he was asked about 0, another start put 1 there
+        for asked in (self.c[0], self.c[2], self.c[3], self.c[1][:7] + "0" * 33, "0" * 40):
+            with self.subTest(asked):
+                self.refused(asked, 8, self.OTHER)
+        self.assertEqual((self.state()[0], self.service()), (self.c[2], True))
+
+    def test_neg_the_version_that_changes_while_geri_waits_for_its_turn_ends_nothing(self):
+        """Two at once: the other command holds the lock, makes 1 the version before and lets go."""
+        self.starts(0, 1)
+        asked, folder, freed = self.c[0], self.switch.parent, []
+        first = app_release.command(folder, wait=0)
+        self.assertIsNone(first.__enter__())
+
+        def sleep(seconds):
+            self.w.t += seconds
+            if not freed and self.w.t > 5:
+                was = json.loads(self.switch.read_bytes())
+                self.switch.write_bytes(json.dumps(was | {"active": self.c[2], "previous": self.c[1]}).encode())
+                freed.append(first.__exit__(None, None, None))
+        self.w.t = 0
+        self.w.spawns.clear()
+        self.assertEqual(self.ask(asked, sleep=sleep), 8, self.w.lines)
+        self.assertEqual((self.w.lines, self.waits, self.w.spawns), ([self.OTHER], [], []))
+        self.assertEqual((len(freed), self.state()[:2]), (1, (self.c[2], self.c[1])))
+        self.assertTrue(self.w.procs[self.window][1])
+
+    def test_neg_an_odd_commit_argument_is_refused_before_anything_ends(self):
+        self.starts(0, 1)
+        good, before = self.c[0], self.switch.read_bytes()
+        alive = [p for p, (_ct, live) in self.w.procs.items() if live]
+        self.w.spawns.clear()
+        window = ("--from-window", "700")
+        for bad in (*[(*window, "--commit", c) for c in (
+                        "", good[:-1], good + "0", good[:-1] + "G", good[:-1] + "A", good + "\n", " " + good[1:],
+                        good[:-1] + "\u0661", "0x" + good[2:], "-" + good[1:], None, 7, good.encode())],
+                    ("--commit", good), ("--commit", good, *window), (*window, "--commit"), (*window, good),
+                    (*window, "--COMMIT", good), (*window, f"--commit={good}"), (*window, "--commit", good, "x"),
+                    (*window, "--commit", good, "--commit", good), ("--from-window", "x", "--commit", good),
+                    ("--from-window", "--commit", good)):
+            with self.subTest(bad):
+                self.assertEqual(self.run_cmd("geri", *bad), 2)
+        for cmd in ("start", "stop", "restart", "status"):
+            with self.subTest(cmd):
+                self.assertEqual(self.run_cmd(cmd, *window, "--commit", good), 2)
+        self.assertEqual((self.w.spawns, self.switch.read_bytes(), self.sign.exists()), ([], before, False))
+        self.assertEqual([p for p, (_ct, live) in self.w.procs.items() if live], alive)
+
+    def test_neg_no_or_a_damaged_version_before_keeps_the_window(self):
+        self.starts(0)
+        self.refused(self.c[0], 8, "önceki sürüm yok, bir şey değişmedi")
+        self.starts(1)
+        self.damage(0)
+        self.refused(self.c[0], 8, "önceki sürüm bozuk, bir şey değişmedi")
+
+    def test_neg_what_cannot_be_ended_is_found_while_the_window_is_open(self):
+        self.starts(0, 1)
+        probe = C._probe
+
+        def no_right_to_end(deps, rec, access):  # it can be looked at, but not ended
+            return (None, "erişim yok") if access == C.ACCESS else probe(deps, rec, access)
+
+        for name, fake in (("_look", lambda *a: None), ("_probe", no_right_to_end)):
+            with self.subTest(name):
+                self.waits.clear()
+                with mock.patch.object(C, name, fake):
+                    self.assertEqual(self.ask(self.c[0]), 3)
+                self.assertEqual((self.waits, self.sign.exists(), self.opened()), ([], False, self.c[1]))
+                self.assertTrue(self.w.procs[self.window][1])
+        for pid in list(self.w.procs):  # no service of this home runs and something unknown holds the port
+            self.w.procs[pid][1] = False
+        with mock.patch.object(C, "_unrecorded", return_value=True):
+            self.assertEqual(self.ask(self.c[0]), 7)
+        self.assertEqual((self.waits, self.sign.exists(), self.state()[0]), ([], False, self.c[1]))
+        self.assertTrue(self.w.procs[self.window][1])
+
+    def test_neg_only_the_window_and_ctl_itself_need_no_right_to_be_ended(self):
+        turn, closed = mock.Mock(self_pid=2, parent_pid=3), []
+        deps = mock.Mock(close_handle=closed.append)
+        for pid, probe, code in ((1, None, 0), (2, None, 0), (3, None, 0), (4, None, 3), (4, 77, 0)):
+            with self.subTest(pid=pid, probe=probe), \
+                    mock.patch.object(C, "_look", return_value=[(mock.Mock(pid=pid, kind="service_host"), True)]), \
+                    mock.patch.object(C, "_belirsiz", return_value=3), \
+                    mock.patch.object(C, "_probe", return_value=(probe, None if probe else "erişim yok")):
+                self.assertEqual(C._can_end(self.root, deps, 1, turn), code)
+        self.assertEqual(closed, [77])  # the handle that showed the right is not kept
+
+    def test_neg_a_sign_that_cannot_be_written_ends_nothing(self):
+        self.starts(0, 1)
+        self.sign.mkdir()
+        before = self.switch.read_bytes()
+        self.w.spawns.clear()
+        self.assertEqual(self.ask(self.c[0]), 8)
+        self.assertEqual(self.w.lines, ["pencereye haber verilemedi, bir şey değişmedi"])
+        self.assertEqual((self.waits, self.w.spawns, self.switch.read_bytes()), ([], [], before))
+        self.assertTrue(self.w.procs[self.window][1])
+
+    def test_the_version_that_the_question_named_opens_and_the_sign_goes(self):
+        self.starts(0, 1)
+        self.assertEqual(self.ask(self.c[0]), 0, self.w.lines)
+        self.assertEqual(len(self.waits), 1)
+        self.assertEqual(self.waits[0], f"{self.window} {self.c[0]}\n".encode())
+        self.assertFalse(self.sign.exists())
+        self.check_open(self.c[0])
+
+    def test_neg_geri_without_a_commit_writes_no_sign(self):
+        self.starts(0, 1)
+        seen = []
+
+        def wait(handle, ms):
+            seen.append(self.sign.exists())
+            self.w.procs[self.window][1] = False
+            return self.w.wait(handle, ms)
+        self.assertEqual(self.from_window("geri", wait=wait), 0, self.w.lines)
+        self.assertEqual((set(seen), self.sign.exists()), ({False}, False))
+        self.check_open(self.c[0])
+
+
 class TableTests(RuleCase):
     """THE RULE: who started the command x the command x what fails, and what is open at the end. A window has no
     start button, and a logon runs watch.py of the folder in its entry, never this program: check_open asserts

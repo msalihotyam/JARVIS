@@ -1,5 +1,5 @@
 """SVCCTL3: python scripts/jarvis_ctl.py {start|stop|restart|geri|status|install-shortcuts}
-[--root R] [--from-window PID].
+[--root R] [--from-window PID [--commit SHA]].
 
 Start, stop and restart JARVIS of root R through its identity registry (jarvis/run_registry.py):
 four kinds - shell (the window), service_host, watch and launch - each record their pid and process
@@ -37,6 +37,11 @@ checkout is open only when its service answers with HEAD as its commit, or with 
 live service whose port stays silent for START_WAIT is ended and replaced. With the checkout open the switch file is
 empty and the logon entry names the checkout. No version is tried twice in one command.
 
+VXBACK1FIX2: the window asks about one version and hands over its full commit (geri --from-window PID --commit SHA).
+Under the lock geri refuses (8) when another version stands before this one by then. With --commit everything that
+geri can refuse comes before the window is told to close: R/build/app/geri.txt says so to that window, and only then
+it closes itself. A refusal leaves the window open. Without --commit (the Start menu link) geri works as before.
+
 Exit codes: 0 done, 2 argv, root or not Windows, 3 a record is invalid or belirsiz (the step that
 saw it ends or starts nothing; an earlier stop, spawn or terminate may already have run), 4 a recorded
 process is still alive after stop, 5 no live service after start, 6 the launcher or the shortcut
@@ -44,8 +49,9 @@ script could not be started, 7 the service port answers but no live recorded ser
 (SVCCTL4: start, restart and status print "kayıtsız servis portu tutuyor (pid N)", N read from
 the service lock file, or the line without the pid; start starts nothing when it answers
 before the start, and gives 7 instead of 5 when it answers without a record at the end of the wait;
-that process is never opened, signalled or ended), 8 geri did not go back (no earlier version, or it is damaged:
-nothing was ended or changed; or it was refused or did not open: the version the line names is open), 9 another start,
+that process is never opened, signalled or ended), 8 geri did not go back (no earlier version, it is damaged
+or not the one the window asked about: nothing was ended or changed; or it was refused or did not open:
+the version the line names is open), 9 another start,
 stop, restart or geri of R was still at work after COMMAND_WAIT (nothing was done), 10 the switch file could not
 be written (the version that the lines name is open), 1 unexpected error.
 A non-zero exit started from a shortcut (pythonw, no console) also shows one message box with the last line; a
@@ -87,6 +93,7 @@ FAILED_TEXT = re.compile(rb"(?:[0-9a-f]{40}\n){1,8}")
 COMMAND_WAIT = 120.0  # seconds for another command of this home
 LOCK_WAIT = 120.0  # seconds for another start that is making a copy right now
 MAIN, HEAD_CAP = b"ref: refs/heads/main", 4096  # .git/HEAD of a checkout on main; bytes of it read at most
+SIGN = "build/app/geri.txt"  # VXBACK1FIX2: under --root; geri is past its refusals, the window may close
 STAYS = ("held", "not_newer_than_held")  # why app_release keeps the old version after he went back: no failure
 SHORT = 12  # hex signs of a commit that status prints
 LOCK_CAP = 4096  # bytes of the service lock file read at most; its text {"pid": N, ...} is far shorter
@@ -282,9 +289,10 @@ def _records(deps, root):
     return got.records
 
 
-def wait_window(root, deps, pid):
+def wait_window(root, deps, pid, ready=None):
     """The "shell" record of pid once that exact process has ended (at most WINDOW_WAIT_MS), else 3 after
-    one line. The handle can only query and wait; the wait is on the handle whose creation time matched."""
+    one line. The handle can only query and wait; the wait is on the handle whose creation time matched.
+    ready: called once right before the wait; a code it gives ends the command, nothing was waited for."""
     recs = _records(deps, root)
     if recs is None:
         return 3
@@ -305,6 +313,9 @@ def wait_window(root, deps, pid):
         t = _call(deps.process_times, h)
         if type(t) is not int or t != rec.create_time:
             return _belirsiz(deps, rec, "başka süreç" if type(t) is int else "zaman okunamadı")
+        code = ready() if ready is not None else 0
+        if code:
+            return code
         w = _call(deps.wait, h, WINDOW_WAIT_MS)
         if type(w) is int and w == WAIT_OBJECT_0:
             return rec
@@ -774,18 +785,54 @@ def start(root, deps, turn) -> int:
     return code
 
 
-def back(root, deps, window, turn) -> int:
+def _can_end(root, deps, window, turn) -> int:
+    """VXBACK1FIX2: what stop and the port would refuse later, asked while the window is still open: 0, 3 or 7."""
+    got = _look(root, deps, turn)
+    if got is None:
+        return 3
+    for rec, alive in got:
+        if alive and rec.pid not in (window, turn.self_pid, turn.parent_pid):
+            h, why = _probe(deps, rec, ACCESS)
+            if why is not None:
+                return _belirsiz(deps, rec, why)
+            if h:
+                _call(deps.close_handle, h)
+    return 7 if not any(r.kind == "service_host" and a for r, a in got) and _unrecorded(root, deps) else 0
+
+
+def _let_go(root, deps, window, commit) -> int:
+    """Tell the window that asked that it may close now; 8 when that cannot be written: then it stays open."""
+    try:
+        (Path(root) / SIGN).write_bytes(f"{window} {commit}\n".encode("ascii"))
+    except OSError:
+        _say(deps, "pencereye haber verilemedi, bir şey değişmedi")
+        return 8
+    return 0
+
+
+def back(root, deps, window, turn, commit=None) -> int:
     """E7CTL1: the one way back (the tray entry and the Start menu link run it as the command geri). 0: the
     version before this one is open; 8: there is none or it does not open, then the one he had is open; else
-    the code of the step that failed. Code only: data, talk and the logon entry stay with root."""
+    the code of the step that failed. Code only: data, talk and the logon entry stay with root.
+    commit: the version the question in the window named; only that one opens."""
     was = _state(root)
     if was.previous is None:
         _say(deps, "önceki sürüm yok, bir şey değişmedi")
         return 8
+    if commit is not None and was.previous != commit:
+        _say(deps, "şimdi başka bir önceki sürüm var, bir şey değişmedi; istersen yeniden sor")
+        return 8
     if _stored(root, was.previous) is None:
         _say(deps, "önceki sürüm bozuk, bir şey değişmedi")
         return 8
-    code = _end(root, deps, window, turn)
+    if commit is None:
+        code = _end(root, deps, window, turn)
+    else:
+        code = _can_end(root, deps, window, turn)
+        try:
+            code = code or _end(root, deps, window, turn, lambda: _let_go(root, deps, window, commit))
+        finally:
+            _call((Path(root) / SIGN).unlink)
     if code:
         return code
     if _unrecorded(root, deps):
@@ -807,9 +854,9 @@ def back(root, deps, window, turn) -> int:
     return 8
 
 
-def _end(root, deps, window, turn) -> int:
+def _end(root, deps, window, turn, ready=None) -> int:
     """stop, after the window that asked has closed itself."""
-    ended = wait_window(root, deps, window) if window else None
+    ended = wait_window(root, deps, window, ready) if window else None
     if type(ended) is int:
         return ended
     return stop(root, deps, ended=ended, self_pid=turn.self_pid, parent_pid=turn.parent_pid, over=turn.over)
@@ -833,17 +880,22 @@ def status(root, deps) -> int:
 
 
 USAGE = ("kullanım: jarvis_ctl.py {start|stop|restart|geri|status|install-shortcuts} [--root R]"
-         " [--from-window PID]")
+         " [--from-window PID [--commit SHA]]")
 OUT_CAP = 1024 * 1024  # bytes of shortcut-script stdout read at most
 LINK_CAP = 1024 * 1024  # bytes of a link that is already there; a real one has a few thousand
 
 
 def parse_argv(argv):
     """[cmd] or [cmd, "--root", R] -> (cmd, resolved R); R must hold jarvis/face/launch.py. stop,
-    restart and geri also take a last "--from-window" PID -> (cmd, R, pid)."""
+    restart and geri also take a last "--from-window" PID -> (cmd, R, pid); after it geri takes
+    "--commit" and 40 small hex signs -> (cmd, R, pid, commit)."""
     if type(argv) not in (list, tuple) or any(type(a) is not str for a in argv):
         return Refused("argv")
-    window = ()
+    window = commit = ()
+    if len(argv) in (5, 7) and argv[-2] == "--commit":
+        if argv[0] != "geri" or argv[-4] != "--from-window" or not re.fullmatch(r"[0-9a-f]{40}", argv[-1]):
+            return Refused("argv")
+        commit, argv = (argv[-1],), argv[:-2]
     if len(argv) in (3, 5) and argv[-2] == "--from-window":
         if argv[0] not in MENU_CMDS or not re.fullmatch(r"[1-9][0-9]{0,9}", argv[-1]) or int(argv[-1]) > 0xFFFFFFFF:
             return Refused("argv")
@@ -857,7 +909,7 @@ def parse_argv(argv):
         ok = (root / "jarvis" / "face" / "launch.py").is_file()
     except Exception:
         return Refused("root")
-    return (argv[0], root, *window) if ok else Refused("root")
+    return (argv[0], root, *window, *commit) if ok else Refused("root")
 
 
 def _psq(s) -> str:
@@ -1105,7 +1157,7 @@ def _command(cmd, root, deps, window, self_pid, parent_pid) -> int:
     turn = Turn(os.getpid() if self_pid is None else self_pid, os.getppid() if parent_pid is None else parent_pid)
     asked = window[0] if window else None
     if cmd == "geri":
-        code = back(root, deps, asked, turn)
+        code = back(root, deps, asked, turn, window[1] if len(window) > 1 else None)
     else:
         code = 0 if cmd == "start" else _end(root, deps, asked, turn)
         if code == 0 and cmd != "stop":

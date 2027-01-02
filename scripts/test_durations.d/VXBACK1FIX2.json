@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_app_rollback.AskedCommitTests": 15.0,
+  "tests.test_tray_back.SignTests": 2.0
+ }
+}

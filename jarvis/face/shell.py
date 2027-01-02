@@ -833,6 +833,9 @@ def instance_lock(root):
 NOTE_MAX = 64          # bytes; a note is the word "show"
 NOTE_TICK_MS = 250     # how often the running shell looks for one
 CTL_FAIL = "JARVIS kapatılamadı: kapatma işlemi başlamadı."          # WINCTL1: the window stays
+CTL_BUSY = "Önceki sürüme dönüş daha bitmedi, biraz sonra yeniden dene."
+CTL_LINES = range(2, 11)   # VXBACK1FIX2: exit codes of jarvis_ctl that always come with its own message box
+CTL_TICKS = 720            # looks of NOTE_TICK_MS (180 s, longer than COMMAND_WAIT of jarvis_ctl), then nobody waits any more
 CTL_ELSEWHERE = "Servis bu bilgisayarda değil, buradan yeniden başlatılamaz."
 START_WAIT_S = 15.0    # shortcut: a first shell slower than this from lock to window still gives BUSY; raise it if seen
 
@@ -943,53 +946,103 @@ ICON = Path(__file__).resolve().parents[1] / "ui" / "qml" / "assets" / "app.ico"
 
 
 def version_before(home):
-    """VXBACK1: what the question calls the version "geri" goes back to (date and time its copy was made, short commit);
-    None when there is none. Read fresh from the switch file of ``home`` on every call; it never raises."""
+    """VXBACK1: the version "geri" goes back to: (what the question calls it: date and time its copy was made and short
+    commit, its full commit); None when there is none or it is no whole copy of ``home`` as far as that is cheap: its
+    folder and the mark in it, without the hashes of jarvis_ctl. Read fresh on every call; it never raises."""
     try:
-        import jarvis.app_switch as app_switch  # lazy: the client-only face pack ships without it
+        import jarvis.app_home as app_home      # lazy, both: the client-only face pack ships without them
+        import jarvis.app_switch as app_switch
     except ImportError:
         return None
-    if home is None:
+    if type(home) not in (str, type(Path())):
         return None
     app = Path(home) / "build" / "app"                  # the same two places as STORE and SWITCH of jarvis_ctl
     state = app_switch.read(app / "switch.json")
     if type(state) is not app_switch.State or state.previous is None:
         return None
     copy = app / "store" / state.previous
-    if _gone(copy.lstat):                               # the folder was removed: nothing to go back to
+    mark = app_home.find(copy / "app")                  # refused: no folder, a link, or a mark that cannot be trusted
+    if type(mark) is not app_home.Home or mark.path != Path(home):     # no mark: its path is the copy itself
         return None
     try:                                                # the manifest is written once, when the copy is made
         made = time.strftime("%d.%m.%Y %H:%M", time.localtime((copy / "manifest.json").stat().st_mtime))
     except (OSError, ValueError, OverflowError):
         made = "tarihi okunamadı"
-    return f"{made} ({state.previous[:7]})"
+    return f"{made} ({state.previous[:7]})", state.previous
+
+
+def may_close(path, text):
+    """VXBACK1FIX2: True when the file that jarvis_ctl writes once geri is past its refusals holds exactly ``text``."""
+    try:
+        with open(path, "rb") as f:
+            return f.read(len(text) + 1) == text
+    except OSError:
+        return False
 
 
 def wire_ctl(app, win, launch, recorded):
     """WINCTL1: Evet starts jarvis_ctl hidden, like the shortcuts do; the window quits only once that process runs.
-    VXBACK1: "geri" starts only while the version before is still the one the question named."""
-    done = False
+    VXBACK1FIX2: "geri" starts only while the version before is still the commit the question named, and hands that
+    commit over; the window quits only once geri wrote that it is past its refusals, else it stays and the box of geri
+    says why. Returns the look at that, for the tick of the window; it never waits."""
+    done, geri = False, None                            # geri: [process, sign file, its text, looks left]
+
+    def leave():
+        nonlocal done, geri
+        done, geri = True, None
+        win.setProperty("quitNow", True)
+
+    def look():
+        nonlocal geri
+        if geri is None:
+            return
+        proc, sign, text, left = geri
+        if launch._exited(proc):                        # first: whatever it wrote, nobody would open a window after this one
+            geri = None
+            if proc.poll() not in CTL_LINES:            # it died without a word of its own
+                win.setProperty("notice", CTL_FAIL)
+            return
+        if may_close(sign, text) and win.quietMic() is True:   # a stop that fails is asked again at the next look
+            leave()
+            return
+        geri[3] = left - 1
+        if geri[3] <= 0:                                # a geri that comes later ends nothing: it refuses, this window is open
+            geri = None
 
     def confirmed(cmd):
-        nonlocal done
+        nonlocal geri
         if done:                                        # one Evet, one process: the window is already on its way out
+            return
+        if geri is not None:
+            win.setProperty("notice", CTL_BUSY)
             return
         proc, own = None, data_root()                   # ctl runs from the main checkout, also for a marked copy
         script = own and own / "scripts" / "jarvis_ctl.py"
-        named = cmd != "geri" or version_before(own) == win.property("ctlVersion")
+        more, named, sign = (), True, None
+        if cmd == "geri":
+            now = version_before(own)
+            named = now is not None and now[1] == win.property("ctlCommit")
+            if named:
+                more, sign = ("--commit", now[1]), own / "build" / "app" / "geri.txt"
+                _gone(sign.unlink)                      # what an earlier geri left is no answer to this one
+                named = _gone(sign.lstat)
         if named and recorded and script and script.is_file():   # without our own record ctl could not tell which window to wait for
             if win.quietMic() is not True:              # WINTRAY2D: a stop that fails keeps the window; Evet can be asked again
                 return
             python = Path(sys.executable).with_name("pythonw.exe")
             proc = launch._start(launch.run, [str(python if python.is_file() else sys.executable), str(script), cmd,
-                                              "--root", str(own), "--from-window", str(app.applicationPid())])
+                                              "--root", str(own), "--from-window", str(app.applicationPid()), *more])
         if proc is None or type(proc) is launch.Refused or launch._exited(proc):
             win.setProperty("notice", CTL_FAIL)
             return
-        done = True
-        win.setProperty("quitNow", True)
+        if sign is None:
+            leave()
+            return
+        geri = [proc, sign, f"{app.applicationPid()} {more[1]}\n".encode("ascii"), CTL_TICKS]
+        look()
     win.ctlConfirmed.connect(confirmed)
     win.setProperty("ctlReady", True)
+    return look
 
 
 def network_door(launch, path):
@@ -1015,12 +1068,15 @@ def stow(app, win, tray, before=None):
         win.show()
         win.raise_()
         win.requestActivate()
+    asked = None                          # the last question this menu opened
 
     def settings():
         show()
         win.setProperty("settingsAsk", True)
 
     def restart():
+        nonlocal asked
+        asked = "restart"
         show()
         if win.property("ctlReady") is True:
             win.setProperty("ctlAsk", "restart")
@@ -1028,6 +1084,8 @@ def stow(app, win, tray, before=None):
             win.setProperty("notice", CTL_ELSEWHERE)
 
     def close():
+        nonlocal asked
+        asked = "stop"
         if win.property("ctlReady") is True:
             show()
             win.setProperty("ctlAsk", "stop")
@@ -1038,11 +1096,16 @@ def stow(app, win, tray, before=None):
         return before() if win.property("ctlReady") is True else None
 
     def back():
-        name = older()                    # again: the menu can stand open while the switch file changes
-        if name is None:
+        nonlocal asked
+        found = older()                   # again: the menu can stand open while the switch file changes
+        if found is None:
             return
+        kept = asked == "geri" and win.property("ctlFrom") is not None
         show()
-        win.setProperty("ctlVersion", name)
+        if not kept:                      # an open question keeps the version it names
+            asked = "geri"
+            win.setProperty("ctlVersion", found[0])
+            win.setProperty("ctlCommit", found[1])
         win.setProperty("ctlAsk", "geri")
     icon, own = tray.picture(app, ICON)
     if not own:
@@ -1274,11 +1337,14 @@ def main(argv=None) -> int:
     engine.quit.connect(app.quit)
     if instance is not None:
         here = choice.mode in ("local", "service_off") or choice.mode == "remote" and choice.address == view.LOCAL_ADDRESS
+        answer = None
         if here and launch is not None and run_registry is not None:   # WINCTL1: only where the service is this machine's
-            wire_ctl(app, win, launch, recorded)
+            answer = wire_ctl(app, win, launch, recorded)
         _show, icon = stow(app, win, tray, lambda: version_before(data_root()))
 
         def look():
+            if answer is not None:
+                answer()
             if win.property("quitting") is not True and take_note(root):   # a window on its way out answers nobody
                 _show()
         icon.on_tick = look

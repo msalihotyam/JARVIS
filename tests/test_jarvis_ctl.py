@@ -762,6 +762,13 @@ class ArgvTests(unittest.TestCase):
         self.assertEqual(C.parse_argv(["start", "--root", str(Path(TMP) / "missing")]), C.Refused("root"))
         self.assertEqual(C.parse_argv(["status", "--root", rt]), ("status", Path(rt)))
         self.assertEqual(C.parse_argv(["start"]), ("start", C.REPO))
+        asked = ["geri", "--root", rt, "--from-window", "7", "--commit", "a" * 40]
+        self.assertEqual(C.parse_argv(asked), ("geri", Path(rt), 7, "a" * 40))
+        self.assertEqual(C.parse_argv(["geri", *asked[3:]]), ("geri", C.REPO, 7, "a" * 40))
+        for bad in (["restart", *asked[1:]], [*asked[:-1], "a" * 39], [*asked[:-1], "A" * 40], asked[:-1],
+                    [*asked[:3], *asked[5:]], [*asked[:-1], b"a" * 40]):
+            with self.subTest(bad=bad):
+                self.assertEqual(C.parse_argv(bad), C.Refused("argv"))
         self.assertTrue((C.REPO / "jarvis" / "face" / "launch.py").is_file())
 
     def test_hostile_roots_never_raise(self):

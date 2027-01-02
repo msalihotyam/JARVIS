@@ -37,9 +37,10 @@ def switch(home, previous=OLD, **more):
 
 
 def stored(home, commit=OLD, made=MADE):
-    """A stored copy whose manifest was written at ``made``."""
+    """A stored copy of ``home`` whose manifest was written at ``made``."""
     copy = Path(home) / "build" / "app" / "store" / commit
-    copy.mkdir(parents=True)
+    (copy / "app").mkdir(parents=True)
+    app_home.write(copy / "app", home=home)                     # refused when home is a copy itself: then there is no mark
     (copy / "manifest.json").write_bytes(b"{}")
     os.utime(copy / "manifest.json", (made, made))
     return copy
@@ -91,15 +92,163 @@ class NameTests(unittest.TestCase):
         manifest = stored(self.home) / "manifest.json"
         switch(self.home)
         with mock.patch.object(shell.time, "localtime", side_effect=OverflowError("far")):
-            self.assertEqual(UNDATED, shell.version_before(self.home))
+            self.assertEqual((UNDATED, OLD), shell.version_before(self.home))
         manifest.unlink()
-        self.assertEqual(UNDATED, shell.version_before(self.home))
+        self.assertEqual((UNDATED, OLD), shell.version_before(self.home))
+
+    def test_neg_a_home_that_is_no_folder_path_has_no_version(self):
+        stored(self.home)
+        switch(self.home)
+        for home in (42, 4.2, True, b"x", os.fsencode(self.home), bytearray(b"x"), [], [str(self.home)], (), {}, object(),
+                     Path, "", "\0", "x" * 40000, self.home / "none", self.home / "build" / "app" / "switch.json"):
+            with self.subTest(home=repr(home)[:40]):
+                self.assertIsNone(shell.version_before(home))
+        self.assertEqual((NAME, OLD), shell.version_before(str(self.home)))
+
+    def test_neg_a_copy_that_is_not_whole_is_no_version(self):
+        copy = stored(self.home)
+        switch(self.home)
+        mark = copy / "app" / app_home.MARKER
+        good = mark.read_bytes()
+        other = self.home / "other"
+        other.mkdir()
+        for raw in (b"", b"{", b"[]", good[:-3], good.replace(b'"schema"', b'"s"'), b"\xff" * 9, b" " * 100000):
+            with self.subTest(raw=raw[:20]):
+                mark.write_bytes(raw)
+                self.assertIsNone(shell.version_before(self.home))
+        mark.unlink()
+        self.assertIsNone(shell.version_before(self.home))      # no mark
+        self.assertEqual("Ok", type(app_home.write(copy / "app", home=other)).__name__)
+        self.assertIsNone(shell.version_before(self.home))      # a whole copy, but of another home
+        mark.write_bytes(good)
+        self.assertEqual((NAME, OLD), shell.version_before(self.home))
+        mark.unlink()
+        (copy / "app").rmdir()
+        self.assertIsNone(shell.version_before(self.home))      # no code in it
+        (copy / "app").write_bytes(b"")
+        self.assertIsNone(shell.version_before(self.home))      # a file in its place
+        (copy / "app").unlink()
+        (copy / "manifest.json").unlink()
+        copy.rmdir()
+        copy.write_bytes(b"")
+        self.assertIsNone(shell.version_before(self.home))      # a file in the place of the copy
 
     def test_the_name_is_date_time_and_short_commit_of_the_previous_copy(self):
         stored(self.home)
         stored(self.home, NOW, MADE + 86400)
         switch(self.home)
-        self.assertEqual(NAME, shell.version_before(self.home))
+        self.assertEqual((NAME, OLD), shell.version_before(self.home))
+
+
+class SignTests(unittest.TestCase):
+    """wire_ctl with a fake window and a fake process: when the look after Evet lets the window go."""
+    TEXT = f"7 {OLD}\n".encode("ascii")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(os.path.realpath(tmp.name))
+        (self.root / "scripts").mkdir()
+        (self.root / "scripts" / "jarvis_ctl.py").write_bytes(b"")
+        stored(self.root)
+        switch(self.root)
+        self.sign = self.root / "build" / "app" / "geri.txt"
+        self.code, self.mic, self.runs, slot = None, True, [], []
+        self.props = {"ctlCommit": OLD}
+        win = SimpleNamespace(ctlConfirmed=SimpleNamespace(connect=slot.append), quietMic=lambda: self.mic,
+                              setProperty=self.props.__setitem__, property=self.props.get)
+        starter = SimpleNamespace(run=self.run_, _start=launch._start, _exited=launch._exited, Refused=launch.Refused)
+        patch = mock.patch.object(shell, "ROOT", self.root)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.look = shell.wire_ctl(SimpleNamespace(applicationPid=lambda: 7), win, starter, True)
+        self.yes = slot[0]
+
+    def run_(self, argv):
+        self.runs.append(argv)
+        return SimpleNamespace(poll=lambda: self.code)
+
+    def seen(self):
+        return self.props.get("quitNow"), self.props.pop("notice", "")
+
+    def test_neg_only_the_exact_sign_closes_the_window(self):
+        self.yes("geri")
+        self.assertEqual((None, ""), self.seen())
+        for raw in (b"", self.TEXT[:-1], self.TEXT + b"\n", self.TEXT.replace(b"7", b"8"), self.TEXT.replace(b"b", b"c"),
+                    self.TEXT.upper(), self.TEXT.replace(b"\n", b"\r\n"), b" " + self.TEXT, b"x" * 100000):
+            with self.subTest(raw=raw[:12]):
+                self.sign.write_bytes(raw)
+                self.look()
+                self.assertEqual((None, ""), self.seen())
+        self.sign.unlink()
+        self.sign.mkdir()                                       # a folder in its place
+        self.look()
+        self.assertEqual((None, ""), self.seen())
+        self.sign.rmdir()
+        self.sign.write_bytes(self.TEXT)
+        self.look()
+        self.assertEqual((True, ""), self.seen())
+        self.yes("geri")                                        # on its way out: nothing starts any more
+        self.yes("restart")
+        self.assertEqual(1, len(self.runs))
+
+    def test_neg_the_sign_of_an_earlier_geri_closes_nothing(self):
+        self.sign.write_bytes(self.TEXT)
+        self.yes("geri")
+        self.look()
+        self.assertEqual((1, (None, "")), (len(self.runs), self.seen()))
+
+    def test_neg_an_old_sign_that_cannot_be_removed_starts_nothing(self):
+        self.sign.mkdir()
+        self.yes("geri")
+        self.assertEqual(([], (None, shell.CTL_FAIL)), (self.runs, self.seen()))
+
+    def test_neg_a_geri_that_ended_closes_nothing_even_with_its_sign(self):
+        for code in (*shell.CTL_LINES, 0, 1, 11, -1073741819):
+            with self.subTest(code=code):
+                self.code = None
+                self.yes("geri")
+                self.sign.write_bytes(self.TEXT)
+                self.code = code
+                self.look()                                     # 2..10: ctl has said it in its own box, nothing is added
+                self.assertEqual((None, "" if 2 <= code <= 10 else shell.CTL_FAIL), self.seen())
+                self.look()
+                self.assertEqual((None, ""), self.seen())
+        self.assertEqual(13, len(self.runs))                    # each time it could be asked again
+
+    def test_neg_a_microphone_that_does_not_stop_keeps_the_window_until_it_does(self):
+        self.yes("geri")
+        self.sign.write_bytes(self.TEXT)
+        self.mic = False
+        self.look()
+        self.assertEqual((None, ""), self.seen())
+        self.mic = True
+        self.look()
+        self.assertEqual((True, ""), self.seen())
+
+    def test_neg_a_second_yes_while_geri_works_starts_nothing(self):
+        self.yes("geri")
+        for cmd in ("geri", "restart", "stop"):
+            with self.subTest(cmd=cmd):
+                self.yes(cmd)
+                self.assertEqual((1, (None, shell.CTL_BUSY)), (len(self.runs), self.seen()))
+
+    def test_neg_the_looks_have_an_end(self):
+        self.yes("geri")                                        # the first look
+        for _ in range(shell.CTL_TICKS - 2):
+            self.look()
+        self.yes("restart")
+        self.assertEqual((None, shell.CTL_BUSY), self.seen())
+        self.look()                                             # the last one
+        self.sign.write_bytes(self.TEXT)
+        self.look()
+        self.assertEqual((None, ""), self.seen())
+        self.yes("restart")
+        self.assertEqual((2, (True, "")), (len(self.runs), self.seen()))
+
+    def test_the_looks_last_longer_than_ctl_waits_for_its_turn(self):
+        self.assertGreater(shell.CTL_TICKS * shell.NOTE_TICK_MS / 1000, C.COMMAND_WAIT)
+        self.assertEqual(C.SIGN, self.sign.relative_to(self.root).as_posix())
 
 
 class _Tray(W1._Window):
@@ -117,7 +266,23 @@ class _Tray(W1._Window):
         self.addCleanup(APP.setWindowIcon, APP.windowIcon())
         stored(self.root)
         switch(self.root)
+        self.lets_go = True                                     # geri is past its refusals as soon as it runs
         self.go("reader")
+
+    def run_(self, argv):
+        proc = super().run_(argv)
+        if self.lets_go and "geri" in argv:
+            self.sign(argv)
+        return proc
+
+    def sign(self, argv):
+        (Path(argv[argv.index("--root") + 1]) / "build" / "app" / "geri.txt").write_bytes(
+            f"{APP.applicationPid()} {argv[-1]}\n".encode("ascii"))
+
+    def wire(self, recorded=True):
+        wire_ctl = shell.wire_ctl
+        with mock.patch.object(shell, "wire_ctl", lambda *a: setattr(self, "look", wire_ctl(*a))):
+            super().wire(recorded)
 
     def stow(self, wired=True):
         if wired:
@@ -138,7 +303,7 @@ class _Tray(W1._Window):
     def argv(self):
         pythonw = Path(sys.executable).with_name("pythonw.exe")
         return [str(pythonw if pythonw.is_file() else sys.executable), str(self.script), "geri",
-                "--root", str(self.root), "--from-window", str(APP.applicationPid())]
+                "--root", str(self.root), "--from-window", str(APP.applicationPid()), "--commit", OLD]
 
 
 @T.needs_widgets
@@ -183,6 +348,89 @@ class TrayBackTests(_Tray):
         self.click("ctlYes")
         self.quit_once()
 
+    def test_neg_a_refused_geri_keeps_the_window_open(self):
+        self.lets_go = False
+        for code in shell.CTL_LINES:
+            with self.subTest(code=code):
+                self.proc = SimpleNamespace(poll=lambda: None)
+                self.choose()
+                self.click("ctlYes")
+                self.look()                                     # geri still looks at what it has: nobody closes
+                self.stays()
+                self.proc.poll = lambda code=code: code
+                self.look()
+                self.stays()
+                self.assertEqual("", self.win.property("notice"))   # geri has said why in its own box
+        self.assertEqual([self.argv()] * 9, self.runs)          # and it could be asked again each time
+
+    def test_neg_a_damaged_copy_before_keeps_the_entry_grey(self):
+        mark = self.root / "build" / "app" / "store" / OLD / "app" / app_home.MARKER
+        good, seen = mark.read_bytes(), []
+        for raw in (good, b"{", good):
+            mark.write_bytes(raw)
+            seen.append(self.entry().isEnabled())
+        mark.unlink()
+        seen.append(self.entry().isEnabled())
+        mark.parent.rmdir()
+        entry = self.entry()
+        seen.append(entry.isEnabled())
+        self.assertEqual([True, False, True, False, False], seen)
+        entry.trigger()
+        self.assertFalse(self.popup())
+        self.assertEqual([], self.runs)
+        self.stays()
+
+    def test_neg_a_second_request_does_not_change_the_open_question(self):
+        stored(self.root, OLDER)
+        self.choose()
+        asked = self.text("ctlQuestion")
+        switch(self.root, OLDER)
+        self.choose()
+        self.assertTrue(self.popup())
+        self.assertEqual((asked, OLD), (self.text("ctlQuestion"), self.win.property("ctlCommit")))
+        self.click("ctlYes")                                    # the yes is for OLD, and that one went
+        self.assertEqual(([], shell.CTL_FAIL), (self.runs, self.win.property("notice")))
+        self.stays()
+        self.choose()                                           # a new question names what stands there now
+        self.assertIn("(ccccccc)", self.text("ctlQuestion"))
+        self.click("ctlNo")
+        switch(self.root)
+        self.choose()                                           # also after Vazgeç
+        self.assertIn("(bbbbbbb)", self.text("ctlQuestion"))
+        next(a for a in self.icon.contextMenu().actions() if a.text() == tray.RESTART).trigger()
+        T.shell2.frame(self, self.win)
+        self.assertEqual("Yeniden başlatılsın mı?", self.text("ctlQuestion"))
+        switch(self.root, OLDER)
+        self.choose()                                           # the open question was another one: this is a new one
+        self.assertIn("(ccccccc)", self.text("ctlQuestion"))
+        self.click("ctlYes")
+        self.assertEqual([OLDER], [argv[-1] for argv in self.runs])
+        self.quit_once()
+
+    def test_neg_a_question_of_kapat_in_between_is_not_the_open_question(self):
+        self.choose()
+        self.click("ctlNo")
+        next(a for a in self.icon.contextMenu().actions() if a.text() == tray.QUIT).trigger()
+        T.shell2.frame(self, self.win)
+        self.assertTrue(self.popup())
+        stored(self.root, OLDER)
+        switch(self.root, OLDER)
+        self.choose()                                           # a new question: it names what stands there now
+        self.assertIn("(ccccccc)", self.text("ctlQuestion"))
+        self.click("ctlYes")
+        self.assertEqual([OLDER], [argv[-1] for argv in self.runs])
+        self.quit_once()
+
+    def test_neg_another_commit_with_the_same_name_starts_nothing(self):
+        twin = OLD[:7] + "d" * 33
+        stored(self.root, twin)                                 # the same minute and the same seven signs
+        self.choose()
+        switch(self.root, twin)
+        self.assertEqual((NAME, twin), shell.version_before(self.root))
+        self.click("ctlYes")
+        self.assertEqual(([], shell.CTL_FAIL), (self.runs, self.win.property("notice")))
+        self.stays()
+
     def test_neg_a_menu_never_opened_has_it_grey(self):
         self.assertFalse(next(a for a in self.icon.contextMenu().actions() if a.text() == ENTRY).isEnabled())
 
@@ -203,6 +451,14 @@ class TrayBackTests(_Tray):
         self.assertFalse(self.popup())
         self.assertEqual("", self.win.property("ctlAsk"))
         self.stays()
+
+    def test_neg_a_version_that_went_does_not_bring_up_a_hidden_window(self):
+        self.win.hide()
+        entry = self.entry()
+        switch(self.root, None)
+        entry.trigger()
+        APP.processEvents()
+        self.assertEqual((False, "", []), (self.win.isVisible(), self.win.property("ctlAsk"), self.runs))
 
     def test_neg_a_version_that_went_or_changed_after_the_question_starts_nothing(self):
         stored(self.root, OLDER)
@@ -247,6 +503,16 @@ class TrayBackTests(_Tray):
         self.choose()
         self.click("ctlYes")
         self.assertNotIsInstance(C.parse_argv(self.runs[0][2:]), (str, type(None)))
+        self.assertEqual(("geri", self.root, APP.applicationPid(), OLD), C.parse_argv(self.runs[0][2:]))
+
+    def test_the_menu_hands_over_the_commit_that_the_question_named(self):
+        stored(self.root, OLDER)
+        switch(self.root, OLDER)
+        self.choose()
+        self.assertIn("(ccccccc)", self.text("ctlQuestion"))
+        self.click("ctlYes")
+        self.assertEqual([[*self.argv()[:-1], OLDER]], self.runs)
+        self.quit_once()
 
     def test_it_stands_between_restart_and_kapat(self):
         said = [a.text() for a in self.icon.contextMenu().actions() if not a.isSeparator()]
@@ -347,6 +613,20 @@ class MainTests(_Tray):
             self.quit_once()
             ran.append(True)
         ran = []
+        self.main(loop)
+        self.assertEqual([True], ran)
+
+    def test_the_tick_of_main_closes_the_window_once_geri_says_so(self):
+        def loop():
+            self.choose()
+            self.click("ctlYes")
+            self.icon.on_tick()
+            self.stays()
+            self.sign(self.runs[0])
+            self.icon.on_tick()
+            self.quit_once()
+            ran.append(True)
+        ran, self.lets_go = [], False
         self.main(loop)
         self.assertEqual([True], ran)
 
