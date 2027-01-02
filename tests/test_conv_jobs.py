@@ -7,11 +7,12 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import conveyor_board  # noqa: E402
-from jarvis import conv_jobs  # noqa: E402
+from jarvis import conv_job_source, conv_jobs, job_sources, tg_status  # noqa: E402
 from jarvis.conv_jobs import BOARD_CAP, ConvJobs, jobs_from_board  # noqa: E402
 from jarvis.job_registry import Job, Refused, View, build_view  # noqa: E402
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, deep_json, each  # noqa: E402
@@ -170,6 +171,44 @@ class StatusWordTests(unittest.TestCase):
     def test_the_module_text_names_every_word_of_the_table(self):
         words = set(conv_jobs.__doc__.replace('"', " ").replace(":", " ").split())
         self.assertLessEqual(set(conv_jobs.STATE_OF_WORD), words)
+
+    def test_every_record_goes_through_make_job(self):
+        """Each row is the very object that make_job returned, and a record that make_job refuses is no row."""
+        board = raw(lanes=[lane("S1")], events=[event("A1", "GREEN"), event("B1", "BLOCKED"), event("C1", "STOPPED"),
+                                                event("D1", "NEWWORD"), event("T1", "CI_PENDING")])
+        made, real = [], conv_jobs.make_job
+
+        def record(*args):
+            made.append(real(*args))
+            return made[-1]
+
+        with mock.patch.object(conv_jobs, "make_job", record):
+            got = jobs_from_board(board)
+        self.assertEqual([(j.id, j.state) for j in got.jobs],
+                         [("conv:S1", "running"), ("conv:A1", "done"), ("conv:B1", "failed"), ("conv:C1", "stopped"),
+                          ("conv:D1", "failed")])
+        for job in got.jobs:
+            self.assertTrue(any(job is one for one in made), job)
+        self.assertEqual(len(made), 6)  # the waiting train too, though it gives no row
+        with mock.patch.object(conv_jobs, "make_job", lambda *args: Refused("no")):
+            self.assertEqual(jobs_from_board(board), ConvJobs((), 6))
+
+    def test_the_phone_says_the_same_words(self):
+        """board.json -> the real job source -> the /durum text of the phone."""
+        green, waits = event("T1", "GREEN"), event("T1", "CI_PENDING")
+        idle = "Şu an çalışan iş yok."
+        cases = [((), [event("A1", word)], f"{idle}\nSon işler (1):\n- konveyör işi: 1 {said}")
+                 for word, said in (("PASS", "bitti"), ("GREEN", "bitti"), ("BLOCKED", "başarısız"),
+                                    ("NEWWORD", "başarısız"), ("STOPPED", "durduruldu"), ("DROPPED", "durduruldu"))]
+        cases += [((), [waits], idle), ((), [green, waits], f"{idle}\nSon işler (1):\n- konveyör işi: 1 bitti"),
+                  ([lane("S1")], [waits], "Şu an açık iş: 1\n- konveyör işi: 1 sürüyor")]
+        for lanes, events, want in cases:
+            with self.subTest(events=events), tempfile.TemporaryDirectory(dir=ROOT / "tests" / "fixtures") as root:
+                (Path(root) / "state").mkdir()
+                path = Path(root) / "board.json"
+                path.write_bytes(raw(lanes=lanes, events=events))
+                inner = job_sources.make(Path(root) / "state", clock=lambda: E0 + 100)
+                self.assertEqual(tg_status.answer(conv_job_source.attach(inner, path).jobs()), want)
 
 
 class InputContractTests(unittest.TestCase):
