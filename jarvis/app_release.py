@@ -14,7 +14,11 @@ every other check of it: the marker file may be there without being listed.
 The logon entry of Windows names one version's folder, so a switch has to move it: ``newest`` and
 ``back`` need a ``logon`` step and call it with the code folder of every version they hand out, still
 under the lock. It marks that folder (``app_home.write``) and returns ``face.autostart.renew(folder)``.
-The version stays active when the step fails: ``Ready.logon`` says why, and the next start tries again.
+When the step fails but the folder is marked, the version stays active: ``Ready.logon`` says why, and the
+next start tries again. A folder that is not marked as a copy of this home is never handed out, because it
+would work with a data folder of its own: the switch is undone, ``newest`` answers with the last good
+version or ``Refused``, ``back`` with ``Refused``. A step that answers None vouches for the mark, and one
+whose ``app_home.write`` was refused returns that very ``app_home.Refused``.
 
 The store folder and the folder of the switch file must exist, and the switch file lies in no folder
 of the store: ``tidy`` would delete it with the copy. No path has a default. No function raises:
@@ -35,8 +39,8 @@ from pathlib import Path
 
 from jarvis.app_store import _OLD, _delete  # pyright: ignore[reportPrivateUsage]
 from jarvis.app_store import KEEP, AppCopy, StoreRefused, check_copy, list_copies, make_copy
-from jarvis.app_switch import _place  # pyright: ignore[reportPrivateUsage]
-from jarvis.app_switch import Activated, SwitchRefused, activate, go_back, read
+from jarvis.app_switch import _place, _switch  # pyright: ignore[reportPrivateUsage]
+from jarvis.app_switch import State, SwitchRefused, activate, go_back, read
 from jarvis.n6_lease import _locked  # pyright: ignore[reportPrivateUsage]
 from jarvis.stage_git import _linked, run  # pyright: ignore[reportPrivateUsage]
 
@@ -52,7 +56,8 @@ _LOCK = ".app_release"  # the lock helper adds ".lock"
 _STEP = 0.2
 
 _Check = Callable[[str], AppCopy | StoreRefused]
-#: Gets the code folder; None when the logon entry fits, else an object with a ``reason``.
+#: Gets the code folder; None when the logon entry fits, else an object with a ``reason``. None also vouches that
+#: the folder is marked as a copy of this home: mark it first and return that refusal when it failed.
 _Logon = Callable[[Path], object]
 
 
@@ -113,10 +118,18 @@ def newest(repo: str | Path, base: str | Path, file: str | Path, commit: str, *,
                 return _bound(_last_good(file, check, "bad_repo"), logon)
             if isinstance(made, StoreRefused) and made.reason != "exists":
                 return _bound(_last_good(file, check, made.reason), logon)
+            before = _state(file)
             done = activate(file, commit, check, newer)
-            if isinstance(done, Activated):
-                return _bound(_ready(check, commit, passed_over=done.passed_over), logon)
-            return _bound(_last_good(file, check, done.reason), logon)
+            if isinstance(done, SwitchRefused):
+                return _bound(_last_good(file, check, done.reason), logon)
+            ready = _ready(check, commit, passed_over=done.passed_over)
+            answer = _bound(ready, logon)
+            if isinstance(ready, Refused) or isinstance(answer, Ready) or before.active == commit:
+                return answer
+            # The version passed on the way was damaged: then the last good one is the one before it.
+            good = done.state.previous
+            _undo(file, before if good in (None, before.active) else State(good))
+            return _bound(_last_good(file, check, answer.reason), logon)
     except _No as no:
         return Refused(str(no))
     except Exception:  # every failure here is an answer
@@ -125,15 +138,20 @@ def newest(repo: str | Path, base: str | Path, file: str | Path, commit: str, *,
 
 def back(base: str | Path, file: str | Path, *, wait: float, logon: _Logon,
          clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> Ready | Refused:
-    """Go to the previous version. With none, or a damaged one, nothing changes."""
+    """Go to the previous version. With none, a damaged or an unmarked one, nothing changes."""
     try:
         file = _path(file, "bad_path")
         with _alone(base, file, wait, clock, sleep) as root:
             check = _checker(root)
+            before = _state(file)
             state = go_back(file, check)
             if isinstance(state, SwitchRefused):
                 return Refused(state.reason)
-            return _bound(_ready(check, state.active), logon)
+            ready = _ready(check, state.active)
+            answer = _bound(ready, logon)
+            if isinstance(ready, Ready) and isinstance(answer, Refused):
+                _undo(file, before)
+            return answer
     except _No as no:
         return Refused(str(no))
     except Exception:
@@ -191,14 +209,46 @@ def _delete_all(root: Path, going: list[tuple[str, str]]) -> Tidied:
 
 
 def _bound(ready: Ready | Refused, logon: _Logon) -> Ready | Refused:
-    """``ready`` after the logon step for its folder; the switch stands whatever the step says."""
+    """``ready`` after the logon step for its folder; refused when the step failed and left it unmarked."""
     if isinstance(ready, Refused):
         return ready
+    said: object = None
     try:
         said = logon(ready.folder)
+        if said is None:
+            return ready
+        why = str(getattr(said, "reason", "failed"))
     except Exception as error:
-        return dataclasses.replace(ready, logon=type(error).__name__)
-    return ready if said is None else dataclasses.replace(ready, logon=str(getattr(said, "reason", "failed")))
+        why = type(error).__name__
+    return dataclasses.replace(ready, logon=why) if _marked(ready.folder, said) else Refused(why)
+
+
+def _marked(folder: Path, said: object) -> bool:
+    """Is ``folder`` a copy of this home after a step that failed with ``said``?"""
+    from jarvis import app_home  # only here: a good start does not need it
+
+    if type(said) is app_home.Refused:  # not marked, or marked for another home
+        return False
+    home = app_home.find(folder)
+    return type(home) is app_home.Home and home.marked
+
+
+def _state(file: Path) -> State:
+    state = read(file)
+    if isinstance(state, SwitchRefused):
+        raise _No(state.reason)
+    return state
+
+
+def _undo(file: Path, before: State) -> None:
+    """Put ``before`` back, and no file when there was none: ``go_back`` would hold the new version for good."""
+    def change(now: State) -> tuple[State, str | None]:
+        if before.active is not None:
+            return before, None
+        file.unlink()
+        return now, None
+
+    _switch(file, change)
 
 
 def _last_good(file: Path, check: _Check, why: str) -> Ready | Refused:

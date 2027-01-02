@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]  # the same rule as launch.ROOT
 WATCH = Path(__file__).resolve().with_name("watch.py")  # run as a file: a Run value has no working directory
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 VALUE_NAME = "JARVIS"
+RUN_MAX = 260  # characters Windows takes in a Run value; a longer one is never started, and nobody is told
 NO_BYTECODE = " -B "  # between the two paths of a stored copy's entry; launch.run hands it on to the service
 WORDS = ("add", "remove", "status")
 USAGE = "kullanım: python -m jarvis.face.autostart add|remove|status"
@@ -46,13 +47,14 @@ def _one_line(data) -> str:
     return str(data).replace("\r", "\\r").replace("\n", "\\n")
 
 
-def command(python_exe=None, root=None, code=None) -> str | Refused:
+def command(python_exe=None, root=None, code=None, check=True) -> str | Refused:
     """The Run value data: "<pythonw>" "<watch.py>" --root "<root>", every path quoted; a path with a
     quote, a line break or a NUL is refused. Not -m: a logon start has no cwd to find jarvis in.
 
     `code` is the code folder whose watch.py is named, None = the one this file runs from. For a marked copy (a
     stored version) the root is the copy's home and no other; `renew` moves the value when the version changes.
-    A copy is started with -B: bytecode written into it is an extra file, and the next switch would refuse it."""
+    A copy is started with -B: bytecode written into it is an extra file, and the next switch would refuse it.
+    `check=False` only forms the line, for a comparison: it looks at no file the line names."""
     try:
         home = app_home.find(ROOT if code is None else code)
         if type(home) is not app_home.Home:
@@ -65,14 +67,17 @@ def command(python_exe=None, root=None, code=None) -> str | Refused:
         root = home.path if home.marked else root  # the marker's spelling
         if any(c in str(p) for p in (pythonw, watch, root) for c in '"\r\n\0'):
             return Refused("path")
-        if not pythonw.is_file():
+        if check and not pythonw.is_file():
             return Refused("pythonw_missing")
-        if code is not None and not watch.is_file():
+        if check and code is not None and not watch.is_file():
             return Refused("watch_missing")
     except (OSError, TypeError, ValueError):
         return Refused("path")
     tail = "\\" if str(root).endswith("\\") else ""  # C:\ or \\srv\share\: "C:\" would escape the closing quote
-    return f'"{pythonw}"{NO_BYTECODE if home.marked else " "}"{watch}" --root "{root}{tail}"'
+    data = f'"{pythonw}"{NO_BYTECODE if home.marked else " "}"{watch}" --root "{root}{tail}"'
+    if check and len(data.encode("utf-16-le", "surrogatepass")) // 2 > RUN_MAX:  # counted as Windows does
+        return Refused("too_long")
+    return data
 
 
 def _get(reg, key):
@@ -99,10 +104,12 @@ def _add(reg, data) -> int:
 
 
 def _ours(old, new) -> bool:
-    """Both have the form `command` gives and differ in the code folder only (and so maybe in -B)."""
+    """Both have the form `command` gives and differ in the code folder only (and so maybe in -B). Compares
+    text only. The Python must be on a drive of this PC ("C:..."): a look at a network share, in any spelling,
+    would already reach that server."""
     a, b = ([] if type(v) is not str else v.replace("/", "\\").lower().split('"') for v in (old, new))
     return (len(a) == len(b) == 7 and a[3].endswith("\\jarvis\\face\\watch.py")
-            and a[2] in (" ", NO_BYTECODE.lower()) and a[:2] + a[4:] == b[:2] + b[4:])
+            and a[1][1:2] == ":" and a[2] in (" ", NO_BYTECODE.lower()) and a[:2] + a[4:] == b[:2] + b[4:])
 
 
 def renew(folder, reg=None) -> None | Refused:
@@ -127,11 +134,12 @@ def renew(folder, reg=None) -> None | Refused:
                 return None
             if type(old) is not str or old.count('"') != 6:
                 return Refused("other")
-            data = command(old.split('"')[1], code=folder)
+            python = old.split('"')[1]
+            if not _ours(old, command(python, code=folder, check=False)):  # first whose it is, then the disk
+                return Refused("other")
+            data = command(python, code=folder)
             if isinstance(data, Refused):
                 return data
-            if not _ours(old, data):
-                return Refused("other")
             if old != data:
                 reg.SetValueEx(key, VALUE_NAME, 0, reg.REG_SZ, data)
                 if _get(reg, key) != data:

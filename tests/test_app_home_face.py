@@ -41,6 +41,7 @@ class Base(unittest.TestCase):
     """base/depot/Main Checkout is the checkout, base/copies/c1 and c2 are stored copies marked with it."""
 
     def setUp(self):
+        test_face_autostart.no_limit(self)
         tmp = tempfile.mkdtemp(prefix="e7home3 ")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         self.base = Path(os.path.realpath(tmp))
@@ -250,6 +251,7 @@ class StateTests(Base):
             test_face_service_host.put_brief(self.main)
             self.assertIsNone(made.start(test_face_service_host.ITEM, "Tarif defteri"))
             self.assertTrue(test_face_service_host.until(lambda: made.waiting() or intake.calls))
+            self.assertTrue(test_face_service_host.until((self.main / "talk" / "state" / "plan_cards.jsonl").is_file))
             self.assertEqual(made._sense().free_disk_gb, 500.0)
             return True
         self.patch(service_host, "disk_usage", lambda path: disks.append(path) or NS(free=500e9))
@@ -311,6 +313,23 @@ class StateTests(Base):
         with mock.patch.object(shell, "network_door") as door:
             self.window_face().setDoorReader.call_args.args[0]()
         self.assertEqual(door.call_args.args[1], self.main / "talk" / "state" / "service.json")
+
+    def test_neg_the_service_the_probe_and_the_start_never_use_the_copy(self):
+        with mock.patch.object(shell.connect, "choose", wraps=shell.connect.choose) as choose:
+            face = self.window_face()
+        factory = choose.call_args_list[0].args[2]
+        with self.subTest("service"), mock.patch.object(shell, "SERVICE_OFF_SCREEN", False), \
+                mock.patch.object(local_service.LocalService, "default") as service:
+            self.assertIs(factory(), service.return_value)
+            self.assertEqual(service.call_args.args[0], self.main)
+        with self.subTest("probe"), mock.patch.object(shell, "SERVICE_OFF_SCREEN", True), \
+                mock.patch.object(local_service.InstanceLock, "take") as take:
+            self.assertIs(factory(), take.return_value)
+            self.assertEqual(take.call_args.args, (self.main / "talk" / "state", "face-probe"))
+        with self.subTest("start"), mock.patch.object(launch, "start", return_value=1) as start:
+            self.assertEqual(face.setServiceStarter.call_args.args[0](), "")
+            self.assertEqual(start.call_args.args[0], self.main)
+        self.assertEqual(self.files(self.copy), [app_home.MARKER])
 
     def test_window_lock_is_the_one_of_the_home(self):
         with mock.patch.object(shell, "QLockFile", wraps=shell.QLockFile) as lock:
@@ -468,6 +487,17 @@ class StateTests(Base):
         (self.copy / app_home.MARKER).unlink()                         # nor is a marker that went away
         self.assertIsNone(shell.data_root())
 
+    def test_neg_a_refusal_stays_when_the_marker_goes(self):
+        self.mark("{")
+        said = app_home.settled(self.copy)
+        self.assertIs(type(said), app_home.Refused)
+        (self.copy / app_home.MARKER).unlink()
+        self.assertEqual(app_home.settled(self.copy), said)
+        self.assertEqual(launch.parse_root([]), launch.Refused("root"))
+        self.assertIs(type(app_home.write(self.copy, home=self.main)), app_home.Ok)
+        self.assertEqual(app_home.settled(self.copy), said)
+        self.assertEqual(app_home.settled(self.next), app_home.find(self.next))     # another folder has its own answer
+
     def test_neg_a_marked_copy_without_the_marker_reader_has_no_home(self):
         with mock.patch.dict(sys.modules, {"jarvis.app_home": None}):  # the import fails as in the client-only pack
             self.assertIsNone(shell.data_root())
@@ -503,6 +533,7 @@ class SwitchTests(unittest.TestCase):
     """A real store, switch file and copies: the logon entry follows the active version without a second `add`."""
 
     def setUp(self):
+        test_face_autostart.no_limit(self)
         tmp = tempfile.mkdtemp(prefix="e7home3 ")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         self.tmp = Path(os.path.realpath(tmp))
@@ -518,6 +549,9 @@ class SwitchTests(unittest.TestCase):
     def logon(self, folder):
         marked = app_home.write(folder, home=self.main)
         return autostart.renew(folder, self.reg) if type(marked) is app_home.Ok else marked
+
+    def code(self, index):
+        return self.base / self.commits[index] / "app"
 
     def newest(self, index, logon=None):
         return app_release.newest(self.repo, self.base, self.tmp / "switch.json", self.commits[index], wait=0,
@@ -589,11 +623,94 @@ class SwitchTests(unittest.TestCase):
             raise PermissionError("C:/secret")
         for step, why in ((broken, "PermissionError"), (lambda _folder: autostart.Refused("other"), "other"),
                           (lambda _folder: False, "failed")):
-            ready = self.newest(1, step)
-            self.assertEqual((ready.commit, ready.logon), (self.commits[1], why))   # active, and says so
+            ready = self.newest(1, lambda folder, step=step: (app_home.write(folder, home=self.main), step(folder))[1])
+            self.assertEqual((ready.commit, ready.logon), (self.commits[1], why))   # marked: active, and says so
             self.assertEqual(self.watch().read_bytes(), b"n = 0\n")
         self.assertIsNone(self.newest(1).logon)                                      # nothing new to switch to
         self.assertEqual(self.watch().read_bytes(), b"n = 1\n")
+
+    def test_neg_each_last_good_answer_carries_the_logon_step(self):
+        self.add()
+        self.newest(0)
+        self.newest(1)
+        self.back()                                                                  # 0 is active, 1 is held
+        for why, repo, commit in (("bad_repo", self.main, self.commits[1]), ("copy_failed", self.repo, "0" * 40),
+                                  ("held", self.repo, self.commits[1])):
+            with self.subTest(why):
+                self.add()
+                ready = app_release.newest(repo, self.base, self.tmp / "switch.json", commit, wait=0, logon=self.logon)
+                self.assertEqual((ready.commit, ready.kept_because, ready.logon), (self.commits[0], why, None))
+                self.assertEqual(self.watch().read_bytes(), b"n = 0\n")
+
+    def failing(self):
+        """Steps that leave the folder unmarked, or marked for another home, and the reason each one gives."""
+        other = self.tmp / "Other Checkout"
+        other.mkdir(exist_ok=True)
+
+        def broken(_folder):
+            raise PermissionError("C:/secret")
+
+        def foreign(folder):
+            self.assertIs(type(app_home.write(folder, home=other)), app_home.Ok)
+            return self.logon(folder)
+        return ((broken, "PermissionError"), (lambda _folder: app_home.Refused("another writer"), "another writer"),
+                (lambda _folder: autostart.Refused("other"), "other"), (lambda _folder: False, "failed"),
+                (foreign, "marker names another home"))
+
+    def test_neg_an_unmarked_folder_is_never_ready(self):
+        self.add()
+        file = self.tmp / "switch.json"
+        for step, why in self.failing():                                             # no version before it
+            self.assertEqual(self.newest(0, step), app_release.Refused(why))
+            self.assertFalse(file.exists())
+            (self.code(0) / app_home.MARKER).unlink(missing_ok=True)
+        for active in (0, 1):                                                        # with one, then with two
+            self.assertEqual(self.newest(active).commit, self.commits[active])
+            was = file.read_bytes()
+            for step, why in self.failing():
+                new = self.code(2)
+                ready = self.newest(2, lambda folder, step=step, new=new: step(folder) if folder == new else None)
+                self.assertEqual((ready.commit, ready.kept_because, ready.logon), (self.commits[active], why, None))
+                self.assertEqual(file.read_bytes(), was)
+                (new / app_home.MARKER).unlink(missing_ok=True)
+            ready = self.newest(2, lambda _folder: False)                            # the last good one is marked
+            self.assertEqual((ready.commit, ready.kept_because, ready.logon), (self.commits[active], "failed", "failed"))
+            self.assertEqual(file.read_bytes(), was)
+        (self.code(1) / app_home.MARKER).unlink()
+        self.assertEqual(self.newest(1, lambda _folder: False), app_release.Refused("failed"))
+        self.assertEqual(file.read_bytes(), was)                                     # it was active before: no switch to undo
+        (self.newest(1).folder / "jarvis" / "face" / "watch.py").write_bytes(b"damaged")
+        ready = self.newest(2, lambda folder: self.logon(folder) if folder != new else autostart.Refused("other"))
+        self.assertEqual((ready.commit, ready.kept_because), (self.commits[0], "other"))   # the last whole one
+        (ready.folder / app_home.MARKER).unlink()
+        self.assertEqual(self.newest(0, lambda _folder: False), app_release.Refused("failed"))   # active, and unmarked
+        self.assertIsNone(self.newest(2).logon)                                      # not held: the next start takes it
+        self.assertEqual(self.watch().read_bytes(), b"n = 2\n")
+
+    def test_neg_back_to_an_unmarked_folder_is_refused(self):
+        file, old = self.tmp / "switch.json", self.newest(0).folder
+        self.newest(1)
+        was = file.read_bytes()
+        for step, why in self.failing():
+            (old / app_home.MARKER).unlink(missing_ok=True)
+            self.assertEqual(self.back(step), app_release.Refused(why))
+            self.assertEqual(file.read_bytes(), was)
+        (old / app_home.MARKER).unlink()
+        self.assertEqual(self.back().commit, self.commits[0])
+
+    def test_neg_a_switch_that_cannot_be_undone_is_refused(self):
+        self.newest(0)
+        with mock.patch.object(app_release, "_switch", side_effect=PermissionError):
+            self.assertEqual(self.newest(1, lambda _folder: False), app_release.Refused("failed"))
+
+    def test_neg_a_switch_file_that_cannot_be_read_first_is_not_switched(self):
+        self.newest(0)
+        self.newest(1)
+        was = (self.tmp / "switch.json").read_bytes()
+        for call in (lambda: self.newest(2), self.back):
+            with mock.patch.object(app_release, "read", return_value=app_release.SwitchRefused("unreadable")):
+                self.assertEqual(call(), app_release.Refused("unreadable"))
+            self.assertEqual((self.tmp / "switch.json").read_bytes(), was)
 
     def test_neg_without_an_entry_a_switch_adds_none(self):
         for exists in (True, False):

@@ -34,7 +34,7 @@ _OWN_DRIVES = (2, 3)  # GetDriveTypeW: removable, fixed
 _NO_FILE = 2  # ERROR_FILE_NOT_FOUND: the folder is there, the name is not; 3 = the folder is not there
 _BUSY = 32  # ERROR_SHARING_VIOLATION
 _NAME_SURROGATE = 0x20000000  # reparse tag bit: the entry stands for another path (symlink, junction)
-_FIRST: dict[str, "Home"] = {}  # code folder -> the first answer of settled() in this process
+_FIRST: dict[str, "Home | Refused"] = {}  # code folder -> the first answer of settled() in this process
 
 
 @dataclass(frozen=True)
@@ -70,11 +70,14 @@ def find(code_root):
 
 
 def settled(code_root):
-    """find(), but this process keeps the first home it was told: a marker that names another one later is Refused."""
+    """find(), but this process keeps the first answer: a refusal stays one when the marker goes or is
+    mended, and a marker that names another home later is Refused."""
     found = find(code_root)
+    first = _FIRST.setdefault(str(code_root), found)
+    if type(first) is not Home:
+        return first
     if type(found) is not Home:
         return found
-    first = _FIRST.setdefault(str(code_root), found)
     return found if (str(first.path), first.marked) == (str(found.path), found.marked) else Refused("home changed")
 
 

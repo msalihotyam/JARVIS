@@ -31,6 +31,16 @@ JARVIS = PATH.parents[1]
 HKCU = 0x80000001
 
 
+LIMIT = autostart.RUN_MAX
+
+
+def no_limit(case):
+    """The temp folders of a parallel run are long; the limit has its own test and is off in all others."""
+    patcher = mock.patch.object(autostart, "RUN_MAX", sys.maxsize)
+    patcher.start()
+    case.addCleanup(patcher.stop)
+
+
 class FakeKey:
     def __init__(self, reg):
         self.reg = reg
@@ -95,6 +105,7 @@ class FakeReg:
 
 class Base(unittest.TestCase):
     def setUp(self):
+        no_limit(self)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
@@ -310,6 +321,7 @@ class RenewTests(unittest.TestCase):
     """`renew`: the active version moved; the entry of the operator follows it or is left alone."""
 
     def setUp(self):
+        no_limit(self)
         tmp = tempfile.TemporaryDirectory(prefix="e7renew ")
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(os.path.realpath(tmp.name))
@@ -350,6 +362,40 @@ class RenewTests(unittest.TestCase):
             said, reg = self.renew(value)
             self.assertIn(said, ("other", "pythonw_missing"), value)
             self.assertEqual((reg.values, reg.written), ({"JARVIS": value}, []))
+
+    def test_neg_a_foreign_entry_is_not_probed(self):
+        unc = self.line(self.old).replace(str(self.tmp / "pythonw.exe"), r"\\server\share\pythonw.exe")
+        nt = [unc.replace(r"\\server", start) for start in (r"\??\UNC\server", "/??/UNC/server", r"\GLOBAL??\UNC\server")]
+        foreign = (unc, *nt, unc.replace("\\", "/"), unc.replace(str(self.main), r"\\server\share"),
+                   self.line(self.old, r"\\server\share"), self.line(self.old) + " --more",
+                   self.line(self.old, self.tmp), self.line(self.old).replace("watch.py", "other.py"))
+        looked, real = [], Path.is_file
+
+        def probe(path, *args, **kw):
+            looked.append(str(path))
+            return real(path, *args, **kw)
+        with mock.patch.object(Path, "is_file", probe):
+            for value in foreign:
+                said, reg = self.renew(value)
+                self.assertEqual((said, reg.values, reg.written, looked), ("other", {"JARVIS": value}, [], []), value)
+            self.assertIsNone(self.renew(self.line(self.old))[0])            # control: an entry of ours is looked at
+        self.assertIn(str(self.tmp / "pythonw.exe"), looked)
+
+    def test_neg_a_run_command_over_the_limit_is_refused(self):
+        self.assertEqual(LIMIT, 260)
+        most = len(self.line(self.new)) + 9
+        for name, fits in (("n" * 9, True), ("n" * 10, False), ("n" * 8 + "\U0001f600", False)):  # one sign, two for Windows
+            folder = self.tmp / ("new" + name)
+            (folder / "jarvis" / "face").mkdir(parents=True)
+            (folder / "jarvis" / "face" / "watch.py").touch()
+            self.assertIs(type(app_home.write(folder, home=self.main)), app_home.Ok)
+            with self.subTest(name=name), mock.patch.object(autostart, "RUN_MAX", most):
+                said, reg = self.renew(self.line(self.old), folder)
+                line = self.line(folder if fits else self.old)
+                self.assertEqual((said, reg.values), (None if fits else "too_long", {"JARVIS": line}))
+                self.assertEqual(len(reg.written), int(fits))
+                self.assertEqual(autostart.command(self.tmp / "python.exe", code=folder),
+                                 line if fits else autostart.Refused("too_long"))
 
     def test_neg_a_folder_that_is_no_whole_marked_copy_is_refused(self):
         bare = self.tmp / "bare"
