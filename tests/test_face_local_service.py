@@ -4375,5 +4375,49 @@ class WarmPartsTests(unittest.TestCase):
         self.assertEqual((puts, self.errors), ([ls._PING_TURN], []))
 
 
+class WriterRecordTests(unittest.TestCase):
+    """TGMODELLINE2: the record of the model and effort that wrote each answer, kept beside the port."""
+
+    OPUS, SONNET = ("claude-opus-5-6", "high"), ("claude-sonnet-5-6", "")
+
+    def setUp(self):
+        self.brain = ls._PortBrain(SimpleNamespace())
+
+    def test_neg_only_a_question_of_his_has_a_record(self):
+        for entry in ("daysum-1", "in:tg:1", "", None, 7, ["in:pc:1"], ("in:pc:1",)):
+            with self.subTest(entry=entry):
+                self.brain._keep_writer(entry, self.OPUS)
+                self.assertEqual({}, dict(self.brain._writers))
+        self.brain._keep_writer("in:pc:1", self.OPUS)
+        self.assertEqual(self.OPUS, self.brain.writer_of("reply:1"))
+
+    def test_neg_an_answer_of_an_unknown_model_leaves_no_earlier_record(self):
+        self.brain._keep_writer("in:pc:1", self.OPUS)
+        self.brain._keep_writer("in:pc:1", ())
+        self.assertEqual((), self.brain.writer_of("reply:1"))
+        self.assertEqual({}, dict(self.brain._writers))  # an unknown one takes no place of the 256
+
+    def test_neg_the_record_is_bounded_and_the_oldest_goes_first(self):
+        for n in range(256):
+            self.brain._keep_writer(f"in:pc:{n}", self.OPUS)
+        self.assertEqual(self.OPUS, self.brain.writer_of("reply:0"))
+        self.brain._keep_writer("in:pc:0", self.SONNET)  # answered again: now the youngest
+        self.brain._keep_writer("in:pc:256", self.OPUS)
+        self.assertEqual(256, len(self.brain._writers))
+        self.assertEqual(((), self.SONNET), (self.brain.writer_of("reply:1"), self.brain.writer_of("reply:0")))
+
+    def test_neg_a_key_that_is_no_text_has_no_record(self):
+        for key in (None, 1, [], {}, ("reply:1",), b"reply:1"):
+            with self.subTest(key=key):
+                self.assertEqual((), self.brain.writer_of(key))
+
+    def test_neg_a_service_without_the_port_brain_knows_no_model(self):
+        for brain in (None, SimpleNamespace(), SimpleNamespace(writer_of=lambda key: self.OPUS)):
+            with self.subTest(brain=brain):
+                self.assertEqual((), LocalService.model_for(SimpleNamespace(_brain=brain), "reply:1"))
+        self.brain._keep_writer("in:pc:1", self.OPUS)
+        self.assertEqual(self.OPUS, LocalService.model_for(SimpleNamespace(_brain=self.brain), "reply:1"))
+
+
 if __name__ == "__main__":
     unittest.main()

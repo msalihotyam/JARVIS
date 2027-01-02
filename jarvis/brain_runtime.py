@@ -207,11 +207,14 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None, 
     argv_for.again = False
 
     def runner(argv, stdin, timeout):
+        runner.writer = ()  # TGMODELLINE2: no answer yet; an earlier run's model never stands under this one
         command, record, _entry, images, session = built.pop() if built else (None, None, "", False, None)
         if command is None:
             raise RuntimeError("no brain command was built for this argv")
         try:
-            return _run(command, record, argv, stdin, timeout, session)
+            result = _run(command, record, argv, stdin, timeout, session)
+            runner.writer = _writer(result, held[0].effort)  # held: still this argv's pick, BrainPort's lock holds
+            return result
         finally:  # done, error, timeout or exception: the next reader sees no turn's images
             try:
                 _tell(wrote, session[2], True)  # E1WIRE2RLFIX: its CLI ended, so its record may be removed now
@@ -332,6 +335,7 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None, 
 
     runner.counts = {"record_unread": 0}  # calls whose record was missing or not whole: needs_you False
     runner.cancel = cancel
+    runner.writer = ()  # TGMODELLINE2: (model id, effort) of the run that just answered; BrainPort reads it
     runner.hit = None  # the bait check of the raw output; build_port sets it
     return runner, argv_for, env
 
@@ -605,6 +609,32 @@ def _result(out, limit):
         return result.encode("utf-8")
     except UnicodeEncodeError:  # a lone surrogate from a \ud800 escape
         return None
+
+
+def _writer(result, effort):
+    """TGMODELLINE2: (model id, effort) of the run that gave this runner result, or (). The id is the CLI's own word
+    in that run's stdout: the model of the last assistant event of the turn itself, else the one the init event
+    names. The pick is no source: it is an alias. A line that may be an event but cannot be read ends it with ()."""
+    out = result[4] if type(result) is tuple and len(result) >= 5 and result[0] == 0 else None
+    if type(out) is not bytes:
+        return ()
+    first = last = None
+    for line in out.split(b"\n"):  # already bounded by _result
+        try:
+            event = json.loads(line.decode("utf-8"), object_pairs_hook=_no_dupes)
+        except json.JSONDecodeError:
+            continue
+        except (ValueError, RecursionError):  # _DuplicateKey too
+            return ()
+        if type(event) is not dict:
+            continue
+        if event.get("type") == "system" and event.get("subtype") == "init":
+            first = event.get("model")
+        elif event.get("type") == "assistant" and event.get("parent_tool_use_id") is None:
+            message = event.get("message")
+            last = message.get("model") if type(message) is dict else None
+    model = first if last is None else last
+    return (model, "" if effort is None else effort) if type(model) is str and model else ()
 
 
 #: BRAINUSAGE1: the result event's usage keys, in brain_usage's (in, out, cache_w, cache_r) order.

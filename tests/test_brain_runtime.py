@@ -656,6 +656,92 @@ class CallId:
 OWN = "01234567-89ab-cdef-0123-456789abcdef"
 
 
+def init_line(model="claude-opus-5-6", **over):
+    """The CLI's first stdout event: it names the model the run started with."""
+    return json.dumps({"type": "system", "subtype": "init", "session_id": "sess-1", "model": model, **over}).encode("utf-8")
+
+
+def said_line(model="claude-opus-5-6", **over):
+    """One assistant event of the turn itself; parent_tool_use_id names a subagent's event."""
+    return json.dumps({"type": "assistant", "parent_tool_use_id": None, "session_id": "sess-1",
+                       "message": {"role": "assistant", "model": model, "content": []}, **over}).encode("utf-8")
+
+
+class WriterTest(Base):
+    """TGMODELLINE2: a reply carries the model id and the effort of the very run that wrote it."""
+
+    def run_of(self, *lines, code=0, config=None):
+        self.outcome = (code, b"\n".join(lines))
+        return self.port(config).ask(PACKET)
+
+    def test_a_reply_carries_the_model_and_the_effort_of_its_run(self):
+        got = self.run_of(init_line(), said_line(), result_line())
+        self.assertEqual(got.writer, ("claude-opus-5-6", "high"))
+        got = self.run_of(init_line("claude-sonnet-5-6"), result_line(), config=self.config(effort="low"))
+        self.assertEqual(got.writer, ("claude-sonnet-5-6", "low"))  # no assistant event: the init event's word
+        self.assertEqual(self.run_of(init_line(), result_line(), config=self.config(effort=None)).writer,
+                         ("claude-opus-5-6", ""))
+
+    def test_the_last_event_of_the_turn_itself_names_the_model(self):
+        got = self.run_of(init_line("claude-fable-5-2"), said_line("claude-fable-5-2"), said_line("claude-opus-5-6"),
+                          said_line("claude-haiku-5-5", parent_tool_use_id="toolu_1"), result_line())
+        self.assertEqual(got.writer, ("claude-opus-5-6", "high"))  # the CLI changed the model; a helper's is not it
+
+    def test_neg_an_output_without_a_sure_model_has_no_writer(self):
+        double = b'{"type":"system","subtype":"init","model":"claude-opus-5-6","model":"claude-haiku-5-5"}'
+        ok, done = said_line(), {"type": "result", "subtype": "init", "model": "claude-opus-5-6"}
+
+        def check(lines):
+            self.assertEqual(br._writer((0, "x", None, False, b"\n".join(lines)), "high"), ())
+        each(self, [[], [b""], [b"not json"], [b"[1]", b"5", b"null"], [init_line(None)], [init_line("")],
+                    [init_line(5)], [init_line(["claude-opus-5-6"])], [said_line(5)], [said_line("")],
+                    [init_line(), said_line(message="x"), said_line({"a": 1})],
+                    [init_line(subtype="other")], [init_line(type="user")], [json.dumps(done).encode()],
+                    [said_line(parent_tool_use_id="toolu_1")], [ok, double], [double, ok], [ok, b'"\xff"'],
+                    [ok, deep_json(100_000).encode()]], check)
+
+    def test_a_line_that_is_no_event_does_not_hide_the_model(self):
+        for noise in (b"", b"not json", b"[1]", b"5", b"null", b'{"type": 5}', b"\r"):
+            with self.subTest(noise=noise):
+                self.assertEqual(br._writer((0, "x", None, False, b"\n".join((noise, said_line(), noise))), "low"),
+                                 ("claude-opus-5-6", "low"))
+
+    def test_neg_a_run_that_gave_no_answer_has_no_writer(self):
+        out = said_line()
+        for result in (None, "x", (), (0, "x", None, False), (1, "x", None, False, out), (0, "x", None, False, None),
+                       (0, "x", None, False, out.decode()), [0, "x", None, False, out]):
+            with self.subTest(result=repr(result)[:60]):
+                self.assertEqual(br._writer(result, "high"), ())
+
+    def test_neg_a_run_that_fails_takes_the_mark_of_the_run_before_it_away(self):
+        runner, argv_for, _env = br.adapter(self.config(), str(self.home))
+        self.assertEqual(runner.writer, ())
+        self.outcome = (0, b"\n".join((said_line(), result_line())))
+        with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen):
+            runner(argv_for(None, None), b"x", 5)
+            self.assertEqual(runner.writer, ("claude-opus-5-6", "high"))
+            with self.assertRaises(RuntimeError):
+                runner(("x",), b"x", 5)  # no command was built: no run at all
+        self.assertEqual(runner.writer, ())
+
+    def test_neg_the_port_takes_only_an_exact_pair_of_words_from_its_runner(self):
+        class Word(str):
+            pass
+
+        class Broken:
+            @property
+            def writer(self):
+                raise OSError("boom")
+
+        good = ("claude-opus-5-6", "high")
+        self.assertEqual(brain_port._writer_of(SimpleNamespace(writer=good)), good)
+        for bad in (None, (), good[:1], good + ("x",), list(good), ("claude-opus-5-6", None), (5, "high"),
+                    (Word("claude-opus-5-6"), "high"), "ab"):
+            with self.subTest(bad=repr(bad)):
+                self.assertEqual(brain_port._writer_of(SimpleNamespace(writer=bad)), ())
+        self.assertEqual((brain_port._writer_of(Broken()), brain_port._writer_of(lambda *_a: None)), ((), ()))
+
+
 class WarmTest(Base):
     """E1RUNTIME1: warm off is today's argv, byte for byte; warm on resumes BrainPort's id."""
 
@@ -691,6 +777,16 @@ class WarmTest(Base):
         def boom():
             raise RuntimeError("boom")
         return [None, lambda: False, lambda: None, lambda: 1, lambda: "on", lambda: [True], boom, True, "on"]
+
+    def test_an_answer_of_the_warm_session_carries_its_model(self):
+        """TGMODELLINE2: the first and the resumed turn of the one warm session, each with its own run's word."""
+        port = self.warm_port(warm=lambda: True)
+        got = []
+        for model in ("claude-opus-5-6", "claude-sonnet-5-6"):
+            self.outcome = (0, b"\n".join((init_line(model), said_line(model), result_line())))
+            got.append(port.ask(PACKET).writer)
+        self.assertEqual([x is None for x in self.resumed()], [True, False])  # the second one is the same session
+        self.assertEqual(got, [("claude-opus-5-6", "high"), ("claude-sonnet-5-6", "high")])
 
     def test_neg_warm_off_argv_is_unchanged(self):
         default = br.adapter  # the call as every caller makes it today: no warm

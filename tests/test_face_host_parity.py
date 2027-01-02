@@ -24,13 +24,13 @@ from types import SimpleNamespace as NS
 os.environ["QT_QPA_PLATFORM"] = "offscreen"  # before PySide6: BRAINPICK4 builds the real FaceView
 from PySide6.QtGui import QGuiApplication
 
-from jarvis import brain_choice, brain_port, brain_runtime, talk_redact, talk_tg_wire, telegram_client
+from jarvis import brain_choice, brain_port, brain_runtime, day_summary, talk_redact, talk_tg_wire, telegram_client
 from jarvis.face import keystore, local_service, md_blocks, net_client, net_server, port, service_config, service_host, wire
 from jarvis.face.port import Command
 from jarvis.face.local_service import _PHONE_OFF_AGAIN
 from jarvis.face.view import FaceView, chip_dict
 from tests.test_brain_menu import ROWS as MENU_ROWS, catalog_file
-from tests.test_brain_runtime import FIXED_NOW
+from tests.test_brain_runtime import FIXED_NOW, init_line, said_line
 from tests.test_face_host_feed import FIRST_TOPICS, NOW, lane_ids, make_root
 from tests.test_face_local_service import until
 from tests.test_face_net_server import TAIL, FakeConn, live_run, req
@@ -1462,6 +1462,178 @@ class DocumentsSetupTests(unittest.TestCase):
         self.assertTrue(until(lambda: run.host._counts["phone_steps"] >= steps + 3))
         self.assertEqual([], self.sent)
         self.assertIn("Dosya: bir[.]md", "".join(str(text) for _, text in self.texts))
+
+
+class SaidCli(FakeCli):
+    """FakeCli with the CLI's own events: the answer's text says which model and effort that very argv asked for."""
+
+    IDS = {"opus": "claude-opus-5-6", "sonnet": "claude-sonnet-5-6", "haiku": "claude-haiku-5-5"}
+
+    def __init__(self):
+        super().__init__()
+        self.plans, self.lock = [], threading.Lock()  # a plan per call: {"model", "code", "gate", "began"}
+
+    def __call__(self, argv, **kw):
+        with self.lock:
+            proc, n = super().__call__(argv, **kw), len(self.argvs)
+            plan = self.plans.pop(0) if self.plans else {}
+        asked = {name: argv[argv.index("--" + name) + 1] if "--" + name in argv else "" for name in ("model", "effort")}
+        model = plan.get("model") or self.IDS[asked["model"]]
+        text = f"cevap{n} {model} {asked['effort']} son"
+        out = b"\n".join((init_line(model), said_line(model), json.dumps(
+            {"type": "result", "is_error": False, "result": text, "session_id": "sess-1"}).encode()))
+
+        def communicate(*_a, **_k):
+            plan.get("began", threading.Event()).set()
+            plan.get("gate", NS(wait=lambda _s: None)).wait(60)
+            return out, b""
+        proc.communicate.side_effect = communicate
+        proc.returncode = plan.get("code", 0)
+        return proc
+
+
+class PhoneLineSetupTests(unittest.TestCase):
+    """TGMODELLINE2 on service_host.build: the phone copy of an answer ends with the model and effort that wrote it,
+    whichever setup asked. It shows nothing in a window (the window has its own line), so it is no ROWS row."""
+
+    boot, ask_from = LocalWindowPinTests.boot, DocumentsSetupTests.ask_from
+    OPUS, SONNET = "Opus 5.6 · yüksek", "Sonnet 5.6 · düşük"
+
+    def setUp(self):
+        with mock.patch(f"{__name__}.FakeCli", SaidCli):
+            BrainChoiceEndToEndTests.setUp(self)
+        self.records, self.sent, self.inbox, self.lock = {}, [], [], threading.Lock()
+        self.updates = itertools.count(900)
+        self.wall, self.hold = [NOW + (12 * 60 - day_summary.local_minute(NOW)) * 60], None  # local noon
+
+    def booted(self):
+        def append(key, line):
+            with self.lock:
+                if key in self.records:
+                    return "exists"
+                self.records[key] = dict(line)
+                return "ok"
+
+        def call(method, body):
+            if method == "sendMessage":
+                if self.hold is not None and "cevap" in body["text"]:
+                    self.hold.began.set()
+                    self.hold.gate.wait(60)
+                self.sent.append(body["text"])
+            return telegram_client.Ok({})
+
+        def take(_n):
+            with self.lock:
+                got, self.inbox[:] = list(self.inbox), []
+            return got
+        tg = {"client": NS(call=call), "chat_id": 12345, "redact": talk_redact.redact,
+              "tg_inbox": NS(take=take, ack=lambda _h: True),
+              "delivery_log": NS(append=append, read=lambda *_a: [dict(r) for r in list(self.records.values())])}
+        run = self.boot(self.root, self.saved, self.ticks, catalog=self.catalog, brain=None, telegram=lambda *_a: tg,
+                        phone_interval=0.01, out_root=lambda *_a: None, wall=lambda: self.wall[0])
+        self.choose(run, "opus", "high")
+        return run
+
+    def choose(self, run, family, effort):
+        run.host._service.send({"name": "brain_choice", "family": family, "effort": effort}, device=port.LOCAL_DEVICE)
+        self.assertEqual((family, effort), brain_choice.load(self.root))
+
+    def ask(self, run, setup, text):
+        if setup == "telegram":
+            with self.lock:
+                n = next(self.updates)
+                self.inbox.append({"id": f"tg.{n}", "kind": "text", "text": text, "handle": n})
+        else:
+            self.ask_from(run, setup, text)
+
+    def answers(self, count):
+        """{number of the CLI call: the plain text sent for it}, after the phone step sent that many answers."""
+        def got():
+            plain = [text.replace("\\", "").replace("[.]", ".") for text in list(self.sent) if "cevap" in text]
+            return {int(text.split("cevap")[1].split()[0]): text for text in plain}
+        self.assertTrue(until(lambda: len(got()) >= count), self.sent)
+        return got()
+
+    def assertLine(self, line, text):
+        self.assertEqual(line, text.splitlines()[-1])
+        self.assertEqual(1, text.count(" · "))
+
+    def test_neg_a_second_question_at_work_does_not_change_the_line_of_the_first(self):
+        run, first = self.booted(), {"gate": threading.Event(), "began": threading.Event()}
+        self.addCleanup(first["gate"].set)
+        self.cli.plans.append(first)
+        self.ask(run, "window", "ilk soru")
+        self.assertTrue(first["began"].wait(60))
+        self.choose(run, "sonnet", "low")
+        self.ask(run, "telegram", "ikinci soru")
+        first["gate"].set()
+        got = self.answers(2)
+        self.assertLine(self.OPUS, got[1])
+        self.assertLine(self.SONNET, got[2])
+
+    def test_neg_a_setting_changed_after_the_answer_does_not_change_the_line(self):
+        run = self.booted()
+        self.hold = hold = NS(gate=threading.Event(), began=threading.Event())
+        self.addCleanup(hold.gate.set)
+        self.ask(run, "window", "sifirinci soru")
+        self.assertTrue(hold.began.wait(60))  # the phone step stands still: the next answer is written, not yet sent
+        self.ask(run, "nitro", "ilk soru")
+        self.assertTrue(until(lambda: sum("cevap2" in row.text for row in run.host._service.view(None).rows) == 1))
+        self.choose(run, "sonnet", "low")
+        self.assertFalse(any("cevap2" in text for text in self.sent))
+        hold.gate.set()
+        self.assertLine(self.OPUS, self.answers(2)[2])
+
+    def test_neg_the_evening_summary_and_a_receipt_have_no_line_on_the_built_service(self):
+        run = self.booted()
+        self.ask(run, "telegram", "uzun soru")
+        self.assertLine(self.OPUS, self.answers(1)[1])  # control: the line is on in this very run
+        self.ask(run, "window", "bugün ne yaptın")  # an instant answer: a row of the windows
+        self.ask(run, "window", "sıcak tut")  # the service's own word on it is a reply in the record
+        self.assertTrue(until(lambda: len(self.sent) > 1))
+        self.wall[0] += (9 * 60 + 45) * 60  # 21:45
+        self.assertTrue(until(lambda: any(key.startswith("sent:reply:daysum-") for key in list(self.records))))
+        rest = [text for text in self.sent if "cevap1" not in text]
+        self.assertTrue(any("Bugün" in text for text in rest), rest)
+        self.assertEqual(2, len(rest), rest)
+        self.assertIn("sıcak mod", rest[0])
+        for text in rest:
+            self.assertNotRegex(text, "Opus|Sonnet|yüksek|düşük")
+        self.assertEqual(1, len(self.cli.argvs))
+
+    def test_the_line_under_an_answer_of_the_built_service_is_that_of_its_record(self):
+        run = self.booted()
+        setups = (("local device", "opus", "high", self.OPUS), ("window", "sonnet", "low", self.SONNET),
+                  ("nitro", "opus", "max", "Opus 5.6 · en yüksek"), ("phone", "sonnet", "medium", "Sonnet 5.6 · orta"),
+                  ("telegram", "opus", "high", self.OPUS))
+        for n, (setup, family, effort, line) in enumerate(setups, 1):
+            with self.subTest(setup=setup):
+                self.choose(run, family, effort)
+                self.ask(run, setup, f"soru {n}")
+                self.assertLine(line, self.answers(n)[n])
+        self.assertFalse(any(" · " in row.text for row in run.host._service.view(None).rows))  # the log keeps the text
+
+    def test_a_fallback_answer_names_the_model_that_wrote_it(self):
+        run = self.booted()
+        self.cli.plans += [{"code": 1}, {"model": "claude-sonnet-5-6"}]
+        self.ask(run, "window", "soru")
+        self.assertLine("Sonnet 5.6 · yüksek", self.answers(1)[2])
+        self.assertEqual(2, len(self.cli.argvs))
+
+    def test_race_two_setups_ask_while_a_third_changes_the_setting(self):
+        run, gate = self.booted(), threading.Barrier(3)
+
+        def go(work, *args):
+            gate.wait(60)
+            work(run, *args)
+        threads = [threading.Thread(target=go, args=args) for args in (
+            (self.ask, "window", "bir"), (self.ask, "nitro", "iki"), (self.choose, "sonnet", "low"))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        for text in self.answers(2).values():  # whichever pick a call ran with, its text says it
+            self.assertLine(self.SONNET if "claude-sonnet-5-6 low" in text else self.OPUS, text)
 
 
 class HoloCardSetupTests(unittest.TestCase):

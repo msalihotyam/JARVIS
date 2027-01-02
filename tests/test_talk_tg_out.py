@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from jarvis import brain_sign
 from jarvis import talk_boundary as tb
 from jarvis import talk_tg_out as out
 from jarvis import talk_tg_wire as wire
@@ -19,6 +20,7 @@ from jarvis.face import local_service, view
 from jarvis.face import port as face_port
 from jarvis.talk_redact import FIXED_LINE, redact
 from jarvis.telegram_client import ALLOWED_METHODS, Failed, Ok, Refused
+from jarvis.ui.present import display_model_name
 from tests.adversarial import HOSTILE_TEXT
 from tests.test_talk_redact import LEAK_PROBES, SHAPES
 
@@ -1954,6 +1956,160 @@ class StateLineTest(unittest.TestCase):
         for name in BOOKS + ("x.xlsx.md", "xlsx", "a.xls", "a.XlSx"):
             with self.subTest(name=name):
                 self.assertEqual(out._stated((name,), ("verified",)) != (name,), face_port.is_workbook(name))
+
+
+
+RECORD = ("claude-opus-5-6", "high")
+SIGN = "\nOpus 5.6 · yüksek"
+
+
+class ModelLineTest(unittest.TestCase):
+    """TGMODELLINE1: one last line says which model and effort wrote the reply; any doubt leaves the copy as it was."""
+
+    def bodies(self, text="cevap", flt=clean, record=RECORD, kind="reply", **kw):
+        log, client, _events = ports()
+        kw.setdefault("models", lambda _key: record)
+        out.step([reply(1, text, kind)], log, client, Clock(), S, redact=flt, **kw)
+        return [body for _method, body in client.calls]
+
+    def texts(self, *args, **kw):
+        return [body["text"] for body in self.bodies(*args, **kw)]
+
+    def test_neg_an_unknown_model_gives_no_line(self):
+        word, pair = type("Word", (str,), {}), type("Pair", (tuple,), {})
+        for bad in (None, "", (), RECORD[:1], RECORD + ("",), list(RECORD), pair(RECORD), 5, (None, "high"),
+                    (word(RECORD[0]), "high"), (RECORD[0], word("high")), (RECORD[0], None), (RECORD[0], ["high"]),
+                    ("", "high"), ("opus", "high"), ("claude-opus", "high"), ("claude-foo-5-6", "high"),
+                    ("gpt-5.6-sol", "high"), ("Claude-opus-5-6", "high"), ("claude-opus-5-6 ", "high"),
+                    ("claude-opus-5-6\n", "high"), ("claude-opus-5-6-gizli", "high"), ("claude-opus-5-6[2m]", "high"),
+                    ("x claude-opus-5-6", "high"), ("claude-opus-٥", "high"), ("claude-opus-5-6", "HIGH"),
+                    ("claude-opus-5-6", "yüksek"), ("claude-opus-5-6", "high "), ("claude-opus-5-6", "ultra")):
+            with self.subTest(record=repr(bad)):
+                self.assertEqual(brain_sign.sign(bad), "")
+                self.assertEqual(self.texts(record=bad), ["cevap"])
+
+        def boom(_key):
+            raise RuntimeError("models")
+        for port in (None, boom, lambda: RECORD, 5):
+            with self.subTest(port=repr(port)):
+                self.assertEqual(self.texts(models=port), ["cevap"])
+
+    def test_neg_an_instant_answer_and_a_receipt_have_no_line(self):
+        # no call wrote them, so they have no record: an instant answer, a receipt and the evening summary are replies
+        self.assertEqual(self.texts("Saat 14:05", models=lambda key: {"reply:r2": RECORD}.get(key)), ["Saat 14:05"])
+        # and what is no reply never has the line, even beside a port that answers for every key
+        for kind in ("failed", "refused"):
+            with self.subTest(kind=kind):
+                self.assertEqual(self.texts(kind=kind), self.texts(kind=kind, models=None))
+        log, client, _events = ports()
+        lines = [reply(n) for n in range(1, 60)]
+        out.step(lines, log, client, Clock(), S, redact=clean, models=lambda _key: RECORD,
+                 cards=lambda: [("c1", "Kart", None)])
+        sent = [body["text"] for _method, body in client.calls]
+        self.assertIn("59 cevap PC'de bekliyor", sent)
+        self.assertFalse([text for text in sent if "Opus" in text])
+
+    def test_neg_a_card_has_no_line(self):
+        def run(**kw):
+            log, client, _events = ports()
+            markup = {"inline_keyboard": [[{"text": "Onayla", "callback_data": "ok"}]]}
+            out.step([], log, client, Clock(), S, redact=clean, cards=lambda: [("c1", "Kart", markup)], **kw)
+            return client.calls
+        self.assertEqual(run(models=lambda _key: RECORD), run())
+
+    def test_neg_the_line_is_that_of_the_answer_and_not_of_the_setting(self):
+        log, client, _events = ports()
+        records, seen = {"reply:r1": ("claude-haiku-4-5-20251001", ""), "reply:r2": ("claude-fable-5-2", "max")}, []
+        settings = dict(S, model="claude-opus-5-6", effort="high", family="opus")
+        out.step([reply(1, "bir"), reply(2, "iki"), reply(3, "üç")], log, client, Clock(), settings, redact=clean,
+                 models=lambda key: seen.append(key) or records.get(key))
+        self.assertEqual([body["text"] for _method, body in client.calls],
+                         ["bir\nHaiku 4.5", "iki\nFable 5.2 · en yüksek", "üç"])
+        self.assertEqual(seen, ["reply:r1", "reply:r2", "reply:r3"])
+
+    def test_neg_a_held_or_refused_copy_has_no_line(self):
+        self.assertEqual(self.texts(flt=flags(lambda text: "cevap" in text)), [out.HELD_LINE])
+        self.assertEqual(self.texts("cevap" + SIGN, flt=flags(lambda text: True)), [out.HELD_LINE])
+
+    def test_the_line_passes_the_filter_beside_the_text(self):
+        for text in ("cevap", "**ki** li"):
+            with self.subTest(text=text):
+                want = self.texts(text, models=None)
+                self.assertEqual(self.texts(text, flt=flags(lambda t: SIGN in t)), want)
+                self.assertEqual(self.texts(text, flt=flags(lambda t: "a.xlsx" in t and SIGN in t),
+                                            names=lambda _key: BOOKS), self.texts(text, names=lambda _key: BOOKS,
+                                                                                models=None))
+        # the line must be clean beside every list of files the copy may end with, also the one that is not sent
+        kw = {"names": lambda _key: BOOKS, "states": lambda _key, _names: STATES}
+        self.assertEqual(self.texts(flt=flags(lambda t: t.endswith(NAMES_LINE + SIGN)), **kw), ["cevap" + STATE_LINE])
+        # a pair that only the text without the line shows is still seen
+        self.assertEqual(self.texts("**ki** li", flt=flags(lambda t: t.endswith("ki li"))), ["**ki** li" + SIGN])
+        self.assertEqual(self.texts(flt=redact), ["cevap" + SIGN])
+
+    def test_a_line_that_does_not_arrive_whole_is_dropped(self):
+        real = out.plan_mirror
+        for text in ("cevap", "**cevap**"):
+            with self.subTest(text=text), mock.patch.object(
+                    out, "plan_mirror", lambda entry: [dict(a, text=a["text"].replace("yüksek", "")) for a in real(entry)]):
+                self.assertEqual(self.texts(text)[0].strip("*"), "cevap")
+
+        def refuse(entry):
+            if SIGN in entry["text"]:
+                raise ValueError("plan")
+            return real(entry)
+        with mock.patch.object(out, "plan_mirror", refuse):
+            self.assertEqual(self.texts(), ["cevap"])
+
+    def test_a_long_answer_has_the_line_once_at_the_end(self):
+        for text in ("x" * (MESSAGE + 50), "**Bitti** " + "x " * (MESSAGE - 500)):
+            with self.subTest(text=text[:9]):
+                parts = self.texts(text)
+                self.assertGreater(len(parts), 1)
+                self.assertEqual([part.count(SIGN) for part in parts], [0] * (len(parts) - 1) + [1])
+                self.assertTrue(parts[-1].endswith(SIGN))
+
+    def test_the_line_fits_into_the_message_limit(self):
+        longest = MESSAGE - len(SIGN)
+        self.assertEqual(self.texts("x" * longest), ["x" * longest + SIGN])
+        self.assertEqual(self.texts("x" * (longest + 1)), ["x" * (longest + 1)])  # the line gives way, not the limit
+        for size in (longest + 2, MESSAGE, MESSAGE + 1, 2 * MESSAGE - 5, 2 * MESSAGE):
+            with self.subTest(size=size):
+                parts = self.texts("x" * size)
+                plain = self.texts("x" * size, models=None)
+                self.assertEqual((len(parts), len(plain) > 1), (len(plain), size > MESSAGE))
+                self.assertTrue(all(len(part) <= MESSAGE for part in parts))
+
+    def test_the_line_stands_after_the_files_and_stays_with_the_text(self):
+        docs, pics = Docs(), Pics()
+        body, = self.bodies("**Bitti**", names=lambda _key: BOOKS, states=lambda _key, _names: STATES, documents=docs)
+        self.assertEqual((body["text"], marked(body)), ("Bitti" + STATE_LINE + SIGN, [("bold", "Bitti")]))
+        self.assertEqual([name for name, _chat in docs.sent], list(BOOKS))
+        text = "Bak:\n```chart\n{}\n```\nson"
+        self.assertEqual(self.texts(text, pictures=pics)[-1], self.texts(text, pictures=Pics(), models=None)[-1] + SIGN)
+
+    def test_the_line_gives_way_before_the_files_and_the_markup(self):
+        full = MESSAGE - len(STATE_LINE)
+        kw = {"names": lambda _key: BOOKS, "states": lambda _key, _names: STATES}
+        self.assertEqual(self.texts("x" * full, **kw), ["x" * full + STATE_LINE])
+        body, = self.bodies("**ki** li", flt=flags(lambda text: "\nOpus" in text and "**" not in text))
+        self.assertEqual((body["text"], marked(body)), ("ki li", [("bold", "ki")]))
+
+    def test_resend_has_the_line_too(self):
+        log, client, _events = ports()
+        out.resend("reply:r1", [reply(1)], log, client, Clock(), S, redact=clean, models=lambda _key: RECORD)
+        self.assertEqual([body["text"] for _method, body in client.calls], ["cevap" + SIGN])
+
+    def test_the_words_are_the_window_s(self):
+        header = (ROOT / "jarvis" / "face" / "qml" / "Header.qml").read_text(encoding="utf-8")
+        body = header.partition("function effortName(effort) {")[2].partition("}")[0]
+        words = dict(re.findall(r'effort === "([a-z]+)" \? "([^"]+)"', body))
+        self.assertEqual(set(words), set(view._BRAIN_EFFORTS))
+        self.assertEqual({k: v[0].lower() + v[1:] for k, v in words.items()},
+                         {k: v for k, v in brain_sign.EFFORT_WORDS.items() if k})
+        for family in view._BRAIN_FAMILIES:
+            for effort in view._BRAIN_EFFORTS:
+                self.assertEqual(brain_sign.sign((f"claude-{family}-5[1m]", effort)),
+                                 f"{display_model_name(f'claude-{family}-5')} · {brain_sign.EFFORT_WORDS[effort]}")
 
 
 if __name__ == "__main__":

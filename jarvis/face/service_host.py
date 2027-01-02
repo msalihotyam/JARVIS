@@ -2857,6 +2857,7 @@ class Host:
                     tell(line)
             self._outbox = getattr(inner, "outbox", None)  # the net servers serve the service's own outbox
             self._words = getattr(inner, "fail_word_for", None)  # FAILSHOW1: the phone's failed-turn word
+            self._models = getattr(inner, "model_for", None)  # TGMODELLINE2: the line under an answer on the phone
             self._switch = getattr(inner, "phone_approve_on", None)  # PHONETOGGLE1: the dictation wrapper has none
             send = getattr(inner, "send", None)
             if self._starts is not None and callable(self._switch) and callable(send):
@@ -3016,7 +3017,7 @@ class Host:
                                       redact=tg["redact"], words=getattr(self, "_words", None),
                                       # the real step gets the files and their names; a test double keeps its call
                                       **({"names": self._names, "documents": self._documents, "pictures": self._pictures,
-                                          "states": self._states,
+                                          "states": self._states, "models": getattr(self, "_models", None),
                                           "cards": talk_tg_wire.phone_cards(self._card_rows, self._phone_on)}
                                          if p["phone_step"] is talk_tg_out.step else {}))
                 self._counts["phone_steps"] += 1

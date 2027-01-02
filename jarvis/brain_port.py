@@ -189,6 +189,8 @@ class Reply:
     outputs: tuple = field(default=(), repr=False, compare=False, hash=False)
     # XLSXSTATE1: VERIFIED, UNVERIFIED or UNKNOWN per entry of outputs, same order; () when none were given.
     output_states: tuple = field(default=(), repr=False, compare=False, hash=False)
+    # TGMODELLINE2: (model id, effort) of the run that wrote this text, or () when it is not known.
+    writer: tuple = field(default=(), repr=False, compare=False, hash=False)
 
 
 @dataclass(frozen=True)
@@ -240,6 +242,15 @@ def _resumes(argv_for):
         return argv_for.resumes is True
     except Exception:  # noqa: BLE001 - unknown means no second run: a turn is never paid for twice on a guess
         return False
+
+
+def _writer_of(runner):
+    """TGMODELLINE2: the runner's mark for the run that just returned, an exact (str, str), else ()."""
+    try:
+        got = runner.writer
+    except Exception:  # noqa: BLE001 - a runner without the mark: the model is not known
+        return ()
+    return got if type(got) is tuple and len(got) == 2 and all(type(part) is str for part in got) else ()
 
 
 def _again(argv_for):
@@ -389,11 +400,11 @@ class BrainPort:
         finally:
             self._turns += 1
             self._seconds += max(0.0, self._clock() - start)
-        text, needs_you, session_id, cli, outputs, states = result
+        text, needs_you, session_id, cli, outputs, states, writer = result
         if not late and type(session_id) is str and re.fullmatch(SESSION_ID, session_id, re.ASCII) is not None:
             # A resumed turn keeps its count even if the id changes, so rotation still fires.
             self._session, self._used, self._kept = session_id, used + sent + len(text), topic
-        return Reply(text, needs_you, self.counters(), cli, outputs, states)
+        return Reply(text, needs_you, self.counters(), cli, outputs, states, writer)
 
     def _screen(self, packet):
         """Raises _Bad("dora") unless the screen passes the whole packet; outside any except, so no chain."""
@@ -476,7 +487,7 @@ class BrainPort:
         if not text.strip():
             raise _Bad("empty")
         # Output is text only: tool-call or control structures in it are never acted on.
-        return (text, needs_you is True, session_id, cli, names, states), sent
+        return (text, needs_you is True, session_id, cli, names, states, _writer_of(self._runner)), sent
 
 
 def _outputs(names):

@@ -28,6 +28,10 @@ stays a name. Without it nothing changes.
 
 TGLINKMARK1: after the filter has passed a reply as written, a file name like "a.py" becomes "a (.py)", and each line,
 table or chart that the outbound guard still refuses becomes LINK_MARK whole. The guard judges the result as before.
+
+TGMODELLINE1: models(reply key) -> (model id, effort) of the call that wrote that very reply is optional. With it a
+clean reply's copy ends with one line such as "Opus 5.6 · yüksek"; an unknown record, a flagged line or one that
+would take one more message leaves the copy as it was.
 """
 
 import re
@@ -35,6 +39,7 @@ import unicodedata
 from dataclasses import dataclass, replace
 from os.path import normcase
 
+from jarvis import brain_sign
 from jarvis import talk_boundary as tb
 from jarvis.talk_mirror import plan_mirror
 from jarvis.telegram_out import _invisible, _refuse_links, _Refused, Request, build_request
@@ -134,6 +139,7 @@ class _Run:
         self.log, self.client, self.chat_id, self.left, self.now = delivery_log, client, chat_id, budget, now
         self.redact, self.names, self.words, self.states = redact, names, None, None
         self.budget, self.pictures, self.documents, self.shown = budget, None, None, ()
+        self.models = None
 
     def _spend(self, need):
         if self.left < need:
@@ -489,11 +495,28 @@ def _copy(line, run):
     run.shown = names  # the names this copy shows: only these files may follow it
     if line.kind != "reply" or not plain or _held(plain):  # a held or refused copy is never tried again
         return plain
+    mark = _mark(line.key, text, tails, run)
     for n in range(0, len(tails), 2):  # a state line that keeps the markup out gives way to the names line
-        got = _call(lambda: _formatted(line.key, text, tails[n:], plain, run))
-        if got:
-            return got
-    return plain
+        # the line of the model gives way before the markup does; the text is scanned with and without it
+        for ends in ((tuple(t + mark for t in tails[n:]) + tails[n:],) if mark else ()) + (tails[n:],):
+            got = _call(lambda: _formatted(line.key, text, ends, plain, run))
+            if got:
+                return got
+    return _marked(line.key, text, tails[0] + mark, plain, run) if mark else plain
+
+
+def _mark(key, text, tails, run):
+    """TGMODELLINE1: the last line naming the model that wrote this reply, or "" when unknown or flagged."""
+    mark = brain_sign.sign(_call(lambda: run.models(key)))
+    return "\n" + mark if mark and all(_clean(text + tail + "\n" + mark, run.redact) for tail in tails) else ""
+
+
+def _marked(key, text, end, plain, run):
+    """The plain copy with that line, or plain when it is refused, cut or takes one more message."""
+    made = _call(lambda: _requests(text + end, key, run.chat_id, run.redact))
+    if not made or len(made) != len(plain) or not str(made[-1].body.get("text")).endswith(end):
+        return plain
+    return made
 
 
 def _card_lines(text):
@@ -867,16 +890,17 @@ def _open(reply_lines, delivery_log, client, clock, settings, redact, names=None
 
 
 def step(reply_lines, delivery_log, client, clock, settings, *, redact=None, names=None, words=None,
-         pictures=None, documents=None, states=None, cards=None):
+         pictures=None, documents=None, states=None, cards=None, models=None):
     """Send the phone copy of each reply without a delivery record, oldest first, within budget.
     words: optional reply key -> short word for a failed reply (FAILSHOW1); None keeps FAILED_TEXT.
     pictures: optional port for charts and large tables (TGPHOTO1); None keeps them text.
     documents: optional port for the files a reply names (TGDOC1); None sends the names only.
     states: optional reply key, names -> a state word per name (XLSXPHONE1); None shows the names alone.
     cards: optional port () -> [(card id, checked text, reply_markup)] of the cards to show on the phone
-    (PHONETOGGLE1); each goes out once as a message of its own, after the replies. None sends none."""
+    (PHONETOGGLE1); each goes out once as a message of its own, after the replies. None sends none.
+    models: optional reply key -> (model id, effort) of the call that wrote it (TGMODELLINE1); None adds no line."""
     return _guarded(_step, reply_lines, delivery_log, client, clock, settings, redact, names, words,
-                    pictures, documents, states, cards)
+                    pictures, documents, states, cards, models)
 
 
 def _cards(port, run, keys):
@@ -912,12 +936,13 @@ def _cards(port, run, keys):
 
 
 def _step(reply_lines, delivery_log, client, clock, settings, redact, names=None, words=None, pictures=None,
-          documents=None, states=None, cards=None):
+          documents=None, states=None, cards=None, models=None):
     got = _open(reply_lines, delivery_log, client, clock, settings, redact, names)
     if type(got) is Refusal:
         return got
     replies, run, keys, cap = got
     run.words, run.pictures, run.documents, run.states = words, pictures, documents, states
+    run.models = models
     order = sorted((line.time, k) for k, line in replies.items()
                    if "attempt:" + k not in keys and "skipped:" + k not in keys)
     # A notice covers the replies read up to its anchor (log position, not time: a late write can
@@ -954,19 +979,20 @@ def _step(reply_lines, delivery_log, client, clock, settings, redact, names=None
 
 
 def resend(key, reply_lines, delivery_log, client, clock, settings, *, redact=None, names=None, words=None,
-           pictures=None, documents=None, states=None):
+           pictures=None, documents=None, states=None, models=None):
     """The only way to try a reply again: a numbered new attempt, same order and words as step()."""
     return _guarded(_resend, key, reply_lines, delivery_log, client, clock, settings, redact, names, words,
-                    pictures, documents, states)
+                    pictures, documents, states, models)
 
 
 def _resend(key, reply_lines, delivery_log, client, clock, settings, redact, names=None, words=None, pictures=None,
-            documents=None, states=None):
+            documents=None, states=None, models=None):
     got = _open(reply_lines, delivery_log, client, clock, settings, redact, names)
     if type(got) is Refusal:
         return got
     replies, run, keys, _ = got
     run.words, run.pictures, run.documents, run.states = words, pictures, documents, states
+    run.models = models
     if type(key) is not str or key not in replies:
         return Refusal("no_such_reply")
     n = max(_numbers(key, keys), default=0) + 1

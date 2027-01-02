@@ -536,6 +536,7 @@ class _PortBrain:
     def __init__(self, port):
         self._port = port
         self._outputs, self._olock = {}, threading.Lock()  # BRAINOUTCHIP1: reply key -> (names, states)
+        self._writers = {}  # TGMODELLINE2: reply key -> (model id, effort) of the call that wrote it; memory only
 
     def _hops(self):
         """The port, the one wrapper hop beneath it and, beneath a Refeed hop, its port."""
@@ -591,6 +592,7 @@ class _PortBrain:
                 feed.hand(entry, None)  # a busy or refused ask never leaves the packet for a later one
         if type(got) is Reply and got.text.strip() != STOP_WORD:  # a brain cannot fake the stop
             self._keep(entry, got.outputs, got.output_states)
+            self._keep_writer(entry, got.writer)
             return got.text
         if type(got) is Failure and got.code == "dora":
             return DORA_NOTE  # N5DORAGATE1: the turn ends on this one line, never the refused text
@@ -631,6 +633,22 @@ class _PortBrain:
                 self._outputs["reply:" + entry[6:]] = (names, kept)
                 while len(self._outputs) > 256:
                     del self._outputs[next(iter(self._outputs))]
+
+    def _keep_writer(self, entry, writer):
+        """TGMODELLINE2: note it before the core writes the reply; an unknown one takes an earlier ask's away."""
+        if type(entry) is not str or not entry.startswith("in:pc:"):
+            return
+        with self._olock:
+            self._writers.pop("reply:" + entry[6:], None)
+            if writer:
+                self._writers["reply:" + entry[6:]] = writer
+                while len(self._writers) > 256:
+                    del self._writers[next(iter(self._writers))]
+
+    def writer_of(self, key):
+        """TGMODELLINE2: (model id, effort) of the call that wrote the reply key, or ()."""
+        with self._olock:
+            return self._writers.get(key, ()) if type(key) is str else ()
 
     def files_note(self, key):
         """DAYKEEP1: the note line that keeps a reply's file names and states beside it in the record, or None.
@@ -1044,6 +1062,11 @@ class LocalService:
         if type(key) is not str or not key.startswith("reply:"):
             return UNKNOWN_FAIL_WORD
         return fail_text(self._fail_codes.get("in:pc:" + key[6:]))
+
+    def model_for(self, key):
+        """TGMODELLINE2: the phone copy's (model id, effort) of the call that wrote the reply key, or (). A brain that
+        keeps no record (none, a test double) has none."""
+        return self._brain.writer_of(key) if type(self._brain) is _PortBrain else ()
 
     def phone_approve_on(self):
         """PHONETOGGLESW1: True only while the switch is on at this PC; anything else is False; never raises."""
