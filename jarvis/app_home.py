@@ -34,6 +34,7 @@ _OWN_DRIVES = (2, 3)  # GetDriveTypeW: removable, fixed
 _NO_FILE = 2  # ERROR_FILE_NOT_FOUND: the folder is there, the name is not; 3 = the folder is not there
 _BUSY = 32  # ERROR_SHARING_VIOLATION
 _NAME_SURROGATE = 0x20000000  # reparse tag bit: the entry stands for another path (symlink, junction)
+_FIRST: dict[str, "Home"] = {}  # code folder -> the first answer of settled() in this process
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,39 @@ def find(code_root):
         return Refused(str(exc))
     except Exception as exc:
         return Refused(f"unexpected: {type(exc).__name__}")
+
+
+def settled(code_root):
+    """find(), but this process keeps the first home it was told: a marker that names another one later is Refused."""
+    found = find(code_root)
+    if type(found) is not Home:
+        return found
+    first = _FIRST.setdefault(str(code_root), found)
+    return found if (str(first.path), first.marked) == (str(found.path), found.marked) else Refused("home changed")
+
+
+def no_bytecode(code_root):
+    """In a stored copy: the children started from now on write no bytecode there (app_release.ENV, for a start
+    that did not come from it)."""
+    home = settled(code_root)
+    if type(home) is Home and home.marked:
+        os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
+
+def state_in_copy(root):
+    """Whether root, or its talk/state or data, lies in a marked copy once every link is followed; any doubt: True.
+    Folders that are not made yet count by where they would be made."""
+    try:
+        for folder in (os.path.realpath(os.path.join(root, *more)) for more in ((), ("talk", "state"), ("data",))):
+            for part in (folder, *Path(folder).parents):
+                try:
+                    os.lstat(os.path.join(part, MARKER))
+                except FileNotFoundError:
+                    continue
+                return True
+        return False
+    except Exception:
+        return True
 
 
 def write(code_root, *, home):

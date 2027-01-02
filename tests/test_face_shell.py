@@ -117,7 +117,8 @@ def _msvcrt_uses(source: str) -> set[str]:
 
 # FACEKEY1 key store only: the stdlib it uses (DPAPI through plain "import ctypes"); no network, no process.
 KEYSTORE_IMPORTS = {"__future__", "ipaddress", "json", "os", "sys", "tempfile", "dataclasses", "ctypes"}
-BOARD_IMPORTS = {"dataclasses", "datetime", "json", "pathlib", "re", "stat"}
+APP_HOME_ROWS = {(name, "jarvis.app_home") for name in ("launch.py", "autostart.py", "shell.py")}  # E7HOME3 exact
+BOARD_IMPORTS = {"dataclasses", "datetime", "json", "pathlib", "re", "stat", "jarvis.app_home"}  # E7HOME3: the home of a marked copy
 # FACECONF1 service settings loader: exactly what service_config.py imports; no network, no process.
 SERVICE_CONFIG_IMPORTS = {"__future__", "ipaddress", "json", "os", "unicodedata", "dataclasses"}
 # FACELOCAL1 local pairing only: pure logic over the injected registry and key store; no network, no ctypes.
@@ -175,8 +176,10 @@ SERVICE_HOST_IMPORTS = {"__future__": {"annotations"}, "argparse": {"argparse"},
                         "secrets": {"secrets"}, "weakref": {"weakref"},  # AC2WIRE1
                         "dataclasses": {"dataclass"}, "pathlib": {"Path"},
                         "datetime": {"datetime", "timezone"},  # E3SERVICE1: the aware now of board.read
+                        "shutil": {"disk_usage"},  # E7HOME3: the free disk of the data root, nothing that writes
                         "jarvis": {"attn_events", "attn_focus", "attn_ledger", "attn_plan", "attn_run",  # E3SERVICE1
                                    "attn_service", "attn_tiers", "ui_input",  # E3SERVICE1: the attention ladder, its facts
+                                   "app_home",  # E7HOME3: the marker of a stored copy
                                    "app_version", "brain_choice", "brain_menu", "brain_runtime", "brain_standby", "conv_job_source", "conv_request", "day_summary", "dora_screen", "job_sources", "run_registry", "talk_attach_index", "talk_boundary", "talk_tg_in",
                                    "talk_tg_out", "talk_tg_wire", "talk_topics", "talk_tts", "tts_engine", "voice_decode",
                                    "card_flow", "n6_sensors", "work_queue", "work_supervisor", "work_usage",  # AC2WIRE1
@@ -241,6 +244,7 @@ SHELL_PY_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "sys": {"sy
                     "jarvis.face.ui_gc": {"jarvis.face.ui_gc"},  # UIGC1: the collector on the UI thread only
                     "jarvis.face.launch": {"jarvis.face.launch"},
                     "jarvis.face.tray": {"jarvis.face.tray"},  # WINTRAY2: lazy, real-app gate only
+                    "jarvis.app_home": {"jarvis.app_home"},  # E7HOME3: the home of a marked copy (lazy)
                     "jarvis.first_answer": {"jarvis.first_answer"},  # FIRSTANSWIRE1: the first-answer clock (lazy)
                     "jarvis.face.appid": {"jarvis.face.appid"},  # APPID1: the taskbar identity (lazy)
                     "jarvis.dora_shot": {"jarvis.dora_shot"},  # DORASHOT2: ask before a screenshot with a Dora window
@@ -272,6 +276,7 @@ SVG_PAINT_IMPORTS = {"__future__": {"annotations"}, "re": {"re"}, "threading": {
 # SVCLAUNCH1 launcher: exactly what launch.py imports (loopback probe, own-module process start, the config loader).
 LAUNCH_IMPORTS = {"__future__": {"annotations"}, "socket": {"socket"}, "subprocess": {"subprocess"},
                   "sys": {"sys"}, "time": {"time"}, "dataclasses": {"dataclass"}, "pathlib": {"Path"},
+                  "jarvis.app_home": {"jarvis.app_home"},  # E7HOME3: the home of a marked copy
                   "jarvis.face.service_config": {"jarvis.face.service_config"}, "jarvis.run_registry": {"jarvis.run_registry"}}
 # SVCWATCH1 watcher: exactly what watch.py imports (state file, console signals, the launcher's runner and parser).
 WATCH_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "os": {"os"}, "signal": {"signal"},
@@ -280,7 +285,8 @@ WATCH_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "os": {"os"}, 
                  "jarvis.run_registry": {"jarvis.run_registry"}}
 # SVCAUTOSTART1 logon registration: exactly what autostart.py imports (the per-user Run value via a lazy winreg).
 AUTOSTART_IMPORTS = {"__future__": {"annotations"}, "sys": {"sys"}, "dataclasses": {"dataclass"},
-                     "pathlib": {"Path"}, "winreg": {"winreg"}}
+                     "pathlib": {"Path"}, "winreg": {"winreg"},
+                     "jarvis.app_home": {"jarvis.app_home"}}  # E7HOME3: the home of a marked copy
 # TGRENDER1 phone image: own-module child process in a temp dir, offscreen Qt draw (lazy), the md_blocks caps.
 TG_RENDER_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "os": {"os"}, "sys": {"sys"},
                      "dataclasses": {"dataclass"}, "pathlib": {"Path"},
@@ -847,6 +853,8 @@ class StaticTests(unittest.TestCase):
                 continue
             for module in BOARD_IMPORTS - SHELL_IMPORTS - PURE_IMPORTS:
                 if (file.name, module) == ("mic.py", "stat"):  # MIC_IMPORTS names stat itself
+                    continue
+                if (file.name, module) in APP_HOME_ROWS:  # E7HOME3: their own exact rows name it too
                     continue
                 with self.subTest(file=file.name, module=module):
                     self.assertFalse(_import_ok(file.name, module, imports[module]))

@@ -33,6 +33,7 @@ from pathlib import Path
 if not __package__:  # run as a file (double-click): jarvis is importable only from the repo root
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+import jarvis.app_home as app_home  # noqa: E402
 import jarvis.face.service_config as service_config  # noqa: E402
 import jarvis.run_registry as run_registry  # noqa: E402
 
@@ -70,25 +71,31 @@ def run(argv, *, has_console=run_registry.has_console_window):
     """The default runner: a separate process, fixed argv list, no shell, cwd = ROOT (a double-click
     starts in jarvis/face, where -m would not find jarvis). NOWINDOW1: on Windows a launcher with no
     console window (pythonw, jarvis_ctl) starts the child without one, so no console pops up; a launcher
-    with a console shares it as before."""
+    with a console shares it as before. From a stored copy the child and its own children write no
+    bytecode: an extra file in the copy would make the next version switch refuse it (app_release.ENV)."""
     hidden = sys.platform == "win32" and not has_console()
+    app_home.no_bytecode(ROOT)
     return subprocess.Popen(argv, shell=False, cwd=str(ROOT),  # nosec B603 - fixed argv of our own modules
                             creationflags=NO_CONSOLE_WINDOW if hidden else 0)
 
 
 def parse_root(argv) -> Path | Refused:
-    """--root R (default ROOT); anything else is refused. R must be the shell's own root."""
+    """--root R; anything else is refused. R must be the shell's own data root, which is also the default: ROOT, or
+    for a marked copy the home its marker names. A marker that is not trusted refuses, never falls back to the copy."""
     if type(argv) not in (list, tuple) or any(type(a) is not str for a in argv):
         return Refused("argv")
-    if len(argv) == 0:
-        return ROOT
-    if len(argv) != 2 or argv[0] != "--root" or not argv[1] or "\x00" in argv[1]:
+    if len(argv) != 0 and (len(argv) != 2 or argv[0] != "--root" or not argv[1] or "\x00" in argv[1]):
         return Refused("argv")
+    home = app_home.settled(ROOT)
+    if type(home) is not app_home.Home or app_home.state_in_copy(home.path):
+        return Refused("root")
+    if len(argv) == 0:
+        return home.path
     try:
         root = Path(argv[1]).resolve()
     except Exception:
         return Refused("argv")
-    return root if root == ROOT.resolve() else Refused("root")
+    return home.path.resolve() if root == home.path.resolve() else Refused("root")
 
 
 def _start(runner, argv):

@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_app_home_face.LogonTests": 1.0, "tests.test_app_home_face.RootTests": 1.0, "tests.test_app_home_face.StateTests": 3.0, "tests.test_app_home_face.SwitchTests": 3.0, "tests.test_face_autostart.RenewTests": 1.0, "tests.test_face_view_dict.MicFolderTest": 1.0}}
