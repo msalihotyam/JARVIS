@@ -2,13 +2,30 @@
 
 Pure: takes the board JSON bytes the conveyor board script writes and returns
 JOBREG1 Job records. Running lanes become "running"; the newest finish events
-become "done" (status PASS) or "failed" (anything else). Queue items are not
+become a row by their status word (the table below). Queue items are not
 jobs. No public function raises: a bad board is a typed Refused, and a
 non-conforming item is skipped and counted. Every record is built through the
 registry's make_job, so anything it would refuse is skipped too.
 
 A finished job's start time is unknown (the board carries only the finish
 event), so started = ended = the event time.
+
+The status words of a finish event (CONVROW1). The word is the STATUS of the
+lane's report, or one the conveyor itself writes:
+
+  PASS COMPLETE DONE GREEN OK INTEGRATED   "done": a good end
+  CI_PENDING                               no row: the train waits for CI and has
+                                           not ended; an older finish of the same
+                                           lane stays hidden too
+  STOPPED DROPPED                          "stopped": somebody asked for the stop
+  BLOCKED STOP FAIL FAILED RED PARTIAL     "failed": the lane did not reach its goal
+  DEAD STUCK MISSING                       "failed": the session ended, hung or left
+                                           no report (a cut lane; the board does not
+                                           carry who cut it)
+  no word, any other word                  "failed": unknown is never a good end
+
+Words are compared exactly as written. The failed words need no entry in the
+code: every word outside STATE_OF_WORD is "failed".
 """
 
 import json
@@ -21,6 +38,11 @@ from jarvis.job_registry import TITLE_CAP, Job, Refused, make_job
 BOARD_CAP = 1024 * 1024  # bytes
 EVENT_LIMIT = 20  # newest finish events turned into jobs; the producer emits newest first
 ID_CAP = 64 - len("conv:")  # Job.id is capped at 64: a longer slice id is skipped, never cut
+STATE_OF_WORD = {
+    **dict.fromkeys(("PASS", "COMPLETE", "DONE", "GREEN", "OK", "INTEGRATED"), "done"),
+    **dict.fromkeys(("STOPPED", "DROPPED"), "stopped"),
+    "CI_PENDING": "running",  # not ended: jobs_from_board gives it no row
+}
 _SLICE_ID = re.compile(r"[A-Z0-9-]{1,64}", re.ASCII)
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _SECOND = timedelta(seconds=1)
@@ -103,8 +125,10 @@ def _event_job(item):
     sid, when = _slice_id(item.get("lane")), _epoch(item.get("time"))
     if sid is None or when is None:
         return None
-    state = "done" if item.get("status") == "PASS" else "failed"
-    job = make_job("conv:" + sid, "conveyor_slice", sid, state, None, False, when, when)
+    word = item.get("status")
+    state = STATE_OF_WORD.get(word, "failed") if type(word) is str else "failed"
+    ended = None if state == "running" else when
+    job = make_job("conv:" + sid, "conveyor_slice", sid, state, None, False, when, ended)
     return job if type(job) is Job else None
 
 
@@ -137,7 +161,8 @@ def jobs_from_board(raw):
                 skipped += 1
             elif job.id not in seen:  # a running lane, or a newer finish of the same slice, wins
                 seen.add(job.id)
-                jobs.append(job)
+                if job.state != "running":  # waits for CI: no finished job yet, and its start is unknown
+                    jobs.append(job)
         return ConvJobs(tuple(jobs), skipped)
     except Exception:
         return Refused("internal error")

@@ -2,14 +2,19 @@
 
 import ast
 import json
+import sys
+import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
-from jarvis import conv_jobs
-from jarvis.conv_jobs import BOARD_CAP, ConvJobs, jobs_from_board
-from jarvis.job_registry import Job, Refused, View, build_view
-from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, deep_json, each
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import conveyor_board  # noqa: E402
+from jarvis import conv_jobs  # noqa: E402
+from jarvis.conv_jobs import BOARD_CAP, ConvJobs, jobs_from_board  # noqa: E402
+from jarvis.job_registry import Job, Refused, View, build_view  # noqa: E402
+from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, deep_json, each  # noqa: E402
 
 T0 = "2026-12-06T09:15:00+03:00"
 E0 = int(datetime(2026, 12, 6, 6, 15, tzinfo=timezone.utc).timestamp())
@@ -81,6 +86,90 @@ class AcceptanceTests(unittest.TestCase):
     def test_result_builds_a_registry_view(self):
         got = jobs_from_board(raw(lanes=[lane("S1"), lane("S2")], events=[event("S1"), event("E1", "BLOCKED")]))
         self.assertIsInstance(build_view(got.jobs), View)
+
+
+class StatusWordTests(unittest.TestCase):
+    """CONVROW1: each status word of a finish event has its state on purpose."""
+
+    def rows(self, *events, lanes=()):
+        got = jobs_from_board(raw(lanes=lanes, events=events))
+        self.assertIsInstance(got, ConvJobs)
+        self.assertEqual(got.skipped, 0)
+        return [(j.id, j.state) for j in got.jobs]
+
+    def test_neg_an_unknown_word_is_failed(self):
+        for word in ("NEWWORD", "green", "Stopped", " PASS", "PASS ", "ci_pending", "CI_PENDING2", "", None, 1, True,
+                     1.5, [], ["PASS"], {}, {"PASS": 1}):
+            with self.subTest(word=word):
+                self.assertEqual(self.rows(event("A1", word)), [("conv:A1", "failed")])
+        no_word = event("A1")
+        del no_word["status"]
+        self.assertEqual(self.rows(no_word), [("conv:A1", "failed")])
+
+    def test_neg_a_train_that_waits_for_ci_is_not_failed(self):
+        self.assertEqual(self.rows(event("INT-TRAIN970", "CI_PENDING"), event("A1", "PASS")), [("conv:A1", "done")])
+
+    def test_neg_a_blocked_lane_is_not_done(self):
+        for word in ("BLOCKED", "STOP", "FAIL", "FAILED", "RED", "PARTIAL", "DEAD", "STUCK", "MISSING"):
+            with self.subTest(word=word):
+                self.assertEqual(self.rows(event("A1", word)), [("conv:A1", "failed")])
+
+    def test_neg_an_older_finish_does_not_come_back_while_the_train_waits(self):
+        for older in ("BLOCKED", "GREEN"):
+            with self.subTest(older=older):
+                self.assertEqual(self.rows(event("T1", "CI_PENDING"), event("T1", older)), [])
+
+    def test_neg_a_waiting_event_without_a_usable_time_or_id_is_skipped(self):
+        got = jobs_from_board(raw(events=[event("T1", "CI_PENDING", time="soon"), event("t 1", "CI_PENDING")]))
+        self.assertEqual(got, ConvJobs((), 2))
+
+    def test_a_green_train_is_done(self):
+        got = jobs_from_board(raw(events=[event("INT-TRAIN970", "GREEN")]))
+        self.assertEqual(got, ConvJobs((Job("conv:INT-TRAIN970", "conveyor_slice", "INT-TRAIN970", "done", None,
+                                            False, E0, E0),), 0))
+
+    def test_the_real_board_of_a_train_that_waits_and_then_is_green(self):
+        """events.jsonl -> conveyor_board -> jobs: no row while the train waits, then one row, done."""
+        finishes = [("15:45", "CI_PENDING"), ("16:05", "GREEN")]
+        for count, want in ((1, []), (2, [("conv:INT-TRAIN970", "done")])):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as root:
+                base = Path(root) / "build" / "conveyor"
+                base.mkdir(parents=True)
+                lines = [json.dumps({"ts": f"2027-01-02T{at}:00+03:00", "event": "finish", "lane": "INT-TRAIN970",
+                                     "status": word}) for at, word in finishes[:count]]
+                (base / "events.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+                now = conveyor_board.parse_time("2027-01-02T16:10:00+03:00")
+                board = conveyor_board.build(root, now, write_samples=False)
+                self.assertEqual(len(board["events"]), count)
+                got = jobs_from_board(conveyor_board.dumps(board).encode("utf-8"))
+                self.assertEqual(([(j.id, j.state) for j in got.jobs], got.skipped), (want, 0))
+
+    def test_every_good_word_is_done(self):
+        for word in ("PASS", "COMPLETE", "DONE", "GREEN", "OK", "INTEGRATED"):
+            with self.subTest(word=word):
+                self.assertEqual(self.rows(event("A1", word)), [("conv:A1", "done")])
+
+    def test_an_asked_stop_is_stopped(self):
+        for word in ("STOPPED", "DROPPED"):
+            with self.subTest(word=word):
+                got = jobs_from_board(raw(events=[event("A1", word)]))
+                self.assertEqual(got, ConvJobs((Job("conv:A1", "conveyor_slice", "A1", "stopped", None, False,
+                                                    E0, E0),), 0))
+
+    def test_two_events_of_one_lane_give_the_newest(self):
+        later = "2026-12-06T09:30:00+03:00"
+        got = jobs_from_board(raw(events=[event("T1", "GREEN", time=later), event("T1", "CI_PENDING")]))
+        self.assertEqual(got, ConvJobs((Job("conv:T1", "conveyor_slice", "T1", "done", None, False,
+                                            E0 + 900, E0 + 900),), 0))
+        self.assertEqual(self.rows(event("T1", "BLOCKED", time=later), event("T1", "CI_PENDING")),
+                         [("conv:T1", "failed")])
+
+    def test_a_running_lane_wins_over_its_waiting_event(self):
+        self.assertEqual(self.rows(event("S1", "CI_PENDING"), lanes=[lane("S1")]), [("conv:S1", "running")])
+
+    def test_the_module_text_names_every_word_of_the_table(self):
+        words = set(conv_jobs.__doc__.replace('"', " ").replace(":", " ").split())
+        self.assertLessEqual(set(conv_jobs.STATE_OF_WORD), words)
 
 
 class InputContractTests(unittest.TestCase):
