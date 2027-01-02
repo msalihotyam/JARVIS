@@ -520,7 +520,8 @@ def tellings(case):
 
     def note(starts, target, *args):
         if getattr(target, "__func__", None) is service_host.WorkStarts._tell_gone:
-            handed.append(dict(args[0]))
+            gone = args[0] if args else None  # row ids, or row id -> record or number; any other shape is kept as it is
+            handed.append(gone.copy() if type(gone) in (dict, list) else gone)
         return spawn(starts, target, *args)
 
     case.patch(service_host.WorkStarts, "_spawn", note)
@@ -558,7 +559,7 @@ class RealSweepTests(test_live_resume.ResumeCase):
         return [argv[argv.index("--mode") + 1] for argv in self.work.calls]
 
     def test_neg_nothing_about_one_run_is_said_twice(self):
-        other = test_live_resume.RUNS[1]
+        other, handed = test_live_resume.RUNS[1], tellings(self)
         for until_s, words in (("4000000000", "henüz çalışmayan iş listeden düştü"),
                                ("1000000000", "çalışmadan onayının süresi doldu")):
             with self.subTest(words):
@@ -570,12 +571,27 @@ class RealSweepTests(test_live_resume.ResumeCase):
                 for run in (self.RUN, other):
                     put_brief(root, run[5:])
                 job_sources.keep_yes(root / "talk" / "state" / "start_waits" / self.RUN[5:21], kept_yes(self.RUN, until_s))
+                handed.clear()
                 self.boot(root=root, work=Sweep(self.RUN, other))
+                self.assertEqual(2, len(handed), handed)
+                told, cut = handed
+                self.assertEqual([self.RUN[5:21]], list(told))  # the run with the yes has its own line
+                self.assertEqual({other[5:21]: 1}, cut)  # so the cut line leaves that one out and says the other
                 self.hears(words)
                 self.hears(self.LIVE)  # the line about the other run
                 self.assertEqual((1, 1), (len(self.about(words)), len(self.about(self.LIVE))), self.texts())
                 line, = self.about(self.LIVE)
                 self.assertIn("yarım kaldı: 1 iş.", line)
+
+    def test_tellings_takes_a_handoff_of_any_shape(self):
+        handed = tellings(self)
+        starts = mock.Mock(_lock=threading.Lock(), _closed=True)  # closed: nothing is started
+        target = service_host.WorkStarts._tell_gone.__get__(starts)
+        shapes = (["a"], {"a": 1}, ("a",), "a", 7, None)
+        for shape in shapes:
+            service_host.WorkStarts._spawn(starts, target, shape)
+        service_host.WorkStarts._spawn(starts, target)
+        self.assertEqual([*shapes, None], handed)
 
     def test_neg_a_second_restart_says_no_cut_line(self):
         handed = tellings(self)

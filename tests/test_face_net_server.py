@@ -827,7 +827,7 @@ class LateDoor:
     """A listening socket that lets its one connection in only once the stop waits for the accept loop."""
 
     def __init__(self, conn):
-        self.conn, self.joining = conn, threading.Event()
+        self.conn, self.joining, self.accepting = conn, threading.Event(), threading.Event()
 
     def bind(self, *_a):
         pass
@@ -838,6 +838,7 @@ class LateDoor:
         return net_server.LOOPBACK, 1
 
     def accept(self):
+        self.accepting.set()
         if self.conn is None or not self.joining.wait(5):
             raise TimeoutError
         conn, self.conn = self.conn, None
@@ -880,6 +881,7 @@ class StopTests(unittest.TestCase):
         server = self.server(socket_factory=lambda: door)
         self.addCleanup(conn.asked.set)
         self.assertTrue(server.listening.wait(5))
+        self.assertTrue(door.accepting.wait(5))  # listening is set before the loop runs: a stop could come first
         real = server._main.join
 
         def join(timeout=None):
