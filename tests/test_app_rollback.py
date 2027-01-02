@@ -19,6 +19,7 @@ import jarvis_ctl as C  # noqa: E402
 from jarvis import app_home, app_release, app_switch, app_version  # noqa: E402
 from jarvis.app_store import StoreRefused  # noqa: E402
 from tests.test_app_store import commit, git, new_repo  # noqa: E402
+from tests.test_face_autostart import FakeReg  # noqa: E402
 from tests.test_jarvis_ctl import PARENT, SELF, World, rec  # noqa: E402
 
 LAUNCH = "jarvis/face/launch.py"
@@ -73,12 +74,12 @@ class Case(unittest.TestCase):
     def renew(self, folder):
         self.logon.append(Path(folder))
 
-    def run_cmd(self, *cmd, **kw):
+    def run_cmd(self, *cmd, parent=PARENT, **kw):
         self.w.lines.clear()
         self.w.alerts.clear()
         kw = {"port_up": lambda _port: self.up and self.service(), "renew": self.renew} | kw
         with mock.patch.object(C.os, "getpid", return_value=SELF), \
-                mock.patch.object(C.os, "getppid", return_value=PARENT):
+                mock.patch.object(C.os, "getppid", return_value=parent):
             return C.main([*cmd[:1], "--root", str(self.root), *cmd[1:]], self.w.deps(**kw))
 
     def opened(self):
@@ -154,7 +155,7 @@ class StartTests(Case):
                     self.store.parent.mkdir(parents=True)
                     self.store.write_bytes(b"")
                 # serve() needs the commit of the checkout, which the no_git case hides
-                self.w.on_spawn = lambda: (self.w.procs.update({5001: [50010, True]}),
+                self.w.on_spawn = lambda: (setattr(self, "pid", 5001), self.w.procs.update({5001: [50010, True]}),
                                            rec(self.root, "service_host", 5001, 50010))
                 with patch or mock.MagicMock():
                     self.assertEqual(self.run_cmd("start"), 0)
@@ -193,10 +194,11 @@ class StartTests(Case):
 
     def test_neg_cleanup_never_runs_before_the_new_version_answers(self):
         self.starts(0, 1, 2)
+        before = self.state()
         self.land(3)
         self.up = False  # the process is there, its port is silent
-        self.assertEqual(self.run_cmd("restart"), 0)
-        self.assertEqual((self.opened(), self.state()), ("checkout", (None, None, None)))  # c[3] and c[2] were silent
+        self.assertEqual(self.run_cmd("restart"), 5)  # c[3], c[2] and the checkout were silent
+        self.assertEqual((self.opened(), self.state()), ("checkout", before))
         self.assertEqual(self.copies(), set(self.c[:4]))
         seen = []
         tidy = app_release.tidy
@@ -217,7 +219,7 @@ class StartTests(Case):
                 serve()
                 app_version.record(self.root, app_version.Commit(self.c[0]), self.pid, self.pid * 10)
             self.w.on_spawn = older
-            self.assertEqual(self.run_cmd("restart"), 0)
+            self.assertEqual(self.run_cmd("restart"), 5)  # E7CTL1FIX2: nor is it the HEAD of the checkout
             self.assertEqual(self.opened(), "checkout")  # neither copy: what answered was not the one it opened
             self.w.on_spawn = None  # no service at all
             self.assertEqual(self.run_cmd("restart"), 5)
@@ -573,7 +575,7 @@ class FallBackTests(Case):
         self.land(1)
         self.dead(1)
         with mock.patch.object(app_release, "restore", return_value=app_release.Refused("busy")):
-            self.assertEqual(self.run_cmd("restart"), 0)
+            self.assertEqual(self.run_cmd("restart"), 10)
         self.assertEqual(self.opened(), self.c[0])
         self.assertIn("sürüm kaydı yazılamadı (busy)", self.w.lines)
 
@@ -631,7 +633,7 @@ class GeriFallBackTests(Case):
         self.starts(0, 1)
         self.dead(0)
         with mock.patch.object(C.app_release, "restore", return_value=C.app_release.Refused("busy")):
-            self.assertEqual(self.run_cmd("geri"), 8)
+            self.assertEqual(self.run_cmd("geri"), 10)
         self.assertEqual((self.opened(), self.state()), (self.c[1], (self.c[0], None, self.c[1])))
         self.w.spawns.clear()
         self.assertEqual(self.run_cmd("restart"), 0)
@@ -818,6 +820,454 @@ class OneCommandTests(Case):
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows only")
+class RuleCase(Case):
+    """Versions that do not open in one of three ways, and the button of the window that starts the command."""
+    HOW = ("gone", "silent", "launcher only")
+
+    def setUp(self):
+        super().setUp()
+        self.bad, self.how, self.window, self.helper = set(), "gone", 700, 6000
+        self.w.on_spawn = self.play
+
+    def play(self):
+        if self.opened() not in self.bad or self.how == "silent":
+            self.serve()
+        elif self.how == "launcher only" and not self.service():
+            self.helper += 1
+            self.w.procs[self.helper] = [self.helper * 10, True]
+            rec(self.root, "launch", self.helper, self.helper * 10)
+
+    def answers(self, _port=None):
+        return self.up and self.service() and not (self.how == "silent" and self.opened() in self.bad)
+
+    def run_cmd(self, *cmd, **kw):
+        return super().run_cmd(*cmd, **{"port_up": self.answers} | kw)
+
+    def from_window(self, cmd, **kw):
+        """A button of the window: the window is the parent of the command, is recorded and closes by itself."""
+        self.window += 1
+        pid = self.window
+        self.w.procs[pid] = [pid * 10, True]
+        rec(self.root, "shell", pid, pid * 10)
+
+        def wait(handle, ms):
+            self.w.procs[pid][1] = False
+            return self.w.wait(handle, ms)
+        return self.run_cmd(cmd, "--from-window", str(pid), parent=pid, **{"wait": wait} | kw)
+
+    def check_open(self, what):
+        """what answers, alone, and the switch file and the logon entry name it."""
+        self.assertEqual((self.opened(), self.answers()), (what, True), self.w.lines)
+        alive = [p for p, (_ct, live) in self.w.procs.items() if live]
+        self.assertEqual(alive, [self.pid])
+        if what == "checkout":
+            self.assertEqual(self.state(), (None, None, None))
+            self.assertEqual(self.logon[-1], self.root)
+        else:
+            self.assertEqual(self.state()[0], what)
+            self.assertEqual(self.logon[-1], self.store / what / "app")
+
+    def tried(self):
+        """The folder of every spawn, as a commit or "checkout"."""
+        folders = [Path(cwd) for _argv, cwd in self.w.spawns]
+        return ["checkout" if f == self.root else f.parent.name for f in folders]
+
+
+class WindowTests(RuleCase):
+    def test_neg_restart_from_the_window_with_a_dead_new_version_opens_the_old_one(self):
+        for self.how in self.HOW:
+            with self.subTest(self.how):
+                self.setUp_as(self.how)
+                self.starts(0)
+                self.land(1)
+                self.bad = {self.c[1]}
+                self.w.spawns.clear()
+                self.assertEqual(self.from_window("restart"), 0, self.w.lines)
+                self.check_open(self.c[0])
+                self.assertEqual(self.tried(), [self.c[1], self.c[0]])
+                self.assertIn(self.falls(1, self.name(0)), self.w.lines)
+
+    def test_neg_geri_from_the_window_with_a_dead_old_version_reopens_the_present_one(self):
+        for self.how in self.HOW:
+            with self.subTest(self.how):
+                self.setUp_as(self.how)
+                self.starts(0, 1)
+                self.bad = {self.c[0]}
+                self.w.spawns.clear()
+                self.assertEqual(self.from_window("geri"), 8, self.w.lines)
+                self.check_open(self.c[1])
+                self.assertEqual(self.tried(), [self.c[0], self.c[1]])
+                self.assertEqual(self.w.lines[-1], f"önceki sürüme dönülemedi (açılmadı); {self.name(1)} açık")
+
+    def setUp_as(self, how):
+        self.setUp()
+        self.how = how
+
+    def test_neg_a_parent_that_is_recorded_and_lives_still_stops_the_command(self):
+        """Only what ended is known as ended: a live parent is never ended and is no window that closed."""
+        self.starts(0)
+        self.w.procs[PARENT] = [900, True]
+        rec(self.root, "shell", PARENT, 900)
+        self.w.spawns.clear()
+        self.assertEqual(self.run_cmd("restart"), 4)
+        self.assertNotIn(PARENT, self.w.terminated())
+        self.assertEqual(self.w.spawns, [])
+
+
+class TableTests(RuleCase):
+    """THE RULE: who started the command x the command x what fails, and what is open at the end. A window has no
+    start button, and a logon runs watch.py of the folder in its entry, never this program: check_open asserts
+    that the entry names what is open."""
+
+    def cell(self, by, cmd, fails, how, more=()):
+        self.setUp()
+        self.how = how
+        self.starts(*((0, 1) if cmd == "geri" else (0,)))
+        self.land(1)
+        if cmd == "start":
+            self.assertEqual(self.run_cmd("stop"), 0)
+        first, second = (0, 1) if cmd == "geri" else (1, 0)
+        self.bad = {self.c[n] for n in (first, second)[:fails]} | set(more)
+        self.w.spawns.clear()
+        code = self.from_window(cmd) if by == "window" else self.run_cmd(cmd)
+        want = [self.c[first], self.c[second], "checkout"]
+        self.assertEqual(self.tried(), want[:fails + 1])
+        return code, want[fails]
+
+    CELLS = (("link", "start"), ("link", "restart"), ("window", "restart"), ("link", "geri"), ("window", "geri"))
+
+    def test_nothing_fails(self):
+        for by, cmd in self.CELLS:
+            with self.subTest(by=by, cmd=cmd):
+                code, what = self.cell(by, cmd, 0, "gone")
+                self.assertEqual(code, 0, self.w.lines)
+                self.check_open(what)
+
+    def test_neg_the_version_asked_for_fails(self):
+        for by, cmd in self.CELLS:
+            for how in self.HOW:
+                with self.subTest(by=by, cmd=cmd, how=how):
+                    code, what = self.cell(by, cmd, 1, how)
+                    self.assertEqual(code, 8 if cmd == "geri" else 0, self.w.lines)
+                    self.check_open(what)
+
+    def test_neg_both_stored_versions_fail(self):
+        for by, cmd in self.CELLS:
+            for how in self.HOW:
+                with self.subTest(by=by, cmd=cmd, how=how):
+                    code, what = self.cell(by, cmd, 2, how)
+                    self.assertEqual(code, 8 if cmd == "geri" else 0, self.w.lines)
+                    self.check_open(what)
+
+    def test_neg_nothing_opens_is_said_and_no_entry_names_a_dead_copy(self):
+        for by, cmd in self.CELLS:
+            with self.subTest(by=by, cmd=cmd):
+                code, _what = self.cell(by, cmd, 2, "gone", more=("checkout",))
+                self.assertEqual(code, 5, self.w.lines)
+                self.assertFalse(self.service())
+                self.assertEqual(self.logon[-1], self.root)
+
+
+class CheckoutTests(RuleCase):
+    def test_neg_a_silent_checkout_is_no_success(self):
+        for cmd in ("start", "restart"):
+            with self.subTest(cmd):
+                self.setUp()
+                self.how, self.bad = "silent", {self.c[0], "checkout"}
+                self.assertEqual(self.run_cmd(cmd), 5, self.w.lines)
+                self.assertEqual(self.tried(), [self.c[0], "checkout"])
+
+    def test_neg_a_checkout_service_of_another_commit_is_no_success(self):
+        self.bad = {self.c[0]}
+        serve = self.serve
+
+        def other():
+            serve()
+            if self.opened() == "checkout":
+                app_version.record(self.root, app_version.Commit(self.c[3]), self.pid, self.pid * 10)
+        self.serve = other
+        self.assertEqual(self.run_cmd("restart"), 5, self.w.lines)
+
+    def test_a_checkout_whose_service_recorded_no_commit_is_open_when_it_answers(self):
+        self.bad = {self.c[0]}
+        with mock.patch.object(app_version, "record", return_value=app_version.Ok()):
+            self.assertEqual(self.run_cmd("restart"), 0, self.w.lines)
+        self.check_open("checkout")
+
+    def test_a_commit_that_lands_while_the_checkout_boots_is_no_failure(self):
+        """It lands before the service records the commit, or after that and before the first look."""
+        serve = self.serve
+        for first in (True, False):
+            with self.subTest(before_the_record=first):
+                self.setUp()
+                self.bad = {self.c[0]}
+
+                def late():
+                    lands = self.opened() == "checkout"
+                    if lands and first:
+                        self.land(1)
+                    serve()
+                    if lands and not first:
+                        self.land(1)
+                self.serve = late
+                self.assertEqual(self.run_cmd("restart"), 0, self.w.lines)
+                self.check_open("checkout")
+
+    def test_neg_after_a_fall_back_to_the_checkout_nothing_names_the_dead_copy(self):
+        for cmd in ("restart", "geri"):
+            with self.subTest(cmd):
+                self.setUp()
+                self.starts(0, 1)
+                self.bad = {self.c[0], self.c[1]}
+                self.assertEqual(self.run_cmd(cmd), 8 if cmd == "geri" else 0)
+                self.check_open("checkout")
+                self.assertEqual(set(self.copies()) & {p.parent.name for p in self.logon[-1:]}, set())
+                self.assertEqual([x for x in self.w.lines if "oturum açılışı" in x], [])
+                self.assertEqual(list(self.root.glob("*home*")), [])  # the checkout is never marked as a copy
+
+    def test_neg_an_entry_that_cannot_name_the_checkout_is_said_once(self):
+        self.starts(0)
+        self.bad = {self.c[0]}
+
+        def renew(folder):
+            self.renew(folder)
+            return C.autostart.Refused("other") if Path(folder) == self.root else None
+        self.assertEqual(self.run_cmd("restart", renew=renew), 0)
+        self.assertEqual([x for x in self.w.lines if "oturum açılışı" in x],
+                         ["oturum açılışı kaydı yenilenemedi (other)"])
+
+    def test_the_real_entry_step_is_the_one_of_the_folder(self):
+        turn, deps = C.Turn(SELF, PARENT), self.w.deps(renew=None)
+        with mock.patch.object(C, "_renew_checkout", return_value=None) as mine, \
+                mock.patch.object(C.autostart, "renew", return_value=None) as copy:
+            self.assertIsNone(C._logon(self.root, deps, turn)(self.root))
+            self.assertEqual((mine.call_args.args, copy.call_count), ((self.root,), 0))
+            folder = self.store / self.c[0] / "app"
+            folder.mkdir(parents=True)
+            self.assertIsNone(C._logon(self.root, deps, turn)(folder))
+            self.assertEqual((copy.call_args.args, mine.call_count), ((folder,), 1))
+
+
+class SilentTests(RuleCase):
+    def test_neg_a_live_but_silent_service_is_replaced(self):
+        self.starts(0)
+        old, before = self.pid, self.w.t
+        self.w.spawns.clear()
+        self.assertEqual(self.run_cmd("start", port_up=lambda _p: self.service() and self.pid != old), 0)
+        self.assertEqual(self.w.lines.count(C.SILENT_LINE), 1)
+        self.assertGreaterEqual(self.w.t - before, C.START_WAIT)
+        self.assertFalse(self.w.procs[old][1])
+        self.assertEqual(self.tried(), [self.c[0]])
+        self.check_open(self.c[0])
+
+    def test_a_service_that_answers_within_the_wait_is_kept(self):
+        self.starts(0)
+        old, before = self.pid, self.w.t
+        self.w.spawns.clear()
+        port = lambda _p: self.service() and self.w.t - before >= C.START_WAIT / 2  # noqa: E731
+        self.assertEqual(self.run_cmd("start", port_up=port), 0)
+        self.assertEqual((self.tried(), self.pid, self.service()), ([self.c[0]], old, True))  # only its window
+        self.assertNotIn(C.SILENT_LINE, self.w.lines)
+
+    def test_a_silent_service_that_ends_by_itself_in_the_wait_is_followed_by_a_new_one(self):
+        self.starts(0)
+        old = self.pid
+        self.w.on_sleep = lambda *_a: self.w.procs[old].__setitem__(1, False)
+        self.assertEqual(self.run_cmd("start", port_up=lambda _p: self.service() and self.pid != old), 0)
+        self.assertNotIn(C.SILENT_LINE, self.w.lines)
+        self.check_open(self.c[0])
+
+    def test_neg_a_silent_service_that_cannot_be_ended_is_no_success(self):
+        self.starts(0)
+        self.w.spawns.clear()
+        self.w.stubborn.add(self.pid)
+        self.assertNotIn(self.run_cmd("start", port_up=lambda _p: False), (0, 8, 10))
+        self.assertEqual(self.w.spawns, [])
+
+    def test_a_service_whose_port_is_not_known_is_left_alone(self):
+        self.starts(0)
+        self.w.spawns.clear()
+        with mock.patch.object(C, "_config", return_value=None):
+            self.assertEqual(self.run_cmd("start", port_up=lambda _p: False), 0)
+        self.assertEqual((self.pid, self.service(), self.w.terminated()), (5001, True, []))
+
+
+class OnceTests(RuleCase):
+    def test_neg_a_switch_that_cannot_be_put_back_is_a_failure(self):
+        for cmd, by in (("restart", "link"), ("geri", "link"), ("geri", "window")):
+            with self.subTest(cmd=cmd, by=by):
+                self.setUp()
+                self.starts(0, 1)
+                self.land(2)
+                self.bad = {self.c[2 if cmd == "restart" else 0]}
+                with mock.patch.object(C.app_release, "restore", return_value=C.app_release.Refused("busy")), \
+                        mock.patch.object(C.app_release, "tidy") as tidy:
+                    code = self.from_window(cmd) if by == "window" else self.run_cmd(cmd)
+                self.assertEqual(code, 10, self.w.lines)
+                self.assertEqual(self.w.lines[-1], "sürüm kaydı yazılamadı (busy)")
+                self.assertEqual((self.opened(), self.answers()), (self.c[1], True))
+                self.assertEqual(tidy.call_count, 0)
+
+    def test_neg_no_version_is_tried_twice_in_one_command(self):
+        for cmd in ("start", "restart", "geri"):
+            with self.subTest(cmd):
+                self.setUp()
+                self.starts(0, 1)
+                self.land(2)
+                self.bad = {*self.c, "checkout"}
+                if cmd == "start":
+                    self.assertEqual(self.run_cmd("stop"), 0)
+                self.w.spawns.clear()
+                self.assertEqual(self.run_cmd(cmd), 5)
+                self.assertEqual(len(self.tried()), len(set(self.tried())))
+                self.assertEqual(self.tried()[-1], "checkout")
+
+    def test_neg_a_version_that_geri_was_refused_is_not_tried_after_it(self):
+        self.starts(0, 1)
+        self.bad = {self.c[1]}
+        self.w.spawns.clear()
+        with mock.patch.object(C.app_release, "back", return_value=C.app_release.Refused("damaged")):
+            self.assertEqual(self.run_cmd("geri"), 8)
+        self.assertEqual(self.tried(), [self.c[1], "checkout"])
+        self.check_open("checkout")
+
+    def test_neg_a_version_noted_as_dead_is_no_fall_back(self):
+        self.starts(0, 1)
+        self.land(2)
+        (self.root / C.FAILED).write_bytes(self.c[1].encode() + b"\n")
+        self.bad = {self.c[2]}
+        self.w.spawns.clear()
+        self.assertEqual(self.run_cmd("restart"), 0)
+        self.assertEqual(self.tried(), [self.c[2], self.c[0]])  # not c[1], the active one
+        self.check_open(self.c[0])
+
+    def test_neg_geri_that_was_refused_does_not_open_a_version_noted_as_dead(self):
+        self.starts(0, 1)
+        (self.root / C.FAILED).write_bytes(self.c[1].encode() + b"\n")
+        self.w.spawns.clear()
+        with mock.patch.object(C.app_release, "back", return_value=C.app_release.Refused("damaged")):
+            self.assertEqual(self.run_cmd("geri"), 8)
+        self.assertEqual(self.tried(), ["checkout"])  # neither c[1], noted, nor c[0], refused
+
+    def test_neg_a_refused_entry_is_said_once(self):
+        self.starts(0)
+        self.land(1)
+        self.assertEqual(self.run_cmd("restart", renew=lambda _f: C.app_home.Refused("denied")), 0)
+        self.assertEqual(self.opened(), self.c[1])
+        self.assertEqual(self.w.lines.count("oturum açılışı kaydı yenilenemedi (denied)"), 1)
+
+
+class EndedTests(RuleCase):
+    """A process known as ended stays ended, also when Windows gives its number to one he may not open."""
+    def reuse(self, pid):
+        def spawned():
+            self.w.denied.add(pid)
+            self.play()
+        self.w.on_spawn = spawned
+
+    def test_neg_a_number_that_stop_freed_and_another_user_got_stops_nothing(self):
+        for cmd in ("restart", "geri"):
+            with self.subTest(cmd):
+                self.setUp()
+                self.starts(0, 1)
+                self.land(2)
+                self.bad = {self.c[2 if cmd == "restart" else 0]}
+                self.reuse(self.pid)
+                self.assertEqual(self.run_cmd(cmd), 0 if cmd == "restart" else 8, self.w.lines)
+                self.check_open(self.c[1])
+
+    def test_neg_a_number_that_was_free_at_the_first_look_and_another_user_got_stops_nothing(self):
+        self.starts(0)
+        self.land(1)
+        self.bad = {self.c[1]}
+        self.w.procs[self.pid][1] = False  # it ended by itself, its record stays
+        self.reuse(self.pid)
+        self.assertEqual(self.run_cmd("start"), 0, self.w.lines)
+        self.check_open(self.c[0])
+
+    def test_neg_a_stop_that_failed_ends_no_record(self):
+        self.starts(0)
+        self.w.stubborn.add(self.pid)
+        over = []
+        self.assertEqual(C.stop(self.root, self.w.deps(), self_pid=SELF, parent_pid=PARENT, over=over), 4)
+        self.assertEqual(over, [])
+        self.w.stubborn.clear()
+        self.assertEqual(C.stop(self.root, self.w.deps(), self_pid=SELF, parent_pid=PARENT, over=over), 0)
+        self.assertEqual([r.pid for r in over], [self.pid])
+
+
+class CheckoutEntryTests(unittest.TestCase):
+    """_renew_checkout against a registry that is played."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="E7CTL1FIX2 ", dir=os.environ["TEMP"])
+        self.addCleanup(tmp.cleanup)
+        long = mock.patch.object(C.autostart, "RUN_MAX", 4096)  # TEMP of a run may be long; the limit is
+        long.start()                                            # tested in tests/test_face_autostart.py
+        self.addCleanup(long.stop)
+        self.root, self.python = Path(tmp.name).resolve() / "main", Path(tmp.name).resolve() / "py" / "python.exe"
+        self.copy = self.root / C.STORE / ("a" * 40) / "app"
+        for file in (self.python, self.python.with_name("pythonw.exe"), self.root / "jarvis/face/watch.py",
+                     self.copy / "jarvis/face/watch.py"):
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(b"")
+        self.assertIs(type(app_home.write(self.copy, home=self.root)), app_home.Ok)
+        self.mine = C.autostart.command(self.python, root=self.root, code=self.root)
+        self.dead = C.autostart.command(self.python, root=self.root, code=self.copy, check=False)
+        self.assertEqual([type(self.mine), type(self.dead)], [str, str])
+
+    def reg(self, old, **kw):
+        return FakeReg({C.autostart.VALUE_NAME: old}, **kw)
+
+    def value(self, reg):
+        return reg.values[C.autostart.VALUE_NAME]
+
+    def reason(self, reg):
+        got = C._renew_checkout(self.root, reg)
+        return got if got is None else got.reason
+
+    def test_an_entry_of_a_dead_copy_names_the_checkout_again(self):
+        reg = self.reg(self.dead)
+        self.assertNotEqual(self.dead, self.mine)
+        self.assertIsNone(self.reason(reg))
+        self.assertEqual(self.value(reg), self.mine)
+        reg.fail = "SetValueEx"  # already right: nothing is written
+        self.assertIsNone(self.reason(reg))
+
+    def test_neg_no_key_and_no_entry_add_nothing(self):
+        for reg in (FakeReg({}), FakeReg({}, key_exists=False)):
+            self.assertIsNone(self.reason(reg))
+            self.assertEqual(reg.values, {})
+
+    def test_neg_an_entry_of_someone_else_stays(self):
+        other = C.autostart.command(self.python, root=self.root.with_name("other"), code=self.copy, check=False)
+        for old in (other, "C:\\x.exe", 7, b"x", self.dead + ' "x"', '"a" "b" "c"'):
+            with self.subTest(repr(old)[:40]):
+                reg = self.reg(old)
+                self.assertEqual((self.reason(reg), self.value(reg)), ("other", old))
+
+    def test_neg_a_registry_that_fails_is_a_reason(self):
+        for call in ("OpenKey", "QueryValueEx", "SetValueEx"):
+            with self.subTest(call):
+                reg = self.reg(self.dead, fail=call)
+                self.assertEqual((self.reason(reg), self.value(reg)), ("registry_PermissionError", self.dead))
+
+    def test_neg_an_entry_that_changed_meanwhile_is_a_reason(self):
+        reg = self.reg(self.dead)
+        write = reg.SetValueEx
+        reg.SetValueEx = lambda key, name, zero, kind, _data: write(key, name, zero, kind, "x")
+        self.assertEqual(self.reason(reg), "changed_meanwhile")
+
+    def test_neg_a_checkout_that_cannot_be_started_is_not_written(self):
+        for name, why in ((self.root / "jarvis/face/watch.py", "watch_missing"),
+                          (self.python.with_name("pythonw.exe"), "pythonw_missing")):
+            with self.subTest(why):
+                name.unlink()
+                reg = self.reg(self.dead)
+                self.assertEqual((self.reason(reg), self.value(reg)), (why, self.dead))
+                name.write_bytes(b"")
+
+
 class LinkTests(unittest.TestCase):
     """The real script on a Desktop and a Programs folder of its own."""
 

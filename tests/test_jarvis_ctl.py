@@ -52,15 +52,24 @@ def make_root(name="my jarvis şı", ico=False):
     return C.parse_argv(["status", "--root", str(root)])[1]
 
 
-def fresh():
-    """A root of its own, so no two tests share a registry."""
-    return make_root(Path(tempfile.mkdtemp(prefix="r ş ", dir=TMP)).name)
+TURKISH = "r ş "
+
+
+def fresh(prefix="r s "):
+    """A root of its own, so no two tests share a registry. ASCII by default (E7CTL1FIX2): a start of the checkout
+    asks the port, and launch.py refuses the config of a root that is not ASCII; TURKISH where no port counts."""
+    return make_root(Path(tempfile.mkdtemp(prefix=prefix, dir=TMP)).name)
+
+
+NO_SERVICE = set()  # E7CTL1FIX2: (pid, creation time) recorded as a window or a watcher
+# The port of a World answers while a process lives that the command found in its records and that is none of these.
 
 
 def rec(root, kind, pid, ct):
     got = R.register(root, kind, pid=pid, create_time=ct)
     if type(got) is not R.Ok:
         raise AssertionError(got)
+    (NO_SERVICE.discard if kind == "service_host" else NO_SERVICE.add)((pid, ct))
 
 
 def put(root, name, data):
@@ -162,7 +171,8 @@ class World:
         d = C.Deps(self.open_process, self.process_times, self.terminate, self.wait, self.close_handle,
                    self.spawner, self.shortcut_runner, self.clock, self.sleep, out=self.lines.append,
                    alert=self.alerts.append, last_error=lambda: self.err,
-                   port_up=lambda _port: False,  # SVCCTL4: never a real port probe
+                   port_up=lambda _port: any(p[1] and (pid, p[0]) not in NO_SERVICE and any(pid == o for _, o in self.opened)
+                                              for pid, p in self.procs.items()),  # SVCCTL4: never a real port probe
                    renew=lambda _folder: None)   # E7CTL1: never the real logon entry
         for k, v in kw.items():
             setattr(d, k, v)
@@ -174,7 +184,7 @@ class World:
 
 class StopTests(unittest.TestCase):
     def setUp(self):
-        self.rt = fresh()
+        self.rt = fresh(TURKISH)
 
     def stop(self, w, rt=None, **kw):
         return C.run(["stop", "--root", str(rt or self.rt)], w.deps(**kw), self_pid=SELF, parent_pid=PARENT)
@@ -252,7 +262,7 @@ class StopTests(unittest.TestCase):
         self.assertEqual({p: alive for p, (_, alive) in w.procs.items()},
                          {102: False, 4242: True, 4243: True, 4244: True})
         w = World({4242: 1, 4243: 2, 4244: 3})
-        self.assertEqual(self.stop(w, rt=fresh()), 0)
+        self.assertEqual(self.stop(w, rt=fresh(TURKISH)), 0)
         self.assertEqual((w.lines, w.opened), (["kayıt yok"], []))
         self.assertEqual([f.name for f in dataclasses.fields(C.Deps)],
                          ["open_process", "process_times", "terminate", "wait", "close_handle", "spawner",
@@ -263,7 +273,7 @@ class StopTests(unittest.TestCase):
         # F19
         for name, bom in (("double", R.BOM * 2), ("single", R.BOM)):
             with self.subTest(name):
-                rt = fresh()
+                rt = fresh(TURKISH)
                 put(rt, "watch.json", bom + body(rt, "watch", 102, 2002))
                 w = World({102: 2002})
                 self.assertEqual(self.stop(w, rt=rt), 3)
@@ -273,7 +283,7 @@ class StopTests(unittest.TestCase):
         # F18
         for pid in (7, 0, -1, 0x100000000):
             with self.subTest(pid=pid):
-                rt = fresh()
+                rt = fresh(TURKISH)
                 put(rt, "watch.json", body(rt, "watch", pid, 2002))
                 w = World({pid: 2002})
                 self.assertEqual(self.stop(w, rt=rt), 3)
@@ -293,8 +303,8 @@ class StopTests(unittest.TestCase):
 
 
 class StartTests(unittest.TestCase):
-    def setUp(self):
-        self.rt = fresh()
+    def setUp(self, prefix=TURKISH):
+        self.rt = fresh(prefix)
         self.argv = [sys.executable, "-m", "jarvis.face.launch", "--root", str(self.rt)]
 
     def start(self, w, **kw):
@@ -318,6 +328,7 @@ class StartTests(unittest.TestCase):
         self.assertTrue(w.handles[0].closed)
 
     def test_cold_start_spawns_polls_and_exits_0(self):
+        self.setUp("r s ")
         rec(self.rt, "service_host", 101, 1001)  # stale: that process is gone
         w = World()
         self.up_at(w, 201, 2001)
@@ -345,7 +356,7 @@ class StartTests(unittest.TestCase):
         w = World()
         self.assertEqual(self.start(w), 3)
         self.assertEqual((w.lines, w.spawns), (["kayıt geçersiz: launch.json: bad json"], []))
-        self.rt = fresh()
+        self.rt = fresh(TURKISH)
         w = World()
         w.on_spawn = lambda: put(self.rt, "watch.json", R.BOM + body(self.rt, "watch", 102, 2002))
         self.assertEqual(self.start(w), 3)
@@ -353,6 +364,7 @@ class StartTests(unittest.TestCase):
 
     def test_clock_and_sleep_are_injected(self):
         # F24: no wall clock and no real sleep anywhere on the start path
+        self.setUp("r s ")
         w = World()
         with mock.patch.object(C, "time", mock.NonCallableMock(spec=[])):
             self.assertEqual(self.start(w), 5)
@@ -366,12 +378,13 @@ class StartTests(unittest.TestCase):
 
 class RestartStatusTests(unittest.TestCase):
     def setUp(self):
-        self.rt = fresh()
+        self.rt = fresh(TURKISH)
 
     def cmd(self, name, w):
         return C.run([name, "--root", str(self.rt)], w.deps(), self_pid=SELF, parent_pid=PARENT)
 
     def test_restart_stops_then_starts(self):
+        self.rt = fresh()
         rec(self.rt, "watch", 102, 2002)
         rec(self.rt, "service_host", 101, 1001)
         w = World({101: 1001, 102: 2002})
@@ -423,7 +436,7 @@ def lock(root, data):
 class UnrecordedPortHolderTests(unittest.TestCase):
     """SVCCTL4: the port answers but no live recorded service_host holds it (18 Dec)."""
 
-    def setUp(self):  # service_config refuses a path part ending in a space, as fresh()'s "r ş " does
+    def setUp(self):  # service_config refuses a path part ending in a space, as fresh()'s "r s " does
         self.rt = make_root(Path(tempfile.mkdtemp(prefix="svcctl4-", dir=TMP)).name)
         self.probed = []
 
@@ -591,7 +604,7 @@ class AmbiguousTests(unittest.TestCase):
     failure is belirsiz and refuses with exit 3 before anything is terminated or spawned."""
 
     def setUp(self):
-        self.rt = fresh()
+        self.rt = fresh(TURKISH)
 
     def cmd(self, name, w, **kw):
         return C.run([name, "--root", str(self.rt)], w.deps(**kw), self_pid=SELF, parent_pid=PARENT)
@@ -900,12 +913,12 @@ class MainTests(unittest.TestCase):
     """main() never raises; a non-zero exit reaches the alert (the pythonw box) with the last line."""
 
     def test_box_on_non_zero_exit_only(self):
-        rt = fresh()
+        rt = fresh(TURKISH)
         put(rt, "watch.json", R.BOM + body(rt, "watch", 102, 2002))
         w = World({102: 2002})
         self.assertEqual(C.main(["stop", "--root", str(rt)], w.deps()), 3)
         self.assertEqual((w.alerts, w.opened, w.terminated()), (["kayıt geçersiz: watch.json: bom"], [], []))
-        rt = str(fresh())
+        rt = str(fresh(TURKISH))
         w = World()
         self.assertEqual(C.main(["status", "--root", rt], w.deps()), 0)
         self.assertEqual((w.lines, w.alerts), (["kayıt yok"], []))

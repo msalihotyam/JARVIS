@@ -1,0 +1,12 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_app_rollback.WindowTests": 12.0,
+  "tests.test_app_rollback.TableTests": 30.0,
+  "tests.test_app_rollback.CheckoutTests": 15.0,
+  "tests.test_app_rollback.SilentTests": 12.0,
+  "tests.test_app_rollback.OnceTests": 13.0,
+  "tests.test_app_rollback.EndedTests": 6.0,
+  "tests.test_app_rollback.CheckoutEntryTests": 0.5
+ }
+}
