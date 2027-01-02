@@ -3,10 +3,8 @@
 import gc
 import os
 import pathlib
-import sys
 import threading
 import unittest
-from unittest import mock
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -14,9 +12,8 @@ import shiboken6  # noqa: E402
 from PySide6.QtCore import QThreadPool  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 
-from jarvis.face import hotkey_bind, mic, mic_qt, port, speak_player, talk_flow  # noqa: E402
+from jarvis.face import hotkey_bind, mic, port, speak_player, talk_flow  # noqa: E402
 from jarvis.face.view import FaceView  # noqa: E402
-from tests import test_app_home_face  # noqa: E402
 from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402
 from tests.test_face_ui_gc import own_views, qt_messages_of_a_worker  # noqa: E402
 
@@ -222,38 +219,12 @@ class DictTest(unittest.TestCase):
 
     def test_shell_wires_mic_under_talk_and_hotkey_after_show(self):  # A1 A7
         src = (ROOT / "jarvis" / "face" / "shell.py").read_text(encoding="utf-8")
-        self.assertIn('talk = root / "talk"', src)  # root is the home; MicFolderTest reads the folder itself
+        self.assertIn('talk = root / "talk"', src)  # the home; read in test_app_home_face.MicFolderTest
         self.assertIn("talk_root=talk, temp_dir=spool", src)
         show, attach = src.index("win.show()"), src.index("hotkey_bind.attach(app, _face.talkToggle)")
         run, detach = src.index("app.exec()"), src.index("binding.detach()")
         self.assertLess(show, attach)
         self.assertLess(run, detach)
-
-
-class MicFolderTest(test_app_home_face.Base):
-    def spool(self):
-        """(talk folder, recording folder) of the microphone that the window start hands over."""
-        class Stop(Exception):
-            pass
-        face = mock.Mock()
-        face.setDictation.side_effect = Stop
-        with mock.patch.dict(sys.modules, {"PySide6.QtMultimedia": mock.Mock()}), \
-                mock.patch.object(mic_qt, "QtSource"), mock.patch.object(mic, "MicSession") as session:
-            self.shell_main(Stop, return_value=(mock.Mock(), face))
-            face.setDictation.assert_called_once()
-            session.assert_not_called()
-            face.setDictation.call_args.args[0]()
-        session.assert_called_once()
-        return session.call_args.kwargs["talk_root"], session.call_args.kwargs["temp_dir"]
-
-    def test_the_mic_folder_lies_under_the_talk_folder_of_the_home(self):  # A1, E7HOME5
-        before = self.files(self.copy)
-        for code, home in ((self.copy, self.main), (self.other, self.other)):  # a stored copy; a plain checkout
-            with self.subTest(code=code.name):
-                self.code(code)
-                self.assertEqual(self.spool(), (home / "talk", home / "talk" / "mic"))
-                self.assertTrue((home / "talk" / "mic").is_dir())
-        self.assertEqual(self.files(self.copy), before)  # a recording never lands in the copy
 
 
 class NoUpload(FakeService):
@@ -408,7 +379,7 @@ class FixTest(unittest.TestCase):  # FACEVIEWDICT1FIX
             self.assertEqual(warnings, [])
         finally:
             v.close()
-            v.deleteLater()
+            shiboken6.delete(v)  # before face: freeing the context object under a live view broke the heap (0xc0000374)
 
 
 class Counting(FakeService):

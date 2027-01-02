@@ -29,7 +29,7 @@ from PySide6.QtGui import QGuiApplication  # noqa: E402
 _APP = QGuiApplication.instance() or QGuiApplication([])
 
 from jarvis import app_home, app_release, job_sources, model_catalog, run_registry  # noqa: E402
-from jarvis.face import autostart, board, launch, local_service, service_config, service_host, shell, watch  # noqa: E402
+from jarvis.face import autostart, board, launch, local_service, mic, mic_qt, service_config, service_host, shell, watch  # noqa: E402
 from tests import test_app_store, test_face_autostart, test_face_board, test_face_launch, test_face_service_host, test_face_watch  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
@@ -527,6 +527,32 @@ class LogonTests(Base):
                     self.assertEqual(autostart.main(["add"], reg=reg, python_exe=python), 0)
                 self.assertEqual(list(reg.values), ["JARVIS"])
                 self.assertIn(f'"{active / "jarvis" / "face" / "watch.py"}" --root "{self.main}"', reg.values["JARVIS"])
+
+
+class MicFolderTest(Base):
+    def spool(self):
+        """(talk folder, recording folder) of the microphone that the window start hands over."""
+        class Stop(Exception):
+            pass
+        face = mock.Mock()
+        face.setDictation.side_effect = Stop
+        with mock.patch.dict(sys.modules, {"PySide6.QtMultimedia": mock.Mock()}), \
+                mock.patch.object(mic_qt, "QtSource"), mock.patch.object(mic, "MicSession") as session:
+            self.shell_main(Stop, return_value=(mock.Mock(), face))
+            face.setDictation.assert_called_once()
+            session.assert_not_called()
+            face.setDictation.call_args.args[0]()
+        session.assert_called_once()
+        return session.call_args.kwargs["talk_root"], session.call_args.kwargs["temp_dir"]
+
+    def test_the_mic_folder_lies_under_the_talk_folder_of_the_home(self):  # A1, E7HOME5
+        before = self.files(self.copy)
+        for code, home in ((self.copy, self.main), (self.other, self.other)):  # a stored copy; a plain checkout
+            with self.subTest(code=code.name):
+                self.code(code)
+                self.assertEqual(self.spool(), (home / "talk", home / "talk" / "mic"))
+                self.assertTrue((home / "talk" / "mic").is_dir())
+        self.assertEqual(self.files(self.copy), before)  # a recording never lands in the copy
 
 
 class SwitchTests(unittest.TestCase):
