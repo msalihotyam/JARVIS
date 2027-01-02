@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import jarvis_ctl as C  # noqa: E402
 from jarvis import app_home, app_release, app_switch, app_version  # noqa: E402
 from jarvis.app_store import StoreRefused  # noqa: E402
+from jarvis.n6_lease import _locked  # noqa: E402
 from tests.test_app_store import commit, git, new_repo  # noqa: E402
 from tests.test_face_autostart import FakeReg  # noqa: E402
 from tests.test_jarvis_ctl import PARENT, SELF, World, rec  # noqa: E402
@@ -331,12 +332,20 @@ class BackTests(Case):
         self.assertFalse([p for p in ("data", "talk") if (self.store / self.c[0] / "app" / p).exists()])
         self.assertEqual(app_home.find(self.store / self.c[0] / "app"), app_home.Home(self.root, True))
 
+    def late(self, reason):
+        """VXBACK1FIX3: app_release.back that runs the step (JARVIS ends there) and is refused after it."""
+        def back(store, _switch, *, logon, **_kw):
+            self.assertIsNone(logon(Path(store) / self.c[0] / "app"))
+            self.assertFalse(self.service())
+            return app_release.Refused(reason)
+        return mock.patch.object(app_release, "back", side_effect=back)
+
     def test_neg_back_that_fails_after_the_stop_opens_the_version_he_had(self):
         self.starts(0, 1)
-        for got in (app_release.Refused("busy"), app_release.Refused("disk")):
-            with self.subTest(got), mock.patch.object(app_release, "back", return_value=got):
+        for reason in ("busy", "disk"):
+            with self.subTest(reason), self.late(reason):
                 self.assertEqual(self.run_cmd("geri"), 8)
-                line = f"önceki sürüme dönülemedi ({got.reason}); son sağlam sürüm ({self.c[1][:C.SHORT]}) açık"
+                line = f"önceki sürüme dönülemedi ({reason}); son sağlam sürüm ({self.c[1][:C.SHORT]}) açık"
                 self.assertEqual((self.w.lines[-1], self.w.alerts), (line, [line]))
                 self.assertEqual((self.opened(), self.service()), (self.c[1], True))
                 self.assertEqual(self.state(), (self.c[1], self.c[0], None))
@@ -344,7 +353,7 @@ class BackTests(Case):
     def test_neg_back_that_fails_and_opens_nothing_never_says_a_version_is_open(self):
         self.starts(0, 1)
         self.w.on_spawn = None
-        with mock.patch.object(app_release, "back", return_value=app_release.Refused("busy")):
+        with self.late("busy"):
             self.assertEqual(self.run_cmd("geri"), 5)
         self.assertNotIn("eldeki sürüm açık", " ".join(self.w.lines))
         self.assertEqual([x for x in self.w.lines if x.endswith(" açık")], [])
@@ -376,10 +385,10 @@ class BackTests(Case):
 
     def test_neg_a_stop_that_fails_keeps_the_version(self):
         self.starts(0, 1)
-        spawns = len(self.w.spawns)
-        with mock.patch.object(C, "stop", return_value=4), mock.patch.object(app_release, "back") as back:
+        spawns, before, logon = len(self.w.spawns), self.switch.read_bytes(), list(self.logon)
+        with mock.patch.object(C, "stop", return_value=4):
             self.assertEqual(self.run_cmd("geri"), 4)
-        back.assert_not_called()
+        self.assertEqual((self.switch.read_bytes(), self.logon), (before, logon))  # VXBACK1FIX3: written back
         self.assertEqual((len(self.w.spawns), self.state()), (spawns, (self.c[1], self.c[0], None)))
 
     def test_neg_the_version_that_does_not_open_after_going_back_is_said(self):
@@ -973,6 +982,100 @@ class AskedCommitTests(RuleCase):
         self.assertEqual((len(freed), self.state()[:2]), (1, (self.c[2], self.c[1])))
         self.assertTrue(self.w.procs[self.window][1])
 
+    BUSY = "sürüm kaydı şu an kullanımda, bir şey değişmedi; biraz sonra yeniden dene"
+
+    def nothing_ended(self, code, line, *cmd, **kw):
+        """The command without a question: nothing ended, nothing opened, the same switch file, its line said."""
+        before = self.switch.read_bytes(), {p: list(v) for p, v in self.w.procs.items()}
+        self.w.spawns.clear()
+        self.assertEqual(self.run_cmd(*cmd, **kw), code, self.w.lines)
+        self.assertEqual((self.w.lines, self.w.spawns), ([line], []))
+        self.assertEqual((self.switch.read_bytes(), self.w.procs), before)
+
+    def test_neg_a_switch_that_cannot_be_written_ends_nothing(self):
+        self.starts(0, 1)
+        line = "sürüm kaydı yazılamıyor, bir şey değişmedi"
+        self.switch.chmod(0o444)  # a real read-only file
+        try:
+            self.refused(self.c[0], 8, line)
+            self.nothing_ended(8, line, "geri")
+        finally:
+            self.switch.chmod(0o666)
+        self.w.procs[self.window][1] = False  # the window of the refused question
+        self.assertEqual(self.ask(self.c[0]), 0, self.w.lines)  # the same question opens it once it can be written
+        self.check_open(self.c[0])
+
+    def test_neg_a_switch_or_store_that_another_holds_ends_nothing(self):
+        self.starts(0, 1)
+        for held in (self.switch, self.store / app_release._LOCK):
+            with self.subTest(held.name), _locked(held) as mine:
+                self.assertTrue(mine)
+                self.refused(self.c[0], 8, self.BUSY)
+                self.nothing_ended(8, self.BUSY, "geri")
+
+    def test_neg_nobody_else_switches_between_the_check_and_the_end(self):
+        """A second caller while the window closes: the record is written and held, so nothing can fail after it."""
+        self.starts(0, 1)
+        seen = []
+
+        def wait(handle, ms):
+            if ms == C.WINDOW_WAIT_MS:
+                seen.append(app_release.back(self.store, self.switch, home=self.root, wait=0, logon=self.fail))
+                seen.append(app_release.restore(self.store, self.switch, app_switch.State(), wait=0))
+                self.w.procs[self.window][1] = False
+            return self.w.wait(handle, ms)
+        self.assertEqual(self.ask(self.c[0], wait=wait), 0, self.w.lines)
+        self.assertEqual([getattr(s, "reason", s) for s in seen], ["busy", "busy"])
+        self.check_open(self.c[0])
+
+    def test_neg_an_end_that_fails_or_breaks_puts_the_version_back(self):
+        self.starts(0, 1)
+        before, self.w.spawns, logon = self.switch.read_bytes(), [], list(self.logon)
+        for name, fake, code in (("fails", mock.Mock(return_value=4), 4),
+                                 ("breaks", mock.Mock(side_effect=ValueError("x")), 1)):
+            with self.subTest(name), mock.patch.object(C, "_end", fake):
+                try:
+                    got = self.ask(self.c[0])
+                except ValueError:
+                    got = 1  # main() is what turns it into the code
+                self.assertEqual((got, fake.call_count), (code, 1))
+                self.assertEqual((self.switch.read_bytes(), self.w.spawns, self.logon), (before, [], logon))
+                self.assertFalse(any("önceki sürüm" in line for line in self.w.lines), self.w.lines)
+
+    def test_neg_an_unreadable_config_ends_nothing(self):
+        self.starts(0, 1)
+        config = self.root / "talk" / "state" / "service.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_bytes(b"{")
+        self.refused(self.c[0], 3, C.CONFIG_LINE)
+        self.nothing_ended(3, C.CONFIG_LINE, "geri")
+        self.nothing_ended(3, C.CONFIG_LINE, "restart")
+        with mock.patch.object(C, "_wake", lambda root, deps, turn: (C._look(root, deps, turn), True)):
+            self.nothing_ended(3, C.CONFIG_LINE, "start")  # a silent service is not ended for nothing either
+        config.unlink()
+        self.w.procs[self.window][1] = False  # the window of the refused question
+        self.assertEqual(self.ask(self.c[0]), 0, self.w.lines)
+        self.check_open(self.c[0])
+
+    def test_neg_a_foreign_port_holder_ends_nothing(self):
+        self.starts(0, 1)
+        line, port = "servis portunu başka bir program tutuyor (pid 4242); çalışan sürüm kapatılmadı", C._config(self.root).port
+        asked = []
+
+        def holder(number):
+            asked.append(number)
+            return 4242
+        self.refused(self.c[0], 7, line, port_pid=holder)
+        self.nothing_ended(7, line, "geri", port_pid=holder)
+        self.nothing_ended(7, line, "restart", port_pid=holder)
+        self.nothing_ended(7, line, "start", port_pid=holder, port_up=lambda _p: False)
+        self.assertEqual(asked, [port] * 4)
+
+    def test_the_service_of_this_home_holds_its_port_and_geri_goes_on(self):
+        self.starts(0, 1)  # every other test has an unknown holder (None), which stops nothing either
+        self.assertEqual(self.ask(self.c[0], port_pid=lambda _p: self.pid), 0, self.w.lines)
+        self.check_open(self.c[0])
+
     def test_neg_an_odd_commit_argument_is_refused_before_anything_ends(self):
         self.starts(0, 1)
         good, before = self.c[0], self.switch.read_bytes()
@@ -1276,7 +1379,7 @@ class OnceTests(RuleCase):
         self.starts(0, 1)
         self.bad = {self.c[1]}
         self.w.spawns.clear()
-        with mock.patch.object(C.app_release, "back", return_value=C.app_release.Refused("damaged")):
+        with BackTests.late(self, "damaged"):
             self.assertEqual(self.run_cmd("geri"), 8)
         self.assertEqual(self.tried(), [self.c[1], "checkout"])
         self.check_open("checkout")
@@ -1295,7 +1398,7 @@ class OnceTests(RuleCase):
         self.starts(0, 1)
         (self.root / C.FAILED).write_bytes(self.c[1].encode() + b"\n")
         self.w.spawns.clear()
-        with mock.patch.object(C.app_release, "back", return_value=C.app_release.Refused("damaged")):
+        with BackTests.late(self, "damaged"):
             self.assertEqual(self.run_cmd("geri"), 8)
         self.assertEqual(self.tried(), ["checkout"])  # neither c[1], noted, nor c[0], refused
 

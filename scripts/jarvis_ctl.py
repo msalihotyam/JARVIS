@@ -40,17 +40,24 @@ empty and the logon entry names the checkout. No version is tried twice in one c
 VXBACK1FIX2: the window asks about one version and hands over its full commit (geri --from-window PID --commit SHA).
 Under the lock geri refuses (8) when another version stands before this one by then. With --commit everything that
 geri can refuse comes before the window is told to close: R/build/app/geri.txt says so to that window, and only then
-it closes itself. A refusal leaves the window open. Without --commit (the Start menu link) geri works as before.
+it closes itself. A refusal leaves the window open.
+
+VXBACK1FIX3: geri judges the commit alone, the window compares nothing. Before geri, restart or start ends anything,
+the service config must be readable (else 3) and no other program may hold its port (else 7). geri, with and without
+--commit, also writes the switch file first and keeps its lock until the switch is done: a file that is busy or cannot
+be written gives 8 with nothing ended, and a switch whose way back stops later is put back.
 
 Exit codes: 0 done, 2 argv, root or not Windows, 3 a record is invalid or belirsiz (the step that
-saw it ends or starts nothing; an earlier stop, spawn or terminate may already have run), 4 a recorded
+saw it ends or starts nothing; an earlier stop, spawn or terminate may already have run) or the service config
+cannot be read (geri, restart: nothing was ended), 4 a recorded
 process is still alive after stop, 5 no live service after start, 6 the launcher or the shortcut
 script could not be started, 7 the service port answers but no live recorded service_host holds it
 (SVCCTL4: start, restart and status print "kayıtsız servis portu tutuyor (pid N)", N read from
 the service lock file, or the line without the pid; start starts nothing when it answers
 before the start, and gives 7 instead of 5 when it answers without a record at the end of the wait;
-that process is never opened, signalled or ended), 8 geri did not go back (no earlier version, it is damaged
-or not the one the window asked about: nothing was ended or changed; or it was refused or did not open:
+that process is never opened, signalled or ended; geri, restart and start end nothing either when another
+program holds the configured port), 8 geri did not go back (no earlier version, it is damaged, not the one the
+window asked about, or the switch file is busy or cannot be written: nothing was ended or changed; or it did not open:
 the version the line names is open), 9 another start,
 stop, restart or geri of R was still at work after COMMAND_WAIT (nothing was done), 10 the switch file could not
 be written (the version that the lines name is open), 1 unexpected error.
@@ -72,7 +79,8 @@ from typing import Callable
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
-from jarvis import app_home, app_release, app_store, app_switch, app_version, run_registry, stage_git  # noqa: E402
+from jarvis import (app_home, app_release, app_store, app_switch, app_version, owned_process, run_registry,  # noqa: E402
+                    stage_git)
 from jarvis.face import autostart, launch  # noqa: E402  (SVCCTL4: the port probe and its config)
 from jarvis.face.appid import APP_ID  # noqa: E402
 
@@ -87,6 +95,9 @@ OFF_LINE = "eski sürüm çalışıyor; ana klasör main dalına dönene kadar b
 FAILED_LINE = "eski sürüm açık; yeni sürüm açılmadı, daha yenisi gelene kadar böyle kalır"
 BUSY_LINE = "başka bir JARVIS komutu çalışıyor, biraz sonra yeniden dene"
 SILENT_LINE = "çalışan servis yanıt vermiyor; kapatılıp yeniden açılıyor"  # E7CTL1FIX2
+CONFIG_LINE = "servis ayarı okunamıyor (talk/state/service.json); çalışan sürüm kapatılmadı"  # VXBACK1FIX3
+NOT_SWITCHED = {"busy": "sürüm kaydı şu an kullanımda, bir şey değişmedi; biraz sonra yeniden dene",
+                "not_written": "sürüm kaydı yazılamıyor, bir şey değişmedi"}  # VXBACK1FIX3: geri, nothing ended
 STORE, SWITCH = "build/app/store", "build/app/switch.json"  # E7CTL1: under --root; the copies, and which one opens
 FAILED, FAILED_KEEP = "build/app/failed.txt", 8  # commits whose copy did not open, one on a line; the last 8
 FAILED_TEXT = re.compile(rb"(?:[0-9a-f]{40}\n){1,8}")
@@ -154,6 +165,7 @@ class Deps:
     port_up: Callable | None = None  # port -> bool; None: launch.probe (one loopback connect)
     renew: Callable | None = None  # folder -> None | Refused; None: autostart.renew (the logon entry)
     note: str = ""  # E7CTL1: the line of a start that had to fall back; main shows it in the box
+    port_pid: Callable | None = None  # port -> the pid that listens, or None; None: owned_process.listening_pid
 
 
 @dataclass(frozen=True)
@@ -760,6 +772,9 @@ def start(root, deps, turn) -> int:
         return 3
     live = [r for r, a in got if r.kind == "service_host" and a]
     if silent:
+        code = _can_open(root, deps, got)
+        if code:
+            return code
         _say(deps, SILENT_LINE)
         code = _end(root, deps, None, turn)
         if code:
@@ -785,8 +800,25 @@ def start(root, deps, turn) -> int:
     return code
 
 
+def _can_open(root, deps, got) -> int:
+    """VXBACK1FIX3: what would keep every version from opening, asked before anything ends: 0, 3 (the service
+    config cannot be read) or 7 (another program holds its port). got: the states _look gave."""
+    cfg = _config(root)
+    if cfg is None:
+        _say(deps, CONFIG_LINE)
+        return 3
+    own = [r.pid for r, a in got if r.kind == "service_host" and a]
+    if not own:
+        return 7 if _unrecorded(root, deps) else 0
+    pid = _call(deps.port_pid or owned_process.listening_pid, cfg.port)
+    if type(pid) is int and pid not in own:
+        _say(deps, f"servis portunu başka bir program tutuyor (pid {pid}); çalışan sürüm kapatılmadı")
+        return 7
+    return 0
+
+
 def _can_end(root, deps, window, turn) -> int:
-    """VXBACK1FIX2: what stop and the port would refuse later, asked while the window is still open: 0, 3 or 7."""
+    """VXBACK1FIX2: what stop, the config and the port would refuse later, asked before anything ends: 0, 3 or 7."""
     got = _look(root, deps, turn)
     if got is None:
         return 3
@@ -797,7 +829,7 @@ def _can_end(root, deps, window, turn) -> int:
                 return _belirsiz(deps, rec, why)
             if h:
                 _call(deps.close_handle, h)
-    return 7 if not any(r.kind == "service_host" and a for r, a in got) and _unrecorded(root, deps) else 0
+    return _can_open(root, deps, got)
 
 
 def _let_go(root, deps, window, commit) -> int:
@@ -825,20 +857,35 @@ def back(root, deps, window, turn, commit=None) -> int:
     if _stored(root, was.previous) is None:
         _say(deps, "önceki sürüm bozuk, bir şey değişmedi")
         return 8
-    if commit is None:
-        code = _end(root, deps, window, turn)
-    else:
-        code = _can_end(root, deps, window, turn)
-        try:
-            code = code or _end(root, deps, window, turn, lambda: _let_go(root, deps, window, commit))
-        finally:
-            _call((Path(root) / SIGN).unlink)
+    code = _can_end(root, deps, window, turn)
     if code:
         return code
-    if _unrecorded(root, deps):
-        return 7
-    got = app_release.back(Path(root) / STORE, Path(root) / SWITCH, home=Path(root), wait=LOCK_WAIT,
-                           logon=_logon(root, deps, turn), clock=deps.clock, sleep=deps.sleep)
+    logon, ended, crash = _logon(root, deps, turn), None, None
+    ready = None if commit is None else lambda: _let_go(root, deps, window, commit)
+
+    def step(folder):
+        """VXBACK1FIX3: the switch file is written and its lock is held, so only now the running version ends."""
+        nonlocal ended, crash
+        try:
+            ended = _end(root, deps, window, turn, ready) or (7 if _unrecorded(root, deps) else 0)
+        except Exception as exc:
+            crash = exc
+            raise
+        return Refused("not_ended") if ended else logon(folder)
+
+    try:
+        got = app_release.back(Path(root) / STORE, Path(root) / SWITCH, home=Path(root), wait=LOCK_WAIT,
+                               logon=step, clock=deps.clock, sleep=deps.sleep)
+    finally:
+        _call((Path(root) / SIGN).unlink)
+    if ended != 0:
+        _put(root, deps, was, turn)
+        if crash is not None:
+            raise crash
+        if ended is None:  # refused before the step: nothing was ended
+            why = getattr(got, "reason", "marker")
+            _say(deps, NOT_SWITCHED.get(why) or f"önceki sürüm hazır değil ({why}), bir şey değişmedi")
+        return 8 if ended is None else ended
     version, why = _usable(root, got) if type(got) is app_release.Ready else None, "açılmadı"
     if version is None:
         turn.out.append(was.previous)
@@ -854,11 +901,15 @@ def back(root, deps, window, turn, commit=None) -> int:
     return 8
 
 
-def _end(root, deps, window, turn, ready=None) -> int:
-    """stop, after the window that asked has closed itself."""
+def _end(root, deps, window, turn, ready=None, check=None) -> int:
+    """stop, after the window that asked has closed itself. check: called right before stop; a code it gives
+    ends the command and nothing is ended."""
     ended = wait_window(root, deps, window, ready) if window else None
     if type(ended) is int:
         return ended
+    code = check() if check is not None else 0
+    if code:
+        return code
     return stop(root, deps, ended=ended, self_pid=turn.self_pid, parent_pid=turn.parent_pid, over=turn.over)
 
 
@@ -1159,7 +1210,11 @@ def _command(cmd, root, deps, window, self_pid, parent_pid) -> int:
     if cmd == "geri":
         code = back(root, deps, asked, turn, window[1] if len(window) > 1 else None)
     else:
-        code = 0 if cmd == "start" else _end(root, deps, asked, turn)
+        def check():  # the window of a restart closes itself at once, so this comes after it and before stop
+            got = _look(root, deps, turn)
+            return 3 if got is None else _can_open(root, deps, got)
+
+        code = 0 if cmd == "start" else _end(root, deps, asked, turn, check=check if cmd == "restart" else None)
         if code == 0 and cmd != "stop":
             code = start(root, deps, turn)
     if turn.unsaved is None:

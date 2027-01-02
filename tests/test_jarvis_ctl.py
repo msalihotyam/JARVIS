@@ -173,6 +173,7 @@ class World:
                    alert=self.alerts.append, last_error=lambda: self.err,
                    port_up=lambda _port: any(p[1] and (pid, p[0]) not in NO_SERVICE and any(pid == o for _, o in self.opened)
                                               for pid, p in self.procs.items()),  # SVCCTL4: never a real port probe
+                   port_pid=lambda _port: None,  # VXBACK1FIX3: never the real TCP table
                    renew=lambda _folder: None)   # E7CTL1: never the real logon entry
         for k, v in kw.items():
             setattr(d, k, v)
@@ -267,7 +268,7 @@ class StopTests(unittest.TestCase):
         self.assertEqual([f.name for f in dataclasses.fields(C.Deps)],
                          ["open_process", "process_times", "terminate", "wait", "close_handle", "spawner",
                           "shortcut_runner", "clock", "sleep", "out", "alert", "last_error", "last", "port_up",
-                          "renew", "note"])  # no process lister
+                          "renew", "note", "port_pid"])  # no process lister; port_pid (VXBACK1FIX3) only names a pid
 
     def test_bom_records_are_exit_3(self):
         # F19
@@ -400,6 +401,7 @@ class RestartStatusTests(unittest.TestCase):
         self.assertEqual(w.errors, [])
 
     def test_restart_with_a_survivor_spawns_nothing(self):
+        self.rt = fresh()  # VXBACK1FIX3: restart asks the config first, and that of a TURKISH root is refused
         rec(self.rt, "service_host", 101, 1001)
         w = World({101: 1001}, stubborn={101})
         self.assertEqual(self.cmd("restart", w), 4)

@@ -834,7 +834,7 @@ NOTE_MAX = 64          # bytes; a note is the word "show"
 NOTE_TICK_MS = 250     # how often the running shell looks for one
 CTL_FAIL = "JARVIS kapatılamadı: kapatma işlemi başlamadı."          # WINCTL1: the window stays
 CTL_BUSY = "Önceki sürüme dönüş daha bitmedi, biraz sonra yeniden dene."
-CTL_LINES = range(2, 11)   # VXBACK1FIX2: exit codes of jarvis_ctl that always come with its own message box
+CTL_LINES = range(1, 11)   # VXBACK1FIX2: exit codes of jarvis_ctl that always come with its own message box
 CTL_TICKS = 720            # looks of NOTE_TICK_MS (180 s, longer than COMMAND_WAIT of jarvis_ctl), then nobody waits any more
 CTL_ELSEWHERE = "Servis bu bilgisayarda değil, buradan yeniden başlatılamaz."
 START_WAIT_S = 15.0    # shortcut: a first shell slower than this from lock to window still gives BUSY; raise it if seen
@@ -982,9 +982,9 @@ def may_close(path, text):
 
 def wire_ctl(app, win, launch, recorded):
     """WINCTL1: Evet starts jarvis_ctl hidden, like the shortcuts do; the window quits only once that process runs.
-    VXBACK1FIX2: "geri" starts only while the version before is still the commit the question named, and hands that
-    commit over; the window quits only once geri wrote that it is past its refusals, else it stays and the box of geri
-    says why. Returns the look at that, for the tick of the window; it never waits."""
+    VXBACK1FIX2: "geri" gets the commit that the question named, and geri alone judges it (VXBACK1FIX3): the window
+    quits only once geri wrote that it is past its refusals, else it stays and the box of geri says why. CTL_FAIL is
+    for a command that could not start. Returns the look at that, for the tick of the window; it never waits."""
     done, geri = False, None                            # geri: [process, sign file, its text, looks left]
 
     def leave():
@@ -1018,22 +1018,19 @@ def wire_ctl(app, win, launch, recorded):
             return
         proc, own = None, data_root()                   # ctl runs from the main checkout, also for a marked copy
         script = own and own / "scripts" / "jarvis_ctl.py"
-        more, named, sign = (), True, None
-        if cmd == "geri":
-            now = version_before(own)
-            named = now is not None and now[1] == win.property("ctlCommit")
-            if named:
-                more, sign = ("--commit", now[1]), own / "build" / "app" / "geri.txt"
-                _gone(sign.unlink)                      # what an earlier geri left is no answer to this one
-                named = _gone(sign.lstat)
-        if named and recorded and script and script.is_file():   # without our own record ctl could not tell which window to wait for
+        more, clear, sign = (), True, None
+        if cmd == "geri" and own:
+            more, sign = ("--commit", str(win.property("ctlCommit"))), own / "build" / "app" / "geri.txt"
+            _gone(sign.unlink)                          # what an earlier geri left is no answer to this one
+            clear = _gone(sign.lstat)
+        if clear and recorded and script and script.is_file():   # without our own record ctl could not tell which window to wait for
             if win.quietMic() is not True:              # WINTRAY2D: a stop that fails keeps the window; Evet can be asked again
                 return
             python = Path(sys.executable).with_name("pythonw.exe")
             proc = launch._start(launch.run, [str(python if python.is_file() else sys.executable), str(script), cmd,
                                               "--root", str(own), "--from-window", str(app.applicationPid()), *more])
-        if proc is None or type(proc) is launch.Refused or launch._exited(proc):
-            win.setProperty("notice", CTL_FAIL)
+        if proc is None or type(proc) is launch.Refused or (sign is None and launch._exited(proc)):
+            win.setProperty("notice", CTL_FAIL)         # a geri that has already refused is for look(): it had its own box
             return
         if sign is None:
             leave()
@@ -1068,15 +1065,17 @@ def stow(app, win, tray, before=None):
         win.show()
         win.raise_()
         win.requestActivate()
-    asked = None                          # the last question this menu opened
+    asked = None                          # "geri" while the open question is the one of this menu's geri
+
+    def over():                           # VXBACK1FIX3: every question opens through ctlAsk, so another one ends it
+        nonlocal asked
+        asked = None
 
     def settings():
         show()
         win.setProperty("settingsAsk", True)
 
     def restart():
-        nonlocal asked
-        asked = "restart"
         show()
         if win.property("ctlReady") is True:
             win.setProperty("ctlAsk", "restart")
@@ -1084,8 +1083,6 @@ def stow(app, win, tray, before=None):
             win.setProperty("notice", CTL_ELSEWHERE)
 
     def close():
-        nonlocal asked
-        asked = "stop"
         if win.property("ctlReady") is True:
             show()
             win.setProperty("ctlAsk", "stop")
@@ -1103,10 +1100,11 @@ def stow(app, win, tray, before=None):
         kept = asked == "geri" and win.property("ctlFrom") is not None
         show()
         if not kept:                      # an open question keeps the version it names
-            asked = "geri"
             win.setProperty("ctlVersion", found[0])
             win.setProperty("ctlCommit", found[1])
         win.setProperty("ctlAsk", "geri")
+        asked = "geri"                    # after over(), which every new question calls
+    win.ctlAskChanged.connect(over)
     icon, own = tray.picture(app, ICON)
     if not own:
         print(f"tray: {ICON.name} missing or unreadable, standard icon used", file=sys.stderr)

@@ -204,14 +204,14 @@ class SignTests(unittest.TestCase):
         self.assertEqual(([], (None, shell.CTL_FAIL)), (self.runs, self.seen()))
 
     def test_neg_a_geri_that_ended_closes_nothing_even_with_its_sign(self):
-        for code in (*shell.CTL_LINES, 0, 1, 11, -1073741819):
+        for code in (*shell.CTL_LINES, 0, 11, -1073741819):
             with self.subTest(code=code):
                 self.code = None
                 self.yes("geri")
                 self.sign.write_bytes(self.TEXT)
                 self.code = code
-                self.look()                                     # 2..10: ctl has said it in its own box, nothing is added
-                self.assertEqual((None, "" if 2 <= code <= 10 else shell.CTL_FAIL), self.seen())
+                self.look()                                     # 1..10: ctl has said it in its own box, nothing is added
+                self.assertEqual((None, "" if 1 <= code <= 10 else shell.CTL_FAIL), self.seen())
                 self.look()
                 self.assertEqual((None, ""), self.seen())
         self.assertEqual(13, len(self.runs))                    # each time it could be asked again
@@ -314,6 +314,19 @@ class TrayBackTests(_Tray):
         super().setUp()
         self.stow()
 
+    def judged_by_geri(self, code=8):
+        """Evet: geri gets the commit that the question named, refuses with its own box; the window adds no word."""
+        self.runs.clear()
+        self.win.setProperty("notice", "")
+        self.lets_go, self.proc = False, SimpleNamespace(poll=lambda: None)
+        self.click("ctlYes")
+        self.assertEqual([self.argv()], self.runs)
+        self.proc.poll = lambda: code
+        self.look()
+        self.assertEqual("", self.win.property("notice"))
+        self.stays()
+        self.lets_go, self.proc = True, SimpleNamespace(poll=lambda: None)
+
     def test_neg_no_older_copy_is_grey(self):
         switch(self.root, None)
         entry = self.entry()
@@ -335,13 +348,15 @@ class TrayBackTests(_Tray):
         self.stays()
 
     def test_neg_a_failed_switch_keeps_the_running_app(self):
-        for proc in (OSError("no"), SimpleNamespace(poll=lambda: 2)):   # never started; started and already gone
-            with self.subTest(proc=type(proc).__name__):
+        for proc, notice in ((OSError("no"), shell.CTL_FAIL),           # never started
+                             (SimpleNamespace(poll=lambda: -1073741819), shell.CTL_FAIL),  # already gone, without a word
+                             (SimpleNamespace(poll=lambda: 2), "")):    # already gone, after its own message box
+            with self.subTest(notice=notice):
                 self.proc = proc
                 self.win.setProperty("notice", "")
                 self.choose()
                 self.click("ctlYes")
-                self.assertEqual(shell.CTL_FAIL, self.win.property("notice"))
+                self.assertEqual(notice, self.win.property("notice"))
                 self.stays()
         self.proc = SimpleNamespace(poll=lambda: None)                  # it can be asked again
         self.choose()
@@ -361,7 +376,7 @@ class TrayBackTests(_Tray):
                 self.look()
                 self.stays()
                 self.assertEqual("", self.win.property("notice"))   # geri has said why in its own box
-        self.assertEqual([self.argv()] * 9, self.runs)          # and it could be asked again each time
+        self.assertEqual([self.argv()] * 10, self.runs)         # and it could be asked again each time
 
     def test_neg_a_damaged_copy_before_keeps_the_entry_grey(self):
         mark = self.root / "build" / "app" / "store" / OLD / "app" / app_home.MARKER
@@ -388,9 +403,7 @@ class TrayBackTests(_Tray):
         self.choose()
         self.assertTrue(self.popup())
         self.assertEqual((asked, OLD), (self.text("ctlQuestion"), self.win.property("ctlCommit")))
-        self.click("ctlYes")                                    # the yes is for OLD, and that one went
-        self.assertEqual(([], shell.CTL_FAIL), (self.runs, self.win.property("notice")))
-        self.stays()
+        self.judged_by_geri()                                   # the yes is for OLD, and that one went
         self.choose()                                           # a new question names what stands there now
         self.assertIn("(ccccccc)", self.text("ctlQuestion"))
         self.click("ctlNo")
@@ -404,7 +417,7 @@ class TrayBackTests(_Tray):
         self.choose()                                           # the open question was another one: this is a new one
         self.assertIn("(ccccccc)", self.text("ctlQuestion"))
         self.click("ctlYes")
-        self.assertEqual([OLDER], [argv[-1] for argv in self.runs])
+        self.assertEqual([OLD, OLDER], [argv[-1] for argv in self.runs])
         self.quit_once()
 
     def test_neg_a_question_of_kapat_in_between_is_not_the_open_question(self):
@@ -421,15 +434,13 @@ class TrayBackTests(_Tray):
         self.assertEqual([OLDER], [argv[-1] for argv in self.runs])
         self.quit_once()
 
-    def test_neg_another_commit_with_the_same_name_starts_nothing(self):
+    def test_neg_another_commit_with_the_same_name_is_not_the_one_handed_over(self):
         twin = OLD[:7] + "d" * 33
         stored(self.root, twin)                                 # the same minute and the same seven signs
         self.choose()
         switch(self.root, twin)
         self.assertEqual((NAME, twin), shell.version_before(self.root))
-        self.click("ctlYes")
-        self.assertEqual(([], shell.CTL_FAIL), (self.runs, self.win.property("notice")))
-        self.stays()
+        self.judged_by_geri()
 
     def test_neg_a_menu_never_opened_has_it_grey(self):
         self.assertFalse(next(a for a in self.icon.contextMenu().actions() if a.text() == ENTRY).isEnabled())
@@ -460,7 +471,7 @@ class TrayBackTests(_Tray):
         APP.processEvents()
         self.assertEqual((False, "", []), (self.win.isVisible(), self.win.property("ctlAsk"), self.runs))
 
-    def test_neg_a_version_that_went_or_changed_after_the_question_starts_nothing(self):
+    def test_neg_another_version_at_the_yes_is_answered_by_geri_itself(self):
         stored(self.root, OLDER)
         for previous in (None, OLDER):
             with self.subTest(previous=previous):
@@ -468,9 +479,42 @@ class TrayBackTests(_Tray):
                 self.win.setProperty("notice", "")
                 self.choose()
                 switch(self.root, previous)
-                self.click("ctlYes")
-                self.assertEqual(([], shell.CTL_FAIL), (self.runs, self.win.property("notice")))
-                self.stays()
+                self.judged_by_geri()
+
+    def test_neg_exit_one_adds_no_second_message(self):
+        self.choose()
+        self.judged_by_geri(1)
+
+    def test_neg_after_vazgec_the_next_question_names_the_version_of_that_moment(self):
+        """F11: geri, Vazgeç, a question from inside the window (the ring menu asks that way), then geri again."""
+        stored(self.root, OLDER)
+        for cmd in ("stop", "restart"):
+            with self.subTest(cmd=cmd):
+                switch(self.root)
+                self.choose()
+                self.assertIn("(bbbbbbb)", self.text("ctlQuestion"))
+                self.click("ctlNo")
+                self.win.setProperty("ctlAsk", cmd)
+                T.shell2.frame(self, self.win)
+                self.assertTrue(self.popup())
+                switch(self.root, OLDER)
+                self.choose()
+                self.assertIn("(ccccccc)", self.text("ctlQuestion"))
+                self.assertEqual(OLDER, self.win.property("ctlCommit"))
+                self.click("ctlNo")
+
+    def test_neg_a_question_of_the_window_over_the_open_one_ends_it(self):
+        """The same without Vazgeç: Kapat of the window takes the place of the open geri question."""
+        stored(self.root, OLDER)
+        self.choose()
+        self.win.setProperty("ctlAsk", "stop")
+        T.shell2.frame(self, self.win)
+        switch(self.root, OLDER)
+        self.choose()
+        self.assertIn("(ccccccc)", self.text("ctlQuestion"))
+        self.click("ctlYes")
+        self.assertEqual([OLDER], [argv[-1] for argv in self.runs])
+        self.quit_once()
 
     def test_the_question_names_the_version_and_that_the_talk_stays(self):
         self.choose()
