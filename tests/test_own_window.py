@@ -417,7 +417,9 @@ class RestartWindowTests(WindowCase):
         self.stop()
         test_first_use_crash.cut_ledger(root, tlr.RUN)  # the power goes while this run works
 
+        handed = test_first_use_crash.tellings(self)
         window = self.start(root)
+        self.assertEqual([{tlr.RUN[5:21]: 1}], handed)  # the first start does hand it over
         self.need(window, lambda: self.cut_lines(window), "the line of the cut job")
         self.need(window, lambda: self.live(window, "done"), "the cut job in the list")
         for lines in (1, 0):
@@ -431,7 +433,9 @@ class RestartWindowTests(WindowCase):
                 self.nothing_ran(window)
             if lines:
                 self.stop()
+                handed.clear()
                 window = self.start(root)
+                self.assertEqual([], handed)  # no run for the line, so no late one either
                 self.starts._pump()  # a whole round of the service before the window is read
 
 

@@ -511,6 +511,22 @@ def cut_ledger(root, run):
     test_work_proc.seed(Path(root).joinpath(*job_sources.WORK_DB), run)
 
 
+def tellings(case):
+    """What every start from now on hands to the thread that says a lost run, in order.
+
+    It is written down on the thread of the start, before the line's own thread is made: a start that has come back has
+    handed all it ever will, however late that thread speaks."""
+    handed, spawn = [], service_host.WorkStarts._spawn
+
+    def note(starts, target, *args):
+        if getattr(target, "__func__", None) is service_host.WorkStarts._tell_gone:
+            handed.append(dict(args[0]))
+        return spawn(starts, target, *args)
+
+    case.patch(service_host.WorkStarts, "_spawn", note)
+    return handed
+
+
 class RealSweepTests(test_live_resume.ResumeCase):
     """HOSTPACK6FIX: the words for a cut job, with the real sweep child over a real ledger."""
 
@@ -562,10 +578,14 @@ class RealSweepTests(test_live_resume.ResumeCase):
                 self.assertIn("yarım kaldı: 1 iş.", line)
 
     def test_neg_a_second_restart_says_no_cut_line(self):
+        handed = tellings(self)
         root = self.start()
+        self.assertEqual([{self.RUN[5:21]: 1}], handed)  # the first start does hand it over
         self.hears(self.LIVE)
         self.assertEqual("stopped", self.host.stop(5.0))
+        handed.clear()
         self.start(root)
+        self.assertEqual([], handed)  # no run for the line, so no late one either
         row = self.job()  # the day journal keeps the job: only the line is said once
         self.assertEqual(("work_run", "Sonuç bilinmiyor"), (row.get("kind"), row.get("state")), self.view().jobs)
         for _ in range(3):
