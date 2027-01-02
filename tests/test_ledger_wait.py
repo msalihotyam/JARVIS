@@ -405,6 +405,39 @@ class RefusedArgumentTest(_Case):
         memory._begin_immediate(connection, (1, LONG_S))
         self.assertTrue(connection.in_transaction)
 
+    def test_neg_a_bool_count_and_an_endless_total_are_refused(self):
+        connection = sqlite3.connect(self.db)
+        self.addCleanup(connection.close)
+        for busy in ((True, LONG_S), (2.0, LONG_S), ("3", LONG_S), (None, LONG_S),
+                     (3, float("nan")), (3, FOREVER), (3, -FOREVER)):
+            with self.subTest(busy), self.assertRaisesRegex(ValueError, "at least one attempt"):
+                memory._begin_immediate(connection, busy)
+            self.assertFalse(connection.in_transaction)
+        with self.assertRaises(ValueError):  # empty is no wish for the defaults, only None is
+            memory._begin_immediate(connection, ())
+        self.assertFalse(connection.in_transaction)
+        memory._begin_immediate(connection, None)
+        self.assertTrue(connection.in_transaction)
+
+
+class ReplacedNameTest(_Case):
+    def test_a_store_made_through_a_replaced_name_gets_the_long_limit(self):
+        """LEDGERWAIT1FIX2: another test puts a mock in the class's place; the store it gives is a real one."""
+        for number, (name, make) in enumerate({
+            "work_proc._child_store": lambda: work_proc._child_store(self.db),
+            "for_job_child": lambda: memory.for_job_child(memory.SQLiteMemoryStore(self.db)),
+        }.items()):
+            with self.subTest(name):
+                with mock.patch("jarvis.memory.SQLiteMemoryStore", side_effect=SQLiteMemoryStore) as made:
+                    store = make()
+                made.assert_called_once()
+                self.assertIs(type(store), SQLiteMemoryStore)
+                self.assertEqual(store._ledger_busy, JOB_CHILD_BUSY)
+                self.disk.lock(40)
+                _create(store, f"run-{number}")
+                self.assertAlmostEqual(self.disk.waited, 40, places=2)
+        self.assertIsNone(SQLiteMemoryStore._ledger_busy)
+
 
 if __name__ == "__main__":
     unittest.main()

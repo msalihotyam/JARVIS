@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -1252,8 +1253,9 @@ def _begin_immediate(
 ) -> None:
     """``BEGIN IMMEDIATE`` with the bounded busy retry above; ``busy`` is
     (attempts, total seconds), None the two defaults as they are now."""
-    attempts, total_s = busy or (_WRITE_BUSY_ATTEMPTS, _WRITE_BUSY_TOTAL_S)
-    if attempts < 1:  # the caller would go on without a transaction
+    attempts, total_s = (_WRITE_BUSY_ATTEMPTS, _WRITE_BUSY_TOTAL_S) if busy is None else busy
+    # No attempt: the caller would go on without a transaction. An endless or NaN total bounds nothing.
+    if type(attempts) is not int or attempts < 1 or not math.isfinite(total_s):
         raise ValueError("a write transaction needs at least one attempt")
     started = time.monotonic()
     for attempt in range(1, attempts + 1):
@@ -12302,7 +12304,9 @@ class SQLiteMemoryStore:
 
 def for_job_child(store: SQLiteMemoryStore) -> SQLiteMemoryStore:
     """This one store's ledger writes wait as long as a job child may (``JOB_CHILD_BUSY``)."""
-    if not isinstance(store, SQLiteMemoryStore):  # on the class it would count for every store
+    # A class is refused: set there, the limit would count for every store. The
+    # object itself is asked, never the module's class name, which a caller may replace.
+    if isinstance(store, type) or not hasattr(store, "_ledger_busy"):
         raise TypeError("for_job_child takes one SQLiteMemoryStore instance")
     store._ledger_busy = JOB_CHILD_BUSY
     return store
