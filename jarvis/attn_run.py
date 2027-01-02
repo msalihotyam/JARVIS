@@ -28,9 +28,10 @@ in the next pass; after a restart it stands, so the step is not done.
 The ledger of the silent trial says "told" for alerts nobody heard: a mode that
 sends must start with another ledger file. So its first pass meets every old alert
 that is still open. ``Outputs.at_once`` bounds that (the service gives AT_ONCE): when
-more alerts than this would begin on the phone in one live pass, only the newest of the
-most urgent tier is sent; the others are recorded as a line in the summary before
-anything is sent, and never go to the phone one by one (``held_back``).
+more alerts than this would begin on the phone in one live pass, only the newest urgent
+one is sent, and nothing if none is urgent; the others are recorded as a line in the
+summary before anything is sent, and never go to the phone one by one (``held_back``).
+The limit of the day and the wait before a retry hold as in any other pass.
 
 Call again at ``Result.wake_at``, when a fact is new, when an alert was seen and
 when attn_focus.read_focus answers another state than ``Result.focus``.
@@ -52,7 +53,7 @@ MODES: tuple[str, ...] = ("shadow", "live")
 OLD_S = 86400  # an info event older than this is not raised: the first pass would tell every old job
 RETRY_S = attn_plan.TELEGRAM_EVERY_S  # a step that surely did not happen is tried again after this
 TRIES = 3  # a step that surely did not happen this often is given up
-AT_ONCE = 3  # for Outputs.at_once: so many alerts may begin on the phone in one pass; of more, one is sent
+AT_ONCE = 3  # for Outputs.at_once: so many alerts may begin on the phone in one pass; of more, one urgent one
 _NOT_DORA = ("quota_warning", "quota_limit")  # about the subscription, never about a Dora job
 _RUN_KINDS = ("run_blocked", "run_decision")
 GROUPS_CAP = 1_000_000  # bytes of attention_groups.json; a larger file is not read and not written
@@ -244,7 +245,7 @@ def _pass(path: object, now: int, facts: Facts, focus_calls: object, outputs: Ou
         waits.append(plan.wake_at)
     steps = plan.steps
     if mode == "live" and outputs.at_once is not None:
-        steps = _bounded(steps, alerts, words, rows, focus, now, outputs, outputs.at_once)
+        steps = _bounded(steps, alerts, words, now, outputs, outputs.at_once)
 
     done: list[Done] = []
     routed: dict[str, bool] = {}  # important alerts that begin in this pass: is the route on disk
@@ -265,7 +266,7 @@ def _pass(path: object, now: int, facts: Facts, focus_calls: object, outputs: Ou
             if code:
                 waits.append(now + attn_plan.RECHECK_S)
             continue
-        again = max((at for name, _, at in alert.released if name == channel), default=-RETRY_S) + RETRY_S
+        again = _again(alert, channel)
         if again > now:
             waits.append(math.ceil(again))  # the ledger can know parts of a second; rounded down this is too early
             continue
@@ -294,33 +295,39 @@ def _pass(path: object, now: int, facts: Facts, focus_calls: object, outputs: Ou
     return Result(mode, focus, raised, tuple(done), min(waits, default=None), tuple(dict.fromkeys(problems)))
 
 
-def _bounded(steps: tuple[attn_plan.Step, ...], alerts: dict[str, Any], words: dict[str, attn_tg.Alert],
-             rows: list[attn_plan.Alert], focus: str, now: int, outputs: Outputs,
-             at_once: int) -> tuple[attn_plan.Step, ...]:
+def _bounded(steps: tuple[attn_plan.Step, ...], alerts: dict[str, Any], words: dict[str, attn_tg.Alert], now: int,
+             outputs: Outputs, at_once: int) -> tuple[attn_plan.Step, ...]:
     """The steps of a live pass with at most at_once alerts that begin on the phone.
 
-    Of more, the newest of the most urgent tier keeps its steps. Each other one gets a line in the summary, first of
-    all: a pass that stops halfway leaves fewer to send, not more. An urgent one keeps its ring and toast at the PC.
-    The repeats of an urgent alert that is on the phone already are not counted, nor is one whose text cannot go.
+    It only takes steps away from the plan, so the limit of the day holds. Counted are the alerts whose first message
+    can go out in this pass: not one that is on the phone already, that waits for its retry or whose text cannot go.
+    Of more than at_once the newest urgent one keeps its steps. Each other one gets a line in the summary, first of all:
+    a pass that stops halfway leaves fewer to send, not more. An urgent one keeps its ring and toast at the PC.
     """
     quiet = {key for key, alert in alerts.items() if alert.tier == "A" and held_back(alert)}
-    fit = {row.id: row for row in rows if row.phone and row.id not in quiet and "telegram" not in row.sent
-           and not _given_up(alerts[row.id], "telegram") and not _text_refused(words[row.id], outputs)}
-    begin = [step.alert_id for step in steps if step.channel == "telegram" and step.alert_id in fit]
-    late: list[str] = []
-    if len(begin) > at_once and not _absent("telegram", outputs):
-        # an important one that found no place of the day is newer than those that did
-        known = list(dict.fromkeys(step.alert_id for step in steps if step.alert_id in fit
-                                   and step.channel in ("telegram", "summary") and alerts[step.alert_id].tier != "C"))
-        newest = [key for key in known if alerts[key].tier == alerts[known[0]].tier][-1]
-        late = [key for key in known if key != newest]
-        alone = attn_plan.plan([fit[newest]], focus, now, 0)
-        own = alone.steps if isinstance(alone, attn_plan.Plan) else ()
-        steps = (*(step for step in steps if step.alert_id != newest), *own)
-    quiet.update(late)
+    steps = tuple(step for step in steps if not (step.alert_id in quiet and step.channel == "telegram"))
+    begin = [step.alert_id for step in steps if step.channel == "telegram" and _begins(alerts[step.alert_id], now)
+             and not _text_refused(words[step.alert_id], outputs)]
+    if len(begin) <= at_once or _absent("telegram", outputs):
+        return steps
+    newest = [key for key in begin if alerts[key].tier == "A"][-1:]
+    # with the important ones that found no place of the day: their line comes first too
+    late = [key for key in begin if key not in newest] + [step.alert_id for step in steps if step.channel == "summary"
+                                                          and alerts[step.alert_id].tier == "B"]
     return (*(attn_plan.Step(key, "summary", False) for key in late),
-            *(step for step in steps if not (step.alert_id in quiet and step.channel == "telegram")
-              and not (step.alert_id in late and alerts[step.alert_id].tier == "B")))
+            *(step for step in steps if step.alert_id not in late
+              or alerts[step.alert_id].tier == "A" and step.channel != "telegram"))
+
+
+def _begins(alert: Any, now: int) -> bool:
+    """The first message of this alert to the phone may be sent now."""
+    return (all(name != "telegram" for name, _ in alert.steps) and not _given_up(alert, "telegram")
+            and _again(alert, "telegram") <= now)
+
+
+def _again(alert: Any, channel: str) -> float:
+    """From when a step that surely did not happen may be tried again."""
+    return max((at for name, _, at in alert.released if name == channel), default=-RETRY_S) + RETRY_S
 
 
 def held_back(alert: Any) -> bool:

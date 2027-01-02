@@ -348,7 +348,7 @@ class LadderTest(LiveWorld):
 
 
 class AtOnceTest(LiveWorld):
-    """Outputs.at_once: of more alerts than this that would begin on the phone in one pass, one is sent."""
+    """Outputs.at_once: of more alerts than this that would begin on the phone in one pass, one urgent one is sent."""
 
     def raised(self, *keys, tier="A", at=NOW - 900):
         for n, key in enumerate(keys):
@@ -435,12 +435,113 @@ class AtOnceTest(LiveWorld):
         self.assertEqual(self.steps(), {"money:a": {"summary"}, "security_incident:b": {"telegram"},
                                         "job_blocked:c": {"summary"}, "job_blocked:d": {"summary"}})
 
-    def test_neg_of_important_ones_over_the_cap_of_the_day_the_newest_goes(self):
-        keys = [f"job_blocked:{name}" for name in "abcdef"]
+    def test_neg_a_group_without_an_urgent_alert_sends_nothing(self):
+        """Six are over the limit of the day too, four are not."""
+        for names in ("abcd", "efghij"):
+            with self.subTest(names=names):
+                day = 0 if names == "abcd" else DAY
+                keys = [f"job_blocked:{name}" for name in names]
+                self.raised(*keys, tier="B", at=NOW + day - 900)
+                self.calls.clear()
+                for later in (0, 1, 60, 300):
+                    self.tick(NOW + day + later, "away", at_once=3)
+                self.assertEqual(self.calls, ["summary"] * len(keys))
+                self.assertEqual([self.steps()[key] for key in keys], [{"summary"}] * len(keys))
+
+    def test_neg_a_bounded_pass_keeps_the_limit_of_the_day(self):
+        """Four important ones told at the PC only fill the day; then the phone is there and a fifth comes."""
+        keys = [f"job_blocked:{name}" for name in "abcd"]
         self.raised(*keys, tier="B")
-        for later in (0, 1, 60):
-            self.tick(NOW + later, "away", at_once=3)
-        self.assertEqual(self.steps(), {**{key: {"summary"} for key in keys[:-1]}, keys[-1]: {"telegram"}})
+        self.tick(chat_id=None, at_once=3)
+        self.assertEqual(self.steps(), {key: {"ring", "toast"} for key in keys})
+        self.calls.clear()
+        self.urgent("job_blocked:e", NOW + 1, "B")
+        for later in (2, 3, 400):
+            self.tick(NOW + later, at_once=3)
+        self.assertEqual(self.calls, ["summary"] * 5)
+        self.assertEqual(self.steps(), {**{key: {"ring", "toast", "summary"} for key in keys},
+                                        "job_blocked:e": {"summary"}})
+
+    def test_neg_the_line_of_one_without_a_place_of_the_day_is_written_before_the_send(self):
+        self.raised("money:a")
+        self.raised(*(f"job_blocked:{name}" for name in "bcdef"), tier="B")
+        found = []
+
+        def send(_):
+            found.append(self.steps())
+            return Ok({})
+        self.answer["telegram"] = send
+        self.tick(place="away", at_once=3)
+        self.assertEqual(found, [{"money:a": {"telegram"}, **{f"job_blocked:{name}": {"summary"} for name in "bcdef"}}])
+
+    def test_neg_a_waiting_retry_holds_no_urgent_alert(self):
+        """One was refused for sure; three that come a second later are three, and the one goes after its wait."""
+        for tier, kind in (("A", "money"), ("B", "job_blocked")):
+            with self.subTest(tier=tier):
+                day = 0 if tier == "A" else DAY
+                first, *more = (f"{kind}:{name}" for name in ("a", "b", "c", "d"))
+                self.urgent(first, NOW + day - 900, tier)
+                self.answer["telegram"] = Refused(400)
+                self.tick(NOW + day, "away", at_once=3)
+                self.answer["telegram"] = Ok({})
+                self.raised(*more, tier=tier, at=NOW + day - 10)
+                self.calls.clear()
+                self.tick(NOW + day + 1, "away", at_once=3)
+                self.assertEqual(self.calls, ["telegram"] * 3)
+                self.assertEqual([self.steps()[key] for key in (first, *more)], [set(), *[{"telegram"}] * 3])
+                for key in more:  # seen, so that only the one is left
+                    self.assertIs(True, attn_ledger.mark_seen(self.path, key, NOW + day + 2))
+                self.tick(NOW + day + 299, "away", at_once=3)
+                self.assertEqual(self.steps()[first], set())
+                self.tick(NOW + day + 300, "away", at_once=3)
+                self.assertEqual(self.steps()[first], {"telegram"})
+                self.assertIs(True, attn_ledger.mark_seen(self.path, first, NOW + day + 301))
+
+    def test_neg_a_bounded_pass_leaves_a_waiting_retry_alone(self):
+        """Four are too many in this pass; the one that waits is not one of them and goes after its wait."""
+        self.raised("money:a")
+        self.answer["telegram"] = Refused(400)
+        self.tick(place="away", at_once=3)
+        self.answer["telegram"] = Ok({})
+        self.raised("money:b", "money:c", "money:d", "money:e", at=NOW - 10)
+        self.tick(NOW + 1, "away", at_once=3)
+        held = {"money:b": {"summary"}, "money:c": {"summary"}, "money:d": {"summary"}, "money:e": {"telegram"}}
+        self.assertEqual(self.steps(), {"money:a": set(), **held})
+        self.tick(NOW + 300, "away", at_once=3)
+        self.assertEqual(self.steps(), {"money:a": {"telegram"}, **held})
+
+    def test_a_due_retry_counts_as_one_of_three(self):
+        for tier, kind in (("A", "money"), ("B", "job_blocked")):
+            with self.subTest(tier=tier):
+                day = 0 if tier == "A" else DAY
+                retry = f"{kind}:retry"
+                self.urgent(retry, NOW + day - 900, tier)
+                self.answer["telegram"] = Refused(400)
+                self.tick(NOW + day, "away", at_once=3)
+                self.answer["telegram"] = Ok({})
+                keys = [f"security_incident:{tier}{n}" for n in range(3)]
+                self.raised(*keys, at=NOW + day + 200)
+                self.tick(NOW + day + 300, "away", at_once=3)
+                self.assertEqual([self.steps()[key] for key in (retry, *keys)], [{"summary"}] * 3 + [{"telegram"}])
+                for key in (retry, *keys):
+                    self.assertIs(True, attn_ledger.mark_seen(self.path, key, NOW + day + 301))
+
+    def test_neg_an_urgent_one_told_at_the_pc_only_counts_as_a_new_one(self):
+        self.raised("money:a", "money:b", "money:c", "security_incident:d")
+        self.tick(chat_id=None, at_once=3)
+        self.assertEqual(list(self.steps().values()), [{"ring", "toast"}] * 4)
+        self.tick(NOW + 1, "away", at_once=3)
+        self.assertEqual(self.steps(), {**{f"money:{name}": {"ring", "toast", "summary"} for name in "abc"},
+                                        "security_incident:d": {"ring", "toast", "telegram"}})
+
+    def test_neg_those_told_in_the_summary_are_not_counted_again(self):
+        self.raised("money:a", "money:b", "money:c", "security_incident:d")
+        self.tick(place="away", at_once=3)
+        self.raised("money:e", "money:f", "money:g", at=NOW + 1)
+        self.tick(NOW + 10, "away", at_once=3)
+        self.assertEqual(self.steps(), {**{f"money:{name}": {"summary"} for name in "abc"},
+                                        **{f"money:{name}": {"telegram"} for name in "efg"},
+                                        "security_incident:d": {"telegram"}})
 
     def test_repeats_of_what_is_on_the_phone_are_not_counted(self):
         self.raised("money:a", "money:b", "security_incident:d")
