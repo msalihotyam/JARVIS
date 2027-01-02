@@ -554,11 +554,11 @@ class SwitchTests(unittest.TestCase):
         return self.base / self.commits[index] / "app"
 
     def newest(self, index, logon=None):
-        return app_release.newest(self.repo, self.base, self.tmp / "switch.json", self.commits[index], wait=0,
-                                  logon=logon or self.logon)
+        return app_release.newest(self.repo, self.base, self.tmp / "switch.json", self.commits[index], home=self.main,
+                                  wait=0, logon=logon or self.logon)
 
     def back(self, logon=None):
-        return app_release.back(self.base, self.tmp / "switch.json", wait=0, logon=logon or self.logon)
+        return app_release.back(self.base, self.tmp / "switch.json", home=self.main, wait=0, logon=logon or self.logon)
 
     def add(self):
         """The operator's `add`, once, from the main checkout."""
@@ -638,7 +638,8 @@ class SwitchTests(unittest.TestCase):
                                   ("held", self.repo, self.commits[1])):
             with self.subTest(why):
                 self.add()
-                ready = app_release.newest(repo, self.base, self.tmp / "switch.json", commit, wait=0, logon=self.logon)
+                ready = app_release.newest(repo, self.base, self.tmp / "switch.json", commit, home=self.main, wait=0,
+                                           logon=self.logon)
                 self.assertEqual((ready.commit, ready.kept_because, ready.logon), (self.commits[0], why, None))
                 self.assertEqual(self.watch().read_bytes(), b"n = 0\n")
 

@@ -25,7 +25,11 @@ restart loads the new code. An unknown version changes nothing.
 E7CTL1: a cold start (start with no live service, restart) opens a stored copy of the newest commit of main
 (jarvis/app_release.py makes, checks and activates it under R/build/app). When that fails it opens the last good
 copy, else the checkout as before, and says one line. A checkout that is not on main makes no new copy. Old
-copies are tidied only after the new version answers. geri ends JARVIS and opens the version before this one; it
+copies are tidied only after the new version answers.
+E7CTL1FIX: a copy is open only when the recorded service runs its commit and the port answers. Otherwise the version
+that was active before is tried, then the checkout, each once per command and with one line; the switch file ends on
+what opened, and R/build/app/failed.txt names what did not, so that no later start picks it while main stays there.
+start, stop, restart and geri of one R never work at once. geri ends JARVIS and opens the version before this one; it
 changes code only, and start stays on that version until main has a newer commit than the one he left. Data, talk
 and the logon entry belong to R in every version.
 
@@ -37,7 +41,8 @@ script could not be started, 7 the service port answers but no live recorded ser
 the service lock file, or the line without the pid; start starts nothing when it answers
 before the start, and gives 7 instead of 5 when it answers without a record at the end of the wait;
 that process is never opened, signalled or ended), 8 geri did not go back (no earlier version, or it is damaged:
-nothing was ended or changed; or the change was refused: the version he had is open again), 1 unexpected error.
+nothing was ended or changed; or it was refused or did not open: the version the line names is open), 9 another start,
+stop, restart or geri of R was still at work after COMMAND_WAIT (nothing was done), 1 unexpected error.
 A non-zero exit started from a shortcut (pythonw, no console) also shows one message box with the last line; a
 start that had to fall back shows its one line there too.
 """
@@ -56,7 +61,7 @@ from typing import Callable
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
-from jarvis import app_home, app_release, app_store, app_switch, app_version, run_registry  # noqa: E402
+from jarvis import app_home, app_release, app_store, app_switch, app_version, run_registry, stage_git  # noqa: E402
 from jarvis.face import autostart, launch  # noqa: E402  (SVCCTL4: the port probe and its config)
 from jarvis.face.appid import APP_ID  # noqa: E402
 
@@ -67,7 +72,13 @@ LOCK = "talk/state/local_service.lock"  # SVCCTL4: under --root; only its pid is
 UNRECORDED = "kayıtsız servis portu tutuyor"  # SVCCTL4: the port answers, no recorded service_host holds it
 OLD_LINE = "eski sürüm çalışıyor, yeni kod için: JARVIS Yeniden Başlat"  # E7FRESH1
 HELD_LINE = "önceki sürüm açık; daha yeni bir sürüm gelene kadar böyle kalır"  # E7CTL1: he went back
+OFF_LINE = "eski sürüm çalışıyor; ana klasör main dalına dönene kadar böyle kalır"  # E7CTL1FIX: no new copy there
+FAILED_LINE = "eski sürüm açık; yeni sürüm açılmadı, daha yenisi gelene kadar böyle kalır"
+BUSY_LINE = "başka bir JARVIS komutu çalışıyor, biraz sonra yeniden dene"
 STORE, SWITCH = "build/app/store", "build/app/switch.json"  # E7CTL1: under --root; the copies, and which one opens
+FAILED, FAILED_KEEP = "build/app/failed.txt", 8  # commits whose copy did not open, one on a line; the last 8
+FAILED_TEXT = re.compile(rb"(?:[0-9a-f]{40}\n){1,8}")
+COMMAND_WAIT = 120.0  # seconds for another command of this home
 LOCK_WAIT = 120.0  # seconds for another start that is making a copy right now
 MAIN, HEAD_CAP = b"ref: refs/heads/main", 4096  # .git/HEAD of a checkout on main; bytes of it read at most
 STAYS = ("held", "not_newer_than_held")  # why app_release keeps the old version after he went back: no failure
@@ -138,6 +149,7 @@ class Version:
     folder: Path
     commit: str | None = None
     tidy: bool = False  # a good new start: old copies may go once it answers
+    note: str = ""  # one more line, said once it is open
 
 
 def norm(text) -> str:
@@ -342,17 +354,11 @@ def _version_text(root, rec) -> str:
     return f" sürüm {commit[:SHORT]}{word}"
 
 
-def _live_service(deps, recs) -> bool | None:
-    """Every record probed (fail closed): None when one is ambiguous, else whether a service_host lives."""
-    got = _states(deps, recs)
-    return None if got is None else any(r.kind == "service_host" and a for r, a in got)
-
-
-def _usable(root, copy, tidy=False) -> Version | None:
+def _usable(root, copy, tidy=False, note="") -> Version | None:
     """The stored copy as a Version when its marker names root as its home: the launcher refuses any other."""
     home = app_home.find(copy.folder)
     if type(home) is app_home.Home and home.path == Path(root):  # no marker: path is the copy itself
-        return Version(Path(copy.folder), copy.commit, tidy)
+        return Version(Path(copy.folder), copy.commit, tidy, note)
     return None
 
 
@@ -362,11 +368,51 @@ def _stored(root, commit) -> Version | None:
     return _usable(root, got) if type(got) is app_store.AppCopy else None
 
 
-def _last(root) -> Version:
-    """The version that is active now when its copy is whole, else the checkout."""
+def _state(root) -> app_switch.State:
     now = app_switch.read(Path(root) / SWITCH)
-    active = now.active if type(now) is app_switch.State else None
-    return (_stored(root, active) if active else None) or Version(Path(root))
+    return now if type(now) is app_switch.State else app_switch.State()
+
+
+def _before(root, state, skip=()) -> Version:
+    """The first whole one of state's active, previous and held version that is not in skip, else the checkout."""
+    for commit in (state.active, state.previous, state.held):
+        version = _stored(root, commit) if commit and commit not in skip else None
+        if version is not None:
+            return version
+    return Version(Path(root))
+
+
+def _last(root) -> Version:
+    """What opens when there is no new version: the active one, the one that ran before it, else the checkout."""
+    return _before(root, _state(root), _failed(root))
+
+
+def _name(version) -> str:
+    return f"son sağlam sürüm ({version.commit[:SHORT]})" if version.commit else "ana klasördeki kod"
+
+
+def _failed(root) -> tuple:
+    """The commits whose copy did not open, oldest first; () when the file is missing, too big or not ours."""
+    try:
+        with open(Path(root) / FAILED, "rb", buffering=0) as src:
+            raw = src.read(FAILED_KEEP * 41 + 1)  # one byte over the cap shows a file that is too big
+    except OSError:
+        return ()
+    return tuple(raw.decode("ascii").split()) if FAILED_TEXT.fullmatch(raw) else ()
+
+
+def _note_failed(root, bad, good) -> None:
+    """Add bad and take good (it opened) out. When it cannot be written, the next start only tries again."""
+    old = _failed(root)
+    new = (*(c for c in old if c not in bad and c != good), *bad)[-FAILED_KEEP:]
+    if new == old:
+        return
+    file = Path(root) / FAILED
+    try:
+        file.with_suffix(".tmp").write_bytes("".join(f"{c}\n" for c in new).encode("ascii"))
+        os.replace(file.with_suffix(".tmp"), file)
+    except OSError:
+        pass
 
 
 def _on_main(root) -> bool:
@@ -390,8 +436,7 @@ def _logon(root, deps):
 def _fall_back(root, deps, why) -> Version:
     """The last good version, and the one line that says so (why: a reason word, never a path or a text)."""
     version = _last(root)
-    where = f"son sağlam sürüm ({version.commit[:SHORT]})" if version.commit else "ana klasördeki kod"
-    deps.note = f"yeni sürüm hazırlanamadı ({why}); {where} açılıyor"
+    deps.note = f"yeni sürüm hazırlanamadı ({why}); {_name(version)} açılıyor"
     _say(deps, deps.note)
     return version
 
@@ -408,36 +453,37 @@ def _pick(root, deps) -> Version:
         head = app_version.read_commit(root)
         if type(head) is not app_version.Commit:
             return _fall_back(root, deps, head.reason)
-        got = app_release.newest(Path(root), Path(root) / STORE, Path(root) / SWITCH, head.sha, wait=LOCK_WAIT,
-                                 logon=_logon(root, deps), clock=deps.clock, sleep=deps.sleep)
+        if head.sha in _failed(root):
+            version = _last(root)
+            _say(deps, f"yeni sürüm ({head.sha[:SHORT]}) daha önce açılmadı; {_name(version)} açılıyor")
+            return version
+        got = app_release.newest(Path(root), Path(root) / STORE, Path(root) / SWITCH, head.sha, home=Path(root),
+                                 wait=LOCK_WAIT, logon=_logon(root, deps), clock=deps.clock, sleep=deps.sleep)
         if type(got) is not app_release.Ready:
             return _fall_back(root, deps, got.reason)
         why = got.kept_because
         if why is not None and why not in STAYS:
             return _fall_back(root, deps, why)
-        version = _usable(root, got, tidy=got.logon is None)
+        if got.commit in _failed(root):  # the switch file could not be put back after it did not open
+            version = _last(root)
+            _say(deps, f"sürüm ({got.commit[:SHORT]}) daha önce açılmadı; {_name(version)} açılıyor")
+            return version
+        version = _usable(root, got, tidy=got.logon is None, note=HELD_LINE if why is not None else "")
         if version is None:
             return _fall_back(root, deps, got.logon or "marker")
     except Exception as exc:  # no room, a locked file: JARVIS still opens
         return _fall_back(root, deps, type(exc).__name__)
     if got.logon is not None:
         _say(deps, f"oturum açılışı kaydı yenilenemedi ({got.logon})")
-    if why is not None:
-        _say(deps, HELD_LINE)
     return version
 
 
-def _answers(root, deps, commit) -> bool:
-    """Whether the recorded live service says it runs commit and its port answers, within START_WAIT."""
-    deadline = deps.clock() + START_WAIT
-    while True:
-        got = _states(deps, _records(deps, root) or ())
-        live = [r for r, a in got or () if r.kind == "service_host" and a]
-        if live and _version(root, live[0])[0] == commit and _port(root, deps) is not None:
-            return True
-        if deps.clock() >= deadline:
-            return False
-        deps.sleep(POLL)
+def _answers(root, deps, got, commit) -> bool:
+    """Whether a live recorded service runs commit and the port answers; any live one for the checkout (None)."""
+    live = [r for r, a in got if r.kind == "service_host" and a]
+    if commit is None:
+        return bool(live)
+    return any(_version(root, r)[0] == commit for r in live) and _port(root, deps) is not None
 
 
 def _tidy(root, deps) -> None:
@@ -457,32 +503,81 @@ def _spawn(deps, root, version=None) -> int:
     """The launcher out of version's folder (None: the checkout), always with root as the home."""
     argv = [sys.executable, "-m", "jarvis.face.launch", "--root", str(root)]
     stored = version is not None and version.commit is not None
-    if _call(deps.spawner, argv, *((str(version.folder), app_release.ENV) if stored else (str(root),))) is not True:
-        _say(deps, "başlatılamadı")
-        return 6
-    return 0
+    where = (str(version.folder), app_release.ENV) if stored else (str(root),)
+    return 0 if _call(deps.spawner, argv, *where) is True else 6
 
 
-def _poll(root, deps) -> int:
-    """A live service_host record within START_WAIT (injected clock and sleep) -> 0, else 5 (3: invalid),
+def _poll(root, deps, version) -> int:
+    """version answers within START_WAIT (injected clock and sleep) -> 0, else 5 without a line (3: invalid),
     or 7 when the port answers by then but its holder has no record (its registration failed)."""
     deadline = deps.clock() + START_WAIT
     while True:
         recs = _records(deps, root)
-        if recs is None:
+        got = None if recs is None else _states(deps, recs)
+        if got is None:
             return 3
-        live = _live_service(deps, recs)
-        if live is None:
-            return 3
-        if live:
+        if _answers(root, deps, got, version.commit):
             _say(deps, "açıldı")
             return 0
         if deps.clock() >= deadline:
-            if _unrecorded(root, deps):
-                return 7
-            _say(deps, "servis açılmadı")
-            return 5
+            alive = any(r.kind == "service_host" and a for r, a in got)
+            return 7 if not alive and _unrecorded(root, deps) else 5
         deps.sleep(POLL)
+
+
+def _put(root, deps, state) -> None:
+    """Make state the switch file when it is not already."""
+    if state == _state(root):
+        return
+    got = app_release.restore(Path(root) / STORE, Path(root) / SWITCH, state, wait=LOCK_WAIT, clock=deps.clock,
+                              sleep=deps.sleep)
+    if got is not None:
+        _say(deps, f"sürüm kaydı yazılamadı ({got.reason})")
+
+
+def _settle(root, deps, version, was, bad) -> None:
+    """version is open: the switch file and the logon entry name it, and what did not open is noted."""
+    if _state(root).active != version.commit:
+        same = version.commit == was.active or not (version.commit or bad)
+        _put(root, deps, was if same else app_switch.State(version.commit))
+        why = _logon(root, deps)(version.folder) if version.commit else None  # the checkout has no such entry
+        if why is not None:
+            _say(deps, f"oturum açılışı kaydı yenilenemedi ({getattr(why, 'reason', 'failed')})")
+    _note_failed(root, bad, version.commit)
+
+
+def _open(root, deps, version, was, self_pid, parent_pid) -> tuple:
+    """Open version, else what was active before, else the checkout -> (code, the last one tried). was: the
+    switch file before this command; it is put back when nothing opens, and then nothing is noted."""
+    bad = []
+    while True:
+        code = _spawn(deps, root, version) or _poll(root, deps, version)
+        if code == 0:
+            _settle(root, deps, version, was, bad)
+            return 0, version
+        end = code not in (5, 6) or version.commit is None
+        if not end:
+            bad.append(version.commit)
+            left = _clear(root, deps, self_pid, parent_pid)
+            end, code = left != 0, left or code
+        elif code in (5, 6):
+            _say(deps, "servis açılmadı" if code == 5 else "başlatılamadı")
+        if end:
+            _put(root, deps, was)
+            return code, version
+        after = _before(root, was, bad) if len(bad) < 2 else Version(Path(root))
+        deps.note = f"sürüm ({version.commit[:SHORT]}) açılmadı; {_name(after)} açılıyor"
+        _say(deps, deps.note)
+        version = after
+
+
+def _clear(root, deps, self_pid, parent_pid) -> int:
+    """End what the try that failed has recorded, so that the next one does not meet it."""
+    recs = _records(deps, root)
+    got = None if recs is None else _states(deps, recs)
+    if got is None:
+        return 3
+    return _end(root, deps, None, self_pid, parent_pid) if any(a for _, a in got) else 0
 
 
 def lock_pid(lock):
@@ -521,17 +616,32 @@ def _unrecorded(root, deps) -> bool:
     return True
 
 
-def _old_line(root) -> str:
-    """After geri the left version is held: a restart would not open it, so OLD_LINE would be wrong."""
-    now, head = app_switch.read(Path(root) / SWITCH), app_version.read_commit(root)
-    held = now.held if type(now) is app_switch.State else None
-    return HELD_LINE if held and type(head) is app_version.Commit and held == head.sha else OLD_LINE
+def _old_line(root, commit) -> str:
+    """The line of a live service that is older than the checkout: a restart is named only when it opens another."""
+    last = _last(root).commit
+    if not _on_main(root):
+        return OFF_LINE if last == commit else OLD_LINE
+    held, head = _state(root).held, app_version.read_commit(root)
+    if type(head) is not app_version.Commit:
+        return OLD_LINE
+    if head.sha in _failed(root):
+        return FAILED_LINE
+    return HELD_LINE if held and last == commit and (held == head.sha or not _newer(root, head.sha, held)) else OLD_LINE
 
 
-def start(root, deps, version=None) -> int:
+def _newer(root, commit, held) -> bool:
+    """The rule of app_release.newest after geri: only a descendant of the version he left opens."""
+    try:
+        stage_git.run(Path(root), "merge-base", "--is-ancestor", held, commit)
+    except Exception:  # it raises when it is not one
+        return False
+    return True
+
+
+def start(root, deps, self_pid=None, parent_pid=None) -> int:
     """A live recorded service gets only the launcher (its window, out of the same version), and one more line
     when it is older than the checkout; an unrecorded port holder gets one line and exit 7 (nothing started);
-    otherwise a cold start of version (None: _pick), a poll, and the old copies go once it answers."""
+    otherwise a cold start of _pick, or of what _open falls back to, and the old copies go once it answers."""
     recs = _records(deps, root)
     if recs is None:
         return 3
@@ -543,44 +653,52 @@ def start(root, deps, version=None) -> int:
         _say(deps, "zaten çalışıyor")
         commit, state = _version(root, live[0])
         if state == app_version.OLD:
-            _say(deps, _old_line(root))
-        return _spawn(deps, root, _stored(root, commit) if commit else None)
+            _say(deps, _old_line(root, commit))
+        # a commit that is noted as failed runs out of the checkout: its copy did not open
+        code = _spawn(deps, root, _stored(root, commit) if commit and commit not in _failed(root) else None)
+        if code:
+            _say(deps, "başlatılamadı")
+        return code
     if _unrecorded(root, deps):
         return 7
-    version = version or _pick(root, deps)
-    code = _spawn(deps, root, version) or _poll(root, deps)
-    if code == 0 and version.tidy and _answers(root, deps, version.commit):
+    was = _state(root)
+    code, version = _open(root, deps, _pick(root, deps), was, self_pid, parent_pid)
+    if code == 0 and version.note:
+        _say(deps, version.note)
+    if code == 0 and version.tidy:
         _tidy(root, deps)
     return code
 
 
 def back(root, deps, window=None, self_pid=None, parent_pid=None) -> int:
     """E7CTL1: the one way back (the tray entry and the Start menu link run it as the command geri). 0: the
-    version before this one is open; 8: there is none or it cannot open; else the code of the step that
-    failed. Code only: data, talk and the logon entry stay with root."""
-    now = app_switch.read(Path(root) / SWITCH)
-    previous = now.previous if type(now) is app_switch.State else None
-    if previous is None:
+    version before this one is open; 8: there is none or it does not open, then the one he had is open; else
+    the code of the step that failed. Code only: data, talk and the logon entry stay with root."""
+    was = _state(root)
+    if was.previous is None:
         _say(deps, "önceki sürüm yok, bir şey değişmedi")
         return 8
-    if _stored(root, previous) is None:
+    if _stored(root, was.previous) is None:
         _say(deps, "önceki sürüm bozuk, bir şey değişmedi")
         return 8
     code = _end(root, deps, window, self_pid, parent_pid)
     if code:
         return code
-    got = app_release.back(Path(root) / STORE, Path(root) / SWITCH, wait=LOCK_WAIT, logon=_logon(root, deps),
-                           clock=deps.clock, sleep=deps.sleep)
-    version = _usable(root, got) if type(got) is app_release.Ready else None
-    if version is not None:
+    if _unrecorded(root, deps):
+        return 7
+    got = app_release.back(Path(root) / STORE, Path(root) / SWITCH, home=Path(root), wait=LOCK_WAIT,
+                           logon=_logon(root, deps), clock=deps.clock, sleep=deps.sleep)
+    version, why = _usable(root, got) if type(got) is app_release.Ready else None, "açılmadı"
+    if version is None:
+        version, why = _before(root, was, (was.previous,)), getattr(got, "reason", "marker")
+    else:
         if got.logon is not None:
             _say(deps, f"oturum açılışı kaydı yenilenemedi ({got.logon})")
         _say(deps, f"önceki sürüm açılıyor ({version.commit[:SHORT]})")
-        return start(root, deps, version)
-    code = start(root, deps, _last(root))
-    if code:
+    code, version = _open(root, deps, version, was, self_pid, parent_pid)
+    if code or version.commit == was.previous:
         return code
-    _say(deps, f"önceki sürüme dönülemedi ({getattr(got, 'reason', 'marker')}); eldeki sürüm açık")
+    _say(deps, f"önceki sürüme dönülemedi ({why}); {_name(version)} açık")
     return 8
 
 
@@ -860,12 +978,32 @@ def run(argv, deps, self_pid=None, parent_pid=None) -> int:
         return install(root, deps)
     if cmd == "status":
         return status(root, deps)
+    return _alone(cmd, root, deps, window, self_pid, parent_pid)
+
+
+def _alone(cmd, root, deps, window, self_pid, parent_pid) -> int:
+    """E7CTL1FIX: start, stop, restart or geri while no other one of this home works, from the first look to tidy."""
+    folder = (Path(root) / SWITCH).parent
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError:  # command says it below
+        pass
+    with app_release.command(folder, wait=COMMAND_WAIT, clock=deps.clock, sleep=deps.sleep) as no:
+        if no is not None and no.reason == "busy":
+            _say(deps, BUSY_LINE)
+            return 9
+        if no is not None:  # a folder that cannot hold a lock: JARVIS must open and stop all the same
+            _say(deps, f"komut kilidi alınamadı ({no.reason})")
+        return _command(cmd, root, deps, window, self_pid, parent_pid)
+
+
+def _command(cmd, root, deps, window, self_pid, parent_pid) -> int:
     if cmd == "start":
-        return start(root, deps)
+        return start(root, deps, self_pid, parent_pid)
     if cmd == "geri":
         return back(root, deps, window[0] if window else None, self_pid, parent_pid)
     code = _end(root, deps, window[0] if window else None, self_pid, parent_pid)
-    return code or (start(root, deps) if cmd == "restart" else 0)
+    return code or (start(root, deps, self_pid, parent_pid) if cmd == "restart" else 0)
 
 
 def main(argv=None, deps=None) -> int:

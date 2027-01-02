@@ -1,9 +1,11 @@
 """E7CTL1: Başlat opens the newest main commit out of a stored copy, geri opens the one before it, and the old
 copies go only after the new one answers. Real git, app_release, app_home and run records on temp folders; the
 processes, the port, the clock and the logon entry are played by World of tests.test_jarvis_ctl."""
+import contextlib
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -108,6 +110,18 @@ class Case(unittest.TestCase):
     def damage(self, n):
         (self.store / self.c[n] / "app" / LAUNCH).write_bytes(b"# broken\n")
 
+    def dead(self, *numbers):
+        """The launcher of the copies of these commits starts and ends without a service."""
+        bad = {self.c[n] for n in numbers}
+        self.w.on_spawn = lambda: None if Path(self.w.spawns[-1][1]).parent.name in bad else self.serve()
+
+    def name(self, n):
+        return f"son sağlam sürüm ({self.c[n][:C.SHORT]})"
+
+    def falls(self, n, to):
+        """The line of a stored version that did not open, and what opens instead."""
+        return f"sürüm ({self.c[n][:C.SHORT]}) açılmadı; {to} açılıyor"
+
     def private(self):
         """Every file of data and talk: bytes and time."""
         return {p.relative_to(self.root).as_posix(): (p.read_bytes(), p.stat().st_mtime_ns)
@@ -182,15 +196,16 @@ class StartTests(Case):
         self.land(3)
         self.up = False  # the process is there, its port is silent
         self.assertEqual(self.run_cmd("restart"), 0)
-        self.assertEqual(self.opened(), self.c[3])
+        self.assertEqual((self.opened(), self.state()), ("checkout", (None, None, None)))  # c[3] and c[2] were silent
         self.assertEqual(self.copies(), set(self.c[:4]))
         seen = []
         tidy = app_release.tidy
         self.up = True
+        self.land(4)  # a version that did not answer is not tried again: a newer one is
         with mock.patch.object(app_release, "tidy", side_effect=lambda *a, **k: (
                 seen.append(self.service()), tidy(*a, **k))[1]):
             self.assertEqual(self.run_cmd("restart"), 0)
-        self.assertEqual((seen, self.copies()), ([True], set(self.c[1:4])))
+        self.assertEqual((self.opened(), seen, self.copies()), (self.c[4], [True], set(self.c[2:5])))
 
     def test_neg_no_cleanup_when_another_version_answers_or_none_opens(self):
         self.starts(0, 1, 2)
@@ -203,10 +218,12 @@ class StartTests(Case):
                 app_version.record(self.root, app_version.Commit(self.c[0]), self.pid, self.pid * 10)
             self.w.on_spawn = older
             self.assertEqual(self.run_cmd("restart"), 0)
+            self.assertEqual(self.opened(), "checkout")  # neither copy: what answered was not the one it opened
             self.w.on_spawn = None  # no service at all
             self.assertEqual(self.run_cmd("restart"), 5)
-            with mock.patch.object(C, "_answers", return_value=True):  # too late: "servis açılmadı" was said
-                self.assertEqual(self.run_cmd("restart"), 5)
+            self.w.on_spawn, spawns = lambda: (serve(), self.w.procs[self.pid].__setitem__(1, False)), len(self.w.spawns)
+            # the service is gone and something else answers on the port
+            self.assertEqual(self.run_cmd("restart", port_up=lambda _port: len(self.w.spawns) > spawns), 7)
         tidy.assert_not_called()
 
     def test_neg_marker_that_cannot_be_written_leaves_the_logon_entry_alone(self):
@@ -215,8 +232,9 @@ class StartTests(Case):
         self.land(1)
         with mock.patch.object(app_home, "write", return_value=app_home.Refused("locked")):
             self.assertEqual(self.run_cmd("restart"), 0)
-        self.assertEqual((self.logon, self.opened()), (before, "checkout"))
-        self.assertIn("yeni sürüm hazırlanamadı (locked); ana klasördeki kod açılıyor", self.w.lines)
+        self.assertEqual((self.logon, self.opened()), (before, self.c[0]))
+        self.assertIn(f"yeni sürüm hazırlanamadı (locked); son sağlam sürüm ({self.c[0][:C.SHORT]}) açılıyor",
+                      self.w.lines)
 
     def test_neg_no_cleanup_after_a_failed_logon_step_and_it_is_said(self):
         self.starts(0, 1, 2)
@@ -316,7 +334,7 @@ class BackTests(Case):
         for got in (app_release.Refused("busy"), app_release.Refused("disk")):
             with self.subTest(got), mock.patch.object(app_release, "back", return_value=got):
                 self.assertEqual(self.run_cmd("geri"), 8)
-                line = f"önceki sürüme dönülemedi ({got.reason}); eldeki sürüm açık"
+                line = f"önceki sürüme dönülemedi ({got.reason}); son sağlam sürüm ({self.c[1][:C.SHORT]}) açık"
                 self.assertEqual((self.w.lines[-1], self.w.alerts), (line, [line]))
                 self.assertEqual((self.opened(), self.service()), (self.c[1], True))
                 self.assertEqual(self.state(), (self.c[1], self.c[0], None))
@@ -327,6 +345,7 @@ class BackTests(Case):
         with mock.patch.object(app_release, "back", return_value=app_release.Refused("busy")):
             self.assertEqual(self.run_cmd("geri"), 5)
         self.assertNotIn("eldeki sürüm açık", " ".join(self.w.lines))
+        self.assertEqual([x for x in self.w.lines if x.endswith(" açık")], [])
 
     def test_neg_a_damaged_switch_file_has_no_previous_version(self):
         self.starts(0, 1)
@@ -337,6 +356,7 @@ class BackTests(Case):
                          (["önceki sürüm yok, bir şey değişmedi"], spawns, True))
 
     def test_neg_back_to_a_copy_whose_marker_names_another_home_opens_the_checkout(self):
+        """Only when nothing else is there (E7CTL1FIX): the version he had opens before the checkout."""
         self.starts(0, 1)
         other = self.root.parent / "other"
         other.mkdir()
@@ -348,8 +368,9 @@ class BackTests(Case):
             return got
         with mock.patch.object(app_release, "back", side_effect=back):
             self.assertEqual(self.run_cmd("geri"), 8)
-        self.assertEqual(self.w.lines[-1], "önceki sürüme dönülemedi (marker); eldeki sürüm açık")
-        self.assertEqual(self.opened(), "checkout")
+        self.assertEqual(self.w.lines[-1],
+                         f"önceki sürüme dönülemedi (marker); son sağlam sürüm ({self.c[1][:C.SHORT]}) açık")
+        self.assertEqual((self.opened(), self.state()), (self.c[1], (self.c[1], self.c[0], None)))
 
     def test_neg_a_stop_that_fails_keeps_the_version(self):
         self.starts(0, 1)
@@ -424,6 +445,376 @@ class BackTests(Case):
         self.assertEqual(waited[0], True)  # the service still ran while the window was going
         self.assertNotIn(700, self.w.terminated())
         self.assertEqual(self.opened(), self.c[0])
+
+
+CHECKOUT = "ana klasördeki kod"
+
+
+class FallBackTests(Case):
+    """E7CTL1FIX: the version asked for, the one before it, the checkout; each at most once per command."""
+
+    def test_neg_a_copy_that_does_not_open_falls_back_to_the_checkout_and_is_not_chosen_again(self):
+        self.dead(0)
+        self.assertEqual(self.run_cmd("start"), 0)
+        line = self.falls(0, CHECKOUT)
+        self.assertEqual((self.opened(), self.w.lines, self.w.alerts), ("checkout", [line, "açıldı"], [line]))
+        self.assertEqual((self.state(), C._failed(self.root)), ((None, None, None), (self.c[0],)))
+        spawns = len(self.w.spawns)
+        self.assertEqual(self.run_cmd("restart"), 0)
+        self.assertEqual((self.opened(), len(self.w.spawns)), ("checkout", spawns + 1))
+        self.assertIn(f"yeni sürüm ({self.c[0][:C.SHORT]}) daha önce açılmadı; {CHECKOUT} açılıyor", self.w.lines)
+        self.assertEqual(self.w.alerts, [])
+        self.starts(1)  # a newer commit is a new try
+        self.assertEqual(self.state(), (self.c[1], None, None))
+
+    def test_neg_a_launcher_that_does_not_start_falls_back_too(self):
+        self.starts(0)
+        self.land(1)
+        real, bad = self.w.spawner, self.c[1]
+        self.w.spawner = lambda argv, cwd, extra=(): False if bad in str(cwd) else real(argv, cwd, extra)
+        self.assertEqual(self.run_cmd("restart"), 0)
+        self.assertEqual(self.w.lines[-2:], [self.falls(1, self.name(0)), "açıldı"])
+        self.assertEqual((self.opened(), self.state()), (self.c[0], (self.c[0], None, None)))
+
+    def test_neg_the_version_before_opens_and_the_dead_one_is_not_met_again(self):
+        self.starts(0, 1, 2)
+        self.land(3)
+        self.dead(3)
+        with mock.patch.object(app_release, "tidy") as tidy:
+            self.assertEqual(self.run_cmd("restart"), 0)
+            self.assertEqual((self.opened(), self.w.alerts), (self.c[2], [self.falls(3, self.name(2))]))
+            spawns = len(self.w.spawns)
+            self.assertEqual(self.run_cmd("restart"), 0)
+        tidy.assert_not_called()
+        self.assertEqual((self.opened(), len(self.w.spawns)), (self.c[2], spawns + 1))
+        self.assertEqual(self.logon[-1], self.store / self.c[2] / "app")  # Windows opens the good one as well
+        self.assertEqual(self.state()[0], self.c[2])
+
+    def test_neg_three_tries_and_no_more(self):
+        self.starts(0, 1, 2)
+        self.land(3)
+        self.dead(1, 2, 3)
+        spawns = len(self.w.spawns)
+        self.assertEqual(self.run_cmd("restart"), 0)
+        self.assertEqual([Path(cwd).parent.name for _argv, cwd in self.w.spawns[spawns:-1]], [self.c[3], self.c[2]])
+        self.assertEqual((self.opened(), self.state()), ("checkout", (None, None, None)))
+        self.assertEqual([x for x in self.w.lines if "açılmadı" in x],
+                         [self.falls(3, self.name(2)), self.falls(2, CHECKOUT)])
+
+    def test_neg_nothing_opens_keeps_what_was_there(self):
+        self.starts(0, 1)
+        before = self.switch.read_bytes()
+        self.land(2)
+        self.w.on_spawn = None
+        self.assertEqual(self.run_cmd("restart"), 5)
+        self.assertEqual((self.opened(), self.w.lines[-1]), ("checkout", "servis açılmadı"))
+        self.assertEqual((self.switch.read_bytes(), C._failed(self.root)), (before, ()))
+
+    def test_neg_a_damaged_active_copy_opens_the_one_before_it_by_its_name(self):
+        self.starts(0, 1)
+        self.damage(1)
+        self.land(2)
+        with mock.patch.object(app_release, "newest", return_value=app_release.Refused("disk")):
+            self.assertEqual(self.run_cmd("restart"), 0)
+        self.assertEqual((self.opened(), self.w.alerts),
+                         (self.c[0], [f"yeni sürüm hazırlanamadı (disk); {self.name(0)} açılıyor"]))
+
+    def test_neg_a_silent_service_that_cannot_be_ended_ends_the_command(self):
+        self.starts(0)
+        self.land(1)
+        serve = self.serve
+        for change in ("stubborn", "denied"):
+            with self.subTest(change):
+                def stuck():
+                    serve()
+                    getattr(self.w, change).add(self.pid)
+                self.w.on_spawn, self.up, spawns = stuck, False, len(self.w.spawns)
+                self.assertNotEqual(self.run_cmd("restart"), 0)
+                self.assertEqual(len(self.w.spawns), spawns + 1)  # no second one beside it
+                self.w.stubborn.clear()
+                self.w.denied.clear()
+
+    def test_neg_another_commit_on_the_port_is_no_success(self):
+        self.starts(0)
+        self.land(1)
+        serve = self.serve
+
+        def other():
+            serve()
+            if self.opened() == self.c[1]:
+                app_version.record(self.root, app_version.Commit(self.c[0]), self.pid, self.pid * 10)
+        self.w.on_spawn = other
+        self.assertEqual(self.run_cmd("restart"), 0)
+        self.assertEqual((self.opened(), self.w.lines[-2:]), (self.c[0], [self.falls(1, self.name(0)), "açıldı"]))
+
+    def test_neg_a_silent_port_is_no_success(self):
+        self.starts(0)
+        self.land(1)
+        self.assertEqual(self.run_cmd("restart", port_up=lambda _port: self.service() and self.opened() != self.c[1]),
+                         0)
+        self.assertEqual(self.opened(), self.c[0])
+
+    def test_neg_a_service_that_ends_is_not_tidied_behind(self):
+        self.starts(0, 1, 2)
+        self.land(3)
+        spawns, serve = len(self.w.spawns), self.serve
+
+        def ends():
+            serve()
+            self.w.procs[self.pid][1] = False
+        self.w.on_spawn = ends
+        with mock.patch.object(app_release, "tidy") as tidy:
+            self.assertEqual(self.run_cmd("restart", port_up=lambda _port: len(self.w.spawns) > spawns), 7)
+        tidy.assert_not_called()
+        self.assertNotIn("açıldı", self.w.lines)
+
+    def test_neg_a_switch_that_cannot_be_put_back_is_said(self):
+        self.starts(0)
+        self.land(1)
+        self.dead(1)
+        with mock.patch.object(app_release, "restore", return_value=app_release.Refused("busy")):
+            self.assertEqual(self.run_cmd("restart"), 0)
+        self.assertEqual(self.opened(), self.c[0])
+        self.assertIn("sürüm kaydı yazılamadı (busy)", self.w.lines)
+
+    def test_neg_a_damaged_note_of_failures_counts_as_none(self):
+        note = self.root / C.FAILED
+        note.parent.mkdir(parents=True, exist_ok=True)
+        good = f"{self.c[0]}\n".encode()
+        for data in (b"", b"x", good * 9, good + b"z", good[:-1], good.upper().replace(b"\n", b"\r\n"), b"\xff" * 41,
+                     b"0" * 5_000_000):
+            with self.subTest(data[:50]):
+                note.write_bytes(data)
+                self.assertEqual(C._failed(self.root), ())
+        note.write_bytes(good * 8)
+        self.assertEqual(set(C._failed(self.root)), {self.c[0]})
+        note.unlink()
+        note.mkdir()
+        self.assertEqual(C._failed(self.root), ())
+        self.starts(0)  # and it opens
+
+    def test_neg_the_note_keeps_the_last_ones_only(self):
+        self.switch.parent.mkdir(parents=True, exist_ok=True)
+        for n in range(C.FAILED_KEEP + 3):
+            C._note_failed(self.root, [f"{n:040x}"], None)
+        want = tuple(f"{n:040x}" for n in range(3, C.FAILED_KEEP + 3))
+        self.assertEqual(C._failed(self.root), want)
+        C._note_failed(self.root, [], want[0])  # it opened
+        self.assertEqual(C._failed(self.root), want[1:])
+
+
+class GeriFallBackTests(Case):
+    def test_neg_geri_that_does_not_open_reopens_the_version_he_had(self):
+        self.starts(0, 1)
+        real, bad = self.w.spawner, self.c[0]
+        for how in ("dead", "no start"):
+            with self.subTest(how):
+                self.dead(0)
+                if how == "no start":
+                    self.w.spawner = lambda argv, cwd, extra=(): False if bad in str(cwd) else real(argv, cwd, extra)
+                self.assertEqual(self.run_cmd("geri"), 8)
+                line = f"önceki sürüme dönülemedi (açılmadı); {self.name(1)} açık"
+                self.assertEqual((self.w.lines[-1], self.w.alerts), (line, [line]))
+                self.assertEqual((self.opened(), self.service()), (self.c[1], True))
+                self.assertEqual(self.state(), (self.c[1], self.c[0], None))
+                self.assertEqual(self.run_cmd("restart"), 0)
+                self.assertEqual((self.opened(), self.w.alerts), (self.c[1], []))
+
+    def test_neg_geri_with_two_dead_versions_opens_the_checkout_by_its_name(self):
+        self.starts(0, 1)
+        self.dead(0, 1)
+        self.assertEqual(self.run_cmd("geri"), 8)
+        self.assertEqual((self.opened(), self.w.lines[-1]),
+                         ("checkout", f"önceki sürüme dönülemedi (açılmadı); {CHECKOUT} açık"))
+
+    def test_neg_a_dead_version_whose_switch_stayed_is_not_opened_by_the_next_start(self):
+        self.starts(0, 1)
+        self.dead(0)
+        with mock.patch.object(C.app_release, "restore", return_value=C.app_release.Refused("busy")):
+            self.assertEqual(self.run_cmd("geri"), 8)
+        self.assertEqual((self.opened(), self.state()), (self.c[1], (self.c[0], None, self.c[1])))
+        self.w.spawns.clear()
+        self.assertEqual(self.run_cmd("restart"), 0)
+        self.assertEqual((self.opened(), len(self.w.spawns)), (self.c[1], 1))
+        line = f"sürüm ({self.c[0][:C.SHORT]}) daha önce açılmadı; {self.name(1)} açılıyor"
+        self.assertEqual([x for x in self.w.lines if "açılmadı" in x], [line])
+        self.assertEqual(self.state(), (self.c[1], None, None))
+
+    def test_neg_a_version_that_loses_its_record_after_geri_is_not_kept(self):
+        self.starts(0, 1)
+        self.dead(0)
+        self.assertEqual(self.run_cmd("geri", port_up=lambda _port: self.opened() == self.c[0]), 7)
+        self.assertEqual(self.state(), (self.c[1], self.c[0], None))
+        self.assertEqual(self.run_cmd("start"), 0)
+        self.assertEqual(self.opened(), self.c[1])
+
+    def test_neg_a_held_version_that_opens_later_no_more_falls_back_to_the_one_he_left(self):
+        self.starts(0, 1)
+        self.assertEqual(self.run_cmd("geri"), 0)
+        self.dead(0)
+        self.assertEqual(self.run_cmd("restart"), 0)
+        self.assertEqual((self.opened(), self.state()), (self.c[1], (self.c[1], None, None)))
+        self.assertNotIn(C.HELD_LINE, self.w.lines)  # it is not the version before that is open
+
+    def test_neg_an_unrecorded_port_holder_stops_geri_before_the_switch_changes(self):
+        self.starts(0, 1)
+        before, spawns = self.switch.read_bytes(), len(self.w.spawns)
+        self.assertEqual(self.run_cmd("geri", port_up=lambda _port: True), 7)
+        self.assertEqual((self.switch.read_bytes(), len(self.w.spawns)), (before, spawns))
+
+    def test_neg_an_older_main_after_geri_keeps_the_held_version_without_a_line(self):
+        self.starts(0, 1, 2)
+        self.assertEqual(self.run_cmd("geri"), 0)
+        tree = git(self.root, "rev-parse", f"{self.c[0]}^{{tree}}").strip()
+        aside = git(self.root, "commit-tree", tree, "-p", self.c[0], "-m", "aside").strip()
+        for head in (self.c[0], aside):  # older than the version he left, and beside it
+            with self.subTest(head[:C.SHORT]):
+                git(self.root, "update-ref", "refs/heads/main", head)
+                self.assertEqual(self.run_cmd("restart"), 0)
+                self.assertEqual((self.opened(), self.state()), (self.c[1], (self.c[1], None, self.c[2])))
+                self.assertEqual((self.w.alerts, [x for x in self.w.lines if "hazırlanamadı" in x]), ([], []))
+                self.assertIn(C.HELD_LINE, self.w.lines)
+
+    def test_neg_a_held_version_that_does_not_answer_is_never_said_to_be_open(self):
+        self.starts(0, 1, 2)
+        self.assertEqual(self.run_cmd("geri"), 0)
+        serve = self.serve
+
+        def stuck():
+            serve()
+            self.w.stubborn.add(self.pid)
+        self.w.on_spawn, self.up = stuck, False
+        self.assertNotEqual(self.run_cmd("restart"), 0)
+        self.assertEqual(self.opened(), self.c[1])
+        self.assertNotIn(C.HELD_LINE, self.w.lines)
+
+
+class LineTests(Case):
+    """What a start beside a live, older service says: a restart is named only when it opens another version."""
+
+    def says(self, line):
+        self.assertEqual(self.run_cmd("start"), 0)
+        self.assertEqual(self.w.lines, ["zaten çalışıyor", line])
+
+    def test_neg_off_main_no_restart_is_advised(self):
+        self.starts(0)
+        git(self.root, "update-ref", "refs/heads/topic", self.c[1])
+        git(self.root, "symbolic-ref", "HEAD", "refs/heads/topic")
+        with mock.patch.object(C, "_last", return_value=C.Version(self.root, self.c[1])):
+            self.says(C.OLD_LINE)  # here a restart opens another one
+        self.says(C.OFF_LINE)
+        self.assertEqual(self.run_cmd("restart"), 0)
+        self.assertEqual(self.opened(), self.c[0])  # what the line says
+
+    def test_neg_after_geri_a_main_beside_it_is_no_reason_to_restart(self):
+        self.starts(0, 1, 2)
+        self.assertEqual(self.run_cmd("geri"), 0)
+        with mock.patch.object(C, "_last", return_value=C.Version(self.root, self.c[0])):
+            self.says(C.OLD_LINE)  # here a restart opens another one
+        self.says(C.HELD_LINE)
+        self.land(0)
+        self.says(C.HELD_LINE)
+        self.land(3)
+        self.says(C.OLD_LINE)
+        self.assertEqual(self.run_cmd("restart"), 0)
+        self.assertEqual(self.opened(), self.c[3])
+
+    def test_neg_a_new_version_that_did_not_open_is_no_reason_to_restart(self):
+        self.starts(0)
+        self.land(1)
+        self.dead(1)
+        self.assertEqual(self.run_cmd("restart"), 0)
+        self.says(C.FAILED_LINE)
+
+    def test_neg_no_restart_is_advised_that_opens_an_older_version(self):
+        self.starts(0, 1)
+        self.land(2)
+        self.dead(2)
+        self.assertEqual(self.run_cmd("restart"), 0)
+        with mock.patch.object(C, "_last", return_value=C.Version(self.root, self.c[0])):  # his own copy is damaged
+            self.says(C.FAILED_LINE)
+
+    def test_neg_the_window_of_a_version_whose_copy_failed_comes_out_of_the_checkout(self):
+        self.dead(0)
+        self.assertEqual(self.run_cmd("start"), 0)  # the service of the checkout runs c[0]
+        self.assertEqual(self.run_cmd("start"), 0)
+        self.assertEqual((self.opened(), self.w.lines), ("checkout", ["zaten çalışıyor"]))
+
+
+class OneCommandTests(Case):
+    """One command of this home at a time, from its first look to the end of tidy."""
+
+    def second(self, cmd):
+        """Another process starts ``cmd`` now: it waits on its own played clock and changes nothing."""
+        w = World()
+        code = C.main([cmd, "--root", str(self.root)], w.deps(port_up=lambda _port: self.service()))
+        self.assertEqual((code, w.lines, w.alerts), (9, [C.BUSY_LINE], [C.BUSY_LINE]))
+        self.assertEqual((w.spawns, w.terminated(), w.errors), ([], [], []))
+        self.assertGreaterEqual(w.t, C.COMMAND_WAIT)
+        self.seen.append(cmd)
+
+    def test_neg_two_commands_never_work_at_once(self):
+        self.starts(0, 1, 2)
+        self.seen = []
+        serve, tidy = self.serve, app_release.tidy
+        cmds = ("start", "restart", "stop", "geri")
+
+        def opening():
+            for cmd in cmds:
+                self.second(cmd)
+            serve()
+
+        def tidying(*args, **kw):
+            for cmd in cmds:
+                self.second(cmd)
+            return tidy(*args, **kw)
+        self.w.on_spawn = opening
+        self.land(3)
+        with mock.patch.object(app_release, "tidy", side_effect=tidying):
+            self.assertEqual(self.run_cmd("restart"), 0)
+        self.assertEqual((self.seen, self.opened()), ([*cmds, *cmds], self.c[3]))
+        self.seen = []
+        self.assertEqual(self.run_cmd("geri"), 0)
+        self.assertEqual((self.seen, self.opened()), ([*cmds], self.c[2]))
+        self.seen, end = [], C.stop
+        with mock.patch.object(C, "stop", side_effect=lambda *a, **k: (self.second("start"), end(*a, **k))[1]):
+            self.assertEqual(self.run_cmd("stop"), 0)
+        self.assertEqual((self.seen, self.service()), (["start"], False))
+
+    def test_neg_a_second_command_works_once_the_first_is_done(self):
+        folder, w, freed = self.switch.parent, self.w, []
+        folder.mkdir(parents=True, exist_ok=True)
+
+        def sleep(seconds):  # the first ends while the second waits
+            w.t += seconds
+            if not freed and w.t > 5:
+                freed.append(first.__exit__(None, None, None))
+        first = app_release.command(folder, wait=0)
+        self.assertIsNone(first.__enter__())
+        self.assertEqual(self.run_cmd("start", sleep=sleep), 0)
+        self.assertEqual((len(freed), self.opened()), (1, self.c[0]))
+
+    def test_neg_a_lock_of_a_dead_process_does_not_block(self):
+        folder = self.switch.parent
+        folder.mkdir(parents=True, exist_ok=True)
+        code = ("import os, sys\nfrom jarvis import app_release\n"
+                "got = app_release.command(sys.argv[1], wait=0)\n"
+                "os._exit(7 if got.__enter__() is None else 1)\n")
+        child = subprocess.run([sys.executable, "-c", code, str(folder)], cwd=ROOT, capture_output=True)
+        self.assertEqual(child.returncode, 7, child.stderr)
+        left = [p for p in folder.iterdir() if p.suffix == ".lock"]
+        self.assertEqual(len(left), 1)  # the file of the dead one is still there
+        self.assertEqual(self.run_cmd("start"), 0)
+        self.assertEqual((self.opened(), self.w.lines), (self.c[0], ["açıldı"]))
+        self.assertLess(self.w.t, C.COMMAND_WAIT)
+        left[0].write_bytes(b"4711 somebody\n")
+        self.assertEqual(self.run_cmd("stop"), 0)
+
+    def test_neg_a_lock_that_cannot_be_made_is_said_and_jarvis_opens(self):
+        with mock.patch.object(app_release, "command", lambda *a, **k: contextlib.nullcontext(
+                app_release.Refused("lock_linked"))):
+            self.assertEqual(self.run_cmd("start"), 0)
+        self.assertEqual((self.w.lines[0], self.opened()), ("komut kilidi alınamadı (lock_linked)", self.c[0]))
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows only")

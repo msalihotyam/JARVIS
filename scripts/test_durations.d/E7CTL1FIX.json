@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_app_rollback.FallBackTests": 16.0, "tests.test_app_rollback.GeriFallBackTests": 7.0, "tests.test_app_rollback.LineTests": 5.0, "tests.test_app_rollback.OneCommandTests": 7.0, "tests.test_app_release.HomeTests": 4.0, "tests.test_app_release.RestoreTests": 3.0, "tests.test_app_release.CommandTests": 3.0}}

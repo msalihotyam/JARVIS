@@ -21,12 +21,19 @@ from tests.test_app_store import commit, git, new_repo
 ABSENT = "f" * 40
 
 
-def newest(*args, logon=lambda _folder: None, **kw):
-    return app_release.newest(*args, logon=logon, **kw)
+HOME = Path(os.environ["TEMP"]).resolve()  # only a name in the mark of a copy: nothing is read or written there
 
 
-def back(*args, logon=lambda _folder: None, **kw):
-    return app_release.back(*args, logon=logon, **kw)
+def mark(folder):
+    assert type(app_home.write(folder, home=HOME)) is app_home.Ok
+
+
+def newest(*args, logon=mark, home=HOME, **kw):
+    return app_release.newest(*args, logon=logon, home=home, **kw)
+
+
+def back(*args, logon=mark, home=HOME, **kw):
+    return app_release.back(*args, logon=logon, home=home, **kw)
 
 
 class ReleaseCase(unittest.TestCase):
@@ -43,6 +50,7 @@ class ReleaseCase(unittest.TestCase):
         cls.template.mkdir()
         for one in cls.commits[:4]:
             make_copy(cls.repo, one, cls.template)
+            mark(cls.template / one / "app")
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="case-", dir=self.top)
@@ -179,7 +187,7 @@ class NewestTests(ReleaseCase):
         child = [sys.executable, "-c", "import a"]
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("PYTHON")}
         subprocess.run(child, cwd=ready.folder / "jarvis", env={**env, **dict(ready.env)}, check=True)
-        (ready.folder / app_home.MARKER).write_bytes(b"{}")
+        mark(ready.folder)
         self.assertEqual(self.newest(3), ready)
         subprocess.run(child, cwd=ready.folder / "jarvis", env=env, check=True)
         self.assertEqual(self.newest(3), Refused("active_extra_file"))  # why the variable is needed
@@ -306,6 +314,7 @@ class TidyTests(ReleaseCase):
         self.assertEqual(self.tidy(), self.tidied(removed=[0], leftovers_removed=[3], leftovers_stuck=[2]))
         self.assertEqual((clean.exists(), foreign.exists()), (False, True))
         for index in (3, 2):
+            (self.app(index) / app_home.MARKER).unlink()
             self.assertEqual(check_copy(self.base, self.commits[index]).commit, self.commits[index])
 
     def test_neg_a_copy_with_a_foreign_file_stays_whole_and_is_reported(self):
@@ -356,6 +365,126 @@ class TidyTests(ReleaseCase):
         with patch.object(app_release, "list_copies", side_effect=answers):
             self.assertEqual(self.tidy(), Refused("unreadable"))
         self.assertEqual(self.listed(), [3, 2, 1, 0])
+
+
+class HomeTests(ReleaseCase):
+    """E7CTL1FIX: a folder is Ready only when its mark names the home that was asked for."""
+
+    def unmark(self, *indices):
+        for index in indices:
+            (self.app(index) / app_home.MARKER).unlink()
+
+    def test_neg_a_folder_marked_for_another_home_is_never_ready(self):
+        self.unmark(0, 3)
+        other = self.tmp.resolve() / "another"
+        other.mkdir()
+        for why, said in (("not_marked", None), ("locked", Refused("locked"))):
+            def step(folder, said=said):
+                app_home.write(folder, home=other)  # refused for 1, which is marked for HOME
+                return said
+            with self.subTest(why):
+                self.put(1, 0)
+                got = self.newest(3, logon=step)
+                self.assertEqual((got.folder, got.kept_because), (self.app(1), why))
+                self.assertEqual(self.state(), (1, 0, None))
+                self.assertEqual(self.back(logon=step), Refused(why))
+                self.assertEqual(self.state(), (1, 0, None))
+                self.assertEqual(Path(app_home.find(self.app(3)).path), other)
+                self.put(0)  # the last good one is not of this home either
+                self.assertIsInstance(self.newest(3, logon=step), Refused)
+
+    def test_neg_a_folder_without_a_mark_is_never_ready(self):
+        self.unmark(0, 3)
+        self.put(1, 0)
+        got = self.newest(3, logon=lambda _folder: None)
+        self.assertEqual((got.folder, got.kept_because), (self.app(1), "not_marked"))
+        self.assertEqual(self.back(logon=lambda _folder: None), Refused("not_marked"))
+        # without a mark a folder counts as its own home: asked for by that name it is no copy of it either
+        self.assertEqual(self.back(logon=lambda _folder: None, home=self.app(0).resolve()), Refused("not_marked"))
+        self.assertEqual(self.state(), (1, 0, None))
+
+    def test_neg_odd_homes_are_refused(self):
+        self.put(1, 0)
+        for home in (None, 7, b"x", "", [], "a\0b"):
+            with self.subTest(home):
+                self.assertIsInstance(self.newest(3, home=home), Refused)
+                self.assertIsInstance(self.back(home=home), Refused)
+        self.assertEqual(self.state(), (1, 0, None))
+
+
+class RestoreTests(ReleaseCase):
+    def restore(self, state, **kw):
+        return app_release.restore(self.base, self.file, state, **{"wait": 0, **kw})
+
+    def test_a_state_is_put_back_and_an_empty_one_removes_the_file(self):
+        self.put(3, None, None)
+        before = app_switch.State(self.commits[1], self.commits[0])
+        self.assertIsNone(self.restore(before))
+        self.assertEqual(app_switch.read(self.file), before)
+        for _ in range(2):  # the second time there is no file any more
+            self.assertIsNone(self.restore(app_switch.State()))
+            self.assertFalse(self.file.exists())
+
+    def test_neg_a_state_that_no_later_read_takes_is_never_written(self):
+        self.put(1, 0)
+        before, (a, b, c) = self.file.read_bytes(), self.commits[:3]
+        for odd in ((5,), ("x",), (a, a), (a, b, c), (None, b), (None, None, b), (a.upper(),)):
+            with self.subTest(odd):
+                self.assertEqual(self.restore(app_switch.State(*odd)), Refused("bad_state"))
+                self.assertEqual(self.file.read_bytes(), before)
+
+    def test_neg_refusals_leave_the_file_alone(self):
+        self.put(1, 0)
+        before = self.file.read_bytes()
+        state = app_switch.State(self.commits[3])
+        for why, got in (("bad_wait", self.restore(state, wait=-1)), ("failed", self.restore(None)),
+                         ("bad_path", app_release.restore(self.base, None, state, wait=0)),
+                         ("base_missing", app_release.restore(self.tmp / "gone", self.file, state, wait=0))):
+            with self.subTest(why):
+                self.assertEqual(got, Refused(why))
+        with _locked(self.base / ".app_release") as mine:
+            self.assertTrue(mine)
+            self.assertEqual(self.restore(state), Refused("busy"))
+        self.assertEqual(self.file.read_bytes(), before)
+
+
+class CommandTests(ReleaseCase):
+    """The lock of a whole command: the same kind as the one of the store, in a file of its own."""
+
+    def enter(self, folder=None, **kw):
+        with app_release.command(self.tmp if folder is None else folder, **{"wait": 0, **kw}) as refused:
+            return refused
+
+    def test_neg_a_second_one_waits_and_then_says_busy(self):
+        now = [0.0]
+        with app_release.command(self.tmp, wait=0) as first:
+            self.assertIsNone(first)
+            self.assertEqual(self.enter(wait=3, clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s)),
+                             Refused("busy"))
+            self.assertGreaterEqual(now[0], 3)
+            self.assertEqual(self.newest(3), self.ready(3))  # the store is not locked by it
+        self.assertIsNone(self.enter())
+
+    def test_neg_an_error_inside_goes_on_and_frees_the_lock(self):
+        with self.assertRaisesRegex(ValueError, "mine"), app_release.command(self.tmp, wait=0):
+            raise ValueError("mine")
+        self.assertIsNone(self.enter())
+
+    def test_neg_bad_input_is_a_refusal(self):
+        self.put(1)
+        for why, folder, wait in (("bad_wait", self.tmp, -1), ("bad_wait", self.tmp, float("nan")),
+                                  ("bad_wait", self.tmp, "1"), ("bad_base", None, 0), ("failed", self.tmp / "gone", 0),
+                                  ("base_missing", self.file, 0)):
+            with self.subTest(why, folder=folder), app_release.command(folder, wait=wait) as refused:
+                self.assertEqual(refused, Refused(why))
+        self.assertFalse((self.tmp / "gone").exists())
+
+    def test_neg_a_linked_lock_file_is_never_followed(self):
+        target = self.tmp / "target"
+        target.mkdir()
+        _winapi.CreateJunction(str(target), str(self.tmp / "command.lock"))
+        self.assertEqual(self.enter(), Refused("lock_linked"))
+        self.assertEqual(list(target.iterdir()), [])
 
 
 class LockTests(ReleaseCase):

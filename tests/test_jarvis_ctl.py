@@ -25,6 +25,7 @@ from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, each, narrow_std
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import jarvis_ctl as C  # noqa: E402
+from jarvis import app_release  # noqa: E402
 from jarvis import run_registry as R  # noqa: E402
 
 SELF, PARENT = 90000, 90001
@@ -720,6 +721,15 @@ class EnvSourceTests(unittest.TestCase):
         self.assertEqual((argv, kw["cwd"], kw["shell"]), (["py", "-m", "jarvis.face.launch"], "C:\\r", False))
         self.assertNotIn("GIT_DIR", kw["env"])
         self.assertEqual(kw["env"].get("JARVIS_X"), "1")
+
+    def test_neg_the_copy_gets_the_environment_of_the_release(self):
+        """What the release adds reaches the real child, also over a value of the parent."""
+        fake, extra = mock.MagicMock(), dict(app_release.ENV)
+        self.assertTrue(extra)
+        with mock.patch.object(C, "subprocess", fake), mock.patch.dict(os.environ, dict.fromkeys(extra, "parent")):
+            self.assertIs(C.spawn(["py"], "C:\\r", app_release.ENV), True)
+        env = fake.Popen.call_args.kwargs["env"]
+        self.assertEqual({key: env.get(key) for key in extra}, extra)
 
     def test_source_names_no_process_lister(self):
         text = (ROOT / "scripts" / "jarvis_ctl.py").read_text(encoding="utf-8")
