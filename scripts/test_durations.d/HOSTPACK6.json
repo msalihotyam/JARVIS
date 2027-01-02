@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_first_use_day.KeepTests": 6.0,
+    "tests.test_first_use_crash.RestartLinesTests": 12.0
+  }
+}

@@ -35,7 +35,7 @@ import jarvis.owned_process as owned_process
 import jarvis.router_tr as router_tr
 import jarvis.talk_topics_src as talk_topics_src
 import jarvis.voice_job as voice_job
-from jarvis.brain_port import FAILURES, BrainPort, Failure, Packets, Reply
+from jarvis.brain_port import FAILURES, BrainPort, Failure, Packets, Reply, _landed
 from jarvis.brain_standby import BrainStandby
 from jarvis.face.port import (CHIP_KINDS, CHIP_STATES, HOLO_KINDS, JOB_RUNNING_CAP, LOCAL_DEVICE, MAX_HOLO_CHARS,
                               MAX_LABEL_CHARS, MAX_SIZE,
@@ -200,6 +200,7 @@ class KeyedFile:
         self._lock = threading.Lock()
         self._lines = None  # key -> line, in file order
         self._newline = False  # the file ends mid-line: start the next write on a new line
+        self.beside = None  # DAYKEEP1: key -> the note line that goes into the same write, right after it; or None
 
     def _load(self):
         if self._lines is None:
@@ -233,6 +234,11 @@ class KeyedFile:
             if key in lines:
                 return "exists"
             blob = ("\n" if self._newline else "") + json.dumps(line) + "\n"  # ensure_ascii: lone surrogates escaped
+            note = self.beside(key) if self.beside is not None else None
+            if note is not None and note["key"] not in lines:  # one write: a cut leaves the line without its note, never the reverse
+                blob += json.dumps(note) + "\n"
+            else:
+                note = None
             try:
                 self._path.parent.mkdir(parents=True, exist_ok=True)
                 with self._path.open("a", encoding="ascii", newline="\n") as handle:
@@ -243,6 +249,8 @@ class KeyedFile:
                 self._lines = None  # a partial write may have landed: reload before the next answer
                 return "unknown"
             lines[key], self._newline = dict(line), False
+            if note is not None:
+                lines[note["key"]] = note
             return "ok"
 
 
@@ -624,6 +632,31 @@ class _PortBrain:
                 while len(self._outputs) > 256:
                     del self._outputs[next(iter(self._outputs))]
 
+    def files_note(self, key):
+        """DAYKEEP1: the note line that keeps a reply's file names and states beside it in the record, or None.
+
+        A line of its own, like the recovery notes: talk_boundary takes a record of exactly four fields, so a fifth one in
+        the reply's line would cost an older build the whole reply; a line it does not know it leaves out."""
+        with self._olock:
+            names, states = self._outputs.get(key, ((), ())) if type(key) is str else ((), ())
+        if not names:
+            return None
+        return {"key": "files:" + key[len("reply:"):],
+                "files": [[name, state] for name, state in zip(names, states or ("",) * len(names))]}
+
+    def restore(self, log):
+        """DAYKEEP1: fill the chips of the newest replies from the record at start, and keep the coming ones in it. A
+        doubtful entry drops the chips of its own row only."""
+        log.beside = self.files_note
+        try:
+            lines = log.read()
+        except Exception:  # noqa: BLE001 - an unreadable record costs the chips, never the start
+            return
+        for line in lines:
+            got = _noted_files(line)
+            if got is not None:
+                self._keep("in:pc:" + line["key"][len("files:"):], *got)
+
     def outputs_for(self, key):
         """BRAINOUTCHIP1: the file names a reply's turn wrote (names only, never read back); () when none."""
         with self._olock:
@@ -635,6 +668,20 @@ class _PortBrain:
         with self._olock:
             files, states = self._outputs.get(key, ((), ())) if type(key) is str else ((), ())
         return states if files is names else ()
+
+
+def _noted_files(line):
+    """DAYKEEP1: (names, states) of a files note, or None. The same check as what the brain gives (brain_port._landed), but a
+    name it would leave out makes the whole note doubtful: a part of the files is never shown as all of them."""
+    if type(line) is not dict or type(line.get("key")) is not str or not line["key"].startswith("files:"):
+        return None
+    files = line.get("files")
+    if type(files) is not list or any(type(x) is not list or len(x) != 2 for x in files):
+        return None
+    names, states = tuple(x[0] for x in files), tuple(x[1] for x in files)
+    if any(type(s) is not str or s not in CHIP_STATES for s in states) or not names or _landed(names, ())[0] != names:
+        return None
+    return None if len(set(names)) != len(names) else (names, states)
 
 
 def local_offset(now):
@@ -982,7 +1029,9 @@ class LocalService:
             if feed is None:
                 feed = default_feed(root, clock, focus)
             # ATTINTAKE1R: service_host injects the blob store and the index (import allowance); none -> not_available
-            return cls(Inbox(), log, _PortBrain(brain), _Clock(clock, after),
+            port_brain = _PortBrain(brain)
+            port_brain.restore(log)
+            return cls(Inbox(), log, port_brain, _Clock(clock, after),
                        view=view, lock=lock, boot=boot, feed=feed, feed_clock=clock, focus=focus,
                        requests=conv_request.Writer(Path(talk) / "state"), wall=time.time,
                        files=files, attachments=attachments, tz=local_offset)
@@ -1490,6 +1539,8 @@ class LocalService:
                 job = make_job(run_id, "work_run", title[:TITLE_CAP], "queued", None, can_cancel, since, None)
                 if type(job) is Job:  # a refused row is left out; the other jobs stay
                     snapshot.append(job)
+            before = getattr(self._jobs, "finished_before", None)  # DAYKEEP1: what ended before this start
+            snapshot += before() if callable(before) else []
             pane = jobs_view.build(build_view(snapshot), self._stop_reasons)
             offers = getattr(self._starts, "offers", None)  # VXMARK1: {run id: the question before a real run}
             asked = offers() if callable(offers) else {}

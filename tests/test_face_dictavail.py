@@ -194,7 +194,8 @@ class HostFlagTests(Audited):
                    save=lambda _key: None, save_address=lambda *_a: None)
         parts = {"store": lambda: store, "brain": Brain, "clock": lambda: float(next(ticks)), "wall": lambda: NOW,
                  "dictation": lambda talk: dictation_part(talk, str(root)),
-                 "tts": lambda: (NS(speak=lambda _t: b""), ""), "serve": serve}
+                 "tts": lambda: (NS(speak=lambda _t: b""), ""), "serve": serve,
+                 "ledger": lambda _root: ("there", ())}  # LEDGERBIRTH1: the start opens no database in these tests
         host = service_host.build(root, service_config.ServiceConfig(port=47123), parts)
         self.assertIsNone(host.start(say=lambda _l: None))
         self.addCleanup(host.stop, 5.0)

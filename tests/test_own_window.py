@@ -18,7 +18,6 @@ from PySide6.QtGui import QGuiApplication  # noqa: E402
 
 from jarvis import job_sources, start_dialog, work_intake, work_live_ports  # noqa: E402
 from jarvis.face import keystore, net_client, net_server, port, service_config, view, wire  # noqa: E402
-from jarvis.memory import SQLiteMemoryStore  # noqa: E402
 from tests import test_face_service_host as tsh  # noqa: E402
 from tests import test_live_mark  # noqa: E402
 from tests import test_live_resume as tlr  # noqa: E402
@@ -112,7 +111,6 @@ class WindowCase(test_live_mark.LiveCase):
 
     def serve(self, **more):
         self.boot(intake=Kids(str(self.temp / "projeler" / "kelime-sayaci")), names=(), store=lambda: self.store, **more)
-        SQLiteMemoryStore(self.root / "data" / "jarvis.db")  # the temp root's own
         self.own = self.connect(self.remote(self.keep["key"]))
 
     def remote(self, key, far=False):
@@ -250,6 +248,20 @@ class OwnWindowTests(WindowCase):
         self.need(window, lambda: self.live(window, "done"), "the stopped run")
         self.assertIsNone(window.last_refusal)
         self.assertEqual(len(self.runs()), 1)
+
+    def test_the_walk_from_an_empty_home_reaches_the_real_run(self):
+        """LEDGERBIRTH1: a PC where the old application never ran: there is nothing at all under the root."""
+        home = self.temp / "new-pc"
+        home.mkdir()
+        self.serve(root=home, default_cards=True)
+        self.assertEqual([p.name for p in (home / "data").glob("jarvis.db*")], ["jarvis.db"])  # before any click
+        self.assertEqual([line for line in self.said if "iş kaydı" in line], [])
+        window = self.own
+        self.assertEqual(self.to_the_real_button(window), QUESTION)
+        self.assertEqual((self.runs(), self.mark()), ([], None))
+        window.goJob(self.run_id)
+        self.need(window, self.runs, "the run")
+        self.assertEqual((len(self.runs()), self.mark()["run"]), (1, self.run_id))
 
     def test_two_clicks_make_one_child(self):
         self.serve()

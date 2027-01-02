@@ -7,6 +7,8 @@ registry -> local_pair.ensure -> LocalService -> loopback server (127.0.0.1, loc
 what started, in reverse order, and returns StartFailure(step, reason).
 SVCCTL4: the identity record belongs to the lock: main's on_lock callback writes it right after the lock is
 won, before the slow steps, so a stop during the start finds this process; a failed start takes it away again.
+LEDGERBIRTH1: then, still before anything that needs it, the work ledger is made when this PC has none
+(job_sources.first_ledger); one that cannot be made is one line and the service runs on.
 E7FRESH1: next to that record it writes the commit its code came from (app_version), read before the start; a
 version that cannot be read or written is one line and the service runs on.
 Telegram (K24) is built by talk_tg_wire only when telegram_live is true and telegram_chat is valid; the bot's
@@ -651,6 +653,25 @@ def _lapsed_line(titles, count):
             "İstersen işi Kalanlar'a başka sözlerle yeniden ekle.")
 
 
+def _cut_line(titles, count):
+    """DAYKEEP1: the one line about the jobs the end of the service cut. The sweep also closes one that only stood in the queue."""
+    return (f"Jarvis yeniden başladı; onayladığın iş yarım kaldı ya da hiç başlamadı: {_names(titles, count)}. "
+            "Kendiliğinden yeniden başlamaz. İstersen işi Kalanlar'a başka sözlerle yeniden ekle.")
+
+
+def _cut_live_line(titles, count):
+    """The same where a cut run can go on."""
+    return (f"Jarvis yeniden başladı; çalışan iş yarım kaldı: {_names(titles, count)}. Kendiliğinden yeniden başlamaz. "
+            "Kalanlar'da “Devam et” görünüyorsa iş kaldığı yerden sürer; yoksa işi Kalanlar'a başka sözlerle yeniden ekle.")
+
+
+# DAYKEEP1: the faults of a start that take something away from him, each one row in the chat; all others stay on the console
+_START_FAULTS = {
+    "topics": "Konular okunamadı; konu listesi şu an boş.",
+    "journal": "Dünün ve bugünün iş kaydı okunamadı; biten işler listede görünmüyor.",
+}
+
+
 def _gone_line(titles, count):
     """V2RESTARTKEEP1: the one line about the cards and questions a restart closed. titles: the texts of those that are known."""
     return (f"Jarvis yeniden başladı; yanıtını bekleyen plan kartı ya da proje sorusu kapandı: {_names(titles, count)}. "
@@ -757,7 +778,8 @@ class WorkStarts:
     def bind(self, say, show_card, changed, row_text):
         self._ui = (say, show_card, changed, row_text)
         gone, waited, lapsed = [], {}, []
-        for item_id in self._marks():  # read before anything of this run can wait
+        marks = self._marks()
+        for item_id in marks:  # read before anything of this run can wait
             rec = job_sources.waiting_yes(self._folder / "start_waits" / item_id)
             if rec is None:
                 gone.append(item_id)
@@ -777,6 +799,10 @@ class WorkStarts:
             self._spawn(self._tell_gone, waited, _waited_line)
         if lapsed:
             self._spawn(self._tell_gone, lapsed, _lapsed_line)
+        cut = [one for one in dict.fromkeys(run[5:21] for run in getattr(self._runs, "cut", ()))
+               if _is_item(one) and one not in marks]  # DAYKEEP1: a marked one has its line above
+        if cut:
+            self._spawn(self._tell_gone, cut, _cut_line if self._live is None else _cut_live_line)
         if self._spawn(self._pumps) is not None:
             self.can_start = False  # without the pump a queued run would wait for ever
         if self._commands is not None:
@@ -2535,7 +2561,7 @@ def default_parts() -> dict:
             "attention_focus": (ui_input.last_input_ms, attn_focus.read_locked, attn_focus.read_notification_state),
             "day_interval": DAY_INTERVAL,
             "phone_budget": PHONE_BUDGET, "listen_wait": LISTEN_WAIT, "dictation": dictation.default_transcriber,
-            "voice": voice_decode.for_phone, "tts": tts_engine.make_tts, "work": _work_runs, "starts": _work_starts, "live_roots": _live_roots, "live_programs": _live_programs, "cards": _card_pieces,
+            "voice": voice_decode.for_phone, "tts": tts_engine.make_tts, "work": _work_runs, "starts": _work_starts, "ledger": job_sources.first_ledger, "live_roots": _live_roots, "live_programs": _live_programs, "cards": _card_pieces,
             "screen": dora_screen.screen, "tz": local_service.local_offset,
             "output_folder": None,  # CHATFILEWIRE1: the file folder of an injected brain; None refuses output_get
             # BRAINPICK3A: the provider catalog's path, or root -> path; None refuses brain_choice "not_available"
@@ -2566,6 +2592,7 @@ class Host:
         self._records = self._warm = None  # E1WIRE2RL: the owed chat records and the warm state they follow
         self._attention = self._attn_closer = None  # E3SERVICE1: the alert ladder and the one thread that closes it
         self._work = None  # JOBPROC1: the work-run children (job_sources.WorkRuns)
+        self._new_ledger = False  # LEDGERBIRTH1: True when this start made the ledger
         self._servers = {}
         self._wake, self._halt = _Wake(), threading.Event()
         self._undo = None  # SVCCTL4: takes back what on_lock wrote, for a start that fails after the lock
@@ -2619,6 +2646,7 @@ class Host:
         self._lock = lock
         if callable(on_lock):  # still the lock step: before any step that can take long
             self._undo = on_lock()
+        self._first_ledger(root, say)
         self._begin("registry", say)
         registry = self._registry = p["registry"](root)
         listed = registry.list()
@@ -2638,6 +2666,7 @@ class Host:
         if type(listed) is tuple:
             self._devices = sum(1 for d in listed if d.revoked is False)
         self._begin("local_service", say)
+        self._faults = set()  # DAYKEEP1: keys of _START_FAULTS
         got = self._make_service(root, say, device.device_id)
         if got is not None:
             return got
@@ -2664,6 +2693,18 @@ class Host:
         self._day_thread = timer
         self._attn("start", say)
         return None
+
+    def _first_ledger(self, root, say):
+        """LEDGERBIRTH1: under the instance lock, once per start; whatever goes wrong there never stops the service."""
+        try:
+            word, left = self._p["ledger"](root)
+        except Exception:  # noqa: BLE001
+            word, left = "raised", ()
+        for name in left:
+            say("iş kaydı: yarım kalmış dosya kullanılmadı: " + name)
+        if word not in ("there", "made"):
+            say("iş kaydı oluşturulamadı: " + word)
+        self._new_ledger = word == "made"
 
     def _attn(self, name, say=None):
         """E3SERVICE1: one call of the ladder; whatever goes wrong there never stops the service."""
@@ -2743,7 +2784,7 @@ class Host:
                     live = p["live_roots"](self._config) if p.get("live_roots") is not None else None  # VXMARK1
                     self._work = p["work"](jobs, root, talk / "state", self._boot, **({} if type(live) is not tuple else {
                         "live": live, "start_now": lambda: datetime.fromtimestamp(p["wall"](), timezone.utc)}))
-                    got = self._work.recover()
+                    got = [] if self._new_ledger else self._work.recover()  # LEDGERBIRTH1: a new ledger holds no run
                 except Exception:  # noqa: BLE001
                     got = None
                 if type(got) is not list:
@@ -2761,10 +2802,15 @@ class Host:
                 topics = None  # as before the store: one conversation, topic_switch stays False
             if topics is None or topics.problem is not None:
                 say("konular: unavailable")
+                self._faults.add("topics")
             feed = local_service.default_feed(root, p["clock"], topics)
             if feed is None:
                 say("pano: unavailable")
             self._port_brain = local_service._PortBrain(brain)  # BRAINOUTCHIP1: the phone copy asks it for names
+            self._port_brain.restore(log)  # DAYKEEP1: the files under the replies of the record
+            if jobs is not None and _refused(jobs.read_before(p["wall"]())):  # DAYKEEP1: the job list keeps yesterday
+                say("iş günlüğü: unavailable")
+                self._faults.add("journal")
             try:
                 attention = self._attention = _Attention(
                     root, {**p, "pushover_live": getattr(self._config, "pushover_live", None),
@@ -2796,6 +2842,10 @@ class Host:
                                                     **({} if attention is None else {"attention": attention})})
             if attention is not None:
                 attention.bind(getattr(inner, "redraw", None))
+            tell = getattr(inner, "_say_row", None)  # DAYKEEP1: the program has no console
+            for key, line in _START_FAULTS.items():
+                if key in self._faults and callable(tell):
+                    tell(line)
             self._outbox = getattr(inner, "outbox", None)  # the net servers serve the service's own outbox
             self._words = getattr(inner, "fail_word_for", None)  # FAILSHOW1: the phone's failed-turn word
             self._switch = getattr(inner, "phone_approve_on", None)  # PHONETOGGLE1: the dictation wrapper has none

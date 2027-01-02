@@ -333,6 +333,105 @@ class BrokenFileTests(CrashCase):
         self.works()
 
 
+class RestartLinesTests(CrashCase):
+    """DAYKEEP1: what a restart took from him stands in the chat, once, in plain words, and nothing starts by itself."""
+
+    CUT = "iş yarım kaldı ya da hiç başlamadı"
+
+    def about(self, part):
+        return [text for text in self.texts() if part in text]
+
+    def cut_while_it_ran(self):
+        """A run he approved goes on while the power is cut; the next start sweeps it. Gives the sweep."""
+        self.start()
+        self.press("card_tap", card_id=self.card(), choice="approve")
+        self.assertTrue(until(lambda: self.work.calls))
+        argv = [str(a) for a in self.work.calls[0]]
+        self.cut()
+        return self.sweeping(argv[argv.index("--run") + 1])
+
+    def sweeping(self, run):
+        sweep = Sweep(run)
+        db = self.root / "data" / "jarvis.db"  # a file of this temp root: the start only looks if it is there
+        db.parent.mkdir(exist_ok=True)
+        db.write_bytes(b"x")
+        self.start(work=start_parts(self.intake, sweep)["work"])
+        return sweep
+
+    def modes(self, sweep):
+        return [next((m for m in ("recover", "run", "resume", "check", "cut") if m in argv), "?")
+                for argv in ([str(a) for a in call] for call in sweep.calls)]
+
+    def test_neg_a_restart_approves_and_starts_nothing(self):
+        sweep = self.cut_while_it_ran()
+        self.assertTrue(until(lambda: self.about(self.CUT)), self.texts())
+        self.works()
+        self.assertEqual(["recover"], self.modes(sweep))
+        self.assertEqual([], self.intake.calls)  # no plan is asked for and no card is decided
+        self.assertFalse(self.view().open_cards)
+        self.assertEqual(["yeni soru"], self.brain.asked)
+        self.assertEqual([], [x for x in self.phone.sent if self.CUT in str(x)])
+
+    def test_neg_the_lines_are_said_once(self):
+        self.cut_while_it_ran()
+        self.assertTrue(until(lambda: self.about(self.CUT)), self.texts())
+        self.works()
+        self.assertEqual(1, len(self.about(self.CUT)), self.texts())
+        self.cut()  # nothing changed since: the next start has nothing new to tell
+        self.start()
+        self.works()
+        self.assertEqual([], self.about("Jarvis yeniden başladı"), self.texts())
+
+    def test_a_cut_job_is_named_after_a_restart(self):
+        self.cut_while_it_ran()
+        self.assertTrue(until(lambda: self.about(self.CUT)), self.texts())
+        line, = self.about(self.CUT)
+        self.assertIn("“Kalanlar dosyası”", line)
+        self.assertIn("Kendiliğinden yeniden başlamaz", line)
+        self.assertTrue(until(lambda: "bilinmiyor" in str(self.host.day_text(self.wall[0]))))
+        self.assertNotIn("bitti", str(self.host.day_text(self.wall[0])))
+
+    def broken_topics(self):
+        self.start()
+        self.talk("bir")
+        self.cut()
+        (self.state / "topics.json").write_bytes(b'{"vers')
+        self.start()
+
+    def test_unreadable_topics_are_told_on_the_screen(self):
+        self.broken_topics()
+        self.sees("Konular okunamadı; konu listesi şu an boş.")
+        self.works()
+        self.assertEqual(1, len(self.about("Konular okunamadı")), self.texts())
+
+    def test_neg_no_path_or_exception_text_in_the_row(self):
+        self.broken_topics()
+        faults = service_host._START_FAULTS
+        self.sees(faults["topics"])
+        rows = [text for text in self.texts() if text not in ("bir", "cevap bir")]
+        self.assertEqual([faults["topics"]], rows)
+        for line in faults.values():
+            for word in ("/", "\\", ".json", "Error", "Traceback", "{", str(self.root)):
+                self.assertNotIn(word, line)
+
+    def test_neg_a_healthy_start_says_nothing(self):
+        self.start()
+        self.talk("bir")
+        self.cut()
+        self.start()
+        self.works()
+        self.assertEqual(["bir", "cevap bir", "yeni soru", "cevap yeni soru"], self.texts())
+
+    def test_neg_the_fault_row_is_of_this_start_only(self):
+        self.broken_topics()
+        self.sees(service_host._START_FAULTS["topics"])
+        self.cut()
+        (self.state / "topics.json").unlink()
+        self.start()
+        self.works()
+        self.assertEqual([], self.about("Konular okunamadı"), self.texts())
+
+
 class Sweep(WorkLaunch):
     """The start sweep of the work child: it reports the run that was open at the cut as swept."""
 

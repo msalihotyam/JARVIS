@@ -416,7 +416,9 @@ class ServiceTest(tw.Base):
                  "server_options": {"auth_delay": 0, "socket_factory":
                                     lambda: fsh.TailnetSocket(binds, {"127.0.0.1", fsh.REMOTE})},
                  "dictation": fsh._no_home_dictation, "tts": fsh._no_tts,
-                 "telegram": lambda *_a, **_k: got, "phone_interval": 0.01, "out_root": lambda *_a: None}
+                 "telegram": lambda *_a, **_k: got, "phone_interval": 0.01, "out_root": lambda *_a: None,
+                 # LEDGERBIRTH1: none is born here, so a ledger file is still one that a turn made
+                 "ledger": lambda _root: ("there", ())}
         config = fsh.service_config.ServiceConfig(remote_bind=fsh.REMOTE, telegram_enabled=True)
         host = fsh.service_host.build(self.root, config, parts)
         self.assertIsNone(host.start())

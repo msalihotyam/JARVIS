@@ -116,7 +116,7 @@ class DayCase(unittest.TestCase):
         self.run = self.boot(self.root, self.saved, self.ticks, brain=lambda: self.brain,
                              secret_reader=Reader(), wall=lambda: self.wall[0], tz=lambda _now: 180,
                              picture_render=lambda block: tg_render.render(block, timeout_s=60.0),  # a busy machine
-                             phone_interval=0.01, day_interval=0.01, out_root=lambda *_a: str(self.out),
+                             phone_interval=0.01, day_interval=0.01, out_root=lambda *_a: str(self.out), output_folder=str(self.out),
                              **{**start_parts(self.intake, self.work), **more})
 
     def stop_service(self):
@@ -458,6 +458,122 @@ class DayTests(DayCase):
         self.next_morning({"Genel", "Tatil"}, "Tatil")
         self.wait(lambda: "cevap nereye gidelim" in self.texts(), "yesterday's talk is gone")
         self.his_file_is_there()
+
+
+class KeepTests(DayCase):
+    """DAYKEEP1, findings 3 and 4 of FUDAY1: what stood on his screen in the evening stands there in the morning."""
+
+    def chips(self):
+        return {row.text: [(c.name, c.phone) for c in row.chips] for row in self.view().rows if row.chips}
+
+    def done(self):
+        return [(job["title"], job["state"]) for job in self.view().jobs["done"]]
+
+    def opened(self):
+        """He opens the copy in this PC's window: (its bytes, None) or (None, the refusal)."""
+        (row,) = [r for r in self.view().rows if r.chips and r.chips[0].name == COPY]
+        got = self.here("output_get", entry_id=row.entry_id, index=0, job="c" * 32)
+        if type(got) is not Command:
+            return None, got
+        return self.run.host._service._inner.outbox.get(port.LOCAL_DEVICE, "output", "c" * 32, 0), None
+
+    def over_night(self, change=lambda: None):
+        self.stop_service()
+        change()
+        self.wall[0] = MORNING
+        self.start_service()
+        self.wait(lambda: "Kopyayı düzenledim." in self.texts(), "yesterday's talk is gone")
+
+    def day_file(self):
+        (path,) = (self.root / "talk" / "state").glob("job_day-*.jsonl")
+        return path
+
+    def test_neg_a_doubtful_file_entry_drops_only_that_row(self):
+        self.start_service()
+        self.edited_copy()
+        whole = self.chips()
+        mine = {text: got for text, got in whole.items() if got[0][0] == BOOK}
+        self.assertEqual((2, 1), (len(whole), len(mine)))
+        log = self.root / "talk" / "pc_keyed.jsonl"
+
+        def put(files, key=None):
+            lines = [json.loads(line) for line in log.read_text(encoding="ascii").splitlines()]
+            (at,) = [i for i, line in enumerate(lines) if line["key"].startswith("files:")]
+            lines[at] = {"key": lines[at]["key"] if key is None else key, "files": files}
+            log.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="ascii", newline="")
+
+        good = [COPY, ""]
+        for files in ([["../" + COPY, ""]], [["C:\\x\\" + COPY, ""]], [["", ""]], [[COPY, "tamam"]], [[COPY]],
+                      [[COPY, "", ""]], [[7, ""]], [[COPY, None]], [good, good], [good, ["a\nb.txt", ""]], [], {}, None, "x",
+                      [COPY], [{"0": COPY}]):
+            with self.subTest(files=files):
+                self.over_night(lambda files=files: put(files))
+                self.assertEqual(mine, self.chips())
+        with self.subTest("the key of a row that is not there"):
+            self.over_night(lambda: put([good], "files:x"))
+            self.assertEqual(mine, self.chips())
+        kept = next(text for text in whole if text not in mine)
+        self.stop_service()
+        key = next(json.loads(line)["key"] for line in log.read_text(encoding="ascii").splitlines()
+                   if json.loads(line).get("text") == kept)
+        put([good], "files:" + key[len("reply:"):])
+        self.start_service()  # the same bytes as the product wrote: the chip is back
+        self.wait(lambda: self.chips() == whole, "the good entry is not read")
+
+    def test_neg_an_unreadable_journal_does_not_stop_the_start(self):
+        self.start_service()
+        self.edited_copy()
+        path, line = self.day_file(), "Dünün ve bugünün iş kaydı okunamadı; biten işler listede görünmüyor."
+        self.over_night(lambda: path.write_bytes(b"{broken\n" + path.read_bytes()))
+        self.assertEqual([], self.done())
+        self.assertEqual(1, self.texts().count(line))
+        self.say("eline sağlık", "cevap eline sağlık")
+
+    def test_neg_a_row_of_the_day_that_is_no_ended_job_is_not_shown(self):
+        """A job without an end, a part of talking and a kind nobody knows are no finished job."""
+        self.start_service()
+        self.edited_copy()
+
+        def add():
+            row = {"title": "GİZLİ", "state": "done", "started": START_NOW * 1000, "ended": START_NOW * 1000}
+            with self.day_file().open("a", encoding="utf-8", newline="") as out:
+                for more in ({"id": "work_run-" + "1" * 16, "kind": "work_run", "state": "running", "ended": None},
+                             {"id": "dictation-" + "2" * 16, "kind": "dictation"}):
+                    out.write(json.dumps({**row, **more}) + "\n")
+
+        self.over_night(add)
+        self.assertEqual(1, sum(title == "dosya" for title, _s in self.done()))
+        self.assertNotIn("GİZLİ", str(self.view().jobs))
+
+    def test_the_copy_is_there_the_next_morning(self):
+        self.start_service()
+        self.edited_copy()
+        whole = self.chips()
+        self.assertEqual([COPY], [name for name, _phone in whole["Kopyayı düzenledim."]])
+        self.assertEqual((COPY_BYTES, None), self.opened())
+        self.over_night()
+        self.wait(lambda: self.chips() == whole, "the chips of yesterday are not the same")
+        self.assertEqual((COPY_BYTES, None), self.opened())
+        self.over_night(lambda: (self.out / COPY).unlink())  # a file that is gone says so when it is opened
+        self.assertEqual(whole, self.chips())
+        got, refused = self.opened()
+        self.assertEqual((None, port.Refusal), (got, type(refused)))
+        self.assertNotIn(COPY, str(refused))
+
+    def test_the_job_list_keeps_yesterday(self):
+        self.start_service()
+        self.edited_copy()
+        self.stop_service()
+        ended = [json.loads(line) for line in self.day_file().read_text(encoding="utf-8").splitlines()]
+        self.start_service()
+        self.assertEqual(sorted(row["title"] for row in ended if row["state"] == "done"), sorted(t for t, _s in self.done()))
+        self.assertTrue(ended)
+        self.over_night()
+        before = self.done()
+        self.assertEqual(len(ended), len(before))
+        self.say("eline sağlık", "cevap eline sağlık")  # today's job stands above yesterday's, and none stands twice
+        self.wait(lambda: self.done()[1:] == before, "today's job is not on top")
+        self.assertEqual("eline sağlık", self.done()[0][0])
 
 
 if __name__ == "__main__":

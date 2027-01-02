@@ -225,7 +225,9 @@ class GateHostTests(unittest.TestCase):
 
     def setUp(self):
         self.runner = Runner()
-        with mock.patch.object(race, "CountingBrain", lambda: make(self.runner)):
+        # LEDGERBIRTH1: no ledger is born here, so a ledger file in these tests is still a turn that made it
+        with (mock.patch.object(race, "CountingBrain", lambda: make(self.runner)),
+              mock.patch.object(race.service_host.job_sources, "first_ledger", lambda _root: ("there", ()))):
             self.start()
 
     def rows(self):

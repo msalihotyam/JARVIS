@@ -199,6 +199,7 @@ class Sources:
         self._cut_rows = set()  # LIVEROWS1: ids of the rows recovered_work made
         self.run_titles = None  # {run id: the title its recovered row carries}; None = the run id, as a caller without briefs
         self.own_row = None  # own_row(run job prefix) -> True while the run has a row of its own in the window
+        self._before = ()  # DAYKEEP1: the ended jobs of today and yesterday that the day journal held at the start
 
     def _now(self):
         try:
@@ -446,6 +447,36 @@ class Sources:
             return jobs
         later = {run.group(1) for job in jobs if job.id not in cut and (run := _RUN_JOB.fullmatch(job.id))}
         return [job for job in jobs if job.id not in cut or not self._doubled(_RUN_JOB.fullmatch(job.id), later, own)]
+
+    def read_before(self, wall):
+        """DAYKEEP1, called once at the start: the ended jobs of yesterday and today from the day journal, for the job
+        list only (jobs() stays what this run knows, so nothing is told or alerted again). One row per job and per
+        project run, the last one written. Refused when the journal cannot be read; then the list starts empty."""
+        rows = {} if self._journal is None else _stored(self._journal, wall)
+        if isinstance(rows, Refused):
+            return rows
+        last = {}
+        for job_id, (name, state, started, ended) in rows.items():  # in the order of their last lines
+            kind = next((k for k in jr.KINDS if k not in TALK_KINDS and job_id.startswith(k + "-")), None)
+            if kind is None or state not in jr.ENDED_STATES or ended is None:
+                continue
+            name, ended = title(name, "İş"), max(started, ended)
+            job = (jr.make_unknown_outcome(job_id, kind, name, started, ended) if state == jr.UNKNOWN_OUTCOME
+                   else jr.make_job(job_id, kind, name, state, None, False, started, ended))
+            if type(job) is jr.Job:
+                run = _RUN_JOB.fullmatch(job_id)
+                last[job_id if run is None else run[1]] = job
+        with self._lock:
+            self._before = tuple(last.values())
+        return None
+
+    def finished_before(self):
+        """The rows of read_before without those this run has a row for: the same job, a later job of the same project
+        run, or the run's own row in the window."""
+        with self._lock:
+            before, own, held = self._before, self.own_row, set(self._jobs)
+        later = {run[1] for job_id in held if (run := _RUN_JOB.fullmatch(job_id))}
+        return [job for job in before if job.id not in held and not self._doubled(_RUN_JOB.fullmatch(job.id), later, own)]
 
     @staticmethod
     def _doubled(run, later, own):
@@ -829,7 +860,9 @@ WORK_MODULE = "jarvis.work_proc"
 _TRUSTED_ROOT = str(Path(__file__).resolve().parent.parent)
 WORK_CODE = (f"import runpy,sys;sys.path.insert(0,{_TRUSTED_ROOT!r});"
              f"runpy.run_module({WORK_MODULE!r},run_name='__main__',alter_sys=True)")
-WORK_DB = ("data", "jarvis.db")  # under the service root; the child opens it, never this process
+WORK_DB = ("data", "jarvis.db")  # under the service root; the child opens it, this process only makes it (first_ledger)
+LEDGER_SIDES = ("-wal", "-shm", "-journal")  # what SQLite keeps beside a ledger
+_LEDGER_BIRTH = re.compile(re.escape(WORK_DB[-1]) + r"\.birth-[0-9a-f]{16}(?:-wal|-shm|-journal)?")
 WORK_ENDS = ("done", "interrupted", "busy", "failed", "unknown_run", "no_db", "bad_args", "no_drive",
              "not_waiting", "stopped")  # == work_proc.ENDS
 INTAKE_MODULE = "jarvis.work_intake"  # AC2WIRE1: the plan and approve children; same launch form as WORK_CODE
@@ -863,6 +896,59 @@ DETAIL_CAP = 8  # job_detail rows in one view
 DETAIL_AGE = 3600  # seconds; the child writes only at a checkpoint and one step may be long
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _BOOT = re.compile(r"[0-9a-f]{16}")
+
+
+def _lies(path):
+    """Something is at this very name (a link that leads nowhere too); what cannot be told raises."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def first_ledger(root):
+    """LEDGERBIRTH1: the ledger of a PC that has none, for the start of the service only (no child makes one).
+
+    (word, names of the files a cut birth left behind). "made"; "there" when the name is taken, by whatever it
+    is: that is never opened, replaced or renamed here; else why there is none. Never raises.
+    It is built and checked under a name of its own and gets its real one in a single step that refuses a taken
+    name, so a cut birth is never taken for a ledger and of two services one makes it."""
+    db, left = Path(root).joinpath(*WORK_DB), ()
+    new = db.with_name(f"{db.name}.birth-{secrets.token_hex(8)}")
+    with contextlib.suppress(OSError):  # no folder yet: nothing was left behind
+        left = tuple(sorted(name for name in os.listdir(db.parent) if _LEDGER_BIRTH.fullmatch(name)))
+    try:
+        if _lies(db):
+            return "there", left
+        if any(_lies(f"{db}{side}") for side in LEDGER_SIDES):
+            return "old_journal", left  # SQLite would play the journal of a lost ledger into the new one
+        import sqlite3  # here: a service that has its ledger never loads the store
+
+        from jarvis.memory import SCHEMA_VERSION, SQLiteMemoryStore
+
+        SQLiteMemoryStore(new)
+        with contextlib.closing(sqlite3.connect(new)) as conn:
+            if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                return "not_sound", left
+            if conn.execute("SELECT version FROM schema_version").fetchall() != [(SCHEMA_VERSION,)]:
+                return "bad_version", left
+        if any(_lies(f"{new}{side}") for side in LEDGER_SIDES):
+            return "still_open", left  # a part of it is not in the file yet
+        try:
+            contract_dialog._publish(new, db)
+        except FileExistsError:
+            return "there", left  # another service was first
+        except OSError:
+            if not (_lies(db) and os.path.samefile(new, db)):
+                raise  # else it has its name, and only the spare one could not be taken away
+        return "made", left
+    except Exception as e:  # noqa: BLE001 - no ledger is a reason word, never a service that does not start
+        return type(e).__name__, left
+    finally:
+        for side in ("", *LEDGER_SIDES):  # only names of this call; the real one is not among them
+            with contextlib.suppress(OSError):
+                os.unlink(f"{new}{side}")
 
 
 def _report_json(path, cap=REPORT_CAP):
@@ -1609,6 +1695,8 @@ class WorkRuns:
     as a detail() row, which the injected redactor has passed; correct() leaves data for the child's
     next task in <state>/work_runs, approves nothing and never opens the ledger."""
 
+    cut = ()  # DAYKEEP1: the runs that the sweep of this start closed while they ran
+
     def __init__(self, sources, root, state, boot, *, code=WORK_CODE, launch=None, available=None,
                  clock=time.monotonic, wait=WORK_WAIT, poll=0.05, redact=None, now=_utcnow,
                  detail_age=DETAIL_AGE, usage=None, live=None, start_now=_utcnow):
@@ -2238,12 +2326,15 @@ class WorkRuns:
         self._sources.run_titles = {run: self._goal(run) for run in got["runs"] if type(run) is str}
         if type(self._sources.recovered_work(got["runs"])) is Refused:
             return Refused("recover_record_failed")  # K95: the unknown_outcome rows must not vanish silently
+        waits = {}
         if "waits" in got:
             waits, jobs = _read_waits(got["waits"], tuple(got["runs"])), self._sources.jobs()
             for run_id, (word, at) in waits.items():
                 key = _new_id("work_run", run_id).rpartition("-")[0]
                 self._learn(run_id, None, {"end": "done", "waits": [[run_id, word, at]]},
                             [job.id for job in jobs if job.id.rpartition("-")[0] == key])
+        self.cut = tuple(run for run in got["runs"]  # a run that waited for him has its own row
+                         if type(run) is str and waits.get(run, (_UNKNOWN_WAIT, 0))[0] == _UNKNOWN_WAIT)
         return list(got["runs"])
 
     def _goal(self, run):
