@@ -90,7 +90,7 @@ class World:
         self.procs = {pid: [ct, True] for pid, ct in (procs or {}).items()}
         self.stubborn, self.denied = set(stubborn), set(denied)
         self.errors, self.opened, self.handles, self.events, self.waits = [], [], [], [], []
-        self.spawns, self.lines, self.alerts, self.slept = [], [], [], []
+        self.spawns, self.lines, self.alerts, self.slept, self.extras = [], [], [], [], []
         self.t, self.on_spawn, self.on_sleep, self.err = 0.0, None, None, None
 
     def open_process(self, access, pid):
@@ -137,8 +137,9 @@ class World:
         if self._mine(h, "close"):
             h.closed = True
 
-    def spawner(self, argv, cwd):
+    def spawner(self, argv, cwd, extra=()):
         self.spawns.append((argv, cwd))
+        self.extras.append(extra)                     # E7CTL1: what a stored copy gets besides child_env
         self.events.append(("spawn",))
         if self.on_spawn:
             self.on_spawn()
@@ -160,7 +161,8 @@ class World:
         d = C.Deps(self.open_process, self.process_times, self.terminate, self.wait, self.close_handle,
                    self.spawner, self.shortcut_runner, self.clock, self.sleep, out=self.lines.append,
                    alert=self.alerts.append, last_error=lambda: self.err,
-                   port_up=lambda _port: False)  # SVCCTL4: never a real port probe
+                   port_up=lambda _port: False,  # SVCCTL4: never a real port probe
+                   renew=lambda _folder: None)   # E7CTL1: never the real logon entry
         for k, v in kw.items():
             setattr(d, k, v)
         return d
@@ -253,7 +255,8 @@ class StopTests(unittest.TestCase):
         self.assertEqual((w.lines, w.opened), (["kayıt yok"], []))
         self.assertEqual([f.name for f in dataclasses.fields(C.Deps)],
                          ["open_process", "process_times", "terminate", "wait", "close_handle", "spawner",
-                          "shortcut_runner", "clock", "sleep", "out", "alert", "last_error", "last", "port_up"])  # no process lister
+                          "shortcut_runner", "clock", "sleep", "out", "alert", "last_error", "last", "port_up",
+                          "renew", "note"])  # no process lister
 
     def test_bom_records_are_exit_3(self):
         # F19
@@ -777,25 +780,26 @@ class InstallTests(unittest.TestCase):
     def test_script_text(self):
         s = C.shortcut_script(self.RT, "C:\\Py\\pythonw.exe")
         for name, cmd in C.LINKS:
-            at = "$d" if cmd == "start" else "$m"                      # WINCTL1: the two others in the Start menu
+            at = "$d" if cmd == "start" else "$m"                      # WINCTL1: the others in the Start menu
             self.assertIn(f"$f=Join-Path {at} '{name}'; $t=Join-Path {at} ('j-'+", s)
             self.assertIn(f"$s.Arguments='\"{self.RT}\\scripts\\jarvis_ctl.py\" {cmd} --root \"{self.RT}\"'", s)
-        self.assertEqual([n for n, _ in C.LINKS], ["JARVIS Başlat.lnk", "JARVIS Kapat.lnk", "JARVIS Yeniden Başlat.lnk"])
-        self.assertEqual(re.findall(r"\.CreateShortcut\((.*)\)", s), ["$t"] * 3)   # WScript.Shell: only the ASCII name
-        self.assertEqual(s.count("$s.Save()"), 3)
-        self.assertEqual(s.count(f"$s.WorkingDirectory='{self.RT}'"), 3)
-        self.assertEqual(s.count("$s.TargetPath='C:\\Py\\pythonw.exe'"), 3)
+        self.assertEqual([n for n, _ in C.LINKS], ["JARVIS Başlat.lnk", "JARVIS Kapat.lnk", "JARVIS Yeniden Başlat.lnk",
+                                                 "JARVIS Önceki Sürüm.lnk"])
+        self.assertEqual(re.findall(r"\.CreateShortcut\((.*)\)", s), ["$t"] * 4)   # WScript.Shell: only the ASCII name
+        self.assertEqual(s.count("$s.Save()"), 4)
+        self.assertEqual(s.count(f"$s.WorkingDirectory='{self.RT}'"), 4)
+        self.assertEqual(s.count("$s.TargetPath='C:\\Py\\pythonw.exe'"), 4)
         self.assertIn("WScript.Shell", s)
         self.assertIn("[Environment]::GetFolderPath('Desktop')", s)
         self.assertEqual(re.findall(r"Join-Path \$d '([^']*)'", s), [n for n, _ in C.LINKS])
         self.assertNotIn(RELEASE_LINK, s)
         self.assertNotIn("IconLocation", s)
         ico = C.shortcut_script(self.RT, "C:\\Py\\pythonw.exe", self.RT + "\\a.ico")
-        self.assertEqual(ico.count(f"$s.IconLocation='{self.RT}\\a.ico,0'"), 3)
+        self.assertEqual(ico.count(f"$s.IconLocation='{self.RT}\\a.ico,0'"), 4)
 
     def test_every_link_main_writes_carries_the_app_id(self):
         s = C.shortcut_script(self.RT, "C:\\Py\\pythonw.exe")
-        self.assertEqual([cmd for _, cmd in C.LINKS], ["start", "stop", "restart"])
+        self.assertEqual([cmd for _, cmd in C.LINKS], ["start", "stop", "restart", "geri"])
         want = [("$d" if cmd == "start" else "$m", name, "Salih.JARVIS") for name, cmd in C.LINKS]
         # link by link: the temporary file is saved, then gets the id, then takes the real name
         got = re.findall(r"\$f=Join-Path (\$\w) '([^']*)'; \$t=(?:(?!\$f=).)*?\$s\.Save\(\)\n"
@@ -837,7 +841,7 @@ class InstallTests(unittest.TestCase):
 
         def check(value):
             got = C.shortcut_script(value, value, value)
-            self.assertTrue(type(got) is C.Refused or got.count("$s.Save()") == 3)
+            self.assertTrue(type(got) is C.Refused or got.count("$s.Save()") == 4)
         each(self, HOSTILE_TEXT + HOSTILE_PATH_PARTS, check)
 
     def test_install_with_a_fake_runner(self):

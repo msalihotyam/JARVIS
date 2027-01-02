@@ -161,7 +161,9 @@ class CtlTests(Base):
             w.procs[201] = [2001, True]
         w.on_spawn = new_service
         self.assertEqual(self.cmd("start", w), 0)
-        self.assertEqual((w.lines, w.terminated()), (["açıldı"], []))
+        # E7CTL1: the .git of this root is played, so no version can be stored and the start says so
+        said = "yeni sürüm hazırlanamadı (copy_failed); ana klasördeki kod açılıyor"
+        self.assertEqual((w.lines, w.terminated()), ([said, "açıldı"], []))
 
     def test_neg_between_the_two_records_the_new_service_is_not_called_old(self):
         """CK10: the new process is registered, the version file still holds the process before it."""

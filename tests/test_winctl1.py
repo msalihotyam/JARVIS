@@ -186,10 +186,13 @@ class Desk:
     def put(self, script):
         out, v, link = [], {}, None
         steps = script.split("\n")
-        tail = next(i for i, s in enumerate(steps) if s.startswith("$r='"))
+        tail = next(i for i, s in enumerate(steps) if s.startswith("Get-ChildItem ") and "-cne $g }" in s)
         for s in steps[:tail]:
             if s.startswith(("$ErrorAction", "[Console]", "$w=New-Object", "if(-not (Test-Path -LiteralPath $m)){[void](New-Item",
-                             "try { Add-Type -TypeDefinition '")):
+                             "try { Add-Type -TypeDefinition '",
+                             # E7CTL1: the look for a start link under another name (this desk has none: $g stays empty)
+                             "$own=@('", "$e=(New-Object -ComObject Shell.Application).NameSpace($d)", "$x={param($v) ",
+                             "$y={param($v) ", "$r=(& $x '", "$a=(& $x '", "Get-ChildItem -LiteralPath $d -Filter *.lnk | ")):
                 continue
             if s == ("[void][Reflection.Assembly]::Load('Microsoft.VisualBasic, Version=10.0.0.0, Culture=neutral, "
                      "PublicKeyToken=b03f5f7f11d50a3a')"):
@@ -221,8 +224,12 @@ class Desk:
             elif m := re.fullmatch(r"\$f=Join-Path (\$[dm]) '([^']+)'; \$t=Join-Path (\$[dm]) \('j-'\+\[guid\]::NewGuid\(\)"
                                    r"\.ToString\('N'\)\.Substring\(0,8\)\+'\.lnk'\); \$k=\$null", s):
                 v["$f"], v["$t"] = v[m[1]] + "\\" + m[2], v[m[3]] + "\\j-0.lnk"
-            elif s == ("try { if(Test-Path -LiteralPath $f){$q=[IO.File]::OpenRead($f); $z=$q.Length; $q.Close(); "
-                       "if($z -gt 1048576){throw 'link size'}; $k=[IO.File]::GetAttributes($f); Copy-Item -LiteralPath $f -Destination $t}"):
+            elif s == ("$c={ if(Test-Path -LiteralPath $f){$q=[IO.File]::OpenRead($f); $z=$q.Length; $q.Close(); "
+                       "if($z -gt 1048576){throw 'link size'}; $k=[IO.File]::GetAttributes($f); Copy-Item -LiteralPath $f -Destination $t} }"):
+                v["$c"] = True
+            elif s in ("if($g -and -not (Test-Path -LiteralPath (Join-Path $d $own[0]))){'KEPT '+$g}else{$g=$null", "}"):
+                continue
+            elif v.get("$c") and s == "try { . $c":                            # its block is defined before
                 if v["$f"] in self.files:
                     self.files[v["$t"]] = self.files[v["$f"]]
             elif s == "$s=$w.CreateShortcut($t)":
@@ -283,10 +290,11 @@ class ShortcutTests(unittest.TestCase):
         desk = Desk({"D:\\JARVIS Kapat.lnk": "k", "D:\\JARVIS Yeniden Başlat.lnk": "y", "D:\\JARVIS Başlat.lnk": "b"})
         code, lines = self.install(desk)
         self.assertEqual(0, code)
-        self.assertEqual({"D:\\JARVIS Başlat.lnk", self.MENU + "JARVIS Kapat.lnk", self.MENU + "JARVIS Yeniden Başlat.lnk"},
-                         set(desk.files))
+        self.assertEqual({"D:\\JARVIS Başlat.lnk", self.MENU + "JARVIS Kapat.lnk", self.MENU + "JARVIS Yeniden Başlat.lnk",
+                          self.MENU + "JARVIS Önceki Sürüm.lnk"}, set(desk.files))
         self.assertEqual(["taşındı: " + self.MENU + n for n in ("JARVIS Kapat.lnk", "JARVIS Yeniden Başlat.lnk")], lines[:2])
-        for name, cmd in (("JARVIS Kapat.lnk", " stop --root "), ("JARVIS Yeniden Başlat.lnk", " restart --root ")):
+        for name, cmd in (("JARVIS Kapat.lnk", " stop --root "), ("JARVIS Yeniden Başlat.lnk", " restart --root "),
+                          ("JARVIS Önceki Sürüm.lnk", " geri --root ")):
             self.assertIn(cmd, desk.files[self.MENU + name][1])
 
     def test_install_twice_same_result(self):

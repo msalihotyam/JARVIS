@@ -1,5 +1,5 @@
-"""SVCCTL3: python scripts/jarvis_ctl.py {start|stop|restart|status|install-shortcuts} [--root R]
-[--from-window PID].
+"""SVCCTL3: python scripts/jarvis_ctl.py {start|stop|restart|geri|status|install-shortcuts}
+[--root R] [--from-window PID].
 
 Start, stop and restart JARVIS of root R through its identity registry (jarvis/run_registry.py):
 four kinds - shell (the window), service_host, watch and launch - each record their pid and process
@@ -22,6 +22,13 @@ with the commit of the checkout R. An older service is only named ("eski sürüm
 start: a running turn or job is known only inside the service, so nothing here can tell that it is idle.
 restart loads the new code. An unknown version changes nothing.
 
+E7CTL1: a cold start (start with no live service, restart) opens a stored copy of the newest commit of main
+(jarvis/app_release.py makes, checks and activates it under R/build/app). When that fails it opens the last good
+copy, else the checkout as before, and says one line. A checkout that is not on main makes no new copy. Old
+copies are tidied only after the new version answers. geri ends JARVIS and opens the version before this one; it
+changes code only, and start stays on that version until main has a newer commit than the one he left. Data, talk
+and the logon entry belong to R in every version.
+
 Exit codes: 0 done, 2 argv, root or not Windows, 3 a record is invalid or belirsiz (the step that
 saw it ends or starts nothing; an earlier stop, spawn or terminate may already have run), 4 a recorded
 process is still alive after stop, 5 no live service after start, 6 the launcher or the shortcut
@@ -29,8 +36,10 @@ script could not be started, 7 the service port answers but no live recorded ser
 (SVCCTL4: start, restart and status print "kayıtsız servis portu tutuyor (pid N)", N read from
 the service lock file, or the line without the pid; start starts nothing when it answers
 before the start, and gives 7 instead of 5 when it answers without a record at the end of the wait;
-that process is never opened, signalled or ended), 1 unexpected error. A non-zero exit started from a shortcut
-(pythonw, no console) also shows one message box with the last line.
+that process is never opened, signalled or ended), 8 geri did not go back (no earlier version, or it is damaged:
+nothing was ended or changed; or the change was refused: the version he had is open again), 1 unexpected error.
+A non-zero exit started from a shortcut (pythonw, no console) also shows one message box with the last line; a
+start that had to fall back shows its one line there too.
 """
 from __future__ import annotations
 
@@ -47,16 +56,21 @@ from typing import Callable
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
-from jarvis import app_version, run_registry  # noqa: E402
-from jarvis.face import launch  # noqa: E402  (SVCCTL4: the port probe and its config)
+from jarvis import app_home, app_release, app_store, app_switch, app_version, run_registry  # noqa: E402
+from jarvis.face import autostart, launch  # noqa: E402  (SVCCTL4: the port probe and its config)
 from jarvis.face.appid import APP_ID  # noqa: E402
 
-CMDS = ("start", "stop", "restart", "status", "install-shortcuts")
+CMDS = ("start", "stop", "restart", "geri", "status", "install-shortcuts")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
 LOCK = "talk/state/local_service.lock"  # SVCCTL4: under --root; only its pid is read
 UNRECORDED = "kayıtsız servis portu tutuyor"  # SVCCTL4: the port answers, no recorded service_host holds it
 OLD_LINE = "eski sürüm çalışıyor, yeni kod için: JARVIS Yeniden Başlat"  # E7FRESH1
+HELD_LINE = "önceki sürüm açık; daha yeni bir sürüm gelene kadar böyle kalır"  # E7CTL1: he went back
+STORE, SWITCH = "build/app/store", "build/app/switch.json"  # E7CTL1: under --root; the copies, and which one opens
+LOCK_WAIT = 120.0  # seconds for another start that is making a copy right now
+MAIN, HEAD_CAP = b"ref: refs/heads/main", 4096  # .git/HEAD of a checkout on main; bytes of it read at most
+STAYS = ("held", "not_newer_than_held")  # why app_release keeps the old version after he went back: no failure
 SHORT = 12  # hex signs of a commit that status prints
 LOCK_CAP = 4096  # bytes of the service lock file read at most; its text {"pid": N, ...} is far shorter
 LOCK_PID = re.compile(r'\{"pid": ([0-9]{1,10})[,}]')  # the closing sign: a cut-off text names no pid
@@ -71,9 +85,9 @@ STOP_WAIT_MS = 5000
 WINDOW_WAIT_MS = 20000  # WINCTL1: how long the window that asked may take to close itself
 ORDER = ("shell", "service_host", "watch", "launch")  # WINCLOSE2: the window, then the service it uses
 LINKS = (("JARVIS Başlat.lnk", "start"), ("JARVIS Kapat.lnk", "stop"),
-         ("JARVIS Yeniden Başlat.lnk", "restart"))
+         ("JARVIS Yeniden Başlat.lnk", "restart"), ("JARVIS Önceki Sürüm.lnk", "geri"))
 MENU = "JARVIS (acil)"  # WINCTL1: the Start menu folder of the links in MENU_CMDS; start stays on the Desktop
-MENU_CMDS = ("stop", "restart")
+MENU_CMDS = ("stop", "restart", "geri")
 PS_QUOTES = "'‘’‚‛"  # PowerShell treats all of these as a single quote
 ENV_KEYS = frozenset((
     "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PATH", "PATHEXT", "COMSPEC", "TEMP", "TMP", "HOME",
@@ -114,6 +128,16 @@ class Deps:
     last_error: Callable | None = None  # () -> the Win32 error of the failed OpenProcess (GetLastError)
     last: str = ""
     port_up: Callable | None = None  # port -> bool; None: launch.probe (one loopback connect)
+    renew: Callable | None = None  # folder -> None | Refused; None: autostart.renew (the logon entry)
+    note: str = ""  # E7CTL1: the line of a start that had to fall back; main shows it in the box
+
+
+@dataclass(frozen=True)
+class Version:
+    """What a start opens: a stored copy, or the checkout itself (commit None)."""
+    folder: Path
+    commit: str | None = None
+    tidy: bool = False  # a good new start: old copies may go once it answers
 
 
 def norm(text) -> str:
@@ -324,9 +348,116 @@ def _live_service(deps, recs) -> bool | None:
     return None if got is None else any(r.kind == "service_host" and a for r, a in got)
 
 
-def _spawn(deps, root) -> int:
+def _usable(root, copy, tidy=False) -> Version | None:
+    """The stored copy as a Version when its marker names root as its home: the launcher refuses any other."""
+    home = app_home.find(copy.folder)
+    if type(home) is app_home.Home and home.path == Path(root):  # no marker: path is the copy itself
+        return Version(Path(copy.folder), copy.commit, tidy)
+    return None
+
+
+def _stored(root, commit) -> Version | None:
+    """The undamaged stored copy of commit, else None."""
+    got = app_store.check_copy(Path(root) / STORE, commit, extra=app_release.EXTRA)
+    return _usable(root, got) if type(got) is app_store.AppCopy else None
+
+
+def _last(root) -> Version:
+    """The version that is active now when its copy is whole, else the checkout."""
+    now = app_switch.read(Path(root) / SWITCH)
+    active = now.active if type(now) is app_switch.State else None
+    return (_stored(root, active) if active else None) or Version(Path(root))
+
+
+def _on_main(root) -> bool:
+    try:
+        with open(Path(root) / ".git" / "HEAD", "rb", buffering=0) as src:
+            raw = src.read(HEAD_CAP + 1)  # one byte over the cap shows a file that is too big
+            return len(raw) <= HEAD_CAP and raw.rstrip(b"\r\n") == MAIN
+    except OSError:  # no checkout of its own (.git is a file in a worktree)
+        return False
+
+
+def _logon(root, deps):
+    """The step app_release runs on every folder it hands out: the marker that names root as the home, then
+    the logon entry."""
+    def step(folder):
+        got = app_home.write(folder, home=root)
+        return got if type(got) is app_home.Refused else (deps.renew or autostart.renew)(folder)
+    return step
+
+
+def _fall_back(root, deps, why) -> Version:
+    """The last good version, and the one line that says so (why: a reason word, never a path or a text)."""
+    version = _last(root)
+    where = f"son sağlam sürüm ({version.commit[:SHORT]})" if version.commit else "ana klasördeki kod"
+    deps.note = f"yeni sürüm hazırlanamadı ({why}); {where} açılıyor"
+    _say(deps, deps.note)
+    return version
+
+
+def _pick(root, deps) -> Version:
+    """E7CTL1: what a cold start opens. On main: the newest commit as a stored copy, else the last good one."""
+    if not _on_main(root):
+        version = _last(root)
+        if version.commit:
+            _say(deps, f"ana klasör main dalında değil; kayıtlı sürüm açılıyor ({version.commit[:SHORT]})")
+        return version
+    try:
+        (Path(root) / STORE).mkdir(parents=True, exist_ok=True)
+        head = app_version.read_commit(root)
+        if type(head) is not app_version.Commit:
+            return _fall_back(root, deps, head.reason)
+        got = app_release.newest(Path(root), Path(root) / STORE, Path(root) / SWITCH, head.sha, wait=LOCK_WAIT,
+                                 logon=_logon(root, deps), clock=deps.clock, sleep=deps.sleep)
+        if type(got) is not app_release.Ready:
+            return _fall_back(root, deps, got.reason)
+        why = got.kept_because
+        if why is not None and why not in STAYS:
+            return _fall_back(root, deps, why)
+        version = _usable(root, got, tidy=got.logon is None)
+        if version is None:
+            return _fall_back(root, deps, got.logon or "marker")
+    except Exception as exc:  # no room, a locked file: JARVIS still opens
+        return _fall_back(root, deps, type(exc).__name__)
+    if got.logon is not None:
+        _say(deps, f"oturum açılışı kaydı yenilenemedi ({got.logon})")
+    if why is not None:
+        _say(deps, HELD_LINE)
+    return version
+
+
+def _answers(root, deps, commit) -> bool:
+    """Whether the recorded live service says it runs commit and its port answers, within START_WAIT."""
+    deadline = deps.clock() + START_WAIT
+    while True:
+        got = _states(deps, _records(deps, root) or ())
+        live = [r for r, a in got or () if r.kind == "service_host" and a]
+        if live and _version(root, live[0])[0] == commit and _port(root, deps) is not None:
+            return True
+        if deps.clock() >= deadline:
+            return False
+        deps.sleep(POLL)
+
+
+def _tidy(root, deps) -> None:
+    """Old copies go (app_release keeps the newest 3, the open one and the one before it); never an exit code."""
+    got = app_release.tidy(Path(root) / STORE, Path(root) / SWITCH, wait=LOCK_WAIT, clock=deps.clock,
+                           sleep=deps.sleep)
+    if type(got) is not app_release.Tidied:
+        _say(deps, f"eski sürümler temizlenemedi ({got.reason})")
+        return
+    if got.stuck:
+        _say(deps, f"silinemeyen eski sürüm: {len(got.stuck)}")
+    if got.leftovers_stuck:
+        _say(deps, f"silinemeyen yarım klasör: {len(got.leftovers_stuck)}")
+
+
+def _spawn(deps, root, version=None) -> int:
+    """The launcher out of version's folder (None: the checkout), always with root as the home."""
     argv = [sys.executable, "-m", "jarvis.face.launch", "--root", str(root)]
-    if _call(deps.spawner, argv, str(root)) is not True:
+    stored = version is not None and version.commit is not None
+    if _call(deps.spawner, argv, *((str(version.folder), app_release.ENV) if stored else (str(root),))) is not True:
         _say(deps, "başlatılamadı")
         return 6
     return 0
@@ -373,22 +504,34 @@ def unrecorded_line(lock) -> str:
     return UNRECORDED if pid is None else f"{UNRECORDED} (pid {pid})"
 
 
+def _port(root, deps) -> int | None:
+    """The service port of root when it answers, else None."""
+    cfg = _call(launch.service_config.load, str(Path(root).resolve() / "talk" / "state" / "service.json"))
+    if type(cfg) is not launch.service_config.ServiceConfig:
+        return None
+    return cfg.port if _call(deps.port_up or launch.probe, cfg.port) is True else None
+
+
 def _unrecorded(root, deps) -> bool:
     """SVCCTL4: called with no live recorded service_host. True after one line when the service port
     still answers; that holder is never opened, signalled or ended (K254: only recorded processes)."""
-    cfg = _call(launch.service_config.load, str(Path(root).resolve() / "talk" / "state" / "service.json"))
-    if type(cfg) is not launch.service_config.ServiceConfig:
-        return False
-    if _call(deps.port_up or launch.probe, cfg.port) is not True:
+    if _port(root, deps) is None:
         return False
     _say(deps, unrecorded_line(Path(root) / LOCK))
     return True
 
 
-def start(root, deps) -> int:
-    """A live recorded service gets only the launcher (its window), and one more line when it is older than
-    the checkout; an unrecorded port holder gets one line and exit 7 (nothing started); otherwise a cold
-    start and a poll."""
+def _old_line(root) -> str:
+    """After geri the left version is held: a restart would not open it, so OLD_LINE would be wrong."""
+    now, head = app_switch.read(Path(root) / SWITCH), app_version.read_commit(root)
+    held = now.held if type(now) is app_switch.State else None
+    return HELD_LINE if held and type(head) is app_version.Commit and held == head.sha else OLD_LINE
+
+
+def start(root, deps, version=None) -> int:
+    """A live recorded service gets only the launcher (its window, out of the same version), and one more line
+    when it is older than the checkout; an unrecorded port holder gets one line and exit 7 (nothing started);
+    otherwise a cold start of version (None: _pick), a poll, and the old copies go once it answers."""
     recs = _records(deps, root)
     if recs is None:
         return 3
@@ -398,12 +541,56 @@ def start(root, deps) -> int:
     live = [r for r, a in got if r.kind == "service_host" and a]
     if live:
         _say(deps, "zaten çalışıyor")
-        if _version(root, live[0])[1] == app_version.OLD:
-            _say(deps, OLD_LINE)
-        return _spawn(deps, root)
+        commit, state = _version(root, live[0])
+        if state == app_version.OLD:
+            _say(deps, _old_line(root))
+        return _spawn(deps, root, _stored(root, commit) if commit else None)
     if _unrecorded(root, deps):
         return 7
-    return _spawn(deps, root) or _poll(root, deps)
+    version = version or _pick(root, deps)
+    code = _spawn(deps, root, version) or _poll(root, deps)
+    if code == 0 and version.tidy and _answers(root, deps, version.commit):
+        _tidy(root, deps)
+    return code
+
+
+def back(root, deps, window=None, self_pid=None, parent_pid=None) -> int:
+    """E7CTL1: the one way back (the tray entry and the Start menu link run it as the command geri). 0: the
+    version before this one is open; 8: there is none or it cannot open; else the code of the step that
+    failed. Code only: data, talk and the logon entry stay with root."""
+    now = app_switch.read(Path(root) / SWITCH)
+    previous = now.previous if type(now) is app_switch.State else None
+    if previous is None:
+        _say(deps, "önceki sürüm yok, bir şey değişmedi")
+        return 8
+    if _stored(root, previous) is None:
+        _say(deps, "önceki sürüm bozuk, bir şey değişmedi")
+        return 8
+    code = _end(root, deps, window, self_pid, parent_pid)
+    if code:
+        return code
+    got = app_release.back(Path(root) / STORE, Path(root) / SWITCH, wait=LOCK_WAIT, logon=_logon(root, deps),
+                           clock=deps.clock, sleep=deps.sleep)
+    version = _usable(root, got) if type(got) is app_release.Ready else None
+    if version is not None:
+        if got.logon is not None:
+            _say(deps, f"oturum açılışı kaydı yenilenemedi ({got.logon})")
+        _say(deps, f"önceki sürüm açılıyor ({version.commit[:SHORT]})")
+        return start(root, deps, version)
+    code = start(root, deps, _last(root))
+    if code:
+        return code
+    _say(deps, f"önceki sürüme dönülemedi ({getattr(got, 'reason', 'marker')}); eldeki sürüm açık")
+    return 8
+
+
+def _end(root, deps, window, self_pid, parent_pid) -> int:
+    """stop, after the window that asked has closed itself."""
+    ended = wait_window(root, deps, window) if window else None
+    if type(ended) is int:
+        return ended
+    return stop(root, deps, ended=ended, self_pid=os.getpid() if self_pid is None else self_pid,
+                parent_pid=os.getppid() if parent_pid is None else parent_pid)
 
 
 def status(root, deps) -> int:
@@ -423,15 +610,15 @@ def status(root, deps) -> int:
     return 0
 
 
-USAGE = ("kullanım: jarvis_ctl.py {start|stop|restart|status|install-shortcuts} [--root R]"
+USAGE = ("kullanım: jarvis_ctl.py {start|stop|restart|geri|status|install-shortcuts} [--root R]"
          " [--from-window PID]")
 OUT_CAP = 1024 * 1024  # bytes of shortcut-script stdout read at most
 LINK_CAP = 1024 * 1024  # bytes of a link that is already there; a real one has a few thousand
 
 
 def parse_argv(argv):
-    """[cmd] or [cmd, "--root", R] -> (cmd, resolved R); R must hold jarvis/face/launch.py. stop and
-    restart also take a last "--from-window" PID -> (cmd, R, pid)."""
+    """[cmd] or [cmd, "--root", R] -> (cmd, resolved R); R must hold jarvis/face/launch.py. stop,
+    restart and geri also take a last "--from-window" PID -> (cmd, R, pid)."""
     if type(argv) not in (list, tuple) or any(type(a) is not str for a in argv):
         return Refused("argv")
     window = ()
@@ -495,7 +682,9 @@ LINK_ID_CS = (
 
 def shortcut_script(root, target, icon=None):
     """The PowerShell text that writes the LINKS (start on the Desktop, MENU_CMDS in the Start menu folder
-    MENU) and lists other Desktop .lnk files naming root. A Desktop link with exactly a MENU_CMDS name is
+    MENU) and lists other Desktop .lnk files naming root. A Desktop link that is the start command under another
+    name is kept as it is (KEPT) instead of a second one; a link named JARVIS that is anything else, such as the
+    old application, is only named (SPARE). A Desktop link with exactly a MENU_CMDS name is
     moved into MENU first, under a free name, so nothing is deleted or overwritten by the move. WScript.Shell
     takes a path through the ANSI code page, so it only sees a temporary ASCII name in the link's own folder (a
     copy of the link that is there, at most LINK_CAP bytes): that file is saved, gets APP_ID (a failed id keeps
@@ -513,8 +702,22 @@ def shortcut_script(root, target, icon=None):
              "$w=New-Object -ComObject WScript.Shell",
              "[void][Reflection.Assembly]::Load('Microsoft.VisualBasic, Version=10.0.0.0, Culture=neutral, "
              "PublicKeyToken=b03f5f7f11d50a3a')",   # part of .NET 4, as Windows PowerShell 5.1 is
-             f"try {{ Add-Type -TypeDefinition {_psq(LINK_ID_CS)} }} catch {{}}"]  # no type: each Set below says NOID
+             f"try {{ Add-Type -TypeDefinition {_psq(LINK_ID_CS)} }} catch {{}}",  # no type: each Set below says NOID
+             "$own=@(" + ",".join(_psq(n) for n, _ in LINKS) + ")",
+             "$e=(New-Object -ComObject Shell.Application).NameSpace($d)",  # reads a link under any Unicode name
+             "$x={param($v) $v.ToLowerInvariant().Replace('/','\\').Replace('\"','').Replace(\"'\",'')}",
+             "$y={param($v) $l=$e.ParseName($v).GetLink; & $x ($l.Path+' '+$l.Arguments)}",
+             f"$r=(& $x {_psq(root)}).TrimEnd('\\'); $g=$null",
+             f"$a=(& $x {_psq(target)})+' '+$r+'\\scripts\\jarvis_ctl.py start --root '+$r",
+             "Get-ChildItem -LiteralPath $d -Filter *.lnk | Where-Object { $own -notcontains $_.Name } | "
+             "ForEach-Object { try { if((& $y $_.Name) -ceq $a){$g=$_.FullName} } catch {} }",
+             # once, not per link: the script has to fit the command line
+             "$c={ if(Test-Path -LiteralPath $f){$q=[IO.File]::OpenRead($f); $z=$q.Length; $q.Close(); "
+             f"if($z -gt {LINK_CAP}){{throw 'link size'}}; "
+             "$k=[IO.File]::GetAttributes($f); Copy-Item -LiteralPath $f -Destination $t} }"]
     for name, cmd in LINKS:
+        if cmd == "start":  # his own name for the start link stays, without a second link beside it
+            lines.append("if($g -and -not (Test-Path -LiteralPath (Join-Path $d $own[0]))){'KEPT '+$g}else{$g=$null")
         at = "$m" if cmd in MENU_CMDS else "$d"
         if cmd in MENU_CMDS:
             lines += [f"$o=Join-Path $d {_psq(name)}; $n=Join-Path $m {_psq(name)}; $i=2",
@@ -523,9 +726,7 @@ def shortcut_script(root, target, icon=None):
                       "Move-Item -LiteralPath $o -Destination $n; 'MOVED '+$n}"]
         lines += [f"$f=Join-Path {at} {_psq(name)}; "
                   f"$t=Join-Path {at} ('j-'+[guid]::NewGuid().ToString('N').Substring(0,8)+'.lnk'); $k=$null",
-                  "try { if(Test-Path -LiteralPath $f){$q=[IO.File]::OpenRead($f); $z=$q.Length; $q.Close(); "
-                  f"if($z -gt {LINK_CAP}){{throw 'link size'}}; "
-                  "$k=[IO.File]::GetAttributes($f); Copy-Item -LiteralPath $f -Destination $t}",
+                  "try { . $c",
                   "$s=$w.CreateShortcut($t)", f"$s.TargetPath={_psq(target)}",
                   f"$s.Arguments={_psq(link_args(root, cmd))}", f"$s.WorkingDirectory={_psq(root)}"]
         if icon is not None:
@@ -536,12 +737,12 @@ def shortcut_script(root, target, icon=None):
                   "catch{if($i -ge 10){throw}; Start-Sleep -Milliseconds 100}}; 'SHORTCUT '+$f",
                   "} finally { if($null -ne $k){[IO.File]::SetAttributes($f,$k)}",
                   "if(Test-Path -LiteralPath $t){Remove-Item -LiteralPath $t -Force} }"]
-    lines += [f"$r={_psq(norm(root).rstrip(chr(92)))}", "$own=@(" + ",".join(_psq(n) for n, _ in LINKS) + ")",
-              "$e=(New-Object -ComObject Shell.Application).NameSpace($d)",  # reads a link under any Unicode name
-              "Get-ChildItem -LiteralPath $d -Filter *.lnk | Where-Object { $own -notcontains $_.Name } | "
-              "ForEach-Object { try { $l=$e.ParseName($_.Name).GetLink; "
-              "$t=($l.Path+' '+$l.Arguments).ToLowerInvariant().Replace('/','\\').Replace('\"','')"
-              ".Replace(\"'\",''); if($t.Contains($r)){'OTHER '+$_.FullName} } catch {} }"]
+        if cmd == "start":
+            lines.append("}")
+    lines += ["Get-ChildItem -LiteralPath $d -Filter *.lnk | "
+              "Where-Object { $own -notcontains $_.Name -and $_.FullName -cne $g } | ForEach-Object { $t=''; "
+              "try { $t=& $y $_.Name } catch {}; if($_.BaseName -eq 'JARVIS' -and $t -cne $a){'SPARE '+$_.FullName}"
+              "elseif($t.Contains($r)){'OTHER '+$_.FullName} }"]
     return "\n".join(lines) + "\n"
 
 
@@ -569,7 +770,8 @@ def install(root, deps) -> int:
     script = shortcut_script(str(root), target_exe(), str(ico) if ico.is_file() else None)
     lines = None if type(script) is Refused else _ps_lines(_call(deps.shortcut_runner, script))
     links = [ln[9:] for ln in lines or () if ln.startswith("SHORTCUT ")]
-    if len(links) != len(LINKS):
+    kept = [ln[5:] for ln in lines or () if ln.startswith("KEPT ")]
+    if len(links) + len(kept) != len(LINKS):
         _say(deps, "kısayollar kurulamadı")
         return 6
     for ln in lines:
@@ -577,18 +779,23 @@ def install(root, deps) -> int:
             _say(deps, "taşındı: " + ln[6:])
     for path in links:
         _say(deps, "kısayol: " + path)
+    for path in kept:
+        _say(deps, "kısayol zaten var, korundu: " + path)
     if "NOID" in lines:
         _say(deps, "kısayola görev çubuğu kimliği yazılamadı; sabitlenen simge pencereyle birleşmez")
     for ln in lines:
         if ln.startswith("OTHER "):
             _say(deps, "R'yi açan başka kısayol: " + ln[6:])
+        elif ln.startswith("SPARE "):
+            _say(deps, "JARVIS adlı başka kısayol, dokunulmadı: " + ln[6:])
     return 0
 
 
-def spawn(argv, cwd) -> bool:
-    """Detached, no window, own process group, allow-listed env: the launcher outlives this script."""
+def spawn(argv, cwd, extra=()) -> bool:
+    """Detached, no window, own process group, allow-listed env plus the extra pairs: the launcher outlives
+    this script."""
     subprocess.Popen(argv, cwd=cwd, shell=False, stdin=subprocess.DEVNULL,  # nosec B603
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=child_env(os.environ),
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=child_env(os.environ) | dict(extra),
                      creationflags=NO_WINDOW | NEW_GROUP, close_fds=True)
     return True
 
@@ -655,16 +862,14 @@ def run(argv, deps, self_pid=None, parent_pid=None) -> int:
         return status(root, deps)
     if cmd == "start":
         return start(root, deps)
-    ended = wait_window(root, deps, window[0]) if window else None
-    if type(ended) is int:
-        return ended
-    code = stop(root, deps, ended=ended, self_pid=os.getpid() if self_pid is None else self_pid,
-                parent_pid=os.getppid() if parent_pid is None else parent_pid)
+    if cmd == "geri":
+        return back(root, deps, window[0] if window else None, self_pid, parent_pid)
+    code = _end(root, deps, window[0] if window else None, self_pid, parent_pid)
     return code or (start(root, deps) if cmd == "restart" else 0)
 
 
 def main(argv=None, deps=None) -> int:
-    """Never raises. A non-zero exit also goes to deps.alert (pythonw: one message box)."""
+    """Never raises. A non-zero exit and the line of a fallback go to deps.alert (pythonw: one message box)."""
     try:
         deps = deps if deps is not None else default_deps()
     except Exception:
@@ -677,8 +882,8 @@ def main(argv=None, deps=None) -> int:
     except Exception:
         _say(deps, "beklenmeyen hata")
         code = 1
-    if code != 0 and deps.alert is not None:
-        _call(deps.alert, deps.last or f"çıkış {code}")
+    if (code != 0 or deps.note) and deps.alert is not None:
+        _call(deps.alert, (deps.last if code else deps.note) or f"çıkış {code}")
     return code
 
 
