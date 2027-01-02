@@ -227,8 +227,10 @@ class Server:
     def stop(self, timeout=5.0):
         self._stop.set()
         deadline = time.monotonic() + timeout
-        for thread in [self._main, *list(self._threads)]:
-            if thread.ident is not None:  # a thread never started cannot be joined
+        if self._main.ident is not None:  # a thread never started cannot be joined
+            self._main.join(max(0.0, deadline - time.monotonic()))
+        for thread in list(self._threads):  # read only now: the accept loop may let one more in until it ends
+            if thread.ident is not None:
                 thread.join(max(0.0, deadline - time.monotonic()))
         alive = self._main.is_alive() or any(t.is_alive() for t in list(self._threads))
         return "still_running" if alive else "stopped"

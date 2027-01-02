@@ -823,6 +823,84 @@ class WaiterTests(unittest.TestCase):
         self.assertEqual(results, {0: (204, b""), 1: (204, b""), 2: (204, b"")})
 
 
+class LateDoor:
+    """A listening socket that lets its one connection in only once the stop waits for the accept loop."""
+
+    def __init__(self, conn):
+        self.conn, self.joining = conn, threading.Event()
+
+    def bind(self, *_a):
+        pass
+
+    listen = settimeout = close = bind
+
+    def getsockname(self):
+        return net_server.LOOPBACK, 1
+
+    def accept(self):
+        if self.conn is None or not self.joining.wait(5):
+            raise TimeoutError
+        conn, self.conn = self.conn, None
+        return conn, (net_server.LOOPBACK, 5)
+
+
+class HeldConn(FakeConn):
+    """Its handler is over only once somebody waits for that handler."""
+
+    def __init__(self):
+        super().__init__()
+        self.here, self.asked = threading.Event(), threading.Event()
+
+    def close(self):  # a handler closes its connection last, also when the server stops
+        me, real = threading.current_thread(), threading.current_thread().join
+
+        def join(timeout=None):
+            self.asked.set()
+            real(timeout)
+
+        me.join = join
+        self.here.set()
+        self.asked.wait(10)
+        super().close()
+
+
+class StopTests(unittest.TestCase):
+    """HOSTPACK6FIX2: a stop waits for every connection the accept loop let in, within its one deadline."""
+
+    def server(self, **more):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return net_server.serve(port.FakeService((VIEW,)), devices.Registry(tmp.name), net_server.LOOPBACK, 0, (), None,
+                                max_connections=1, auth_delay=0, read_timeout=3, clock=lambda: NOW,
+                                log=lambda _line: None, **more)
+
+    def test_neg_a_connection_let_in_during_the_stop_is_waited_for(self):
+        conn = HeldConn()
+        door = LateDoor(conn)
+        server = self.server(socket_factory=lambda: door)
+        self.addCleanup(conn.asked.set)
+        self.assertTrue(server.listening.wait(5))
+        real = server._main.join
+
+        def join(timeout=None):
+            door.joining.set()
+            real(timeout)
+            conn.here.wait(5)
+
+        server._main.join = join
+        self.assertEqual("stopped", server.stop())
+        self.assertTrue(conn.here.is_set())  # it was let in after the stop began
+        self.assertTrue(conn.closed)
+
+    def test_neg_a_thread_that_never_started_does_not_break_the_stop(self):
+        server = self.server()
+        self.assertTrue(server.listening.wait(5))
+        server._threads.append(threading.Thread())  # the accept loop puts it in the list before it starts it
+        self.assertEqual("stopped", server.stop())
+        server._main = threading.Thread()
+        self.assertEqual("stopped", server.stop())
+
+
 class SocketTests(unittest.TestCase):
     def test_one_real_loopback_socket_and_a_busy_second_connection(self):
         tmp = tempfile.TemporaryDirectory()

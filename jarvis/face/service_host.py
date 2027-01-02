@@ -635,9 +635,11 @@ def _phone_title(title_of, card_id):
 
 
 def _names(titles, count):
-    """The jobs a line after a restart is about. titles: the texts of those that are known."""
-    names = [f"“{title}”" for title in titles[:GONE_NAMES]]
-    more = count - len(names)
+    """The jobs a line after a restart is about. titles: those that are known, each a text, or (text, how many jobs it stands for);
+    count: all jobs."""
+    named = [(one, 1) if type(one) is str else one for one in titles[:GONE_NAMES]]
+    names = [f"“{title}”" + (f" ({number} iş)" if number > 1 else "") for title, number in named]
+    more = count - sum(number for _title, number in named)
     return ", ".join(names) + (f" ve {more} iş daha" if names and more else "" if names else f"{more} iş")
 
 
@@ -777,7 +779,7 @@ class WorkStarts:
 
     def bind(self, say, show_card, changed, row_text):
         self._ui = (say, show_card, changed, row_text)
-        gone, waited, lapsed = [], {}, []
+        gone, waited, lapsed, said = [], {}, [], set()  # said: the runs a line of this start is about
         marks = self._marks()
         for item_id in marks:  # read before anything of this run can wait
             rec = job_sources.waiting_yes(self._folder / "start_waits" / item_id)
@@ -787,20 +789,24 @@ class WorkStarts:
                 self._yes[item_id] = rec
             elif self._wall() >= int(rec["until"]):
                 lapsed.append(item_id)
+                said.add(rec["run"])
             else:  # nothing waits again by itself: "Başlat" asks the ledger for this yes, as for one whose answer was lost
                 self._yes[item_id] = rec
                 self._unsure[item_id] = (rec["run"], rec["plan_hash"])
                 self._sizes[rec["run"]] = (rec["plan_hash"], rec["size"])
                 if not rec["told"]:
                     waited[item_id] = rec
+                    said.add(rec["run"])
         if gone:
             self._spawn(self._tell_gone, gone)
         if waited:
             self._spawn(self._tell_gone, waited, _waited_line)
         if lapsed:
             self._spawn(self._tell_gone, lapsed, _lapsed_line)
-        cut = [one for one in dict.fromkeys(run[5:21] for run in getattr(self._runs, "cut", ()))
-               if _is_item(one) and one not in marks]  # DAYKEEP1: a marked one has its line above
+        cut = {}  # DAYKEEP1: row id -> how many of its runs were cut; a closed card of the same row says nothing about them
+        for run in dict.fromkeys(getattr(self._runs, "cut", ())):
+            if _is_item(run[5:21]) and run not in said:
+                cut[run[5:21]] = cut.get(run[5:21], 0) + 1
         if cut:
             self._spawn(self._tell_gone, cut, _cut_line if self._live is None else _cut_live_line)
         if self._spawn(self._pumps) is not None:
@@ -1235,13 +1241,16 @@ class WorkStarts:
 
     def _tell_gone(self, gone, line=_gone_line):
         """V2RESTARTKEEP1: one line for all rows of _marks, tried once: each failed try would add another row to the chat.
-        Not shown: the files stay, and the next start says it. gone: the row ids; for _waited_line with the record of each."""
+        Not shown: the files stay, and the next start says it. gone: the row ids; for _waited_line with the record of each,
+        for the lines about cut runs with their number."""
+        cut = line in (_cut_line, _cut_live_line)
+        count = sum(gone.values()) if cut else len(gone)
         for _try in range(GONE_TRIES):
-            texts = [self._tell(3, item_id) for item_id in gone]
-            known = [" ".join(text.split())[:80] for text in texts if type(text) is str and text.strip()]
+            texts = [(self._tell(3, item_id), gone[item_id] if cut else 1) for item_id in gone]
+            known = [(" ".join(text.split())[:80], number) for text, number in texts if type(text) is str and text.strip()]
             if len(known) == len(gone) or self._halt.wait(self._every):  # once closed _tell says nothing more
                 break
-        if self._tell(0, line(known, len(gone))) is True:
+        if self._tell(0, line(known, count)) is True and not cut:  # the file of a cut run's row belongs to another line
             for item_id in gone:
                 if line is _waited_line:  # the yes stays for "Başlat", the line is said once
                     self._yes_now(gone[item_id]["run"], {**gone[item_id], "told": True}, gone[item_id])

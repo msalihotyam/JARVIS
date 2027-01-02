@@ -343,17 +343,21 @@ class RestartLinesTests(CrashCase):
     def about(self, part):
         return [text for text in self.texts() if part in text]
 
-    def cut_while_it_ran(self):
-        """A run he approved goes on while the power is cut; the next start sweeps it. Gives the sweep."""
+    def cut_run(self):
+        """A run he approved goes on while the power is cut. Gives its id."""
         self.start()
         self.press("card_tap", card_id=self.card(), choice="approve")
         self.assertTrue(until(lambda: self.work.calls))
         argv = [str(a) for a in self.work.calls[0]]
         self.cut()
-        return self.sweeping(argv[argv.index("--run") + 1])
+        return argv[argv.index("--run") + 1]
 
-    def sweeping(self, run):
-        sweep = Sweep(run)
+    def cut_while_it_ran(self):
+        """The next start sweeps the run that the power cut. Gives the sweep."""
+        return self.sweeping(self.cut_run())
+
+    def sweeping(self, *runs):
+        sweep = Sweep(*runs)
         db = self.root / "data" / "jarvis.db"  # a file of this temp root: the start only looks if it is there
         db.parent.mkdir(exist_ok=True)
         db.write_bytes(b"x")
@@ -392,6 +396,42 @@ class RestartLinesTests(CrashCase):
         self.assertIn("Kendiliğinden yeniden başlamaz", line)
         self.assertTrue(until(lambda: "bilinmiyor" in str(self.host.day_text(self.wall[0]))))
         self.assertNotIn("bitti", str(self.host.day_text(self.wall[0])))
+
+    def test_a_cut_run_is_named_although_its_row_had_an_open_card(self):
+        run = self.cut_run()
+        mark = self.state / "start_waits" / run[5:21]
+        mark.parent.mkdir(exist_ok=True)
+        mark.write_bytes(b"")  # a card of the same row was open too
+        self.sweeping(run)
+        for words in ("yanıtını bekleyen plan kartı", self.CUT):
+            self.assertTrue(until(lambda: self.about(words)), (words, self.texts()))
+        self.works()
+        for words in ("yanıtını bekleyen plan kartı", self.CUT):
+            line, = self.about(words)
+            self.assertIn("“Kalanlar dosyası”", line)
+
+    def test_two_cut_runs_of_one_row_are_one_name_with_the_number(self):
+        run = self.cut_run()
+        self.sweeping(run[:21], run[:21] + "-2", run[:21])  # the sweep names one of them twice
+        self.assertTrue(until(lambda: self.about(self.CUT)), self.texts())
+        line, = self.about(self.CUT)
+        self.assertEqual((1, 1), (line.count("“Kalanlar dosyası”"), line.count("(2 iş)")), line)
+        self.assertNotIn("iş daha", line)
+
+    def test_neg_the_cut_line_leaves_the_mark_of_a_line_that_was_not_shown(self):
+        run = self.cut_run()
+        path = self.state / "start_waits" / run[5:21]
+        path.parent.mkdir(exist_ok=True)
+        path.touch()  # a card of the same row was open at the cut
+        tell, words = service_host.WorkStarts._tell, service_host._gone_line([], 1)
+        lost = lambda starts, part, *args: None if part == 0 and args[0][:40] == words[:40] else tell(starts, part, *args)  # noqa: E731
+        with mock.patch.object(service_host.WorkStarts, "_tell", lost):
+            self.sweeping(run)
+            self.assertTrue(until(lambda: self.about(self.CUT)), self.texts())
+            self.assertEqual("stopped", self.host.stop(5.0))  # the threads of both lines are over
+        self.assertTrue(path.exists())
+        self.start()
+        self.assertTrue(until(lambda: self.about(words[:40])), self.texts())  # the next start says it
 
     def broken_topics(self):
         self.start()
@@ -435,18 +475,18 @@ class RestartLinesTests(CrashCase):
 
 
 class Sweep(WorkLaunch):
-    """The start sweep of the work child: it reports the run that was open at the cut as swept."""
+    """The start sweep of the work child: it reports the runs that were open at the cut as swept."""
 
-    def __init__(self, run):
+    def __init__(self, *runs):
         super().__init__()
-        self.run = run
+        self.runs = runs
 
     def __call__(self, argv, *more, **fields):
         got = super().__call__(argv, *more, **fields)
         argv = [str(a) for a in argv]
         if "recover" in argv:
             Path(argv[argv.index("--report") + 1]).write_text(
-                '{"end": "done", "runs": ["%s"]}' % self.run, encoding="utf-8")
+                json.dumps({"end": "done", "runs": list(self.runs)}), encoding="utf-8")
         return got
 
 
@@ -458,6 +498,11 @@ class RealSweep(test_live_resume.Children):
             return super().__call__(argv, *more, **fields)
         self.calls.append(argv)
         return owned_process.launch_owned(argv)
+
+
+def kept_yes(run, until_s):
+    """What the file of a row keeps of a yes whose run has not started."""
+    return {"run": run, "plan_hash": "a" * 64, "size": "small", "until": until_s, "told": False}
 
 
 def cut_ledger(root, run):
@@ -495,6 +540,26 @@ class RealSweepTests(test_live_resume.ResumeCase):
     def swept(self):
         """The mode of every child of this start: none of them drives a run."""
         return [argv[argv.index("--mode") + 1] for argv in self.work.calls]
+
+    def test_neg_nothing_about_one_run_is_said_twice(self):
+        other = test_live_resume.RUNS[1]
+        for until_s, words in (("4000000000", "henüz çalışmayan iş listeden düştü"),
+                               ("1000000000", "çalışmadan onayının süresi doldu")):
+            with self.subTest(words):
+                root = self.temp / f"said{until_s}"
+                (root / "talk" / "state").mkdir(parents=True)
+                (root / "talk" / "state" / "remaining.json").write_text(json.dumps(
+                    {"v": 1, "title": "Kalanlar", "updated": test_live_resume.START_NOW, "rows": []}), encoding="utf-8")
+                self.ledger(root)
+                for run in (self.RUN, other):
+                    put_brief(root, run[5:])
+                job_sources.keep_yes(root / "talk" / "state" / "start_waits" / self.RUN[5:21], kept_yes(self.RUN, until_s))
+                self.boot(root=root, work=Sweep(self.RUN, other))
+                self.hears(words)
+                self.hears(self.LIVE)  # the line about the other run
+                self.assertEqual((1, 1), (len(self.about(words)), len(self.about(self.LIVE))), self.texts())
+                line, = self.about(self.LIVE)
+                self.assertIn("yarım kaldı: 1 iş.", line)
 
     def test_neg_a_second_restart_says_no_cut_line(self):
         root = self.start()

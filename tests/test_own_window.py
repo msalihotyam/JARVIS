@@ -376,7 +376,6 @@ class RestartWindowTests(WindowCase):
 
     def stop(self):
         self.quiet()
-        self.own._service.close()  # his window is shut first: a poll that lands while the server stops is not this walk
         self.assertEqual("stopped", self.host.stop(5.0))
 
     def ask(self, window, text, answer):
